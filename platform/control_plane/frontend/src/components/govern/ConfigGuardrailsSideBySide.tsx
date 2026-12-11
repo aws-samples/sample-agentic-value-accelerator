@@ -10,6 +10,7 @@
 import { useEffect, useState, useMemo } from 'react';
 import { governPostureApi, governGuardrailsApi, type AwsConfigRuleDetail, type AwsGuardrailTelemetryResponse } from '../../api/client';
 import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
+import { guardrailStatusCensus } from './useGuardrailMetrics';
 
 interface PolicyBreakdown {
   policy_type: string;
@@ -65,6 +66,14 @@ export default function ConfigGuardrailsSideBySide() {
   const guardrailStats = useMemo(() => {
     if (!guardrailsData?.live) return null;
     return {
+      // The STATUS CENSUS, not the bare total. `total_guardrails` is
+      // `len(guardrails)` with no status predicate, and this panel rendered it under the
+      // label "Active Guardrails" beside a Live badge. The statuses are already on the
+      // wire (`guardrails[].status`), so this needs no backend change — the panel simply
+      // was not reading them. Shared with `useGuardrailMetrics` so "active" has one
+      // definition; this panel bypasses that hook and fetches the endpoint directly,
+      // which is how the two came apart.
+      census: guardrailStatusCensus(guardrailsData.guardrails ?? [], guardrailsData.total_guardrails),
       total: guardrailsData.total_guardrails ?? 0,
       invocations: guardrailsData.total_invocations ?? 0,
       interventions: guardrailsData.total_interventions ?? 0,
@@ -155,11 +164,25 @@ export default function ConfigGuardrailsSideBySide() {
                 </div>
               )}
 
+              {/* An empty DETAIL list is not an all-clear on its own: `total_failing` is
+                  the measured count and the list is what the walk returned. When the count
+                  is non-zero and the list is empty, the rules exist and were simply not
+                  enumerated — a green "all compliant" there contradicts the tile above it. */}
               {configRules.length === 0 && (
-                <div className="bg-emerald-50 rounded-lg p-3 border border-emerald-200">
-                  <div className="text-[11px] text-emerald-700 font-medium">All Config rules compliant</div>
-                  <div className="text-[10px] text-emerald-600">No failing rules detected</div>
-                </div>
+                configStats.totalFailing === 0 ? (
+                  <div className="bg-emerald-50 rounded-lg p-3 border border-emerald-200">
+                    <div className="text-[11px] text-emerald-700 font-medium">All Config rules compliant</div>
+                    <div className="text-[10px] text-emerald-600">No failing rules detected</div>
+                  </div>
+                ) : (
+                  <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
+                    <div className="text-[11px] text-slate-600 font-medium">Failing-rule detail not returned</div>
+                    <div className="text-[10px] text-slate-500">
+                      AWS Config reports {configStats.totalFailing} failing rule(s), but the detail list came back
+                      empty — the rules are not listed here, not absent.
+                    </div>
+                  </div>
+                )
               )}
 
               {configData.note && (
@@ -197,9 +220,29 @@ export default function ConfigGuardrailsSideBySide() {
             <div className="space-y-4">
               {/* Stats row */}
               <div className="grid grid-cols-2 gap-3">
-                <div className="bg-violet-50 rounded-lg p-3 border border-violet-100">
-                  <div className="text-2xl font-bold text-violet-600 tabular-nums">{guardrailStats.total}</div>
-                  <div className="text-[10px] text-violet-700">Active Guardrails</div>
+                <div
+                  className="bg-violet-50 rounded-lg p-3 border border-violet-100"
+                  title={
+                    `${guardrailStats.census.total} guardrails exist in the governed regions. ` +
+                    `${guardrailStats.census.ready} are READY (live and enforcing), ` +
+                    `${guardrailStats.census.draft} are still being created or updated, ` +
+                    `${guardrailStats.census.failed} FAILED` +
+                    (guardrailStats.census.other > 0
+                      ? `, and ${guardrailStats.census.other} carry a status this build does not classify.`
+                      : '.')
+                  }
+                >
+                  <div className="text-2xl font-bold text-violet-600 tabular-nums">{guardrailStats.census.total}</div>
+                  {/* "Guardrails", not "Active Guardrails": this number counts EVERY
+                      status. The READY count goes on its own line beneath, with the
+                      total as its denominator, rather than the label claiming something
+                      the number does not measure. */}
+                  <div className="text-[10px] text-violet-700">Guardrails</div>
+                  <div className="text-[9px] text-violet-500 tabular-nums">
+                    {guardrailStats.census.ready} of {guardrailStats.census.total} READY
+                    {guardrailStats.census.draft > 0 && ` · ${guardrailStats.census.draft} in progress`}
+                    {guardrailStats.census.failed > 0 && ` · ${guardrailStats.census.failed} failed`}
+                  </div>
                 </div>
                 <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
                   <div className="text-2xl font-bold text-slate-700 tabular-nums">
@@ -208,6 +251,41 @@ export default function ConfigGuardrailsSideBySide() {
                   <div className="text-[10px] text-slate-600">Intervention Rate</div>
                 </div>
               </div>
+
+              {/* NOT MEASURED vs MEASURED-IDLE. Ported from `GuardrailsCoverage`,
+                  which was deleted in the same change: it was the only surface that drew
+                  this distinction, and it rendered nowhere.
+
+                  CORRECTED NOTE: an earlier draft of this comment (and the audit item
+                  it came from) said this panel had NO arm for `invocations === 0`. It
+                  HAD one, further down, and that arm was the actual defect — it read
+                  "No invocations recorded / Guardrails configured but not yet invoked",
+                  a measured claim of zero traffic published whether or not any guardrail
+                  returned a CloudWatch series at all. That arm is deleted and this one
+                  replaces it. `guardrails_with_metrics` is the field that tells
+                  "nothing was measured" from "zero was measured", and it was already on
+                  the wire. */}
+              {guardrailStats.invocations === 0 && (
+                guardrailStats.withMetrics === 0 ? (
+                  <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
+                    <div className="text-[11px] text-slate-600 font-medium">Guardrail activity NOT MEASURED</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      None of the {guardrailStats.census.total} guardrails returned a CloudWatch
+                      series for the window, so there is nothing to report. This is not zero
+                      invocations.
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
+                    <div className="text-[11px] text-slate-600 font-medium">Deployed but idle</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      {guardrailStats.withMetrics} of {guardrailStats.census.total} guardrails
+                      reported a CloudWatch series and all of them measured 0 invocations in
+                      the window. A measured zero.
+                    </div>
+                  </div>
+                )
+              )}
 
               {/* Invocations breakdown */}
               {guardrailStats.invocations > 0 && (
@@ -218,27 +296,45 @@ export default function ConfigGuardrailsSideBySide() {
                       {guardrailStats.invocations.toLocaleString()} invocations
                     </div>
                   </div>
+                  {/* THE 98.3% REFUSAL RATE THAT NEVER HAPPENED.
+                      This bar used to label `interventions` as "blocked" (rose) and
+                      derive "allowed" by subtracting them from invocations (emerald).
+                      Measured 2026-11-01: 9,500 interventions over 9,660 invocations, so
+                      it published "9,500 blocked / 160 allowed" — a 98.3% refusal rate on
+                      an estate where NO refusal was measured at all. 8,050 of those 9,500
+                      are SensitiveInformationPolicy, i.e. predominantly PII masking that
+                      returned a response.
+                      An intervention is ANY guardrail action. It is not a refusal, and
+                      its complement is not "allowed" — an invocation that was masked was
+                      both intervened on AND answered. The labels now say what the metric
+                      says: intervened / not intervened. Amber, not rose: an intervention
+                      is a control working, not an incident. */}
                   <div className="flex h-2 rounded-full overflow-hidden bg-slate-200">
                     <div
-                      className="bg-rose-500"
+                      className="bg-amber-500"
                       style={{ width: `${guardrailStats.interventionRate}%` }}
-                      title={`${guardrailStats.interventions.toLocaleString()} interventions`}
+                      title={`${guardrailStats.interventions.toLocaleString()} invocations the guardrail acted on (any action, including PII masking that still returned a response)`}
                     />
                     <div
                       className="bg-emerald-400"
                       style={{ width: `${100 - guardrailStats.interventionRate}%` }}
-                      title="Allowed"
+                      title="Invocations the guardrail took no action on"
                     />
                   </div>
                   <div className="flex items-center gap-3 mt-1.5 text-[10px] text-slate-500">
                     <span className="flex items-center gap-1">
-                      <span className="w-2 h-2 rounded-full bg-rose-500" />
-                      {guardrailStats.interventions.toLocaleString()} blocked
+                      <span className="w-2 h-2 rounded-full bg-amber-500" />
+                      {guardrailStats.interventions.toLocaleString()} intervened
                     </span>
                     <span className="flex items-center gap-1">
                       <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                      {(guardrailStats.invocations - guardrailStats.interventions).toLocaleString()} allowed
+                      {(guardrailStats.invocations - guardrailStats.interventions).toLocaleString()} not intervened
                     </span>
+                  </div>
+                  <div className="text-[9px] text-slate-400 mt-1">
+                    Intervened counts every guardrail action, including masking that still
+                    returned a response. How many were outright refusals is not measured —
+                    AWS publishes no InvocationsBlocked metric.
                   </div>
                 </div>
               )}
@@ -263,12 +359,12 @@ export default function ConfigGuardrailsSideBySide() {
                 </div>
               )}
 
-              {guardrailStats.invocations === 0 && (
-                <div className="bg-amber-50 rounded-lg p-3 border border-amber-200">
-                  <div className="text-[11px] text-amber-700 font-medium">No invocations recorded</div>
-                  <div className="text-[10px] text-amber-600">Guardrails configured but not yet invoked</div>
-                </div>
-              )}
+              {/* The arm that USED to be here said "No invocations recorded /
+                  Guardrails configured but not yet invoked" — a measured claim of zero
+                  traffic, published whether or not any guardrail returned a CloudWatch
+                  series at all. It is replaced by the two-way discrimination above, which
+                  reads `guardrails_with_metrics` to tell "nothing was measured" from
+                  "zero was measured". One arm, not two, so the two cannot disagree. */}
 
               {guardrailsData.note && (
                 <div className="text-[10px] text-slate-400">{guardrailsData.note}</div>

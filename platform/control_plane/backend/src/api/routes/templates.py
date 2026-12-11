@@ -47,19 +47,41 @@ class TemplateDetailResponse(BaseModel):
 
 
 class CatalogStatsResponse(BaseModel):
-    """Response for catalog statistics"""
+    """Response for catalog statistics.
+
+    `pattern_types` and `deployment_patterns` cover the reference-implementation
+    generation of template.json, which declares neither `tier`/`category` nor
+    `iac_options`. Without them those templates contributed to `total_templates`
+    and to nothing else.
+
+    `tiers_undeclared` is the third bucket for `tiers`, and it is what makes that facet
+    honest: `tiers` holds only tiers a template actually declared, so
+    `sum(tiers.values()) + tiers_undeclared == total_templates`. Before this, the 9
+    reference implementations were published under the tier "module", which no template
+    declares, because `TemplateMetadata.tier` defaulted to it.
+    """
     total_templates: int
     tiers: dict = {}
+    tiers_undeclared: int = 0
     categories: dict = {}
+    pattern_types: dict = {}
     frameworks: List[str] = []
     iac_options: List[str] = []
+    deployment_patterns: List[str] = []
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("", response_model=TemplateListResponse)
-async def list_templates(
-    tier: Optional[str] = Query(None, description="Filter by tier (module, starter)"),
+def list_templates(
+    tier: Optional[str] = Query(None, description="Filter by tier (infrastructure, starter, code); a template that declares no tier matches no value"),
     category: Optional[str] = Query(None, description="Filter by category"),
     framework: Optional[str] = Query(None, description="Filter by framework (strands, langgraph)"),
+    pattern_type: Optional[str] = Query(None, description="Filter by architectural pattern type (single_agent, rag, orchestration, ...)"),
+    deployment_pattern: Optional[str] = Query(None, description="Filter by deployment pattern / IaC option id (terraform, cdk, ...)"),
+    template_type: Optional[str] = Query(None, description="Filter by template type (foundation, usecase, reference)"),
     search: Optional[str] = Query(None, description="Search query"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -67,13 +89,21 @@ async def list_templates(
     List available templates with optional filtering
 
     Args:
-        tier: Filter by tier (module, starter)
+        tier: Filter by tier (infrastructure, starter, code)
         category: Filter by category (compute, api, auth, etc.)
         framework: Filter by framework (strands, langgraph)
-        search: Search query for template name, description, tags
+        pattern_type: Filter by architectural pattern type
+        deployment_pattern: Filter by deployment pattern / IaC option id
+        template_type: Filter by template type (foundation, usecase, reference)
+        search: Search query for template name, description, tags, example use cases
 
     Returns:
         List of matching templates
+
+    `pattern_type` and `deployment_pattern` are declared here because the frontend
+    client has always sent them (`getTemplates(patternType, framework,
+    deploymentPattern)` in frontend/src/api/client.ts). While they were undeclared,
+    FastAPI dropped them and a filtered request returned the whole catalog.
     """
     catalog = get_catalog()
 
@@ -87,6 +117,9 @@ async def list_templates(
                 tier=tier,
                 category=category,
                 framework=framework,
+                pattern_type=pattern_type,
+                deployment_pattern=deployment_pattern,
+                template_type=template_type,
             )
 
         return TemplateListResponse(
@@ -99,7 +132,7 @@ async def list_templates(
 
 
 @router.get("/stats", response_model=CatalogStatsResponse)
-async def get_catalog_stats(_=Depends(require_role(Role.VIEWER))):
+def get_catalog_stats(_=Depends(require_role(Role.VIEWER))):
     """
     Get template catalog statistics
 
@@ -117,7 +150,7 @@ async def get_catalog_stats(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/{template_id}", response_model=TemplateDetailResponse)
-async def get_template(template_id: str, _=Depends(require_role(Role.VIEWER))):
+def get_template(template_id: str, _=Depends(require_role(Role.VIEWER))):
     """
     Get template details by ID
 
@@ -140,7 +173,7 @@ async def get_template(template_id: str, _=Depends(require_role(Role.VIEWER))):
 
 
 @router.post("/{template_id}/validate")
-async def validate_template(template_id: str, _=Depends(require_role(Role.OPERATOR))):
+def validate_template(template_id: str, _=Depends(require_role(Role.OPERATOR))):
     """
     Validate a template
 
@@ -148,7 +181,16 @@ async def validate_template(template_id: str, _=Depends(require_role(Role.OPERAT
         template_id: Template identifier
 
     Returns:
-        Validation result with errors and warnings
+        `{valid, errors, warnings, unchecked}`.
+
+        THREE BUCKETS, NOT TWO. `unchecked` holds the requirements that could not be
+        evaluated because the template declares nothing to evaluate them against — an
+        absent `includes` block or an absent `tier`. Those are neither passes nor
+        failures, and folding them into either would be a claim nobody measured. See
+        `TemplateValidator.validate_structure` for the per-kind requirement table.
+
+        `valid` reflects `errors` only: a warning (a missing README) and an unchecked
+        requirement both leave a template valid.
     """
     catalog = get_catalog()
 
@@ -161,7 +203,7 @@ async def validate_template(template_id: str, _=Depends(require_role(Role.OPERAT
 
 
 @router.post("/reload")
-async def reload_catalog(_=Depends(require_role(Role.ADMIN))):
+def reload_catalog(_=Depends(require_role(Role.ADMIN))):
     """
     Reload template catalog from disk
 
@@ -183,7 +225,7 @@ async def reload_catalog(_=Depends(require_role(Role.ADMIN))):
 
 
 @router.get("/{template_id}/download")
-async def download_template(
+def download_template(
     template_id: str,
     iac: Optional[str] = Query(None, description="IaC variant to include (terraform, cdk). If not specified, includes all."),
     _=Depends(require_role(Role.VIEWER)),

@@ -8,7 +8,13 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { formatRelativeTime } from '@/lib/utils';
+// RELATIVE, NOT THE `@/` ALIAS. The alias is declared in `vite.config.ts` only; the
+// vitest config does not redeclare it, so `import ... from '@/lib/utils'` makes this
+// module unimportable from a test — "Cannot find package '@/lib/utils'", which fails the
+// whole suite file before a single `it()` runs. The honesty predicates below are exported
+// precisely so a gate can drive them instead of scanning JSX, and an unimportable module
+// cannot be driven. Same resolution, two fewer configs involved.
+import { formatRelativeTime } from '../../lib/utils';
 import {
   SHADOW_ASSETS,
   SHADOW_DETECTION_SOURCES,
@@ -104,6 +110,15 @@ const TOKENS_UNMEASURED_REASON =
   'no Bedrock invocation-log record matched this identity, so its token count is unknown, not zero';
 const COST_UNMEASURED_REASON =
   'no invocation-log tokens matched this model, or it has no published per-1K rate, so its cost is unknown, not zero';
+/**
+ * Distinct from `COST_UNMEASURED_REASON`, which is about a MODEL that could not be
+ * priced. This one is about the READ: `shadow_ai.live === false` means the Bedrock
+ * invocation-log token read did not answer at all, so no model could be priced and the
+ * $0.00 the response carries is a well-typed default rather than a sum.
+ */
+const COST_READ_FAILED_REASON =
+  'the Bedrock invocation-log token read did not answer, so no shadow-AI cost was priced '
+  + 'at all — the $0.00 in this response is a default, not a measurement';
 
 /**
  * Format a MEASURED USD cost. A measured 0 is a real 0 and prints as `$0.00`;
@@ -115,6 +130,92 @@ const COST_UNMEASURED_REASON =
 function formatCostUsd(cost: number): string {
   if (cost > 0 && cost < 0.005) return '<$0.01';
   return `$${cost.toFixed(2)}`;
+}
+
+// ════════════════════════════════════════════════════════════════════════════════════════
+// THE SHADOW-COST CARD'S STATE, EXPORTED SO A GATE CAN DRIVE IT RATHER THAN SCAN JSX.
+//
+// `shadow_ai.live` IS SPECIFICALLY ABOUT THE COST DIMENSION. Read out of the backend, not
+// inferred: `backend/src/models/govern_developer_ai.py:404-407` declares it
+// "True only when token counts were actually measured", and the single construction site
+// (`govern_developer_ai_service.py:1649`) sets `live=tokens.available`. The CloudTrail
+// event discovery can succeed while the invocation-log token read fails.
+//
+// So on that degrade the response carries a REAL `total_shadow_events` (CloudTrail
+// answered) and a `shadow_cost_estimate` of **0.0** — because `cost_estimate` is
+// `sum(m.cost for m in models if m.cost is not None)` and with no tokens every model's
+// cost is None (`service:1615`).
+//
+// WHAT RENDERED, and it is the headline figure of the card: the render condition was
+// `apiData && (shadow_cost_estimate > 0 || total_shadow_events > 0)` — a ROW COUNT used as
+// a liveness proxy, with `isLive` captured into the badge and spent there. With a non-empty
+// model list the `allCostUnmeasured` arm caught it, but with an EMPTY model list
+// (`models.length === 0` makes `allCostUnmeasured` false by construction) the third arm
+// ran and printed **"Ungoverned usage consuming $0.00 — 1,234 events detected"** at
+// `text-2xl font-bold text-rose-700`, under a `LiveDataBadge live={false}` which degrades
+// to a "Demo" pill. A badge qualifies provenance; it does not stop $0.00 reading as
+// "nothing was spent".
+//
+// THE CORRECT SHAPE WAS ALREADY IN THIS FILE, 300 lines up: the Model Invocation Volume
+// panel gates its totals strip on `{live && data && (` and its empty state separates "No
+// model invocations in the window" from "Live invocation telemetry unavailable". This
+// matches it.
+//
+// `total_shadow_events` is NOT withheld on the degrade. It is a measured CloudTrail count
+// and `apiData !== null` already implies that read succeeded (the service returns None on
+// a ClientError). Withholding a real measurement is the opposite error, and this file's
+// alerts-badge sibling in CapacityManagement has the same note.
+// ════════════════════════════════════════════════════════════════════════════════════════
+
+export type ShadowCostState =
+  /** No response, or the shadow-AI block was absent. Nothing to say, no card. */
+  | 'no-answer'
+  /** The response arrived but the token read failed, so NO dollar figure exists. */
+  | 'cost-unread'
+  /** Tokens were read; every detected model's cost was still unmeasurable. */
+  | 'all-unmeasured'
+  /** Tokens were read; the sum omits at least one model, so it is a floor. */
+  | 'floor'
+  /** Tokens were read and every detected model was priced. */
+  | 'measured';
+
+export function shadowCostState(args: {
+  /** `shadow_ai.live` — the TOKEN read, not the fetch and not the envelope. */
+  live: boolean;
+  data: Pick<ShadowAiDetection, 'shadow_cost_estimate' | 'total_shadow_events'> | null;
+  /** From `costExclusions`: every detected model's cost is null. */
+  allCostUnmeasured: boolean;
+  /** From `costExclusions`: how many detected models have no cost. */
+  unmeasuredCostModels: number;
+}): ShadowCostState {
+  if (args.data === null) return 'no-answer';
+  if (args.live !== true) return 'cost-unread';
+  if (args.allCostUnmeasured) return 'all-unmeasured';
+  return args.unmeasuredCostModels > 0 ? 'floor' : 'measured';
+}
+
+/** Whether a dollar amount may be rendered at all. */
+export function shadowCostIsPublishable(state: ShadowCostState): boolean {
+  return state === 'floor' || state === 'measured';
+}
+
+/**
+ * Whether the card renders at all. A VISIBILITY test, and nothing more.
+ *
+ * This is the same expression as before and that is the point: the condition was never
+ * the bug. The bug was that it was the ONLY test, so it doubled as the liveness gate on
+ * the dollar figure inside — a row count deciding whether money could be quoted.
+ * `shadowCostState` is the liveness gate now, and this answers only "is there any shadow
+ * signal worth a card".
+ *
+ * Both disjuncts are measured counts, and neither can make the card appear spuriously on
+ * a degrade: `shadow_cost_estimate` is forced to 0.0 when the token read fails, so on
+ * that path visibility rests entirely on the CloudTrail event count.
+ */
+export function shadowCostCardRenders(
+  data: Pick<ShadowAiDetection, 'shadow_cost_estimate' | 'total_shadow_events'> | null,
+): boolean {
+  return data !== null && (data.total_shadow_events > 0 || data.shadow_cost_estimate > 0);
 }
 
 /** Map API shadow detection data to component's ShadowAsset format */
@@ -201,6 +302,18 @@ const GUARDDUTY_SEVERITY_STYLES: Record<GuardDutyAISeverity, { bg: string; text:
   LOW: { bg: 'bg-slate-100', text: 'text-slate-600', border: 'border-slate-200' },
 };
 
+/**
+ * `finding.severity` is `null` when GuardDuty declared no `Severity` for the finding. It
+ * gets neutral, white-backed, dashed styling — not `LOW`'s solid slate, which it would
+ * otherwise be indistinguishable from, and which is exactly the verdict the backend's old
+ * `0.0` default used to invent for it.
+ */
+const GUARDDUTY_NO_SEVERITY_STYLE = { bg: 'bg-white', text: 'text-slate-500', border: 'border-slate-300' };
+const GUARDDUTY_NO_SEVERITY_LABEL = 'NO SEVERITY';
+
+const guardDutySeverityStyle = (severity: GuardDutyAISeverity | null) =>
+  severity == null ? GUARDDUTY_NO_SEVERITY_STYLE : GUARDDUTY_SEVERITY_STYLES[severity] ?? GUARDDUTY_NO_SEVERITY_STYLE;
+
 const CATEGORY_LABELS: Record<string, { label: string; icon: string }> = {
   prompt_injection: { label: 'Prompt Injection', icon: 'syringe' },
   data_exfiltration: { label: 'Data Exfiltration', icon: 'document-arrow-down' },
@@ -216,6 +329,30 @@ function GuardDutyAIProtectionCard() {
 
   const hasFindings = summary.total > 0;
   const hasCriticalOrHigh = summary.critical > 0 || summary.high > 0;
+
+  /**
+   * A severity count is a MEASUREMENT only when the read is live AND settled.
+   *
+   * `summary` is all zeros in four situations the tiles cannot tell apart:
+   *   1. before the first response lands (`loading`),
+   *   2. no GuardDuty detector exists in this region,
+   *   3. `guardduty:ListFindings` / `GetFindings` is denied, and
+   *   4. the account genuinely has no AI-related findings.
+   *
+   * Only (4) is evidence. The backend separates all four in its response `note`,
+   * but `useGuardDutyAIFindings` does not expose `note` and pins `error` to null
+   * on both paths, so `loading` and `isLive` are the only discriminators this
+   * component has. That made "0 / 0 / 0 / 0" in bold, under a card titled "AI
+   * Protection", read as a measured all-clear in cases 1-3.
+   *
+   * So a number prints only when the read is live and settled; otherwise an
+   * em dash carries the reason in its tooltip. A measured zero on a live read
+   * still prints `0` — a clean estate is a real finding and must not be hidden.
+   */
+  const countsAreMeasured = isLive && !loading;
+  const countUnmeasuredReason = loading
+    ? 'the GuardDuty findings request has not returned yet'
+    : 'GuardDuty reported nothing measurable for this account — either no detector exists in this region or guardduty:ListFindings is not granted. Not the same as zero findings.';
 
   return (
     <div className={`bg-white/80 backdrop-blur-sm rounded-xl border shadow-sm mb-6 ${
@@ -263,12 +400,30 @@ function GuardDutyAIProtectionCard() {
             const styles = GUARDDUTY_SEVERITY_STYLES[severity];
             return (
               <div key={severity} className={`rounded-lg p-2 border ${styles.border} ${styles.bg}`}>
-                <div className={`text-lg font-bold ${styles.text}`}>{count}</div>
+                <div className={`text-lg font-bold ${styles.text}`}>
+                  {countsAreMeasured ? count : <Unmeasured reason={countUnmeasuredReason} />}
+                </div>
                 <div className={`text-[10px] font-medium ${styles.text} opacity-80`}>{severity}</div>
               </div>
             );
           })}
         </div>
+
+        {/* The four tiles above come from `by_severity`, which sums to
+            `total - severityUnknown`. Findings GuardDuty did not band are inside the card's
+            total and inside none of the tiles, so a reader adding the four would come up
+            short with nothing on screen to explain the gap. Stated here, in neutral slate,
+            and only when the read is measured — an unmeasured read has no gap to report. */}
+        {countsAreMeasured && summary.severityUnknown > 0 && (
+          <div className="flex items-start gap-2 mt-2 px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-200">
+            <Icon name="minus-circle" className="w-3.5 h-3.5 text-slate-400 flex-shrink-0 mt-px" />
+            <span className="text-[10px] text-slate-500 leading-relaxed">
+              {summary.severityUnknown} further finding{summary.severityUnknown === 1 ? '' : 's'} declared no
+              severity and {summary.severityUnknown === 1 ? 'is' : 'are'} in none of the four bands above.
+              Counted in the total, deliberately not banded as Low.
+            </span>
+          </div>
+        )}
 
         {/* Category breakdown (compact) */}
         {hasFindings && (
@@ -300,15 +455,20 @@ function GuardDutyAIProtectionCard() {
           {expanded && (
             <div className="space-y-2 mt-2">
               {findings.slice(0, 5).map((finding) => {
-                const styles = GUARDDUTY_SEVERITY_STYLES[finding.severity];
+                const styles = guardDutySeverityStyle(finding.severity);
                 const categoryMeta = CATEGORY_LABELS[finding.ai_category] || { label: finding.ai_category, icon: 'exclamation-circle' };
                 return (
                   <div key={finding.id} className={`border-l-2 ${styles.border} bg-slate-50/50 rounded-r-lg p-3`}>
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${styles.bg} ${styles.text}`}>
-                            {finding.severity}
+                          <span
+                            className={`text-[9px] font-semibold px-1.5 py-0.5 rounded border ${styles.bg} ${styles.text} ${
+                              finding.severity == null ? `${styles.border} border-dashed` : 'border-transparent'
+                            }`}
+                            title={finding.severity == null ? 'GuardDuty returned this finding with no severity, so it carries no band. Still counted in the total above.' : undefined}
+                          >
+                            {finding.severity ?? GUARDDUTY_NO_SEVERITY_LABEL}
                           </span>
                           <span className="text-[10px] text-slate-400">{formatRelativeTime(finding.created_at)}</span>
                         </div>
@@ -322,7 +482,14 @@ function GuardDutyAIProtectionCard() {
                           <span>{finding.service}</span>
                           <span>{finding.region}</span>
                           <span className="text-slate-300">|</span>
-                          <span>Confidence: {finding.confidence}%</span>
+                          {/* `{finding.confidence}%` printed a bare "%" once the backend
+                              stopped substituting a literal 50 for an absent Confidence.
+                              An absent confidence is named, not rendered as a stray unit. */}
+                          <span>
+                            Confidence: {typeof finding.confidence === 'number'
+                              ? `${finding.confidence}%`
+                              : <Unmeasured reason="GuardDuty supplied no confidence for this finding" />}
+                          </span>
                         </div>
                       </div>
                       {finding.investigate_url && (
@@ -350,14 +517,29 @@ function GuardDutyAIProtectionCard() {
         </div>
       )}
 
-      {/* Empty state */}
+      {/* Empty state. Two different empty states, because "we looked and found
+          nothing" and "we could not look" are not the same claim. The green shield
+          and "GuardDuty AI Protection is monitoring" used to render on both. */}
       {!hasFindings && !loading && (
         <div className="p-5 text-center">
-          <Icon name="shield-check" className="w-8 h-8 text-emerald-400 mx-auto mb-2" />
-          <div className="text-sm font-medium text-slate-600">No AI Threat Findings</div>
-          <div className="text-[11px] text-slate-400 mt-1">
-            GuardDuty AI Protection is monitoring for AI-related threats
-          </div>
+          {isLive ? (
+            <>
+              <Icon name="shield-check" className="w-8 h-8 text-emerald-400 mx-auto mb-2" />
+              <div className="text-sm font-medium text-slate-600">No AI Threat Findings</div>
+              <div className="text-[11px] text-slate-400 mt-1">
+                GuardDuty returned no AI-related findings for this account.
+              </div>
+            </>
+          ) : (
+            <>
+              <Icon name="information-circle" className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+              <div className="text-sm font-medium text-slate-600">No GuardDuty reading</div>
+              <div className="text-[11px] text-slate-400 mt-1">
+                Nothing was measured, so this is not an all-clear. Enable a GuardDuty
+                detector in this region and grant <span className="font-mono">guardduty:ListFindings</span>.
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -742,9 +924,19 @@ function LiveModelInvocationVolumeCard() {
               <div className="text-lg font-bold text-slate-800 tabular-nums">{perModel.length}</div>
               <div className="text-[10px] font-medium text-slate-500">MODELS</div>
             </div>
-            <div className={`rounded-lg p-2 border ${data.guardrail_intervention_count > 0 ? 'border-amber-200 bg-amber-50' : 'border-slate-200 bg-slate-50'}`}>
-              <div className={`text-lg font-bold tabular-nums ${data.guardrail_intervention_count > 0 ? 'text-amber-700' : 'text-slate-800'}`}>{fmtNum(data.guardrail_intervention_count)}</div>
-              <div className={`text-[10px] font-medium ${data.guardrail_intervention_count > 0 ? 'text-amber-600' : 'text-slate-500'}`}>GUARDRAIL STOPS</div>
+            {/* `null` is UNMEASURED, and this tile is the reason it has to be: the count
+                is parsed from `stopReason` inside the invocation record's output body,
+                which Bedrock omits entirely when invocation logging has text data
+                delivery off. The surrounding panel stays live off the top-level token
+                and model fields, so a 0 here would read as a measured "no guardrail
+                ever fired" on a feed that cannot see guardrails at all. */}
+            <div className={`rounded-lg p-2 border ${(data.guardrail_intervention_count ?? 0) > 0 ? 'border-amber-200 bg-amber-50' : 'border-slate-200 bg-slate-50'}`}>
+              <div className={`text-lg font-bold tabular-nums ${(data.guardrail_intervention_count ?? 0) > 0 ? 'text-amber-700' : 'text-slate-800'}`}>
+                {data.guardrail_intervention_count != null ? fmtNum(data.guardrail_intervention_count) : '—'}
+              </div>
+              <div className={`text-[10px] font-medium ${(data.guardrail_intervention_count ?? 0) > 0 ? 'text-amber-600' : 'text-slate-500'}`}>
+                {data.guardrail_intervention_count != null ? 'GUARDRAIL STOPS' : 'GUARDRAIL STOPS UNMEASURED'}
+              </div>
             </div>
           </div>
         )}
@@ -907,6 +1099,18 @@ export default function ShadowAI() {
     };
   }, [apiData]);
 
+  /**
+   * What the shadow-cost card is entitled to claim. Derived from `isLive` — the
+   * shadow-AI block's OWN flag, which the backend defines as "token counts were actually
+   * measured" — plus the exclusion counts above. The card below reads nothing else.
+   */
+  const costState = shadowCostState({
+    live: isLive,
+    data: apiData,
+    allCostUnmeasured: costExclusions.allCostUnmeasured,
+    unmeasuredCostModels: costExclusions.unmeasuredCostModels,
+  });
+
   // Effective assets = baseline detections with any user disposition applied.
   const assets = useMemo(
     () => baseAssets.map(a => (dispositions[a.id] ? { ...a, status: dispositions[a.id] } : a)),
@@ -916,6 +1120,12 @@ export default function ShadowAI() {
   const filtered = useMemo(() => assets.filter(a =>
     severityFilter === 'all' || a.severity === severityFilter
   ), [assets, severityFilter]);
+
+  // Are the asset-derived KPIs measured? This is the SAME condition `baseAssets`
+  // uses to choose between the API payload and the SHADOW_ASSETS fixture, read
+  // here rather than restated, so the badge can never disagree with the data it
+  // labels. `isLive` is the shadow-AI block's own flag, not the envelope's.
+  const assetsAreLive = isLive && apiData != null;
 
   // KPIs — recompute from effective state so dispositions move the numbers.
   const totalShadow = assets.length;
@@ -1025,21 +1235,42 @@ export default function ShadowAI() {
           </div>
         </Link>
 
-        {/* KPIs */}
+        {/* KPIs.
+         *
+         * The four asset-derived tiles used to be hardcoded `mock: false`, which
+         * rendered no badge at all — four of the largest numbers on the page,
+         * unattributed, sitting directly above a row of Demo-badged cards. The
+         * implied reading was "the badged cards are seeded, these are real." They
+         * are in fact conditionally live: measured when the shadow-AI block reports
+         * its own `live: true`, and the SHADOW_ASSETS fixture otherwise.
+         *
+         * Governance Coverage is `illustrative` unconditionally — it comes off the
+         * SHADOW_COVERAGE rollup even when the asset list is live, so it does not
+         * become measured just because the read succeeded. Keeping that as its own
+         * flag rather than folding it into `live` is deliberate: a future wiring of
+         * the Agent Registry should have to delete the flag, not flip a boolean.
+         */}
         <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-6">
           {[
-            { label: 'Shadow Assets', value: totalShadow, sub: 'discovered ungoverned', tone: 'text-slate-900', mock: false },
-            { label: 'Critical', value: critical, sub: 'immediate action', tone: critical > 0 ? 'text-rose-600' : 'text-emerald-600', mock: false },
-            { label: 'Unresolved', value: unresolved, sub: 'detected / investigating', tone: unresolved > 0 ? 'text-amber-600' : 'text-emerald-600', mock: false },
-            { label: 'In Onboarding', value: inOnboarding, sub: 'joining governed path', tone: 'text-blue-600', mock: false },
-            // Coverage is derived from the illustrative SHADOW_COVERAGE rollup even when the
-            // asset list is live, so this tile carries its own Demo badge.
-            { label: 'Governance Coverage', value: `${coveragePct}%`, sub: `${totalGoverned}/${totalDiscovered} assets`, tone: coveragePct >= 85 ? 'text-emerald-600' : 'text-amber-600', mock: true },
+            { label: 'Shadow Assets', value: totalShadow, sub: 'discovered ungoverned', tone: 'text-slate-900', live: assetsAreLive, illustrative: false },
+            { label: 'Critical', value: critical, sub: 'immediate action', tone: critical > 0 ? 'text-rose-600' : 'text-emerald-600', live: assetsAreLive, illustrative: false },
+            { label: 'Unresolved', value: unresolved, sub: 'detected / investigating', tone: unresolved > 0 ? 'text-amber-600' : 'text-emerald-600', live: assetsAreLive, illustrative: false },
+            { label: 'In Onboarding', value: inOnboarding, sub: 'joining governed path', tone: 'text-blue-600', live: assetsAreLive, illustrative: false },
+            { label: 'Governance Coverage', value: `${coveragePct}%`, sub: `${totalGoverned}/${totalDiscovered} assets`, tone: coveragePct >= 85 ? 'text-emerald-600' : 'text-amber-600', live: false, illustrative: true },
           ].map(k => (
             <div key={k.label} className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
               <div className="flex items-center gap-1.5">
                 <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">{k.label}</div>
-                {k.mock && <MockDataBadge integration="Coverage rollup is illustrative; wire governed counts to live Agent Registry data" />}
+                {k.illustrative ? (
+                  <MockDataBadge integration="Coverage rollup is illustrative; wire governed counts to live Agent Registry data" />
+                ) : k.live ? (
+                  <LiveDataBadge
+                    source={apiSource || 'Developer AI API'}
+                    detail={`Measured shadow-AI detections from ${apiSource || 'the Developer AI API'}, adjusted by any dispositions you have applied on this page`}
+                  />
+                ) : (
+                  <MockDataBadge integration="Illustrative asset list; enable CloudTrail AI-caller detection for measured counts" />
+                )}
               </div>
               <div className={`text-2xl font-semibold mt-1 ${k.tone}`}>{k.value}</div>
               <div className="text-[11px] text-slate-400 mt-0.5">{k.sub}</div>
@@ -1055,35 +1286,77 @@ export default function ShadowAI() {
 
         {/* Shadow AI Cost Estimate — shown whenever the API returned shadow signal.
             Also renders when the cost total is 0 but events exist, so an all-unmeasured
-            cost can say so instead of the whole card silently disappearing. */}
-        {apiData && (apiData.shadow_cost_estimate > 0 || apiData.total_shadow_events > 0) && (
-          <div className="bg-gradient-to-r from-rose-50 to-orange-50 rounded-xl border border-rose-200 p-4 mb-6">
+            cost can say so instead of the whole card silently disappearing.
+
+            EVERY DOLLAR ON THIS CARD IS GATED ON `shadowCostState`, which tests
+            `shadow_ai.live` (the TOKEN read) and not the event count. See the long note
+            on that function: `isLive` used to be captured and spent entirely on the
+            badge, and on a token-read failure with an empty model list this card rendered
+            "$0.00" at `text-2xl font-bold text-rose-700` under a Demo pill. */}
+        {shadowCostCardRenders(apiData) && apiData && (
+          <div className={`bg-gradient-to-r rounded-xl border p-4 mb-6 ${
+            shadowCostIsPublishable(costState)
+              ? 'from-rose-50 to-orange-50 border-rose-200'
+              /* THE COLOUR GOES WITH THE NUMBER. Rose-on-orange is the alarm this card
+                 raises about money being spent; over an unmeasured cost it is an alarm
+                 about nothing, and it is read before any badge or sentence. */
+              : 'from-slate-50 to-white border-slate-200'
+          }`}>
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-lg bg-rose-100 flex items-center justify-center">
-                  <Icon name="currency-dollar" className="w-5 h-5 text-rose-600" />
+                <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${
+                  shadowCostIsPublishable(costState) ? 'bg-rose-100' : 'bg-slate-100'
+                }`}>
+                  <Icon
+                    name="currency-dollar"
+                    className={`w-5 h-5 ${shadowCostIsPublishable(costState) ? 'text-rose-600' : 'text-slate-400'}`}
+                  />
                 </div>
                 <div>
                   <div className="flex items-center gap-2">
-                    <div className="text-sm font-semibold text-rose-800">Estimated Shadow AI Cost</div>
+                    <div className={`text-sm font-semibold ${
+                      shadowCostIsPublishable(costState) ? 'text-rose-800' : 'text-slate-700'
+                    }`}>Estimated Shadow AI Cost</div>
+                    {/* `live={isLive}` degrades to a Demo pill on a failed token read,
+                        which is the right claim here: the server DID answer and DID say
+                        it could not measure cost. The figure is withheld separately. */}
                     <LiveDataBadge
                       live={isLive}
                       source={apiSource || 'Developer AI API'}
                       detail="Measured shadow-AI cost from Bedrock invocation logs priced at published per-1K rates"
                     />
                   </div>
-                  <div className="text-xs text-rose-600">
-                    {costExclusions.allCostUnmeasured ? (
+                  <div className={`text-xs ${shadowCostIsPublishable(costState) ? 'text-rose-600' : 'text-slate-600'}`}>
+                    {costState === 'cost-unread' ? (
+                      /* The event count SURVIVES: CloudTrail answered, and
+                         `total_shadow_events` is its measurement. Only the dollars are
+                         unknown, and the sentence says which of the two is which. */
+                      <>Shadow-AI cost was not measured — {apiData.total_shadow_events.toLocaleString()} ungoverned events detected by CloudTrail</>
+                    ) : costState === 'all-unmeasured' ? (
                       <>Cost could not be measured for any detected model — {apiData.total_shadow_events.toLocaleString()} events detected</>
-                    ) : costExclusions.unmeasuredCostModels > 0 ? (
+                    ) : costState === 'floor' ? (
                       <>Ungoverned usage consuming at least {formatCostUsd(apiData.shadow_cost_estimate)} — {apiData.total_shadow_events.toLocaleString()} events detected</>
                     ) : (
                       <>Ungoverned usage consuming {formatCostUsd(apiData.shadow_cost_estimate)} — {apiData.total_shadow_events.toLocaleString()} events detected</>
                     )}
                   </div>
+                  {/* THE SERVER'S OWN REASON, not a paraphrase. `note` is the only field
+                      that names which read failed and why, and on this path the surface
+                      had nothing else to offer. */}
+                  {costState === 'cost-unread' && (
+                    <div className="text-[11px] text-slate-500 mt-1">
+                      {apiNote
+                        ?? 'The Bedrock invocation-log token read did not answer, so no per-model '
+                          + 'cost could be priced. No dollar figure is shown: an unpriced total is '
+                          + 'unknown, not zero.'}
+                    </div>
+                  )}
                   {/* Disclose what the sum leaves out — an unmeasured row must not
-                      vanish into a total that reads as complete. */}
-                  {(costExclusions.unmeasuredCostModels > 0 || costExclusions.unmeasuredTokenUsers > 0) && (
+                      vanish into a total that reads as complete. Only meaningful when a
+                      total exists at all, hence the publishable conjunct: "excluded from
+                      this total" is incoherent when there is no total. */}
+                  {shadowCostIsPublishable(costState)
+                    && (costExclusions.unmeasuredCostModels > 0 || costExclusions.unmeasuredTokenUsers > 0) && (
                     <div className="text-[11px] text-slate-500 mt-1">
                       Excluded from this total:{' '}
                       {costExclusions.unmeasuredCostModels > 0 && (
@@ -1098,9 +1371,13 @@ export default function ShadowAI() {
                   )}
                 </div>
               </div>
-              <div className="text-2xl font-bold text-rose-700">
-                {costExclusions.allCostUnmeasured ? (
-                  <Unmeasured reason={COST_UNMEASURED_REASON} />
+              <div className={`text-2xl font-bold ${
+                shadowCostIsPublishable(costState) ? 'text-rose-700' : 'text-slate-400'
+              }`}>
+                {!shadowCostIsPublishable(costState) ? (
+                  <Unmeasured
+                    reason={costState === 'cost-unread' ? COST_READ_FAILED_REASON : COST_UNMEASURED_REASON}
+                  />
                 ) : (
                   <>
                     {costExclusions.unmeasuredCostModels > 0 && (
@@ -1174,10 +1451,33 @@ export default function ShadowAI() {
           </div>
         </div>
 
-        {/* Detection sources */}
+        {/* Detection sources.
+         *
+         * This card had no badge of any kind, and it was the most misleading
+         * composition on the page: an emerald "active" pill and a hard count
+         * ("14 findings / 30d") rendered beside real AWS service names, so every
+         * row read as a measured pipeline. All seven counts are literals in
+         * SHADOW_DETECTION_SOURCES, and nothing on this page calls any of those
+         * services to produce them — including the row that reads 0, which is a
+         * fixture zero, not an observed one.
+         *
+         * Badged and disclosed in the same shape as "Governed vs Shadow Coverage"
+         * below: title + badge on one flex row, then a sub-line naming what is
+         * illustrative and what would have to be wired to make it measured.
+         */}
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm mb-6">
-          <div className="text-sm font-semibold text-slate-900 mb-1">Detection Sources</div>
-          <div className="text-[11px] text-slate-500 mb-4">Signals feeding shadow AI discovery, with the AWS services behind each.</div>
+          <div className="flex items-center gap-2 mb-1">
+            <div className="text-sm font-semibold text-slate-900">Detection Sources</div>
+            <MockDataBadge integration="Per-source finding counts and pipeline status are illustrative; no detection pipeline is read to produce them" />
+          </div>
+          <div className="text-[11px] text-slate-500 mb-4">
+            Signals feeding shadow AI discovery, with the AWS services behind each. The
+            per-source counts and <span className="font-medium">active / partial / planned</span> status
+            below are an illustrative baseline describing the intended pipeline — they are not
+            measured from the named services, and a <span className="font-medium">0</span> here means
+            "not wired", not "nothing found". Measured detection on this page comes from the
+            CloudTrail AI-caller signal above.
+          </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {SHADOW_DETECTION_SOURCES.map(s => (
               <div key={s.name} className="border border-slate-100 rounded-lg p-3">
@@ -1196,7 +1496,12 @@ export default function ShadowAI() {
                     <span key={svc} className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${s.native ? 'bg-indigo-50 text-indigo-700' : 'bg-slate-100 text-slate-500'}`}>{svc}</span>
                   ))}
                 </div>
-                <div className="text-[10px] text-slate-400 mt-2">{s.findings30d} findings / 30d</div>
+                <div
+                  className="text-[10px] text-slate-400 mt-2 cursor-help"
+                  title="Illustrative baseline from SHADOW_DETECTION_SOURCES — not measured from this source."
+                >
+                  {s.findings30d} findings / 30d
+                </div>
               </div>
             ))}
           </div>

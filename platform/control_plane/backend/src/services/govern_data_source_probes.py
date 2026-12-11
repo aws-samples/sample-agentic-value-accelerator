@@ -14,7 +14,7 @@ so forwarding `.live` looks like the obvious implementation. It is wrong here,
 for two independent reasons:
 
 1. `.live` answers "do I have data to display", not "is this integration
-   reachable". Eighteen of the fifty services set `live=False` on a call that
+   reachable". Eighteen of the then-fifty services set `live=False` on a call that
    SUCCEEDED and returned zero rows — e.g. `govern_models_service.get_runtime_metrics`
    returns `live=False, source="no-data"` after a perfectly successful
    `cloudwatch:ListMetrics`. Forwarding that paints a working integration as
@@ -34,8 +34,8 @@ completed AWS call.
 
 EVERY MAPPING IN THIS FILE WAS VERIFIED AGAINST A LIVE ACCOUNT
 --------------------------------------------------------------
-The client name, operation, parameter shape, and response key of all fifty
-probes were executed against a real account before being written down, because
+The client name, operation, parameter shape, and response key of every registered
+probe were executed against a real account before being written down, because
 several plausible-looking guesses were wrong in ways only a live call reveals:
 `health:DescribeEventAggregates` takes a lower-case `aggregateField`,
 `config:DescribeConfigRules` has no `Limit`, `ce:GetCostAndUsageWithResources`
@@ -45,7 +45,9 @@ metric namespace is `AWS/Bedrock-AgentCore` (hyphenated), not
 
 COST
 ----
-Forty-six of the fifty probes are free. The four Cost Explorer probes are billed
+Fifty-nine of the sixty-three probes are free (counted 2026-10-26 as
+`len(PROBES)` and `billed_usd > 0`, not hand-maintained - an earlier "forty-six of
+fifty" here outlived the catalog it described). The four Cost Explorer probes are billed
 at $0.01 per request, so they carry a six-hour TTL (`_BILLED_TTL`) and the
 endpoint reports `billed_usd` for the calls it actually made. Cost Explorer
 reachability changes on the order of months; paying $0.04 every six hours to say
@@ -55,7 +57,6 @@ so honestly is the trade, and `/refresh` can force it for an operator.
 from __future__ import annotations
 
 import logging
-import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -74,6 +75,8 @@ from botocore.exceptions import (
 
 from core import region_config
 from core.config import settings
+from core import aws_clients
+from core.security_utils import mask_aws_error
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +171,66 @@ _NOT_ENABLED_HINTS = (
     "is not authorized to perform this operation because the service is not",
     "no such subscription",
     "must enable",
+    # Firewall Manager. Measured live 2026-10-23: fms:ListPolicies raises
+    # AccessDeniedException "No default admin could be found for account <account> in
+    # Region us-east-1", which is FMS saying no administrator account has been
+    # DESIGNATED - a customer enablement step. None of the phrases above match it, so
+    # without this entry the tile reads access_denied and sends an operator to fix an
+    # IAM policy that is not broken.
+    "no default admin",
+    # AWS Control Tower. ListEnabledControls raises ResourceNotFoundException "you must
+    # create a landing zone first", which is enablement rather than a missing resource.
+    "you must create a landing zone first",
+    # Cost Explorer resource-level granularity. Measured live on the demo account
+    # 2026-11-18: ce:GetCostAndUsageWithResources raises AccessDeniedException
+    # "Resource-level data granularity is an opt-in only feature. You can be enable this
+    # feature from the PAYER account's Cost Explorer Settings page."
+    #
+    # THE SAME SHAPE AS "no default admin" ABOVE: an enablement gap wearing a denial's
+    # error code. Without this entry the `cost-resources` tile read access_denied with a
+    # `grant-iam` remediation, which sends an operator to add a `ce:` permission that is
+    # already granted -- the probe's own sibling `cost-explorer` tile is connected on the
+    # same credentials, so the IAM theory is disprovable from the same response.
+    #
+    # AND NO IAM CHANGE COULD EVER FIX IT. Verified against the AWS docs: resource-level
+    # daily granularity is enabled in the Billing console under Cost Management
+    # preferences, there is no `ce` API that sets it (the service exposes only
+    # UpdateCostAllocationTagsStatus / UpdateCostCategoryDefinition / the anomaly
+    # operations), it takes up to 48 HOURS to take effect, and it cannot be changed again
+    # for 48 hours after saving. Telling someone to fix IAM here costs them the one lead
+    # time they cannot compress.
+    #
+    # Anchored on "opt-in only feature" and deliberately NOT on the rest of the sentence:
+    # the live message contains an AWS-side grammatical error ("You can be enable this
+    # feature") which may be corrected at any time, and matching it would make this
+    # classification depend on a typo persisting.
+    "opt-in only feature",
+    # Security Lake. Measured live on the demo account 2026-11-21:
+    # securitylake:ListDataLakes raises AccessDeniedException "The request failed because
+    # your account is not authorized to perform this operation." Security Lake refuses
+    # because the account is not the organization's DELEGATED ADMINISTRATOR - an
+    # Organizations-level enablement step, not a policy edit.
+    #
+    # THE THIRD INSTANCE OF THE SHAPE ABOVE, and the one with the strongest proof. The
+    # same call run as an `AdministratorAccess` principal returns the IDENTICAL error with
+    # the IDENTICAL message. An Admin principal cannot be missing an IAM action, so this
+    # is positively NOT an IAM gap - and the `grant-iam` hint it used to carry was worse
+    # than no hint, because the grant changes nothing and suspicion then falls on the
+    # policy rather than on the hint. (The template even declares the action already, at
+    # infrastructure/iam/ava-govern-role.yaml Sid SecurityLakeRead, on a role nothing
+    # deploys - so an operator could "verify" the grant exists and still be stuck.)
+    #
+    # ANCHORED ON "your account", WHICH IS THE WHOLE DISCRIMINATOR. An IAM denial names
+    # the PRINCIPAL and the ACTION ("User: arn:... is not authorized to perform:
+    # securitylake:ListDataLakes"); a service-level denial talks about "your account" and
+    # names no action. Matching the shorter "is not authorized to perform this operation"
+    # alone would be wrong - that substring also appears in IAM-shaped messages, and this
+    # demotion would then hide real IAM gaps behind an `enable-service` hint.
+    #
+    # The general rule, worth remembering beyond this entry: an `AccessDeniedException`
+    # does NOT imply an IAM gap. Re-run the failing call as Admin; if Admin is denied too,
+    # it is not IAM.
+    "your account is not authorized to perform this operation",
 )
 
 
@@ -180,14 +243,46 @@ _NOT_ENABLED_HINTS = (
 # authorized". The previous route returned `str(e)[:200]` straight into a
 # VIEWER-visible field, publishing account identifiers to anyone who could load
 # the page. Redact before the string leaves this module.
-_ARN_RE = re.compile(r"arn:aws[a-z0-9-]*:[^\s\"'\\]+")
-_ACCOUNT_RE = re.compile(r"\b\d{12}\b")
+#
+# THE MASKING IS NO LONGER IMPLEMENTED HERE, and that is the point. This module used to
+# carry its own pair of regexes, and the account one had diverged from the canonical
+# pattern in a way that leaked: it was `\b\d{12}\b`, and `\b` does not fire between an
+# underscore and a digit, because `_` is a word character. So `AppTag_<12-digit-account>`
+# - a live shape here, since AWS tag keys and generated resource names concatenate the id
+# onto a prefix with `_` - walked straight through the sanitiser that exists to stop it.
+# `core.security_utils._ACCOUNT_ID` uses digit lookarounds and has no such blind spot.
+# One copy, so the next fix to the pattern reaches all 63 ProbeSpec rows and the two other
+# modules that call in here.
+#
+# WHY THE COPY WAS LOCAL - checked before deleting it, and only one of the three candidate
+# reasons was real:
+#   - Import cycle? No. `core.security_utils` imports nothing but `re`, and this module
+#     already imports `core.region_config`, `core.config` and `core.aws_clients`.
+#   - A different truncation contract? YES, and that is the one thing this wrapper still
+#     does. `sanitize_error_message` truncates to 100 chars and rewrites every `/`-path to
+#     `[path]`, which is right for a published response and wrong here: it would eat the
+#     resource path a probe's remediation text turns on, and callers need 240 (120 from
+#     `govern_agentcore_service`). So the wrapper stays and the REGEXES go.
+#   - Hot-loop cost? No. Each probe makes a network call behind a 5-minute TTL, and the
+#     masking runs only on `_classify_exception`'s failure branch.
+#
+# One deliberate behaviour change: the markers move from `<arn>`/`<account>` to the
+# canonical `[ARN:<resource-tail>]` / twelve asterisks. The canonical reduction keeps the
+# resource tail on purpose - it names WHICH resource was denied, which is what an operator
+# reading a red tile needs - and it is the disclosure level every other Govern surface
+# already publishes. Nothing matches on the old markers: `_NOT_ENABLED_HINTS` scans the
+# sanitised text, and none of those phrases spans an ARN or the account id.
 
 
 def sanitize_error(message: str, limit: int = 240) -> str:
-    """Strip account identifiers out of an AWS error message."""
-    redacted = _ARN_RE.sub("<arn>", message or "")
-    redacted = _ACCOUNT_RE.sub("<account>", redacted)
+    """Strip account identifiers out of an AWS error message, for display OR a log.
+
+    The masking is `core.security_utils.mask_aws_error`, which applies the documented
+    order (ARNs first, then bare account ids). What stays here is this module's own
+    contract and nothing else: collapse whitespace, because a probe error renders into a
+    single-line tile, and truncate to a caller-chosen limit.
+    """
+    redacted = mask_aws_error(message or "") or ""
     redacted = " ".join(redacted.split())
     return redacted[:limit]
 
@@ -239,7 +334,11 @@ REGION_GLOBAL = "global"    # services with a single global endpoint
 
 _GLOBAL_REGION = "us-east-1"
 
-_FREE_TTL = 300      # 5 min for the 46 free probes
+#: 5 min. Deliberately states no probe COUNT: the "46 free probes" this comment used to
+#: claim was already wrong by thirteen when the registry reached 63, and a hand-maintained
+#: number in a comment rots silently. The live split is `len(PROBE_SPECS)` against
+#: `billed_usd > 0`, and the module docstring derives it rather than asserting it.
+_FREE_TTL = 300
 _BILLED_TTL = 21600  # 6 h for the 4 Cost Explorer probes ($0.01 each)
 _FAILURE_TTL = 60    # never pin a transient failure for a full TTL
 
@@ -261,6 +360,28 @@ class ProbeSpec:
     #: proof of a clean estate — e.g. zero GuardDuty detectors or zero Detective
     #: graphs means the service was never enabled in this region.
     zero_means_not_enabled: bool = False
+    #: Verbatim reason, when AWS has CLOSED this service to accounts without prior
+    #: usage. Empty for everything still open.
+    #:
+    #: WHY THIS IS DECLARATIVE AND NOT DETECTED. The list call these probes make still
+    #: SUCCEEDS and returns zero — the closure only bites on CREATE. So no exception
+    #: reaches `_classify_exception` and the probe cannot discover the condition at all;
+    #: it reads `connected_empty`, "reachable, 0 agents", which invites an operator to go
+    #: create one. They cannot. Measured 2026-11-19 by trying:
+    #:
+    #:   bedrock:CreateAgent     "Bedrock Agents is in Maintenance Mode. New agent
+    #:                            creation is not available for accounts without prior
+    #:                            service usage."
+    #:   CreateEventDataStore    "CloudTrail Lake is no longer accepting new customers."
+    #:   CreateDataQualityJob    "This operation is in maintenance mode and is not
+    #:     Definition             available to new customers."
+    #:
+    #: THE DISTINCTION IS THE WHOLE POINT: "empty because nobody configured it" is a gap
+    #: somebody could close, and "empty because AWS will not let anyone start" is a
+    #: permanent fact. They render identically without this field, and they imply
+    #: opposite actions. A fifth instance — SageMaker Clarify — predates this field, and
+    #: the LEGACY-model gate is the same family.
+    closed_to_new_accounts: str = ""
     billed_usd: float = 0.0
     read_timeout: int = 10
     ttl: int = _FREE_TTL
@@ -278,7 +399,16 @@ def _day(offset: int) -> str:
 # boto3 client pool
 # --------------------------------------------------------------------------
 
-_clients: dict[tuple[str, str, int], object] = {}
+#: Keyed on (service, region, read_timeout, credential epoch). The fourth element is the
+#: ONLY one that is not obvious, and leaving it out is a bug that takes ~50 minutes to
+#: appear: this dict lives for the life of the PROCESS (it is the backend's only
+#: module-level client cache, verified 2026-10-23), while a client built under
+#: AVA_GOVERN_ROLE_ARN holds its assumed credentials STATICALLY and does not follow a
+#: re-assumption. Without the epoch, every probe would keep presenting the first expired
+#: session and the whole status page would turn to ExpiredToken on a deployment that had
+#: worked all along. See core.aws_clients.credential_epoch; it is None on the ambient
+#: path, so the shipped default behaviour and the cache hit rate are unchanged.
+_clients: dict[tuple[str, str, int, Optional[str]], object] = {}
 _clients_lock = threading.Lock()
 _account_id: Optional[str] = None
 _account_lock = threading.Lock()
@@ -306,8 +436,19 @@ def _client(service: str, region: str, read_timeout: int):
     caps connect/read time and retries at most twice. Clients are cached because
     construction parses a JSON service model, which is far more expensive than
     the call itself.
+
+    `region` is passed to core.aws_clients VERBATIM. That is what keeps the region
+    tiers intact: `_resolve_region` above is still the only thing deciding whether a
+    probe reads tier 1, tier 2 or the global endpoint, and aws_clients adds only the
+    tier-3 pin (core.region_config.resolve_service_region) on top. Do not "simplify"
+    this by letting aws_clients infer the region - a tier swap here reads an empty
+    region and publishes a measured zero, with no exception to catch.
     """
-    key = (service, region, read_timeout)
+    # Before the cache lookup, not after: the epoch is part of the key, and under a
+    # scoped role resolving it is also what refreshes the session the client will be
+    # built on. It can raise RoleAssumptionError, which is deliberate - the caller
+    # (`_run_probe`) classifies that as a failed read rather than a measured zero.
+    key = (service, region, read_timeout, aws_clients.credential_epoch())
     with _clients_lock:
         existing = _clients.get(key)
         if existing is not None:
@@ -317,7 +458,7 @@ def _client(service: str, region: str, read_timeout: int):
         read_timeout=read_timeout,
         retries={"max_attempts": 2, "mode": "standard"},
     )
-    built = boto3.client(service, region_name=region, config=cfg)
+    built = aws_clients.client(service, region, config=cfg)
     with _clients_lock:
         return _clients.setdefault(key, built)
 
@@ -417,7 +558,18 @@ def _p_agentcore_gateways(c) -> ProbeReading:
 
 
 def _p_agentcore_policies(c) -> ProbeReading:
-    return _sample(c.list_policy_engines(maxResults=1).get("items", []), "policy engines")
+    # `policyEngines`, NOT `items`. This read `items` and so reported
+    # "reachable, 0 policy engines, found: false" for an account that holds one ACTIVE
+    # engine with two policies at enforcementMode ACTIVE - the single Cedar surface in
+    # this estate that actually enforces anything, shown as empty.
+    #
+    # The trap is that `items` IS right for its neighbour: ListGateways and
+    # ListGatewayTargets both use it while ListPolicyEngines, ListMemories,
+    # ListWorkloadIdentities and ListAgentRuntimes each use their own name. A wrong key
+    # cannot raise - `.get(key, [])` yields an empty list - so it degrades to a confident
+    # measured zero, which is the one failure mode this file exists to avoid.
+    # test_govern_data_source_probe_keys.py pins every key against the service model.
+    return _sample(c.list_policy_engines(maxResults=1).get("policyEngines", []), "policy engines")
 
 
 def _p_agentcore_identities(c) -> ProbeReading:
@@ -445,7 +597,24 @@ def _p_verified_permissions(c) -> ProbeReading:
 # --- Amazon SageMaker -----------------------------------------------------
 
 def _p_sagemaker_registry(c) -> ProbeReading:
-    return _sample(c.list_model_packages(MaxResults=1).get("ModelPackageSummaryList", []), "model packages")
+    # ModelPackageType="Both" IS LOAD-BEARING. Measured 2026-11-18 against a real
+    # registry: the call WITHOUT it returns 0, and with "Versioned" returns 1.
+    #
+    # The API's default is Unversioned -- packages created standalone, outside any group.
+    # But a SageMaker MODEL REGISTRY consists of VERSIONED packages inside model package
+    # groups; that is what a registry is. So the defaulted call reports "0 model packages"
+    # for an account whose registry is fully populated, and the tile reads
+    # `connected_empty` -- "reachable, 0 model packages" -- which is a confident false
+    # negative that an operator has no reason to doubt.
+    #
+    # Found by creating one and watching the tile stay empty: the fix was aimed one level
+    # too high twice over (first a model package GROUP, which holds no packages of its
+    # own, then a versioned package the default filter could not see).
+    return _sample(
+        c.list_model_packages(MaxResults=1, ModelPackageType="Both").get(
+            "ModelPackageSummaryList", []),
+        "model packages",
+    )
 
 
 def _p_sagemaker_cards(c) -> ProbeReading:
@@ -467,7 +636,47 @@ def _p_securityhub(c) -> ProbeReading:
 
 
 def _p_guardduty(c) -> ProbeReading:
-    return _sample(c.list_detectors(MaxResults=1).get("DetectorIds", []), "detectors")
+    """Detector existence is NOT findings-read coverage, so measure both.
+
+    This probe used to call `guardduty:ListDetectors` and stop. A detector
+    existing proves GuardDuty is switched on in this region; it proves nothing
+    about the read this tile actually stands behind, which is FINDINGS -
+    `govern_security_service._guardduty` pages `guardduty:ListFindings` and
+    `GetFindings` under the role's `GuardDutyFindingsRead` statement. So the tile
+    went CONNECTED on an existence check and the findings read was INFERRED from
+    it: a reasoned verdict rendered as a measured one, and the exact shape the
+    doctrine forbids (existence is not coverage).
+
+    `GuardDutyFindingsRead` is also the one grant in the Govern role that
+    `iam:SimulateCustomPolicy` cannot settle - it returns implicitDeny for a
+    detector ARN with `Resource: "*"`, with a region wildcard, and pinned to the
+    probe's own region, while the same action with no ResourceArns returns
+    allowed (reproduced 2026-10-23, see infrastructure/iam/ava-govern-required-
+    actions.md). The simulator says nothing in any configuration, so the only
+    instrument that can measure this is the call itself.
+
+    The second call is therefore made for real and its failure is NOT caught: a
+    denial propagates to `_classify_exception`, which maps DENIAL_CODES to
+    access_denied with a `grant-iam` remediation. A detector that is visible
+    while its findings are unreadable now reads as denied instead of green.
+
+    Deliberately reads no key off the ListFindings response. Proving the call is
+    authorized is the whole point; a page length is not a total (see
+    `ProbeReading`), so there is no honest count to publish here and claiming one
+    would re-introduce the fabrication this change removes. `guardduty:ListFindings`
+    is already derived for the IAM gate by pass B over `govern_security_service`,
+    so leaving the spec's parsed action as ListDetectors loses no coverage there.
+    """
+    detectors = c.list_detectors(MaxResults=1).get("DetectorIds", [])
+    if not detectors:
+        # Must return before ListFindings, which requires a DetectorId. The spec's
+        # zero_means_not_enabled turns this into not_enabled rather than a clean estate.
+        return ProbeReading(found=False, unit="detectors")
+    c.list_findings(DetectorId=detectors[0], MaxResults=1)
+    return ProbeReading(
+        found=True, unit="detectors",
+        detail="guardduty:ListFindings authorized (measured, not inferred)",
+    )
 
 
 def _p_inspector(c) -> ProbeReading:
@@ -550,6 +759,46 @@ def _p_config_rules(c) -> ProbeReading:
     # accounts under the pagination threshold, so exact_count stays unset.
     rules = c.describe_config_rules().get("ConfigRules", [])
     return _sample(rules, "config rules")
+
+
+def _p_config_conformance_packs(c) -> ProbeReading:
+    """Can AVA read AWS Config CONFORMANCE PACKS - not ISO 42001 conformance records.
+
+    `Limit=1` makes this a REACHABILITY probe and not a count, which is why
+    `exact_count` stays unset even though zero is the honest answer on this account.
+    A page length is not a total; the real count comes from
+    `govern_config_conformance_packs_service`, which pages.
+
+    `zero_means_not_enabled` is deliberately NOT set. Zero conformance packs is a
+    perfectly normal state for an account with AWS Config fully enabled - the sibling
+    `config` probe measures enablement by the configuration RECORDER - so demoting this
+    tile to not_enabled would send an operator to switch on a service that is already on.
+    Measured on the demo account 2026-11-30: 1 recorder recording, 160 Config rules, and
+    0 conformance packs. `connected_empty` is the correct reading.
+    """
+    packs = c.describe_conformance_packs(Limit=1).get("ConformancePackDetails", [])
+    return _sample(packs, "conformance packs")
+
+
+def _p_securityhub_standards(c) -> ProbeReading:
+    """Can AVA read Security Hub CSPM enabled STANDARDS - the control-posture population.
+
+    A DIFFERENT READ FROM THE `securityhub` TILE, which calls `GetFindings`. Findings and
+    standards fail independently: `GetFindings` answers on an account with zero standards
+    enabled (it returns findings from GuardDuty, Inspector and the other integrations),
+    and the grant for one does not imply the grant for the other. So a green findings tile
+    says nothing about whether the control-level posture surface can be measured, which is
+    exactly the "existence is not coverage" shape `_p_guardduty` records.
+
+    `MaxResults=1` is a reachability sample, so `exact_count` stays unset.
+
+    `zero_means_not_enabled` is NOT set, because zero enabled standards does not mean
+    Security Hub is off - the hub can be enabled with no standard subscribed, which is how
+    the demo account read until 2026-11-30. That distinction is the whole point of the
+    surface this probe stands behind.
+    """
+    subs = c.get_enabled_standards(MaxResults=1).get("StandardsSubscriptions", [])
+    return _sample(subs, "enabled standards")
 
 
 def _p_resource_tags(c) -> ProbeReading:
@@ -657,6 +906,226 @@ def _ddb_probe(table_attr: str, unit: str) -> Callable[[object], ProbeReading]:
     return probe
 
 
+# --- Resilience & assurance ----------------------------------------------
+#
+# Every operation name and result key below was read out of the installed botocore
+# service model (1.43.38) and then executed against the live account on
+# 2026-10-23. test_govern_data_source_probe_keys.py re-derives the same check from
+# the `api` strings, so a typo fails the gate instead of publishing a zero.
+#
+# Three of these are NOT zero on this account, which is why each is its own row
+# rather than one "resilience" tile: 0 Well-Architected workloads next to 16
+# available lenses, and 0 Resilience Hub apps next to 1 policy carrying four
+# RTO/RPO pairs, are the findings. A merged tile would average them away.
+
+
+def _p_wellarchitected_workloads(c) -> ProbeReading:
+    # ListWorkloads is paginated, so page one is not a guaranteed total — but a page
+    # shorter than MaxResults with no NextToken IS the whole set, which is the common
+    # case and the one this account is in. exact_count is only claimed in that case.
+    resp = c.list_workloads(MaxResults=50)
+    workloads = resp.get("WorkloadSummaries", [])
+    exact = None if resp.get("NextToken") else len(workloads)
+    return ProbeReading(
+        found=bool(workloads), exact_count=exact, unit="workloads",
+        detail=None if workloads else "no AWS-attested Well-Architected review exists",
+    )
+
+
+def _p_wellarchitected_lenses(c) -> ProbeReading:
+    resp = c.list_lenses(MaxResults=50)
+    lenses = resp.get("LensSummaries", [])
+    exact = None if resp.get("NextToken") else len(lenses)
+    # Identified by ARN suffix, not by LensAlias: only 4 of the 16 official lenses on
+    # this account populate LensAlias at all, so an alias match reports the Generative
+    # AI Lens absent while it sits in the catalog.
+    genai = any((l.get("LensArn") or "").endswith(":lens/genai") for l in lenses)
+    return ProbeReading(
+        found=bool(lenses), exact_count=exact, unit="lenses available",
+        detail="includes the official Generative AI Lens" if genai else None,
+    )
+
+
+def _p_resiliencehub_apps(c) -> ProbeReading:
+    return _sample(c.list_apps(maxResults=50).get("appSummaries", []), "applications")
+
+
+def _p_resiliencehub_policies(c) -> ProbeReading:
+    # THE RTO/RPO SOURCE. A continuity audit found zero hits for either term anywhere
+    # in this codebase; `continuity_evidence` in govern_models_service.py is right that
+    # no BEDROCK API publishes one, and this is not Bedrock. Measured live: 1 policy
+    # carrying four pairs (Region RTO 14400s / RPO 3600s, AZ RTO 600s, Hardware 1800s,
+    # Software 3600s).
+    #
+    # This probe COUNTS ONLY and deliberately does not reach in for the RTO values,
+    # even though an earlier draft did and the numbers are real. `rtoInSecs` sits five
+    # shapes deep (resiliencyPolicies -> ResiliencyPolicy -> policy -> FailurePolicy ->
+    # rtoInSecs) and test_govern_data_source_probe_keys.py bounds its shape walk at
+    # four levels, so a key that deep cannot be pinned against the service model - and
+    # an unpinnable key in THIS file is precisely the thing that published "0 policy
+    # engines" for an account holding one. The values belong to the resilience-assurance
+    # read, where the model shape is explicit.
+    #
+    # `detail` NAMES THE UI PANEL, NOT THE API PATH. It used to read "on
+    # /govern/posture/resilience-assurance", which is an /api/v1 path and NOT a frontend
+    # route - App.tsx has no /govern/posture/* route at all. This string renders verbatim in
+    # DataSourceIndicator, so it was directing a reader to a page that does not exist. The
+    # values are now rendered by ResilienceAssurancePanel on the Govern landing page.
+    resp = c.list_resiliency_policies(maxResults=50)
+    policies = resp.get("resiliencyPolicies", [])
+    exact = None if resp.get("nextToken") else len(policies)
+    return ProbeReading(
+        found=bool(policies), exact_count=exact, unit="resiliency policies",
+        detail="RTO/RPO targets in the Resilience & Assurance panel" if policies else None,
+    )
+
+
+def _p_fis_templates(c) -> ProbeReading:
+    # A TEMPLATE is a plan, not a drill. The experiment count lives on the assurance
+    # endpoint; conflating the two here would let "fault injection is configured" read
+    # as "fault injection was exercised".
+    resp = c.list_experiment_templates(maxResults=50)
+    templates = resp.get("experimentTemplates", [])
+    exact = None if resp.get("nextToken") else len(templates)
+    return ProbeReading(
+        found=bool(templates), exact_count=exact, unit="experiment templates",
+        detail=None if templates else "no resilience drill has ever been planned",
+    )
+
+
+def _p_wafv2_regional(c) -> ProbeReading:
+    # Scope is REQUIRED on ListWebACLs and the two scopes are separate namespaces, so a
+    # single probe cannot cover both. REGIONAL covers ALB / API Gateway / AppSync /
+    # Cognito in the governed region.
+    #
+    # NextMarker IS NOT A TRUNCATION SIGNAL. Measured live: a scope holding exactly one
+    # web ACL returns that ACL AND a NextMarker, and following the marker yields an
+    # empty page. So exact_count is claimed from the page length rather than withheld
+    # on the marker's presence - the opposite of the SCP walk's resume_token rule, for
+    # an API that behaves the opposite way.
+    acls = c.list_web_acls(Scope="REGIONAL", Limit=100).get("WebACLs", [])
+    return ProbeReading(
+        found=bool(acls), exact_count=len(acls), unit="REGIONAL web ACLs",
+        detail=None if acls else "the WAF half of the QoS/DDoS control has nothing to evidence",
+    )
+
+
+def _p_wafv2_cloudfront(c) -> ProbeReading:
+    # CLOUDFRONT scope is resolvable ONLY in us-east-1 - hence REGION_GLOBAL on the
+    # spec, not REGION_GOVERN. Measured live: 0 REGIONAL but 1 CLOUDFRONT ACL carrying
+    # 7 managed rule groups, so a REGIONAL-only probe would have reported this estate
+    # as having no WAF at all.
+    acls = c.list_web_acls(Scope="CLOUDFRONT", Limit=100).get("WebACLs", [])
+    return ProbeReading(
+        found=bool(acls), exact_count=len(acls), unit="CLOUDFRONT web ACLs",
+        # Names the UI panel, not the API path - see _p_resiliencehub_policies.
+        detail="rule counts and association in the Resilience & Assurance panel" if acls else None,
+    )
+
+
+def _p_artifact_reports(c) -> ProbeReading:
+    # LISTING is a plain read. CAPTURE is not: GetReport requires a termToken that only
+    # GetTermForReport issues, and that call returns the terms being agreed to. So this
+    # probe proves the evidence catalog is enumerable, never that any report was taken.
+    resp = c.list_reports(maxResults=50)
+    reports = resp.get("reports", [])
+    exact = None if resp.get("nextToken") else len(reports)
+    return ProbeReading(
+        found=bool(reports), exact_count=exact, unit="compliance reports",
+        detail="page one; download needs a terms acceptance" if resp.get("nextToken") else None,
+    )
+
+
+# --- AI service census (fan-out) -----------------------------------------
+
+
+def _p_ai_service_census(_c) -> ProbeReading:
+    """One tile for the whole census rather than ten.
+
+    Delegates to GovernAiServiceCensusService, which is TTL-cached for 15 minutes, so
+    this row normally costs nothing and at worst costs one census. `ttl` on the spec
+    matches that TTL so the probe cannot drive the census more often than the census
+    caches. The client handed in is IGNORED - the service builds its own, per service -
+    and is named `_c` to say so.
+
+    Ten rows here instead of one would be the wrong trade: run_all_probes is pinned at
+    max_workers=3 because this fan-out STARVES THE ASYNCIO EVENT LOOP (measured: /ping
+    from 24ms to over 8s), and the census answers a single question.
+
+    subcalls_reached/subcalls_total make the tile go DEGRADED when some services
+    answered and some did not, which is the one state a boolean cannot express.
+    """
+    from services.govern_ai_service_census_service import GovernAiServiceCensusService
+
+    census = GovernAiServiceCensusService().get_ai_service_census()
+    if census.services_measured == 0:
+        raise ProbeUnsupported(
+            "no AI-service list call answered; see the Resilience & Assurance panel"
+        )
+    # "reads", NOT "services". `services_measured`/`services_total` are 13/13 on this
+    # account, but there are TEN services behind those thirteen numbers - comprehend,
+    # rekognition and forecast each contribute two list operations. The field names say
+    # "services" and count READS, so rendering them as "13/13 services measured" overstated
+    # the breadth of the census by three services. The denominator is right; only the noun
+    # was wrong, and this string renders verbatim in DataSourceIndicator.
+    #
+    # The field names themselves are GovernAiServiceCensusService's and are not changed here;
+    # the same mismatch is visible in that service's own `establishes` text, which says
+    # "13 of the 13 measured services" and then lists ten names.
+    return ProbeReading(
+        found=bool(census.resources_found),
+        exact_count=census.resources_found,
+        unit="AI resources outside Bedrock",
+        detail=(
+            f"{census.services_measured}/{census.services_total} list reads answered"
+            + ("; estate is measurably Bedrock-only in this region"
+               if census.bedrock_only_supportable else "")
+        ),
+        subcalls_reached=census.services_measured,
+        subcalls_total=census.services_total,
+    )
+
+
+# --- Data governance & org controls ---------------------------------------
+
+
+def _p_datazone_domains(c) -> ProbeReading:
+    # zero_means_not_enabled is deliberately NOT set. DataZone has no enable/disable
+    # API - a domain IS the root container - so 0 domains is "not in use", which
+    # `connected_empty` already renders honestly as "reachable, 0 domains". Claiming
+    # not_enabled would assert a switch that does not exist.
+    return _sample(c.list_domains(maxResults=25).get("items", []), "domains")
+
+
+def _p_cleanrooms_collaborations(c) -> ProbeReading:
+    return _sample(
+        c.list_collaborations(maxResults=25).get("collaborationList", []), "collaborations"
+    )
+
+
+def _p_fms_policies(c) -> ProbeReading:
+    # Measured live: AccessDeniedException "No default admin could be found for account
+    # <account> in Region us-east-1". That is an ENABLEMENT gap wearing a denial's error
+    # code, and `_NOT_ENABLED_HINTS` now carries "no default admin" so it classifies as
+    # not_enabled with an enable-service remediation instead of sending someone to fix
+    # an IAM policy that is fine.
+    return _sample(c.list_policies(MaxResults=50).get("PolicyList", []), "firewall policies")
+
+
+def _p_controltower_landing_zones(c) -> ProbeReading:
+    # maxResults MUST BE 1. The botocore model declares min=1 AND max=1, and botocore
+    # does not enforce integer ranges client-side, so maxResults=5 sails through and the
+    # service answers BadRequestException "Invalid request body" - which is in
+    # NOT_ENABLED_CODES, so OUR OWN PARAMETER BUG would have been published as the
+    # finding "AWS Control Tower is not enabled". With maxResults=1 the real answer is 0
+    # landing zones, independently confirmed by ListEnabledControls raising "you must
+    # create a landing zone first".
+    #
+    # zero_means_not_enabled IS set here, unlike the rows above: without a landing zone
+    # Control Tower genuinely is not set up, and the confirming API says so outright.
+    return _sample(c.list_landing_zones(maxResults=1).get("landingZones", []), "landing zones")
+
+
 # --------------------------------------------------------------------------
 # The registry
 # --------------------------------------------------------------------------
@@ -674,7 +1143,11 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec("bedrock-kbs", "bedrock", "Knowledge Bases", "bedrock-agent:ListKnowledgeBases",
               "bedrock-agent", REGION_GOVERN, _p_bedrock_kbs),
     ProbeSpec("bedrock-agents", "bedrock", "Bedrock Agents", "bedrock-agent:ListAgents",
-              "bedrock-agent", REGION_GOVERN, _p_bedrock_agents),
+              "bedrock-agent", REGION_GOVERN, _p_bedrock_agents,
+              closed_to_new_accounts=(
+                  "AWS has closed Bedrock Agents to accounts without prior usage "
+                  "(Maintenance Mode), so zero here is permanent, not unconfigured. "
+                  "AgentCore is the successor")),
     ProbeSpec("bedrock-flows", "bedrock", "Flows", "bedrock-agent:ListFlows",
               "bedrock-agent", REGION_GOVERN, _p_bedrock_flows),
     ProbeSpec("bedrock-prompts", "bedrock", "Managed Prompts", "bedrock-agent:ListPrompts",
@@ -712,12 +1185,25 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec("sagemaker-endpoints", "sagemaker", "Endpoints", "sagemaker:ListEndpoints",
               "sagemaker", REGION_GOVERN, _p_sagemaker_endpoints),
     ProbeSpec("sagemaker-monitor", "sagemaker", "Model Monitor", "sagemaker:ListMonitoringSchedules",
-              "sagemaker", REGION_GOVERN, _p_sagemaker_monitor),
+              "sagemaker", REGION_GOVERN, _p_sagemaker_monitor,
+              closed_to_new_accounts=(
+                  "AWS has closed SageMaker Model Monitor to new customers "
+                  "(CreateDataQualityJobDefinition is in maintenance mode), so a "
+                  "schedule cannot be created here however the endpoint is configured")),
 
-    # --- Security services (6) ---
+    # --- Security services (7) ---
     ProbeSpec("securityhub", "security", "Security Hub", "securityhub:GetFindings",
               "securityhub", REGION_GOVERN, _p_securityhub, read_timeout=20),
-    ProbeSpec("guardduty", "security", "GuardDuty", "guardduty:ListDetectors",
+    # Separate from the tile above ON PURPOSE - see _p_securityhub_standards. GetFindings
+    # answers on an account with zero standards enabled, so it cannot stand behind the
+    # control-posture surface.
+    ProbeSpec("securityhub-standards", "security", "Security Hub CSPM Standards",
+              "securityhub:GetEnabledStandards",
+              "securityhub", REGION_GOVERN, _p_securityhub_standards, read_timeout=20),
+    # Two calls, not one - see _p_guardduty. The parsed action stays ListDetectors
+    # (both gates read `^service:Operation`); the parenthetical is what the user is
+    # shown, and it is the second call that makes this tile's verdict measured.
+    ProbeSpec("guardduty", "security", "GuardDuty", "guardduty:ListDetectors (then ListFindings)",
               "guardduty", REGION_GOVERN, _p_guardduty, zero_means_not_enabled=True),
     ProbeSpec("inspector", "security", "Inspector", "inspector2:BatchGetAccountStatus",
               "inspector2", REGION_GOVERN, _p_inspector),
@@ -738,18 +1224,25 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec("xray", "observability", "X-Ray", "xray:GetTraceSummaries",
               "xray", REGION_GOVERN, _p_xray),
     ProbeSpec("cloudtrail-lake", "observability", "CloudTrail Lake", "cloudtrail:ListEventDataStores",
-              "cloudtrail", REGION_GOVERN, _p_cloudtrail_lake),
+              "cloudtrail", REGION_GOVERN, _p_cloudtrail_lake,
+              closed_to_new_accounts=(
+                  "AWS is no longer accepting new CloudTrail Lake customers, so an event "
+                  "data store cannot be created in this account; existing customers are "
+                  "unaffected")),
     ProbeSpec("aws-health", "observability", "AWS Health", "health:DescribeEventAggregates",
               "health", REGION_GLOBAL, _p_aws_health),
     ProbeSpec("service-quotas-ai", "observability", "AI Capacity Quotas",
               "servicequotas:ListServiceQuotas",
               "service-quotas", REGION_GOVERN, _p_service_quotas),
 
-    # --- Compliance & Config (5) ---
+    # --- Compliance & Config (6) ---
     ProbeSpec("config", "compliance", "AWS Config", "config:DescribeConfigurationRecorders",
               "config", REGION_GOVERN, _p_config),
     ProbeSpec("config-rules", "compliance", "Config Rule Details", "config:DescribeConfigRules",
               "config", REGION_GOVERN, _p_config_rules),
+    ProbeSpec("config-conformance-packs", "compliance", "Config Conformance Packs",
+              "config:DescribeConformancePacks",
+              "config", REGION_GOVERN, _p_config_conformance_packs),
     ProbeSpec("resource-tags", "compliance", "Resource Groups Tagging", "tag:GetResources",
               "resourcegroupstaggingapi", REGION_GOVERN, _p_resource_tags),
     ProbeSpec("security-lake", "compliance", "Security Lake", "securitylake:ListDataLakes",
@@ -792,6 +1285,70 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
     ProbeSpec("ava-guardrails", "ava", "Guardrail Configs", "dynamodb:Scan (guardrails)",
               "dynamodb", REGION_CONTROL, _ddb_probe("GUARDRAILS_TABLE_NAME", "guardrail templates"),
               table_key="GUARDRAILS"),
+
+    # --- Resilience & assurance (8) ---
+    #
+    # Measured cost of adding these: 8 free calls at 0.9-1.4s each. At max_workers=3
+    # that is roughly +3s on a COLD run of this endpoint, against the 58.9s a cold
+    # 50-probe run measured on 2026-10-22. None carries a 20s read timeout, unlike
+    # securityhub and trusted-advisor.
+    ProbeSpec("wellarchitected-workloads", "resilience", "Well-Architected Workloads",
+              "wellarchitected:ListWorkloads",
+              "wellarchitected", REGION_GOVERN, _p_wellarchitected_workloads),
+    ProbeSpec("wellarchitected-lenses", "resilience", "Well-Architected Lenses",
+              "wellarchitected:ListLenses",
+              "wellarchitected", REGION_GOVERN, _p_wellarchitected_lenses),
+    ProbeSpec("resiliencehub-apps", "resilience", "Resilience Hub Applications",
+              "resiliencehub:ListApps",
+              "resiliencehub", REGION_GOVERN, _p_resiliencehub_apps),
+    ProbeSpec("resiliencehub-policies", "resilience", "Resiliency Policies (RTO/RPO)",
+              "resiliencehub:ListResiliencyPolicies",
+              "resiliencehub", REGION_GOVERN, _p_resiliencehub_policies),
+    ProbeSpec("fis-templates", "resilience", "Fault Injection Simulator",
+              "fis:ListExperimentTemplates",
+              "fis", REGION_GOVERN, _p_fis_templates),
+    ProbeSpec("wafv2-regional", "resilience", "WAF (REGIONAL scope)",
+              "wafv2:ListWebACLs",
+              "wafv2", REGION_GOVERN, _p_wafv2_regional),
+    # REGION_GLOBAL, not REGION_GOVERN: CLOUDFRONT-scope web ACLs are resolvable only
+    # in us-east-1. Pointing this at the governed region would fail wherever the
+    # governed region is not us-east-1 and read as a broken integration.
+    ProbeSpec("wafv2-cloudfront", "resilience", "WAF (CLOUDFRONT scope)",
+              "wafv2:ListWebACLs",
+              "wafv2", REGION_GLOBAL, _p_wafv2_cloudfront),
+    ProbeSpec("artifact-reports", "resilience", "AWS Artifact Reports",
+              "artifact:ListReports",
+              "artifact", REGION_GOVERN, _p_artifact_reports),
+
+    # --- AI estate census (1 tile, 10 services) ---
+    #
+    # `api` deliberately carries NO `service:Operation` pair, because this row is not
+    # one operation. test_govern_data_source_probe_keys.py derives its expectations by
+    # parsing that pattern, so a non-matching string removes this row from its
+    # parametrisation rather than skipping it with a misleading reason. The thirteen
+    # result keys underneath are pinned against botocore by
+    # tests/test_govern_ai_census.py instead.
+    #
+    # ttl matches the census service's own 15-minute TTL so the tile can never drive
+    # the fan-out more often than the fan-out caches. read_timeout is 30 because a cold
+    # census is 13 sequential calls.
+    ProbeSpec("ai-service-census", "resilience", "AI Service Census (non-Bedrock)",
+              "10 AWS AI services, 13 list operations",
+              "comprehend", REGION_GOVERN, _p_ai_service_census,
+              read_timeout=30, ttl=900),
+
+    # --- Data governance & org controls (4) ---
+    ProbeSpec("datazone-domains", "compliance", "Amazon DataZone", "datazone:ListDomains",
+              "datazone", REGION_GOVERN, _p_datazone_domains),
+    ProbeSpec("cleanrooms-collaborations", "compliance", "AWS Clean Rooms",
+              "cleanrooms:ListCollaborations",
+              "cleanrooms", REGION_GOVERN, _p_cleanrooms_collaborations),
+    ProbeSpec("fms-policies", "compliance", "Firewall Manager", "fms:ListPolicies",
+              "fms", REGION_GOVERN, _p_fms_policies),
+    ProbeSpec("controltower-landing-zones", "compliance", "AWS Control Tower",
+              "controltower:ListLandingZones",
+              "controltower", REGION_GOVERN, _p_controltower_landing_zones,
+              zero_means_not_enabled=True),
 )
 
 SPECS_BY_ID: dict[str, ProbeSpec] = {s.source_id: s for s in PROBE_SPECS}
@@ -917,6 +1474,18 @@ def run_probe(spec: ProbeSpec) -> dict:
             "data-source probe %s -> %s (%s)", spec.source_id, status, error_code or "n/a"
         )
 
+    # A CLOSED SERVICE'S ZERO IS QUALIFIED AT THE POINT OF PUBLICATION, not left to the
+    # reader. Appended to `detail` as well as carried as its own field: `detail` is what
+    # DataSourceIndicator renders today, so a surface that has not been taught the new
+    # field still shows the reason rather than a bare "reachable, 0".
+    #
+    # Only applied to a non-failing read. If the call itself broke, THAT is the finding
+    # and a closure note would bury it.
+    closed = spec.closed_to_new_accounts
+    if closed and status in (STATUS_CONNECTED_EMPTY, STATUS_CONNECTED):
+        detail = f"{detail} · {closed}" if detail else closed
+        remediation = "service-closed"
+
     return {
         "source_id": spec.source_id,
         "group": spec.group,
@@ -925,6 +1494,9 @@ def run_probe(spec: ProbeSpec) -> dict:
         "api": spec.api,
         "region": region,
         "detail": detail,
+        # Empty string for every service still open, so a consumer can branch on
+        # truthiness without a lookup table of closed service names.
+        "closed_to_new_accounts": closed,
         "found": found,
         "exact_count": exact_count,
         "error_code": error_code,
@@ -959,8 +1531,28 @@ def _cached_or_run(spec: ProbeSpec) -> dict:
     return result
 
 
-def run_all_probes(max_workers: int = 12) -> dict[str, dict]:
-    """Run every registered probe, in parallel, honouring the per-source cache."""
+def run_all_probes(max_workers: int = 3) -> dict[str, dict]:
+    """Run every registered probe, in parallel, honouring the per-source cache.
+
+    MAX_WORKERS IS 3 ON PURPOSE - do not raise it back to 12.
+
+    boto3 is synchronous, so each worker holds the GIL between socket waits. At 12
+    workers this fan-out does not merely take a long time, it STARVES THE ASYNCIO EVENT
+    LOOP: measured 2026-10-22, /ping went from 24ms to over 8 SECONDS for roughly 50
+    seconds while /govern/data-sources/status ran, and a single 25-second visit to
+    /govern/operations left /ping unusable for about 100 seconds. That is the mechanism
+    behind the 502 storms where every Govern endpoint failed at once.
+
+    More workers also buy less than they appear to. The probes share per-source caches
+    (`_cached_or_run` above), and the same fan-out measured 58.9s when it ran FIRST
+    against cold caches versus 2.3s when it ran LAST after the other reads had filled
+    them - so ordering dominates parallelism here by an order of magnitude. The frontend
+    warmer was reordered to call this endpoint last for that reason.
+
+    3 keeps enough overlap to hide socket latency without monopolising the interpreter.
+    The real fix is making the probes async or moving this fan-out off the request path
+    entirely; until then, bounding it is what keeps the rest of the API answering.
+    """
     from concurrent.futures import ThreadPoolExecutor
 
     results: dict[str, dict] = {}

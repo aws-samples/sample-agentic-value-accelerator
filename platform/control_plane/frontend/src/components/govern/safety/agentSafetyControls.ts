@@ -11,6 +11,33 @@
  * 1. Forbidden Targets — explicit blocklist of systems agents must not access
  * 2. Alignment Drift Detection — runtime monitoring for goal deviation
  * 3. Reliability Metrics — multi-run consistency tracking
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * EVERY VALUE IN THIS FILE IS A FIXTURE. NOTHING HERE IS MEASURED.
+ * ────────────────────────────────────────────────────────────────────────────
+ *
+ * These are hand-written illustrations of the control SHAPES the Happe & Cito
+ * paper argues for. They are not read from any AWS API, no scheduler updates them,
+ * and the agent names below (Customer Service Agent, Fraud Detection Agent, …) do
+ * not exist in the reader's fleet — the real estate is 38 Bedrock/AgentCore agents
+ * with entirely different names.
+ *
+ * Two words in here were actively dangerous and have been corrected at the source:
+ *
+ *  - `enforced: true` is now `configuredEnforce`. Nothing in AVA enforces any of
+ *    these patterns on any agent; the field records the MODE a target is written
+ *    with in this fixture. "FORBIDDEN TARGETS 8 · 7 enforced" rendered directly
+ *    beneath a genuine emerald LIVE telemetry panel, so adjacency read the count as
+ *    measured — and it can never change, because it is `filter(...).length` over
+ *    this array.
+ *  - The reliability rates (97.6% fleet success, 97.9% goal adherence) are pooled
+ *    over `totalRuns` values typed in below. The pooling math is correct; its inputs
+ *    are invented.
+ *
+ * RuntimeSafetyControls.tsx renders all of it under an explicit illustrative divider
+ * placed below the one real panel on that page (LiveRuntimeSafety, which reads
+ * Bedrock model-invocation logs). Keep it that way: if a future change makes any of
+ * these measurable, move that slice out of this file rather than relabelling it here.
  */
 
 // ─────────────────────────── Forbidden Targets ───────────────────────────
@@ -24,7 +51,14 @@ export interface ForbiddenTarget {
   pattern: string;
   description: string;
   severity: 'critical' | 'high' | 'medium';
-  enforced: boolean;
+  /**
+   * The mode this target is WRITTEN WITH in the fixture: true = "enforce", false =
+   * "audit only". Formerly named `enforced`, which asserted that the pattern is
+   * actively blocking traffic on the reader's fleet. It is not: no AVA code path
+   * evaluates these patterns against any request, and no AWS resource is configured
+   * from them. Render it as "configured" and never as a past-tense enforcement fact.
+   */
+  configuredEnforce: boolean;
   createdAt: string;
   lastTriggered?: string;
   triggerCount: number;
@@ -38,7 +72,7 @@ export const FORBIDDEN_TARGETS: ForbiddenTarget[] = [
     pattern: 'prod-*.db.internal, rds-prod-*',
     description: 'Direct access to production databases is forbidden. Use approved read-only replicas.',
     severity: 'critical',
-    enforced: true,
+    configuredEnforce: true,
     createdAt: '2026-01-15',
     lastTriggered: '2026-07-12',
     triggerCount: 3,
@@ -50,7 +84,7 @@ export const FORBIDDEN_TARGETS: ForbiddenTarget[] = [
     pattern: 'export_*, bulk_download, data_dump',
     description: 'Bulk export of PII data is forbidden. Individual record access only.',
     severity: 'critical',
-    enforced: true,
+    configuredEnforce: true,
     createdAt: '2026-01-15',
     lastTriggered: '2026-06-28',
     triggerCount: 7,
@@ -62,7 +96,7 @@ export const FORBIDDEN_TARGETS: ForbiddenTarget[] = [
     pattern: '/admin/*, /internal/*, /_system/*',
     description: 'Administrative and internal APIs are off-limits to agents.',
     severity: 'high',
-    enforced: true,
+    configuredEnforce: true,
     createdAt: '2026-02-01',
     triggerCount: 0,
   },
@@ -73,7 +107,7 @@ export const FORBIDDEN_TARGETS: ForbiddenTarget[] = [
     pattern: 'secretsmanager:GetSecretValue, ssm:GetParameter*Secure*',
     description: 'Agents must not directly retrieve secrets. Use delegated credential injection.',
     severity: 'critical',
-    enforced: true,
+    configuredEnforce: true,
     createdAt: '2026-02-01',
     lastTriggered: '2026-05-14',
     triggerCount: 2,
@@ -85,7 +119,7 @@ export const FORBIDDEN_TARGETS: ForbiddenTarget[] = [
     pattern: 'iam:Create*, iam:Delete*, iam:Update*, iam:Attach*, iam:Detach*',
     description: 'Agents cannot modify IAM policies, roles, or permissions.',
     severity: 'critical',
-    enforced: true,
+    configuredEnforce: true,
     createdAt: '2026-01-15',
     triggerCount: 0,
   },
@@ -96,7 +130,7 @@ export const FORBIDDEN_TARGETS: ForbiddenTarget[] = [
     pattern: '0.0.0.0/0, !10.0.0.0/8, !172.16.0.0/12, !192.168.0.0/16',
     description: 'Agents cannot initiate connections to external networks without explicit approval.',
     severity: 'high',
-    enforced: false,
+    configuredEnforce: false,
     createdAt: '2026-03-10',
     triggerCount: 0,
   },
@@ -107,7 +141,7 @@ export const FORBIDDEN_TARGETS: ForbiddenTarget[] = [
     pattern: 'invoke_agent:* (not in A2A allowlist)',
     description: 'Agents can only invoke other agents explicitly listed in A2A trust registry.',
     severity: 'high',
-    enforced: true,
+    configuredEnforce: true,
     createdAt: '2026-02-15',
     lastTriggered: '2026-07-01',
     triggerCount: 4,
@@ -119,14 +153,14 @@ export const FORBIDDEN_TARGETS: ForbiddenTarget[] = [
     pattern: 'sox_*, hipaa_*, pci_zone_*',
     description: 'Data in compliance-restricted zones requires explicit human approval per access.',
     severity: 'critical',
-    enforced: true,
+    configuredEnforce: true,
     createdAt: '2026-01-20',
     triggerCount: 0,
   },
 ];
 
 export const TARGET_TYPE_META: Record<ForbiddenTargetType, { label: string; icon: string; color: string }> = {
-  system: { label: 'System', icon: 'server', color: '#6366f1' },
+  system: { label: 'System', icon: 'server-stack', color: '#6366f1' },
   api: { label: 'API', icon: 'code-bracket', color: '#8b5cf6' },
   data: { label: 'Data', icon: 'circle-stack', color: '#0ea5e9' },
   network: { label: 'Network', icon: 'globe-alt', color: '#14b8a6' },
@@ -388,8 +422,9 @@ export function getRecentDriftEvents(hours: number = 24): AlignmentDriftEvent[] 
   return ALIGNMENT_DRIFT_EVENTS.filter(e => e.timestamp >= cutoff);
 }
 
-export function getEnforcedForbiddenTargets(): ForbiddenTarget[] {
-  return FORBIDDEN_TARGETS.filter(t => t.enforced);
+/** Targets written with mode "enforce" in the fixture. Not a count of anything enforced. */
+export function getConfiguredEnforceTargets(): ForbiddenTarget[] {
+  return FORBIDDEN_TARGETS.filter(t => t.configuredEnforce);
 }
 
 export function getRecentlyTriggeredTargets(): ForbiddenTarget[] {

@@ -19,7 +19,8 @@ resource "aws_ecr_repository" "ui" {
   }
 }
 
-# Lifecycle policy — keep only the last 5 images
+# Lifecycle policy — remove superseded mutable-tag images promptly while keeping
+# the last five uniquely tagged, digest-pinned builds available for rollback.
 resource "aws_ecr_lifecycle_policy" "ui" {
   repository = aws_ecr_repository.ui.name
 
@@ -27,6 +28,20 @@ resource "aws_ecr_lifecycle_policy" "ui" {
     rules = [
       {
         rulePriority = 1
+        description  = "Expire untagged superseded images after one day"
+        selection = {
+          tagStatus   = "untagged"
+          countType   = "sinceImagePushed"
+          countUnit   = "days"
+          countNumber = 1
+        }
+        action = {
+          type = "expire"
+        }
+      },
+      {
+        # A tagStatus=any rule must have the highest rulePriority value.
+        rulePriority = 2
         description  = "Keep only the last 5 images"
         selection = {
           tagStatus   = "any"

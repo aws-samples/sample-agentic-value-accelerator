@@ -191,17 +191,26 @@ export default function Sidebar() {
       { to: '/observability/agentcore', label: 'AgentCore Observability' },
       { to: '/observability/langfuse',  label: 'Langfuse Observability' },
       { to: '/prompt-optimization',     label: 'Prompt Optimization' },
-      { to: '/operate/evaluation',      label: 'Evaluation' },
+      { to: '/operate/evaluation',      label: 'Evaluations' },
       { to: '/operate/approvals',       label: 'Approval Queue' },
     ],
     govern: [
       // Overview & Framework
       { to: '/govern/command-center', label: 'Command Center' },
       { to: '/govern/trust-stack', label: 'Trust Stack' },
+      // The portfolio sits with the overview surfaces rather than under Risk & Compliance:
+      // it is the spine the other Govern surfaces attach findings TO, not a finding itself.
+      { to: '/govern/use-case-portfolio', label: 'Use Case Portfolio' },
       // Inventory & Assets
       { to: '/govern/fleet', label: 'Agentic Fleet' },
       { to: '/govern/agents', label: 'Agent Registry' },
       { to: '/govern/dev-tools', label: 'Agentic Coding' },
+      // Citizen Developer AI is back as a nav entry. The note that replaced it said it was
+      // "a tab of AI Ops, not a sibling page", and that `/govern/euc` was only a Navigate
+      // redirect into that tab — both true then, neither true now. It is its own page: it
+      // governs employee laptops, VDI and phones rather than Bedrock AgentCore runtimes, so
+      // it was never an AI Ops surface. The label now promises a destination that exists.
+      { to: '/govern/euc', label: 'Citizen Developer AI' },
       { to: '/govern/multi-cloud', label: 'Multi-Cloud' },
       // Resources
       { to: '/govern/models', label: 'Model Management' },
@@ -215,7 +224,7 @@ export default function Sidebar() {
       { to: '/govern/compliance', label: 'Compliance' },
       { to: '/govern/playbook', label: 'Governance Playbook' },
       // Operations
-      { to: '/govern/operations', label: 'Operations' },
+      { to: '/govern/operations', label: 'AI Ops' },
       { to: '/govern/finops', label: 'Cost & FinOps' },
       { to: '/govern/audit', label: 'Audit & Incidents' },
       { to: '/govern/reports', label: 'Reports & Assessments' },
@@ -380,7 +389,7 @@ export default function Sidebar() {
                 {subLink('/observability/agentcore', 'AgentCore Observability',  isActive('/observability/agentcore'))}
                 {subLink('/observability/langfuse',  'Langfuse Observability',   isActive('/observability/langfuse'))}
                 {subLink('/prompt-optimization',     'Prompt Optimization',      isActivePrefix('/prompt-optimization'))}
-                {subLink('/operate/evaluation',      'Evaluation',               isActivePrefix('/operate/evaluation'))}
+                {subLink('/operate/evaluation',      'Evaluations',              isActivePrefix('/operate/evaluation'))}
                 {subLink('/operate/approvals',       'Approval Queue',           isActivePrefix('/operate/approvals'))}
               </div>
             )}
@@ -398,6 +407,7 @@ export default function Sidebar() {
                 {subLink('/govern/fleet', 'Agentic Fleet', isActivePrefix('/govern/fleet'))}
                 {subLink('/govern/agents', 'Agent Registry', isActivePrefix('/govern/agents'))}
                 {subLink('/govern/dev-tools', 'Agentic Coding', isActivePrefix('/govern/dev-tools'))}
+                {subLink('/govern/euc', 'Citizen Developer AI', isActivePrefix('/govern/euc'))}
                 {subLink('/govern/multi-cloud', 'Multi-Cloud', isActivePrefix('/govern/multi-cloud'))}
                 {/* Resources */}
                 {subLink('/govern/models', 'Model Management', isActivePrefix('/govern/models'))}
@@ -409,7 +419,8 @@ export default function Sidebar() {
                 {subLink('/govern/safety', 'AI Safety', isActivePrefix('/govern/safety'))}
                 {subLink('/govern/compliance', 'Compliance', isActivePrefix('/govern/compliance'))}
                 {/* Operations */}
-                {subLink('/govern/operations', 'Operations', isActivePrefix('/govern/operations'))}
+                {subLink('/govern/use-case-portfolio', 'Use Case Portfolio', isActivePrefix('/govern/use-case-portfolio'))}
+                {subLink('/govern/operations', 'AI Ops', isActivePrefix('/govern/operations'))}
                 {subLink('/govern/finops', 'Cost & FinOps', isActivePrefix('/govern/finops'))}
                 {subLink('/govern/audit', 'Audit & Incidents', isActivePrefix('/govern/audit'))}
                 {subLink('/govern/reports', 'Reports & Assessments', isActivePrefix('/govern/reports'))}

@@ -1,10 +1,20 @@
 import { useState, useEffect } from 'react';
 import { policiesApi } from '../../api/client';
-import type { PolicyObservabilityEvent } from '../../api/client';
+import type { PolicyObservabilityEvent, PolicyObservabilityResponse } from '../../api/client';
+import { policyMetricText, type PolicyMetricKey } from '../govern/policyMetricProvenance';
 
 export default function PolicyAuditLog() {
   const [events, setEvents] = useState<PolicyObservabilityEvent[]>([]);
-  const [metrics, setMetrics] = useState({ deny_count: 0, allow_count: 0, invocations: 0, errors: 0 });
+  /**
+   * The WHOLE payload, so the liveness flags travel with the numbers.
+   *
+   * This was `useState({ deny_count: 0, allow_count: 0, invocations: 0, errors: 0 })` —
+   * four zeros as the initial value, which then rendered as measured counts before any
+   * fetch resolved AND stayed zero if the fetch failed. The backend's three failure paths
+   * also returned zeroed metrics at HTTP 200, so there was no state in which this
+   * component could have told a reader that nothing had been measured.
+   */
+  const [obs, setObs] = useState<PolicyObservabilityResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [filterDecision, setFilterDecision] = useState<'all' | 'ALLOW' | 'DENY'>('all');
   const [hours, setHours] = useState(24);
@@ -18,13 +28,19 @@ export default function PolicyAuditLog() {
     try {
       const data = await policiesApi.getObservability(hours, 100);
       setEvents(data.events);
-      setMetrics(data.metrics);
+      setObs(data);
     } catch (e) {
       console.error('Failed to fetch observability data:', e);
+      // EXCLUDE, do not zero. A thrown request measured nothing.
+      setObs(null);
     } finally {
       setLoading(false);
     }
   };
+
+  // ONE implementation of the render rule, shared with govern/PolicyObservability.tsx.
+  const metricText = (key: PolicyMetricKey): string =>
+    policyMetricText(obs?.metrics ?? null, obs?.metrics_measured ?? null, key);
 
   const filtered = filterDecision === 'all' ? events : events.filter(e => e.decision === filterDecision);
 
@@ -51,25 +67,43 @@ export default function PolicyAuditLog() {
       {/* Summary bar */}
       <div className="grid grid-cols-4 gap-4">
         <div className="card bg-gradient-to-br from-slate-50 to-slate-100 border-slate-200">
-          <p className="text-2xl font-bold text-slate-900">{metrics.invocations}</p>
-          <p className="text-xs text-slate-500 font-medium mt-1">Gateway Invocations</p>
+          {/* Relabelled "Policy Decisions": the backend's note states this is the sum of
+              allow + deny decisions, not gateway invocations, and Cedar is on no request
+              path in this product. The old label named traffic this never counted. */}
+          <p className="text-2xl font-bold text-slate-900">{metricText('invocations')}</p>
+          <p className="text-xs text-slate-500 font-medium mt-1">Policy Decisions</p>
         </div>
         <div className="card bg-gradient-to-br from-green-50 to-green-100/50 border-green-200/60">
-          <p className="text-2xl font-bold text-green-700">{metrics.allow_count}</p>
+          <p className="text-2xl font-bold text-green-700">{metricText('allow_count')}</p>
           <p className="text-xs text-green-600 font-medium mt-1">Allow Decisions</p>
         </div>
         <div className="card bg-gradient-to-br from-red-50 to-red-100/50 border-red-200/60">
-          <p className="text-2xl font-bold text-red-700">{metrics.deny_count}</p>
+          <p className="text-2xl font-bold text-red-700">{metricText('deny_count')}</p>
           <p className="text-xs text-red-600 font-medium mt-1">Deny Decisions</p>
-          {metrics.deny_count > 0 && (
+          {/* Explicit null check. `null > 0` is false, so the caveat silently vanished on
+              an unmeasured read — and the tile above it still showed a number. */}
+          {obs?.metrics.deny_count !== null && (obs?.metrics.deny_count ?? 0) > 0 && (
             <p className="text-[10px] text-red-400 mt-0.5">LOG_ONLY — not blocking</p>
           )}
         </div>
         <div className="card bg-gradient-to-br from-amber-50 to-amber-100/50 border-amber-200/60">
-          <p className="text-2xl font-bold text-amber-700">{metrics.errors}</p>
+          {/* Always an em dash: nothing in AWS publishes a policy evaluation error count. */}
+          <p className="text-2xl font-bold text-amber-700">{metricText('errors')}</p>
           <p className="text-xs text-amber-600 font-medium mt-1">Errors</p>
         </div>
       </div>
+
+      {/* The three-bucket read count, so `live` is read as a FLOOR and an em dash above is
+          never mistaken for a measured zero. */}
+      {obs && (
+        <p className="text-[10px] text-slate-400 leading-relaxed">
+          {obs.measured} of {obs.attempted} reads measured
+          {obs.skipped > 0 ? ` · ${obs.skipped} skipped` : ''}
+          {obs.region ? ` · ${obs.region}` : ''}
+          {obs.note ? ` — ${obs.note}` : ''}
+          {!obs.live && ' An em dash above means the read failed or was skipped, not that the count is zero.'}
+        </p>
+      )}
 
       {/* Filter + Time range */}
       <div className="flex items-center justify-between">
@@ -111,21 +145,33 @@ export default function PolicyAuditLog() {
       </div>
 
       {/* Event timeline or empty state */}
-      {filtered.length === 0 && metrics.invocations === 0 ? (
+      {/* THREE buckets, not two. This read `metrics.invocations === 0` / `> 0`, and with a
+          null count BOTH are false — so an unmeasured read fell through to the timeline
+          branch and painted a bare empty list with no explanation. The unmeasured case is
+          now its own arm and is tested first. */}
+      {!obs || !obs.metrics_measured.invocations ? (
+        <div className="text-center py-16 border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
+          <h3 className="text-sm font-semibold text-slate-700 mb-1">Policy decisions were not measured</h3>
+          <p className="text-xs text-slate-500 max-w-sm mx-auto">
+            {obs?.note
+              ?? 'The policy observability read did not complete, so no decision count was taken. This is not a count of zero.'}
+          </p>
+        </div>
+      ) : filtered.length === 0 && obs.metrics.invocations === 0 ? (
         <div className="text-center py-16 border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
           <svg className="w-12 h-12 mx-auto text-slate-300 mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1}>
             <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" />
           </svg>
-          <h3 className="text-sm font-semibold text-slate-700 mb-1">No policy events yet</h3>
+          <h3 className="text-sm font-semibold text-slate-700 mb-1">No policy events yet (measured zero)</h3>
           <p className="text-xs text-slate-500 max-w-sm mx-auto">
             Policy evaluation events will appear here once agents make tool calls through the gateway.
             Spans are streamed from AgentCore via CloudWatch Transaction Search.
           </p>
         </div>
-      ) : filtered.length === 0 && metrics.invocations > 0 ? (
+      ) : filtered.length === 0 && (obs.metrics.invocations ?? 0) > 0 ? (
         <div className="text-center py-10 border border-slate-200 rounded-xl bg-slate-50/50">
           <p className="text-sm text-slate-600">
-            <span className="font-semibold">{metrics.invocations}</span> gateway invocations recorded.
+            <span className="font-semibold">{metricText('invocations')}</span> policy decisions recorded.
             Per-request spans will appear once Transaction Search finishes activating.
           </p>
           <p className="text-xs text-slate-400 mt-2">

@@ -4,12 +4,15 @@ import boto3
 import json
 import logging
 import time
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Optional
 
 from core.aws_paging import paginate_bounded
+from core import aws_clients
+from core import region_config
 from models.deployment import Deployment
 from models.template import Template
 from services.pipeline_inputs import PipelineInput
+from services.template_job_service import extract_job
 
 logger = logging.getLogger(__name__)
 
@@ -26,9 +29,10 @@ _HISTORY_BUDGET_S = 15.0
 class PipelineService:
     """Manages Step Functions pipeline executions for deployment lifecycle"""
 
-    def __init__(self, state_machine_arn: str, region: str = "us-east-1"):
-        self.sfn_client = boto3.client("stepfunctions", region_name=region)
-        self.logs_client = boto3.client("logs", region_name=region)
+    def __init__(self, state_machine_arn: str, region: str | None = None):
+        region = region or region_config.control_region()
+        self.sfn_client = aws_clients.client("stepfunctions", region)
+        self.logs_client = aws_clients.client("logs", region)
         self.state_machine_arn = state_machine_arn
         self.region = region
 
@@ -219,16 +223,18 @@ class PipelineService:
     def _extract_job(self, template: Template, job_name: str) -> Optional[dict]:
         """Extract a job entry from template metadata by name.
 
-        Returns a dict with name, incoming_event, outgoing_event or None.
+        Returns a dict with name, incoming_event, outgoing_event or None. The dict
+        (rather than the `Job` model) is deliberate: the result goes straight into
+        the Step Functions execution input, which is JSON.
         """
-        for job in template.metadata.jobs:
-            if job.get("name") == job_name:
-                return {
-                    "name": job.get("name"),
-                    "incoming_event": job.get("incoming_event"),
-                    "outgoing_event": job.get("outgoing_event"),
-                }
-        return None
+        job = extract_job(template, job_name)
+        if job is None:
+            return None
+        return {
+            "name": job.name,
+            "incoming_event": job.incoming_event,
+            "outgoing_event": job.outgoing_event,
+        }
 
     def _build_execution_input(self, deployment: Deployment, job: dict, action: str = "deploy") -> dict:
         """Build the Step Functions execution input from deployment and job.

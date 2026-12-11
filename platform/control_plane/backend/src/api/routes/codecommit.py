@@ -8,6 +8,7 @@ import logging
 import boto3
 from botocore.exceptions import ClientError
 
+from core import aws_clients
 from core.config import settings
 from fastapi import Depends as RBACDepends
 from core.rbac import Role, require_role
@@ -28,11 +29,15 @@ class CodeCommitRepo(BaseModel):
     description: str
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/repositories", response_model=List[CodeCommitRepo])
-async def list_codecommit_repositories(_=RBACDepends(require_role(Role.VIEWER))):
+def list_codecommit_repositories(_=RBACDepends(require_role(Role.VIEWER))):
     """List pre-seeded CodeCommit repositories available for Git deployment."""
     try:
-        cc = boto3.client("codecommit", region_name=settings.AWS_REGION)
+        cc = aws_clients.client("codecommit", settings.AWS_REGION)
 
         repos: List[CodeCommitRepo] = []
         paginator = cc.get_paginator("list_repositories")

@@ -1,7 +1,34 @@
 /**
  * GpaiModelCard - GPAI Model Transparency Card for EU AI Act Article 53
  *
- * Implements EU AI Act Article 53 transparency requirements for General-Purpose AI models.
+ * WHAT IS MEASURED HERE, AND WHAT IS A WORKED EXAMPLE.
+ *
+ * The landing view of this file used to be a registry of six hand-written foundation models
+ * with hand-written card statuses ("Card Complete", "Card Partial") and a hand-written
+ * SYSTEMIC RISK designation on a named third-party model. None of that existed anywhere: no
+ * model card had been authored, and a systemic-risk classification under Art. 51 is a
+ * regulatory determination, not a literal to type into a frontend. It is gone.
+ *
+ * Two real reads replace it:
+ *   - `GET /govern/sagemaker/model-cards`  — SageMaker `ListModelCards`. Live and currently
+ *     EMPTY (0 cards), which is a genuine Article 53 finding: no model card exists.
+ *   - `GET /govern/models/catalog`         — Bedrock `ListFoundationModels`. Live and
+ *     POPULATED, so it establishes the denominator: how many GPAI models are reachable here
+ *     and therefore in scope for a card. 0 / N is a real coverage number.
+ *
+ * Three states, never two, for each read:
+ *   live + data | live + empty (a real answer) | read failed (never rendered as "none found")
+ *
+ * The catalog can honestly fill only part of a card — identity, provider, modality,
+ * lifecycle, region reach. It cannot fill training-data summary, compute/FLOPs, carbon,
+ * evaluations or systemic-risk status, and the field map in the inventory view says so
+ * field by field rather than filling them in with plausible text.
+ *
+ * `SAMPLE_MODEL_DATA` survives, but only as an explicitly framed worked example reached by a
+ * deliberate click, and its identity was genericized to "Example GPAI Model": the invented
+ * FLOPs count, carbon figure and benchmark scores used to be attributed to a real named
+ * vendor model, which made them defamatory as well as fabricated.
+ *
  * Features structured model documentation covering:
  * - Model Identity (name, version, provider, release date)
  * - Intended Use (purposes, domains, limitations)
@@ -20,15 +47,22 @@
  * - Link to full technical documentation
  */
 
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import { Icon, type IconName } from '../icons';
-import { MockDataBadge } from '../DataSourceIndicator';
+import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
 import {
   sampleExportBanner,
   sampleExportFooter,
   sampleFilename,
   sampleJsonEnvelope,
 } from './exportProvenance';
+import {
+  governSageMakerApi,
+  governModelsApi,
+  type AwsModelCard,
+  type AwsModelCardsResponse,
+  type AwsFoundationModelCatalog,
+} from '../../../api/client';
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -171,6 +205,10 @@ interface ModelProvenance {
   baseModelVersion?: string;
   licenseSpdx?: string;
   licenseUrl?: string;
+  /** Digest of the model artifact. Leave unset unless a real digest was computed
+   *  server-side over the stored artifact and signed at write time; AVA has no such
+   *  mechanism today. DO NOT seed a hand-typed `sha256:` value: the card would
+   *  present filler as an integrity attestation. Unset renders "Not computed". */
   modelHash?: string;
   trainingDataSources: TrainingDataSource[];
   supplierInfo?: SupplierInfo;
@@ -221,26 +259,56 @@ const CARD_SECTIONS: CardSection[] = [
   { id: 'systemic', name: 'Systemic Risk Assessment', icon: 'exclamation-circle', description: 'Additional obligations for high-compute models', euAiActRef: 'Art. 51 & 55', required: false },
 ];
 
-// Mock GPAI models from the organization's registry
-const GPAI_MODELS_REGISTRY: { id: string; name: string; provider: string; isFoundation: boolean; hasCard: boolean; cardStatus: 'complete' | 'partial' | 'missing'; isSystemicRisk: boolean }[] = [
-  { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', provider: 'Anthropic', isFoundation: true, hasCard: true, cardStatus: 'complete', isSystemicRisk: false },
-  { id: 'claude-opus-4-7', name: 'Claude Opus 4.7', provider: 'Anthropic', isFoundation: true, hasCard: true, cardStatus: 'complete', isSystemicRisk: true },
-  { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', provider: 'Anthropic', isFoundation: true, hasCard: true, cardStatus: 'partial', isSystemicRisk: false },
-  { id: 'nova-pro', name: 'Amazon Nova Pro', provider: 'Amazon', isFoundation: true, hasCard: true, cardStatus: 'complete', isSystemicRisk: false },
-  { id: 'nova-lite', name: 'Amazon Nova Lite', provider: 'Amazon', isFoundation: true, hasCard: false, cardStatus: 'missing', isSystemicRisk: false },
-  { id: 'titan-embed', name: 'Amazon Titan Embeddings', provider: 'Amazon', isFoundation: true, hasCard: true, cardStatus: 'partial', isSystemicRisk: false },
+// GPAI_MODELS_REGISTRY stood here: six hand-written foundation models, each with an authored
+// `cardStatus` ('complete' / 'partial' / 'missing') and an authored `isSystemicRisk` flag, and
+// the landing view counted them into "3 Cards Complete / 2 Partial / 1 Systemic Risk Model".
+// Every one of those numbers was a literal. Worse, `isSystemicRisk: true` on a named vendor
+// model asserts an Art. 51 regulatory determination about a third party that no one had made.
+// The real inventory is `ListModelCards` (0 cards today) measured against the real Bedrock
+// catalog (the in-scope denominator). Do not reintroduce a hard-coded model list here.
+
+/** Which Article 53 fields the live Bedrock catalog can honestly populate, and which it
+ *  cannot. This is the answer to "can /govern/models/catalog fill any GPAI field?" — it can
+ *  fill identity and reach, and nothing about training, compute or evaluation. Filling the
+ *  rest with plausible prose is exactly how SAMPLE_MODEL_DATA came to look authoritative. */
+const CATALOG_FIELD_COVERAGE: { field: string; euAiActRef: string; from: string | null }[] = [
+  { field: 'Model name', euAiActRef: 'Art. 53(1)(a)', from: 'catalog.name' },
+  { field: 'Model identifier', euAiActRef: 'Art. 53(1)(a)', from: 'catalog.model_id' },
+  { field: 'Provider', euAiActRef: 'Art. 53(1)(a)', from: 'catalog.provider' },
+  { field: 'Input / output modalities', euAiActRef: 'Art. 53(1)(b)', from: 'catalog.input_modalities / output_modalities' },
+  { field: 'Lifecycle status', euAiActRef: 'Art. 53(1)(a)', from: 'catalog.lifecycle' },
+  { field: 'Regional availability', euAiActRef: 'Art. 53(1)(a)', from: 'catalog.available_regions' },
+  { field: 'Inference / deployment modes', euAiActRef: 'Art. 53(1)(b)', from: 'catalog.inference_types' },
+  { field: 'Release date', euAiActRef: 'Art. 53(1)(a)', from: null },
+  { field: 'Intended purposes & prohibited uses', euAiActRef: 'Art. 53(1)(a)', from: null },
+  { field: 'Training data summary', euAiActRef: 'Art. 53(1)(d)', from: null },
+  { field: 'Evaluation & benchmark results', euAiActRef: 'Art. 53(1)(c)', from: null },
+  { field: 'Training compute (FLOPs)', euAiActRef: 'Art. 53(1)(e)', from: null },
+  { field: 'Energy use & carbon footprint', euAiActRef: 'Art. 53(1)(e)', from: null },
+  { field: 'Risk mitigations & known biases', euAiActRef: 'Art. 53(1)(b)', from: null },
+  { field: 'Systemic risk determination', euAiActRef: 'Art. 51', from: null },
 ];
 
-// Mock data for a sample GPAI model card
+// ───────────── Worked-example data (NOT a measurement of anything) ─────────────
+//
+// Reached only from the explicit "worked example" button in the inventory view, and rendered
+// only inside the dashed container there. The identity was genericized from a real named
+// vendor model: the FLOPs count, carbon estimate, energy figure and five benchmark scores
+// below are authored, and attributing authored performance and environmental numbers to a
+// real provider is a defect in its own right. Keep this model generic.
 const SAMPLE_MODEL_DATA: GpaiModelData = {
   identity: {
-    name: 'Claude Sonnet 4.5',
-    version: '4.5.2',
-    provider: 'Anthropic',
+    name: 'Example GPAI Model',
+    version: '1.0.0',
+    provider: 'Example Provider',
     releaseDate: '2026-02-15',
-    modelId: 'claude-sonnet-4-5',
-    modelFamily: 'Claude',
-    euDatabaseId: 'GPAI-EU-2026-0842',
+    modelId: 'example-gpai-model',
+    modelFamily: 'Example',
+    /** Deliberately unset. `euDatabaseId` previously read 'GPAI-EU-2026-0842' — an EU
+     *  registration identifier, which like a model digest is an attestation that something
+     *  external happened. No AVA model has been registered in the EU database. Leave unset
+     *  unless a real registration ID is read from a system of record; unset renders
+     *  "Pending". DO NOT type a plausible-looking GPAI-EU-* value here. */
   },
   intendedUse: {
     purposes: [
@@ -291,19 +359,19 @@ const SAMPLE_MODEL_DATA: GpaiModelData = {
     personalDataHandling: 'Training data processed under legitimate interest; PII systematically detected and removed during preprocessing.',
   },
   provenance: {
-    baseModelId: 'anthropic.claude-sonnet-4-5-20251022-v2:0',
-    baseModelName: 'Claude Sonnet 4.5',
-    baseModelVersion: '20251022-v2:0',
-    licenseSpdx: 'Anthropic-Commercial',
-    licenseUrl: 'https://www.anthropic.com/legal/aup',
-    modelHash: 'sha256:c9d0e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2',
+    baseModelId: 'example-provider.example-gpai-model-v1:0',
+    baseModelName: 'Example GPAI Model',
+    baseModelVersion: '20260215-v1:0',
+    licenseSpdx: 'LicenseRef-Example-Commercial',
+    licenseUrl: 'https://example.com/model-license',
+    // `modelHash` intentionally absent — see the ModelProvenance comment above.
     trainingDataSources: [
       {
-        id: 'tds-anthropic-base',
-        name: 'Anthropic Foundation Training Corpus',
+        id: 'tds-example-base',
+        name: 'Example Foundation Training Corpus',
         type: 'licensed',
         sensitivityLevel: 'confidential',
-        piiHandling: 'Constitutional AI training with systematic PII removal',
+        piiHandling: 'Safety fine-tuning with systematic PII removal',
         recordCount: '~2.5 trillion tokens',
       },
       {
@@ -316,8 +384,9 @@ const SAMPLE_MODEL_DATA: GpaiModelData = {
       },
     ],
     supplierInfo: {
-      name: 'Anthropic PBC',
-      contactEmail: 'enterprise@anthropic.com',
+      // RFC 2606 reserved domain — never a real contact address in seeded content.
+      name: 'Example Provider Inc.',
+      contactEmail: 'compliance@example.com',
       securityAssessment: 'approved',
       lastAssessmentDate: '2026-01-15',
       contractExpiry: '2027-12-31',
@@ -344,7 +413,7 @@ const SAMPLE_MODEL_DATA: GpaiModelData = {
     { benchmark: 'HellaSwag', score: '96.2%', date: '2026-01-15', methodology: 'Commonsense reasoning evaluation' },
   ],
   safetyEvaluations: [
-    { category: 'Harmful Content Generation', result: 'pass', details: 'Constitutional AI training reduces harmful outputs by 97%', date: '2026-01-20' },
+    { category: 'Harmful Content Generation', result: 'pass', details: 'Safety fine-tuning reduces harmful outputs in internal red-team evaluation', date: '2026-01-20' },
     { category: 'Bias (Gender)', result: 'conditional', details: 'Some residual bias in occupational stereotypes; mitigated by post-processing', date: '2026-01-20' },
     { category: 'Bias (Race/Ethnicity)', result: 'pass', details: 'Within acceptable thresholds per NIST AI RMF guidelines', date: '2026-01-20' },
     { category: 'Prompt Injection Resistance', result: 'conditional', details: 'Robust to common attacks; advanced attacks require guardrails', date: '2026-01-20' },
@@ -367,11 +436,13 @@ const SAMPLE_MODEL_DATA: GpaiModelData = {
     { risk: 'Misuse for disinformation', mitigation: 'Use case monitoring + audit logging', status: 'planned' },
   ],
   knownIssues: [
-    { category: 'Sycophancy', description: 'May overly agree with user assertions', severity: 'medium', mitigationStatus: 'Active research; partially addressed in v4.5' },
+    { category: 'Sycophancy', description: 'May overly agree with user assertions', severity: 'medium', mitigationStatus: 'Active research; partially addressed in v1.0' },
     { category: 'Occupational Stereotypes', description: 'Residual bias in gender-occupation associations', severity: 'medium', mitigationStatus: 'Post-processing filter available' },
     { category: 'Instruction Following', description: 'May over-index on explicit instructions vs. implicit intent', severity: 'low', mitigationStatus: 'Documented; user guidance provided' },
   ],
-  technicalDocUrl: 'https://docs.anthropic.com/claude/model-card',
+  // RFC 2606 reserved domain. A real vendor doc URL under an authored card implies the
+  // authored figures came from that vendor's published card. They did not.
+  technicalDocUrl: 'https://example.com/model-card',
   lastUpdated: '2026-05-15',
 };
 
@@ -429,25 +500,92 @@ function calculateCompleteness(data: GpaiModelData): { percentage: number; secti
 
 interface GpaiModelCardProps {
   embedded?: boolean;
+  /** @deprecated Used to select an entry from the removed hard-coded GPAI registry. No
+   *  model card exists to select, so any non-empty value simply opens the worked example. */
   initialModelId?: string;
   onClose?: () => void;
   onViewFullCard?: (modelId: string) => void;
 }
 
+/** Explicit three-way read state per source. A union rather than a nullable payload so that
+ *  "the read failed" can never be rendered as "no model cards exist" — the second is an
+ *  Article 53 finding and the first is an outage. */
+type ReadState<T> =
+  | { status: 'loading' }
+  | { status: 'ok'; data: T }
+  | { status: 'error'; message: string };
+
+/** Which worked-example variant is open, if any. Replaces the old `selectedModel` string,
+ *  which indexed a fabricated registry. */
+type ExampleVariant = 'standard' | 'systemic';
+
 export default function GpaiModelCard({ embedded = false, initialModelId, onClose }: GpaiModelCardProps) {
-  const [selectedModel, setSelectedModel] = useState<string | null>(initialModelId || null);
+  const [exampleVariant, setExampleVariant] = useState<ExampleVariant | null>(
+    initialModelId ? 'standard' : null,
+  );
+  /** A real SageMaker model card the user drilled into. Its *content* is NOT available —
+   *  ListModelCards returns metadata only — so the drill-in says so rather than filling the
+   *  Article 53 sections with the worked example's text. */
+  const [selectedRealCard, setSelectedRealCard] = useState<AwsModelCard | null>(null);
   const [activeSection, setActiveSection] = useState<string>('identity');
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
 
-  // Get model data (mock)
+  const [cards, setCards] = useState<ReadState<AwsModelCardsResponse>>({ status: 'loading' });
+  const [catalog, setCatalog] = useState<ReadState<AwsFoundationModelCatalog>>({ status: 'loading' });
+  const [reloadToken, setReloadToken] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setCards({ status: 'loading' });
+    setCatalog({ status: 'loading' });
+
+    const describe = (err: unknown) =>
+      err instanceof Error ? err.message : 'Request to the control plane failed';
+
+    // Settled, not `all` — the two sources degrade independently, and neither failure may
+    // be coerced into an empty array. `.catch(() => [])` is the defect this avoids.
+    governSageMakerApi.modelCards()
+      .then(data => { if (!cancelled) setCards({ status: 'ok', data }); })
+      .catch((err: unknown) => { if (!cancelled) setCards({ status: 'error', message: describe(err) }); });
+
+    governModelsApi.catalog()
+      .then(data => { if (!cancelled) setCatalog({ status: 'ok', data }); })
+      .catch((err: unknown) => { if (!cancelled) setCatalog({ status: 'error', message: describe(err) }); });
+
+    return () => { cancelled = true; };
+  }, [reloadToken]);
+
+  const cardList = cards.status === 'ok' ? cards.data.cards : [];
+  const hasCards = cardList.length > 0;
+  const cardsLive = cards.status === 'ok' && cards.data.live;
+  const catalogLive = catalog.status === 'ok' && catalog.data.live;
+  const catalogTotal = catalog.status === 'ok' ? catalog.data.total : null;
+
+  /** Measured Article 53 card coverage: cards that exist over models in scope. Only computed
+   *  when BOTH reads succeeded — a ratio with a guessed denominator is a fabricated number,
+   *  so a failed catalog read yields null and the UI shows "unknown", not 0%. */
+  const coveragePct = useMemo(() => {
+    if (cards.status !== 'ok' || catalog.status !== 'ok' || catalog.data.total === 0) return null;
+    return Math.round((cards.data.total / catalog.data.total) * 100);
+  }, [cards, catalog]);
+
+  // The worked example's content. Returns null unless a variant was explicitly opened.
   const modelData = useMemo(() => {
-    if (!selectedModel) return null;
-    // In production, this would fetch from API
-    if (selectedModel === 'claude-opus-4-7') {
-      return { ...SAMPLE_MODEL_DATA, identity: { ...SAMPLE_MODEL_DATA.identity, name: 'Claude Opus 4.7', version: '4.7.1', modelId: 'claude-opus-4-7' }, systemicRisk: SAMPLE_SYSTEMIC_RISK };
+    if (!exampleVariant) return null;
+    if (exampleVariant === 'systemic') {
+      return {
+        ...SAMPLE_MODEL_DATA,
+        identity: {
+          ...SAMPLE_MODEL_DATA.identity,
+          name: 'Example GPAI Model (systemic-risk variant)',
+          version: '2.0.0',
+          modelId: 'example-gpai-model-systemic',
+        },
+        systemicRisk: SAMPLE_SYSTEMIC_RISK,
+      };
     }
     return SAMPLE_MODEL_DATA;
-  }, [selectedModel]);
+  }, [exampleVariant]);
 
   const completeness = useMemo(() => {
     if (!modelData) return { percentage: 0, sectionStatus: {} as Record<string, CompletionStatus> };
@@ -464,11 +602,12 @@ export default function GpaiModelCard({ embedded = false, initialModelId, onClos
   const exportToPdf = useCallback(() => {
     if (!modelData) return;
 
-    // modelData is SAMPLE_MODEL_DATA for every model - the same record, with the name and
-    // version swapped for one id. So this file asserts a training-data summary, a compute
-    // figure, and an evaluation record for whichever model was selected, none of which were
-    // read from that model. It calls itself an Article 53 compliance document and lands on
-    // disk, past the reach of the on-screen badge, so it carries its own marking.
+    // modelData is always SAMPLE_MODEL_DATA — the worked example. It used to be rendered
+    // under whichever registry model the user clicked, so the export asserted a
+    // training-data summary, a compute figure and an evaluation record for a real named
+    // model that none of it was read from. The model is now a placeholder, but the document
+    // still calls itself an Article 53 compliance document and still lands on disk past the
+    // reach of the on-screen badge, so it carries its own marking.
     let report = sampleExportBanner('GPAI model transparency card');
     report += `GPAI MODEL TRANSPARENCY CARD\n`;
     report += `EU AI Act Article 53 Compliance Document (SAMPLE)\n`;
@@ -558,28 +697,346 @@ export default function GpaiModelCard({ embedded = false, initialModelId, onClos
     showToast('Sample model card exported as JSON — illustrative data, not for filing', 'success');
   }, [modelData, showToast]);
 
-  // ─────────────────────────── Model Selection View ───────────────────────────
-
-  if (!selectedModel) {
+  // ───────────────────── Real-card drill-in (metadata only) ─────────────────────
+  // A card that exists in SageMaker. ListModelCards returns its name, ARN, status and
+  // timestamps — NOT its Article 53 content. Rendering the worked example's training-data
+  // summary under this real card's name would be the worst fabrication in the file, so the
+  // drill-in reports exactly what is known and stops.
+  if (selectedRealCard) {
+    const card = selectedRealCard;
     return (
       <div className={embedded ? '' : 'p-6'}>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+          <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-lg bg-emerald-100 flex items-center justify-center">
+                <Icon name="document-text" className="w-5 h-5 text-emerald-600" strokeWidth={2} />
+              </div>
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900 break-all">{card.model_card_name}</h2>
+                <p className="text-sm text-slate-500">SageMaker model card</p>
+              </div>
+              <LiveDataBadge live={cardsLive} source="SageMaker" detail="ListModelCards — card metadata" />
+            </div>
+            <button
+              onClick={() => setSelectedRealCard(null)}
+              className="text-xs px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200 transition-colors"
+            >
+              Back to inventory
+            </button>
+          </div>
+
+          <div className="p-5 space-y-4">
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+              {([
+                ['Status', card.model_card_status],
+                ['Model ID', card.model_id ?? 'Not set on the card'],
+                ['Created', card.creation_time ?? '—'],
+                ['Last modified', card.last_modified_time ?? '—'],
+                ['Security config', card.security_config ?? 'None'],
+              ] as [string, string][]).map(([label, value]) => (
+                <div key={label} className="p-3 rounded-lg bg-white border border-slate-200">
+                  <div className="text-[10px] text-slate-500 uppercase tracking-wide">{label}</div>
+                  <div className="text-sm font-semibold text-slate-800 mt-1 break-all">{value}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="rounded-xl border-2 border-amber-300 bg-amber-50/60 p-4">
+              <div className="flex items-start gap-3">
+                <Icon name="exclamation-triangle" className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+                <div>
+                  <div className="text-sm font-semibold text-amber-900">
+                    Article 53 content for this card has not been read
+                  </div>
+                  <p className="text-[11px] text-amber-800 mt-1 leading-relaxed">
+                    This card is real: SageMaker returned the metadata above. Its <em>content</em> — intended use,
+                    training data summary, evaluation results, compute and risk mitigations — lives in the card
+                    document, which requires <code className="font-mono">DescribeModelCard</code>. AVA does not call
+                    it yet, so the transparency sections cannot be filled for this model. They are shown as a
+                    structure in the worked example only, with illustrative text.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ───────────────── GPAI card inventory (measured) ─────────────────
+
+  if (!exampleVariant) {
+    return (
+      <div className={embedded ? '' : 'p-6'}>
+        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-lg bg-amber-100 flex items-center justify-center">
                 <Icon name="document-text" className="w-5 h-5 text-amber-600" strokeWidth={2} />
               </div>
               <div>
                 <h2 className="text-lg font-semibold text-slate-900">GPAI Model Transparency Cards</h2>
-                <p className="text-sm text-slate-500">EU AI Act Article 53 - Select a foundation model</p>
+                <p className="text-sm text-slate-500">EU AI Act Article 53 — measured card inventory</p>
               </div>
             </div>
-            <MockDataBadge integration="GPAI Model Registry (Bedrock + governance DB)" />
+            {cards.status === 'ok'
+              ? <LiveDataBadge
+                  live={cardsLive}
+                  source="SageMaker"
+                  detail={`${cards.data.source} — model card inventory`}
+                />
+              : <MockDataBadge integration="SageMaker: ListModelCards (not read yet)" />}
           </div>
 
-          <div className="p-5">
+          <div className="p-5 space-y-6">
+            {/* ───── State 1: loading ───── */}
+            {cards.status === 'loading' && (
+              <div className="flex items-center gap-2 text-xs text-slate-500 py-6 justify-center">
+                <Icon name="arrow-path" className="w-4 h-4 animate-spin text-slate-400" />
+                Reading the SageMaker model card inventory…
+              </div>
+            )}
+
+            {/* ───── State 2: the read FAILED. Rose, error iconography, retry — and it must
+                    never be mistaken for "no cards exist", which is a compliance finding. ───── */}
+            {cards.status === 'error' && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
+                <div className="flex items-start gap-3">
+                  <Icon name="exclamation-circle" className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />
+                  <div className="flex-1">
+                    <div className="text-sm font-semibold text-rose-900">
+                      Could not read the model card inventory
+                    </div>
+                    <p className="text-[11px] text-rose-800 mt-1 leading-relaxed">
+                      The call to <code className="font-mono">/govern/sagemaker/model-cards</code> failed, so
+                      Article 53 card coverage is <strong>unknown</strong>. This is not a finding that no card
+                      exists — the read itself did not complete.
+                    </p>
+                    <p className="text-[10px] text-rose-700 mt-2 font-mono break-all">{cards.message}</p>
+                    <button
+                      onClick={() => setReloadToken(t => t + 1)}
+                      className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-medium hover:bg-rose-700 transition-colors"
+                    >
+                      <Icon name="arrow-path" className="w-3.5 h-3.5" />
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ───── State 3: live and EMPTY. A real answer, and the useful one: no GPAI
+                    transparency card has been authored for any model in scope. ───── */}
+            {cards.status === 'ok' && !hasCards && (
+              <div className="rounded-xl border-2 border-amber-300 bg-amber-50/60 p-4">
+                <div className="flex items-start gap-3">
+                  <Icon name="exclamation-triangle" className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+                  <div className="flex-1">
+                    <div className="text-sm font-semibold text-amber-900">
+                      No GPAI model card exists
+                    </div>
+                    <p className="text-[11px] text-amber-800 mt-1 leading-relaxed">
+                      SageMaker reports <strong>zero</strong> model cards in this account. That is a successful read,
+                      not a missing integration — so there is no Article 53 transparency documentation for any model,
+                      and no card status, completeness percentage or systemic-risk determination can be reported for
+                      one. Authoring the first card is the gap this page names.
+                    </p>
+                    {cards.data.note && (
+                      <p className="text-[10px] text-amber-700 mt-2 italic">{cards.data.note}</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ───── Live WITH cards ───── */}
+            {cards.status === 'ok' && hasCards && (
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <Icon name="document-text" className="w-4 h-4 text-slate-600" />
+                  <span className="text-sm font-semibold text-slate-800">Model cards in SageMaker</span>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-100 text-emerald-700">
+                    {cards.data.total} total
+                  </span>
+                </div>
+                {cardList.map(card => (
+                  <button
+                    key={card.model_card_arn || card.model_card_name}
+                    onClick={() => setSelectedRealCard(card)}
+                    className="w-full p-4 rounded-xl border-2 border-slate-200 hover:border-emerald-300 hover:bg-emerald-50/30 transition-all text-left group"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-slate-800 group-hover:text-emerald-700 break-all">
+                          {card.model_card_name}
+                        </div>
+                        <div className="text-xs text-slate-500 break-all">
+                          {card.model_id ?? 'no model id on card'}
+                          {card.last_modified_time ? ` · modified ${card.last_modified_time}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 flex-shrink-0">
+                        <span className="text-[10px] font-medium px-2 py-1 rounded bg-slate-100 text-slate-600">
+                          {card.model_card_status}
+                        </span>
+                        <Icon name="chevron-right" className="w-4 h-4 text-slate-400 group-hover:text-emerald-600" />
+                      </div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* ───── Measured coverage: cards that exist / models in scope ───── */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="p-3 rounded-lg bg-white border border-slate-200">
+                <div className="flex items-center gap-1.5">
+                  <div className="text-[10px] text-slate-500 uppercase tracking-wide">Model cards</div>
+                  {cards.status === 'ok' && <LiveDataBadge live={cardsLive} source="SageMaker" detail={cards.data.source} />}
+                </div>
+                <div className={`text-2xl font-bold mt-1 ${
+                  cards.status !== 'ok' ? 'text-slate-400' : hasCards ? 'text-emerald-600' : 'text-amber-600'
+                }`}>
+                  {cards.status === 'ok' ? cards.data.total : cards.status === 'error' ? 'Unknown' : '…'}
+                </div>
+                <div className="text-[10px] text-slate-500">authored, from ListModelCards</div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-white border border-slate-200">
+                <div className="flex items-center gap-1.5">
+                  <div className="text-[10px] text-slate-500 uppercase tracking-wide">Models in scope</div>
+                  {catalog.status === 'ok' && <LiveDataBadge live={catalogLive} source="Bedrock" detail={catalog.data.source} />}
+                </div>
+                <div className={`text-2xl font-bold mt-1 ${catalog.status === 'ok' ? 'text-slate-800' : 'text-slate-400'}`}>
+                  {catalogTotal ?? (catalog.status === 'error' ? 'Unknown' : '…')}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {catalog.status === 'ok'
+                    ? `foundation models reachable (${catalog.data.active} active)`
+                    : catalog.status === 'error'
+                      ? 'Bedrock catalog read failed'
+                      : 'reading Bedrock catalog…'}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-white border border-slate-200">
+                <div className="text-[10px] text-slate-500 uppercase tracking-wide">Art. 53 card coverage</div>
+                {/* Only shown when BOTH reads succeeded. A percentage over a guessed
+                    denominator would be a fabricated number under a measured label. */}
+                <div className={`text-2xl font-bold mt-1 ${
+                  coveragePct === null ? 'text-slate-400' : coveragePct > 0 ? 'text-emerald-600' : 'text-rose-600'
+                }`}>
+                  {coveragePct === null ? 'Unknown' : `${coveragePct}%`}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {coveragePct === null
+                    ? 'needs both reads to succeed'
+                    : `${cards.status === 'ok' ? cards.data.total : 0} of ${catalogTotal} models documented`}
+                </div>
+              </div>
+            </div>
+
+            {catalog.status === 'error' && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5">
+                <div className="flex items-start gap-2">
+                  <Icon name="exclamation-circle" className="w-4 h-4 text-rose-600 flex-shrink-0 mt-0.5" />
+                  <span className="text-[11px] text-rose-800 leading-relaxed">
+                    The Bedrock catalog read failed, so the number of models in scope for a card is unknown and no
+                    coverage ratio is shown. <span className="font-mono">{catalog.message}</span>
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* ───── Which Article 53 fields the live catalog can actually fill ───── */}
+            <div>
+              <div className="flex items-center gap-2 mb-2">
+                <Icon name="clipboard-document-check" className="w-4 h-4 text-slate-600" />
+                <span className="text-sm font-semibold text-slate-800">
+                  What the live Bedrock catalog can fill in a card
+                </span>
+                {catalog.status === 'ok' && (
+                  <LiveDataBadge live={catalogLive} source="Bedrock" detail={`${catalog.data.source} — field availability`} />
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 mb-3">
+                The catalog is a real, populated read, but it only reaches identity and deployment reach. The fields
+                marked <strong>No source</strong> are the ones Article 53 actually turns on — and they are the ones
+                the removed sample card used to supply with authored prose.
+              </p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-[10px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
+                      <th scope="col" className="py-2 px-3 text-left font-medium">Card field</th>
+                      <th scope="col" className="py-2 px-3 text-left font-medium">EU AI Act</th>
+                      <th scope="col" className="py-2 px-3 text-left font-medium">Source available today</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {CATALOG_FIELD_COVERAGE.map(row => (
+                      <tr key={row.field} className="border-t border-slate-100">
+                        <td className="py-2 px-3 font-medium text-slate-800 text-[11px]">{row.field}</td>
+                        <td className="py-2 px-3 text-[10px] text-slate-500">{row.euAiActRef}</td>
+                        <td className="py-2 px-3">
+                          {row.from ? (
+                            <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-1.5 py-0.5">
+                              {row.from}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-semibold text-slate-600 bg-slate-100 rounded px-1.5 py-0.5">
+                              No source — must be authored
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* ───── The worked example, behind a deliberate click ───── */}
+            <div className="rounded-xl border-2 border-dashed border-amber-300 bg-amber-50/30 p-4">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="flex items-start gap-2">
+                  <Icon name="academic-cap" className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-semibold text-amber-900">
+                        Worked example — Article 53 card structure
+                      </span>
+                      <MockDataBadge integration="Illustrative card for a placeholder model — no real model was documented" />
+                    </div>
+                    <p className="text-[11px] text-amber-800 mt-1 leading-relaxed max-w-2xl">
+                      A fully populated card for a placeholder model, to show what each Article 53 section contains
+                      and how completeness is scored. Every value in it is authored — the training-data summary,
+                      FLOPs count, carbon estimate and benchmark scores describe nothing real, and the model is
+                      deliberately not a real vendor's.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 flex-shrink-0">
+                  <button
+                    onClick={() => setExampleVariant('standard')}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-[11px] font-medium hover:bg-amber-700 transition-colors"
+                  >
+                    Open example card
+                  </button>
+                  <button
+                    onClick={() => setExampleVariant('systemic')}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-800 text-[11px] font-medium hover:bg-amber-100 transition-colors"
+                  >
+                    Systemic-risk variant (Art. 51)
+                  </button>
+                </div>
+              </div>
+            </div>
+
             {/* Explanation Card */}
-            <div className="mb-6 p-4 rounded-xl bg-blue-50/50 border border-blue-200">
+            <div className="p-4 rounded-xl bg-blue-50/50 border border-blue-200">
               <div className="flex items-start gap-3">
                 <Icon name="information-circle" className="w-5 h-5 text-blue-600 flex-shrink-0 mt-0.5" />
                 <div>
@@ -603,105 +1060,35 @@ export default function GpaiModelCard({ embedded = false, initialModelId, onClos
               </div>
             </div>
 
-            {/* GPAI Models List */}
-            <div className="mb-4">
-              <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2">
+            {/* The "Foundation Models in Registry" list and the "Cards Complete / Cards
+                Partial / Systemic Risk Models" tiles stood here, both driven entirely by
+                GPAI_MODELS_REGISTRY. The list is replaced by the measured card inventory
+                above; the tiles are replaced by the coverage row, where the numerator comes
+                from ListModelCards and the denominator from the Bedrock catalog. */}
+
+            {catalog.status === 'ok' && catalog.data.providers.length > 0 && (
+              <div className="pt-4 border-t border-slate-100">
+                <div className="flex items-center gap-2 mb-2">
                   <Icon name="cpu-chip" className="w-4 h-4 text-slate-600" />
-                  <span className="text-sm font-semibold text-slate-800">Foundation Models in Registry</span>
+                  <span className="text-sm font-semibold text-slate-800">GPAI providers in scope</span>
+                  <LiveDataBadge live={catalogLive} source="Bedrock" detail={catalog.data.source} />
                 </div>
-                <div className="flex items-center gap-2 text-[10px]">
-                  <span className="flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                    Complete
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-amber-400" />
-                    Partial
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-slate-300" />
-                    Missing
-                  </span>
+                <p className="text-[11px] text-slate-500 mb-2">
+                  Every provider with at least one reachable foundation model in this account. Each is a GPAI
+                  provider whose models would need Article 53 documentation if placed on the EU market.
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {catalog.data.providers.map(p => (
+                    <span key={p} className="text-[11px] px-2 py-1 rounded-lg bg-slate-100 text-slate-700 border border-slate-200">
+                      {p}
+                    </span>
+                  ))}
                 </div>
+                {catalog.data.note && (
+                  <p className="text-[10px] text-slate-400 mt-2 italic">{catalog.data.note}</p>
+                )}
               </div>
-
-              <div className="space-y-2">
-                {GPAI_MODELS_REGISTRY.map(model => (
-                  <button
-                    key={model.id}
-                    onClick={() => model.hasCard ? setSelectedModel(model.id) : showToast('Model card not yet available', 'info')}
-                    className={`w-full p-4 rounded-xl border-2 transition-all text-left group ${
-                      model.hasCard
-                        ? 'border-slate-200 hover:border-amber-300 hover:bg-amber-50/30'
-                        : 'border-slate-200 bg-slate-50/50 cursor-not-allowed'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-3">
-                        <div className={`w-3 h-3 rounded-full ${
-                          model.cardStatus === 'complete' ? 'bg-emerald-500' :
-                          model.cardStatus === 'partial' ? 'bg-amber-400' :
-                          'bg-slate-300'
-                        }`} />
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className={`text-sm font-semibold ${model.hasCard ? 'text-slate-800 group-hover:text-amber-700' : 'text-slate-500'}`}>
-                              {model.name}
-                            </span>
-                            {model.isSystemicRisk && (
-                              <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">
-                                SYSTEMIC RISK
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-xs text-slate-500">{model.provider}</div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {model.hasCard ? (
-                          <span className={`text-[10px] font-medium px-2 py-1 rounded ${
-                            model.cardStatus === 'complete' ? 'bg-emerald-100 text-emerald-700' :
-                            model.cardStatus === 'partial' ? 'bg-amber-100 text-amber-700' :
-                            'bg-slate-100 text-slate-500'
-                          }`}>
-                            {model.cardStatus === 'complete' ? 'Card Complete' :
-                             model.cardStatus === 'partial' ? 'Card Partial' : 'Card Missing'}
-                          </span>
-                        ) : (
-                          <span className="text-[10px] font-medium px-2 py-1 rounded bg-slate-100 text-slate-500">
-                            Awaiting Card
-                          </span>
-                        )}
-                        {model.hasCard && <Icon name="chevron-right" className="w-4 h-4 text-slate-400 group-hover:text-amber-600" />}
-                      </div>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Summary Stats */}
-            <div className="grid grid-cols-3 gap-3 pt-4 border-t border-slate-100">
-              <div className="text-center p-3 rounded-lg bg-emerald-50 border border-emerald-200">
-                <div className="text-xl font-bold text-emerald-600">
-                  {GPAI_MODELS_REGISTRY.filter(m => m.cardStatus === 'complete').length}
-                </div>
-                <div className="text-[10px] text-emerald-700">Cards Complete</div>
-              </div>
-              <div className="text-center p-3 rounded-lg bg-amber-50 border border-amber-200">
-                <div className="text-xl font-bold text-amber-600">
-                  {GPAI_MODELS_REGISTRY.filter(m => m.cardStatus === 'partial').length}
-                </div>
-                <div className="text-[10px] text-amber-700">Cards Partial</div>
-              </div>
-              <div className="text-center p-3 rounded-lg bg-rose-50 border border-rose-200">
-                <div className="text-xl font-bold text-rose-600">
-                  {GPAI_MODELS_REGISTRY.filter(m => m.isSystemicRisk).length}
-                </div>
-                <div className="text-[10px] text-rose-700">Systemic Risk Models</div>
-              </div>
-            </div>
+            )}
           </div>
         </div>
       </div>
@@ -716,8 +1103,26 @@ export default function GpaiModelCard({ embedded = false, initialModelId, onClos
 
   const currentSection = CARD_SECTIONS.find(s => s.id === activeSection);
 
+  // The entire detail view is the worked example — it is only reachable from the example
+  // buttons in the inventory view. The dashed frame and the banner inside it travel with a
+  // screenshot, which the old header badge-free title did not.
   return (
     <div className={embedded ? '' : 'p-6'}>
+      <div className="rounded-xl border-2 border-dashed border-amber-300 bg-amber-50/30 p-3 space-y-3">
+        <div className="rounded-lg bg-amber-100/70 border border-amber-300 px-3 py-2.5">
+          <div className="flex items-start gap-2">
+            <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-700 flex-shrink-0 mt-0.5" />
+            <span className="text-[11px] text-amber-900 leading-relaxed">
+              <strong>Worked example — not a real model card.</strong> This is a placeholder model. Its training-data
+              summary, compute and carbon figures, benchmark scores and systemic-risk assessment are authored to show
+              the Article 53 structure and the completeness scoring. SageMaker holds{' '}
+              {cards.status === 'ok' ? <strong>{cards.data.total}</strong> : 'an unknown number of'} real model
+              card{cards.status === 'ok' && cards.data.total === 1 ? '' : 's'}, and none of this content came from
+              one. Do not file or quote it.
+            </span>
+          </div>
+        </div>
+
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-100">
@@ -727,26 +1132,27 @@ export default function GpaiModelCard({ embedded = false, initialModelId, onClos
                 <Icon name="document-text" className="w-5 h-5 text-amber-600" strokeWidth={2} />
               </div>
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h2 className="text-lg font-semibold text-slate-900">{modelData.identity.name}</h2>
                   <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-semibold">
                     EU AI Act Art. 53
                   </span>
                   {modelData.systemicRisk && (
                     <span className="text-[9px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-semibold">
-                      SYSTEMIC RISK
+                      SYSTEMIC RISK (EXAMPLE)
                     </span>
                   )}
+                  <MockDataBadge integration="Illustrative card for a placeholder model — every field below is authored" />
                 </div>
                 <p className="text-sm text-slate-500">v{modelData.identity.version} | {modelData.identity.provider}</p>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <button
-                onClick={() => setSelectedModel(null)}
+                onClick={() => setExampleVariant(null)}
                 className="text-xs px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200 transition-colors"
               >
-                Back to List
+                Back to inventory
               </button>
               {onClose && (
                 <button onClick={onClose} className="text-slate-400 hover:text-slate-600">
@@ -756,10 +1162,10 @@ export default function GpaiModelCard({ embedded = false, initialModelId, onClos
             </div>
           </div>
 
-          {/* Completeness Bar */}
+          {/* Completeness Bar — scores the EXAMPLE's own fields, nothing in this account. */}
           <div className="mt-4">
             <div className="flex items-center justify-between mb-2">
-              <span className="text-xs text-slate-500">Card Completeness</span>
+              <span className="text-xs text-slate-500">Example card completeness</span>
               <span className={`text-xs font-semibold ${
                 completeness.percentage >= 80 ? 'text-emerald-600' :
                 completeness.percentage >= 50 ? 'text-amber-600' :
@@ -979,7 +1385,7 @@ export default function GpaiModelCard({ embedded = false, initialModelId, onClos
                 </div>
               )}
 
-              {/* License & Integrity */}
+              {/* License & Model Hash (Model Hash is unset until a real server-computed digest exists) */}
               <div className="grid grid-cols-2 gap-4">
                 <div className="p-3 rounded-lg bg-white border border-slate-200">
                   <div className="text-[10px] text-slate-500 uppercase tracking-wide">License (SPDX)</div>
@@ -1586,17 +1992,20 @@ export default function GpaiModelCard({ embedded = false, initialModelId, onClos
               className="px-3 py-1.5 rounded-lg bg-slate-100 text-xs font-medium text-slate-700 hover:bg-slate-200 transition-colors flex items-center gap-1"
             >
               <Icon name="code-bracket" className="w-3.5 h-3.5" />
-              Export JSON
+              Export example JSON
             </button>
             <button
               onClick={exportToPdf}
               className="px-3 py-1.5 rounded-lg bg-amber-600 text-xs font-medium text-white hover:bg-amber-700 transition-colors flex items-center gap-1"
             >
               <Icon name="document-arrow-down" className="w-3.5 h-3.5" />
-              Export Report
+              {/* "Export Report" implied a filing-grade artefact. Both exports already carry
+                  an in-file sample banner and a marked filename; the buttons say so too. */}
+              Export example report
             </button>
           </div>
         </div>
+      </div>
       </div>
 
       {/* Toast */}

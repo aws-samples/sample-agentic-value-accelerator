@@ -1,0 +1,154 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  Grants AVA access to its OWN control-plane state (DynamoDB tables, evidence buckets) and
+  attaches it to an existing role. Separate from ava-govern-role.yaml on purpose.
+
+# ══════════════════════════════════════════════════════════════════════════════════════════
+# WHY THIS EXISTS: AVAGovernRole GRANTS ZERO DYNAMODB, AND A SIMULATION SAID THAT WAS FINE
+# ══════════════════════════════════════════════════════════════════════════════════════════
+#
+# Measured in the demo account 2026-11-18. `access --apply` deployed `ava-govern-role.yaml`
+# and `iam:SimulatePrincipalPolicy` reported 178 allowed / 0 not granted across all 227
+# declared actions. Then the role was ASSUMED and called for real:
+#
+#     bedrock:ListFoundationModels   OK, 128 models
+#     cloudwatch:ListMetrics         OK, 500 metrics
+#     dynamodb:ListTables            AccessDeniedException
+#
+# The template declares NO dynamodb actions at all, while `dynamodb` is the backend's
+# most-called service at 47 call sites. The simulation could not have caught it: it
+# verifies the actions a template DECLARES, and an action that is simply absent is not in
+# the population being verified. SIMULATE AND THEN CALL.
+#
+# WHY IT BREAKS AVA RATHER THAN BEING HARMLESS. `core/aws_clients` routes EVERY client
+# build through `AVA_GOVERN_ROLE_ARN` when it is set, and raises `RoleAssumptionError`
+# rather than falling back to ambient credentials -- deliberately, because a fallback would
+# make a misconfigured least-privilege deployment look exactly like a working one. So with
+# this policy absent, an AVA configured to use the role cannot read its own compliance
+# attestations, audit feed, approvals or use cases. Under the `AdministratorAccess` the
+# live deployment actually runs on, a gap like this cannot surface at all -- which is why
+# nobody had seen it.
+#
+# WHY A SEPARATE STACK RATHER THAN EDITING THE SHIPPED TEMPLATE. `ava-govern-role.yaml` is
+# a customer-facing artefact whose stated scope is reading the GOVERNED estate. AVA's own
+# tables are not the governed estate; they are the product's own database, and in a
+# customer deployment they are reached by the compute platform's execution role. Widening
+# the govern role to cover them would blur a boundary the template is careful about, and
+# would hand every customer DynamoDB write permissions they may not want it to have.
+#
+# So this is additive and reversible: it creates ONE managed policy and attaches it to a
+# role named by parameter. Delete the stack and the grant is gone.
+
+Parameters:
+  TargetRoleName:
+    Type: String
+    Default: AVAGovernRole
+    Description: >-
+      The role to attach this policy to. Defaults to the role ava-govern-role.yaml
+      creates, which is what a single-account demo needs: `aws_clients` sends every
+      client through one role, so that role must cover both the governed estate and
+      AVA's own state.
+
+  TableNamePrefix:
+    Type: String
+    Default: fsi-control-plane-
+    Description: >-
+      Prefix of AVA's own DynamoDB tables. Scoped rather than wildcarded so this policy
+      cannot read or write a customer's unrelated tables in the same account.
+
+  EvidenceBucketArns:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: >-
+      Optional. AVA's own S3 buckets, comma separated, BOTH forms per bucket so
+      ListBucket and GetObject both resolve, e.g. "arn:aws:s3:::b,arn:aws:s3:::b/*".
+      When empty the S3 statement is scoped to this ACCOUNT ONLY via aws:ResourceAccount,
+      never unconditional -- the same pattern ava-govern-role.yaml uses for evaluation
+      output buckets, and for the same reason.
+
+Conditions:
+  HasEvidenceBuckets: !Not [!Equals [!Join ['', !Ref EvidenceBucketArns], '']]
+
+Resources:
+  AVASelfStatePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'AVASelfState-${AWS::Region}'
+      Description: >-
+        AVA's access to its own control-plane state. Table actions are the ones the
+        backend measurably uses, scoped by table-name prefix.
+      Roles:
+        - !Ref TargetRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # THE ACTION LIST IS MEASURED, NOT GUESSED. Counted across the backend 2026-11-18:
+          #   query 81, put_item 68, scan 45, get_item 34, delete_item 23, update_item 10,
+          #   transact_write_items 1, describe_table 1, batch_write_item 1.
+          # `CreateTable` is deliberately ABSENT: tables are provisioned by Terraform (or
+          # by the demo seeder running as an operator), never by the application at
+          # runtime. An app that can create its own tables can also create them in the
+          # wrong region, which is a failure this repo has already had -- a wrong-region
+          # Scan returning ResourceNotFoundException while a Bedrock read in the same
+          # request path succeeded.
+          - Sid: AVAOwnTablesData
+            Effect: Allow
+            Action:
+              - dynamodb:Query
+              - dynamodb:Scan
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+              - dynamodb:BatchGetItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:TransactWriteItems
+              - dynamodb:DescribeTable
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:dynamodb:*:${AWS::AccountId}:table/${TableNamePrefix}*'
+              # Indexes are a SEPARATE ARN shape. Omitting this is the classic DynamoDB
+              # policy bug: every Query against a GSI fails with AccessDenied while the
+              # same Query against the base table succeeds, which reads as a code fault.
+              - !Sub 'arn:${AWS::Partition}:dynamodb:*:${AWS::AccountId}:table/${TableNamePrefix}*/index/*'
+
+          # ListTables CANNOT BE RESOURCE-SCOPED. AWS requires `Resource: '*'` for it, so
+          # scoping it to a table ARN -- the intuitive thing -- silently grants nothing.
+          # It is account-bounded by condition instead, which is as narrow as the action
+          # permits. This is the specific call that returned AccessDenied in the demo
+          # account and exposed the whole gap.
+          - Sid: AVAOwnTablesList
+            Effect: Allow
+            Action:
+              - dynamodb:ListTables
+            Resource: '*'
+
+          - Sid: AVAOwnEvidenceBuckets
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:ListBucket
+              - s3:GetBucketVersioning
+              - s3:GetObjectRetention
+            Resource: !If
+              - HasEvidenceBuckets
+              - !Ref EvidenceBucketArns
+              - - !Sub 'arn:${AWS::Partition}:s3:::*'
+                - !Sub 'arn:${AWS::Partition}:s3:::*/*'
+            Condition: !If
+              - HasEvidenceBuckets
+              - !Ref 'AWS::NoValue'
+              # When the buckets are not named, bound to THIS ACCOUNT rather than leaving
+              # it unconditional. Never unconditional, same rule as the govern template.
+              - StringEquals:
+                  aws:ResourceAccount: !Ref 'AWS::AccountId'
+
+Outputs:
+  PolicyArn:
+    Description: The managed policy ARN
+    Value: !Ref AVASelfStatePolicy
+  AttachedToRole:
+    Description: The role this policy was attached to
+    Value: !Ref TargetRoleName

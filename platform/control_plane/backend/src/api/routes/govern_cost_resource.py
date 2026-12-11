@@ -7,11 +7,10 @@ VIEWER, and honest about liveness (never fabricates spend).
 """
 
 import logging
-from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from services.govern_cost_resource_service import (
@@ -25,18 +24,20 @@ router = APIRouter(prefix="/govern/cost", tags=["govern-cost"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_cost_resource", region_scope.SINGLE_REGION, prefix="/govern/cost")
 
-_svc: Optional[GovernCostResourceService] = None
-
 
 def get_service() -> GovernCostResourceService:
-    global _svc
-    if _svc is None:
-        _svc = GovernCostResourceService(region=settings.GOVERN_AWS_REGION)
-    return _svc
+    def _build() -> GovernCostResourceService:
+        return GovernCostResourceService(region=settings.GOVERN_AWS_REGION)
+
+    return aws_clients.process_cached("govern_cost_resource:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/by-resource", response_model=ResourceCostResponse)
-async def get_cost_by_resource(
+def get_cost_by_resource(
     days: int = Query(
         default=14, ge=1, le=14,
         description="Trailing days (<=14, the resource-level Cost Explorer maximum lookback)",

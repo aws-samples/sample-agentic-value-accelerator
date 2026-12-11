@@ -22,7 +22,7 @@ const FEATURED: Option = {
   path: '/applications/fsi-foundry',
   name: 'FSI Foundry',
   tagline: 'The fastest way to ship multi-agent systems for financial services.',
-  description: '34 multi-agent use cases spanning banking, risk & compliance, capital markets, insurance, operations, and modernization. Each ships with Strands and LangGraph implementations on a shared infrastructure foundation.',
+  description: '35 multi-agent use cases spanning banking, risk & compliance, capital markets, insurance, operations, and modernization. Each ships with Strands and LangGraph implementations on a shared infrastructure foundation.',
   badge: 'Most Popular',
   badgeColor: 'bg-white/90 text-blue-700',
   iconBg: 'from-blue-500 to-indigo-600',

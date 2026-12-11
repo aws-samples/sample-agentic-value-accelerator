@@ -1,8 +1,8 @@
 terraform {
   required_version = ">= 1.0"
   required_providers {
-    aws    = { source = "hashicorp/aws", version = ">= 5.0" }
-    random = { source = "hashicorp/random", version = ">= 3.1" }
+    aws     = { source = "hashicorp/aws", version = ">= 5.0" }
+    random  = { source = "hashicorp/random", version = ">= 3.1" }
     null    = { source = "hashicorp/null", version = ">= 3.0" }
     archive = { source = "hashicorp/archive", version = ">= 2.0" }
   }
@@ -209,4 +209,6 @@ module "langfuse" {
   # See modules/langfuse/lambda_auto_login.js for the gate implementation.
   fsi_app_signing_secret = var.fsi_app_signing_secret
   ava_ui_login_url       = var.ava_ui_login_url
+
+  force_image_rebuild = var.force_image_rebuild
 }

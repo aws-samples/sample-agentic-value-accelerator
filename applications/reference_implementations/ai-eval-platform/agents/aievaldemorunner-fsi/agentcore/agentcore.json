@@ -1,0 +1,88 @@
+{
+  "name": "aievaldemorunner",
+  "version": 1,
+  "managedBy": "CDK",
+  "tags": {
+    "agentcore:created-by": "agentcore-cli",
+    "agentcore:project-name": "aievaldemorunner",
+    "use-case": "financial-services-evaluation-orchestrator"
+  },
+  "runtimes": [
+    {
+      "name": "aievaldemorunner",
+      "build": "Container",
+      "entrypoint": "main.py",
+      "codeLocation": "app/aievaldemorunner_fsi/",
+      "runtimeVersion": "PYTHON_3_14",
+      "networkMode": "PUBLIC",
+      "protocol": "HTTP",
+      "envVars": [
+        {
+          "name": "EVAL_TABLE",
+          "value": "eval-results"
+        },
+        {
+          "name": "DATASETS_TABLE",
+          "value": "eval-datasets"
+        },
+        {
+          "name": "AGENTS_TABLE",
+          "value": "agent-registry"
+        },
+        {
+          "name": "DATASETS_BUCKET",
+          "value": "ai-eval-fsi-datasets-123456789012-us-west-2"
+        },
+        {
+          "name": "GUARDRAIL_ID",
+          "value": "EXAMPLEGUARDRAIL"
+        },
+        {
+          "name": "LANGFUSE_SECRET_ARN",
+          "value": "arn:aws:secretsmanager:us-west-2:123456789012:secret:ai-eval-fsi/langfuse/init-keys"
+        },
+        {
+          "name": "LANGFUSE_HOST",
+          "value": "https://langfuse.example.cloudfront.net"
+        },
+        {
+          "name": "COGNITO_CLIENT_ID",
+          "value": "EXAMPLECOGNITOCLIENTID"
+        },
+        {
+          "name": "COGNITO_CLIENT_SECRET_ARN",
+          "value": "arn:aws:secretsmanager:us-west-2:123456789012:secret:ai-eval-fsi/cognito/client-secret"
+        },
+        {
+          "name": "COGNITO_DEMO_PASSWORD_ARN",
+          "value": "arn:aws:secretsmanager:us-west-2:123456789012:secret:ai-eval-fsi/cognito/demo-password"
+        },
+        {
+          "name": "MCP_GATEWAY_URL",
+          "value": "https://ai-eval-fsi-gateway-EXAMPLE.gateway.bedrock-agentcore.us-west-2.amazonaws.com/mcp"
+        },
+        {
+          "name": "DEEPEVAL_TELEMETRY_OPT_OUT",
+          "value": "YES"
+        },
+        {
+          "name": "DEEPEVAL_RESULTS_FOLDER",
+          "value": "/tmp/.deepeval"
+        },
+        {
+          "name": "DEEPEVAL_DISABLE_PROGRESS_BAR",
+          "value": "YES"
+        }
+      ]
+    }
+  ],
+  "memories": [],
+  "credentials": [],
+  "evaluators": [],
+  "onlineEvalConfigs": [],
+  "agentCoreGateways": [],
+  "policyEngines": [],
+  "configBundles": [],
+  "abTests": [],
+  "httpGateways": []
+}

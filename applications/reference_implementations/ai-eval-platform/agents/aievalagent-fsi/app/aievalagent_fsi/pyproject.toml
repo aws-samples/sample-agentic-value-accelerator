@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aievalagent-fsi"
+version = "1.0.0"
+description = "Trade Operations Agent for FSI Evaluation Platform"
+requires-python = ">=3.11"
+dependencies = [
+    # Pinned to the same versions validated with the eval runner's frozen set,
+    # so this agent and the runner that evaluates it resolve the same libraries.
+    "bedrock-agentcore == 1.20.0",
+    "botocore[crt] == 1.43.64",
+    "strands-agents == 1.50.2",
+    "aws-opentelemetry-distro == 0.19.0",
+    "opentelemetry-exporter-otlp-proto-http == 1.44.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]

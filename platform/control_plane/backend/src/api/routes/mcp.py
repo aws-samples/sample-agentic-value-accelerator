@@ -21,14 +21,14 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends as RBACDepends, Header, HTTPException
+from fastapi import APIRouter, Depends as RBACDepends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from core.config import settings
-from core.rbac import Role, require_role
+from core.rbac import Role, audit_actor, require_role
 from services import agent_registry_client as reg
 from services import approval_policy_engine as policy
 
@@ -132,8 +132,12 @@ def _to_ui(record: Dict[str, Any]) -> Dict[str, Any]:
 # ─── Routes ─────────────────────────────────────────────────────────────────
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/curated")
-async def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
+def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
     """Return the hand-curated list of well-known MCP servers.
 
     Backed by data/mcp_curated.json. Entries carry `posture` (official /
@@ -143,7 +147,7 @@ async def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
     if not os.path.exists(path):
         return {"servers": [], "warning": f"mcp_curated.json not found at {path}"}
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data
     except Exception as e:
@@ -152,7 +156,7 @@ async def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/list")
-async def list_servers(_=RBACDepends(require_role(Role.VIEWER))):
+def list_servers(_=RBACDepends(require_role(Role.VIEWER))):
     """Registered MCP servers — from AWS Agent Registry, record type MCP."""
     if not reg._registry_id():
         return {
@@ -168,7 +172,7 @@ async def list_servers(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/{server_id}")
-async def get_server(server_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_server(server_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     try:
         rec = reg.get_record(server_id)
         return _to_ui(rec)
@@ -180,8 +184,9 @@ async def get_server(server_id: str, _=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.post("", status_code=201)
-async def register_server(
+def register_server(
     req: McpServerCreate,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     # VIEWER can propose a registration — the policy engine decides
     # whether approval is required. If no active policy matches, the
@@ -202,7 +207,12 @@ async def register_server(
             detail=f"Approval Policy denies MCP registration for '{req.name.strip()}': {verdict.reason or 'no reason given'}",
         )
     # Auto-approve → land as APPROVED; require_approval → PENDING_APPROVAL.
-    final_status = "APPROVED" if verdict.mode == policy.MODE_AUTO_APPROVE else "PENDING_APPROVAL"
+    # ONE DERIVATION for both statuses -- see `statuses_for_mode` in
+    # agent_registry_client.py for why. This line and the queue row's status used to be
+    # keyed on DIFFERENT constants with OPPOSITE fallbacks, so an unrecognised mode landed
+    # the record strict and the row permissive: stuck pending, beside a row asserting it
+    # was approved.
+    final_status, _row_status = reg.statuses_for_mode(verdict.mode)
 
     try:
         record = reg.publish_mcp_server(
@@ -229,11 +239,20 @@ async def register_server(
 
     # Queue row only when a policy requires approval. Auto-approved records
     # don't create queue noise.
-    if verdict.mode == policy.MODE_REQUIRE_APPROVAL:
+    # AUDIT-ONLY ROW ON AUTO-APPROVE, added 2026-11-16. This read
+    # `if verdict.mode == policy.MODE_REQUIRE_APPROVAL:`, so an AUTO-APPROVED registration
+    # left NO queue row at all -- invisible in the Approval Queue and absent from the audit
+    # trail. `deployments.py` was the only one of seven that already wrote one, which is
+    # why the helper's `initial_status='approved'` branch existed and was unreachable here.
+    # An audit trail that omits the decisions nobody reviewed is the wrong half to omit.
+    # `enqueue_approval` is best-effort and returns None without a table, so this cannot
+    # fail a registration.
+    if verdict.mode != policy.MODE_DENY:
         reg.enqueue_approval(
+            initial_status=_row_status,
             record=record,
             kind="mcp",
-            requested_by=x_user_email or "unknown",
+            requested_by=audit_actor(request, x_user_email),
             justification=f"Register MCP server '{req.name.strip()}' at {req.url.strip()}",
             verdict=verdict,
         )
@@ -241,7 +260,7 @@ async def register_server(
 
 
 @router.patch("/{server_id}")
-async def update_server(server_id: str, req: McpServerUpdate, _=RBACDepends(require_role(Role.OPERATOR))):
+def update_server(server_id: str, req: McpServerUpdate, _=RBACDepends(require_role(Role.OPERATOR))):
     """Update mutable fields on an MCP record.
 
     v1 supports the four AWS-updatable fields (name/displayName/description/
@@ -296,7 +315,7 @@ async def update_server(server_id: str, req: McpServerUpdate, _=RBACDepends(requ
 
 
 @router.delete("/{server_id}", status_code=204)
-async def delete_server(server_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def delete_server(server_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
     """Deprecate (soft delete) the MCP record.
 
     Normal lifecycle keeps the audit trail — the record stays in the

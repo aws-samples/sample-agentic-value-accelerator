@@ -42,8 +42,22 @@ def get_service() -> GovernInvocationsService:
     return _svc
 
 
+# SYNC ON PURPOSE - do NOT restore `async def` on this handler.
+#
+# It calls GovernInvocationsService, which drives a synchronous boto3 CloudWatch Logs
+# client and POLLS Logs Insights for up to 30 seconds (_MAX_POLLS, with time.sleep(1)
+# between rounds). Declared `async`, both the boto3 socket waits AND those sleeps run ON
+# the event loop and block every other request in the process. Measured on this platform:
+# one such handler took a 52.7s POST and pushed a concurrent GET /ping from 15ms to 13.2s
+# and then to timeout. See api/routes/agents.py:145 for the longer write-up of the same
+# failure (that one took the whole backend down for 8+ minutes).
+#
+# This handler awaits nothing, so `def` is the whole fix: FastAPI runs a sync handler in a
+# threadpool, where a slow Logs Insights poll blocks only its own worker. The client is
+# separately bounded (connect 5s / read 25s, retries left at the botocore default) in
+# services/govern_invocations_service.py.
 @router.get("/invocations", response_model=InvocationAggregatesResponse)
-async def get_model_invocation_aggregates(
+def get_model_invocation_aggregates(
     hours: int = Query(default=24, ge=1, le=168, description="Trailing window in hours (max 7 days)"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -54,5 +68,12 @@ async def get_model_invocation_aggregates(
     stop-reason counts, grounding/hallucination signal counts, and per-caller counts
     — all masked. Honest-degrades to live=False when the log group is absent, empty,
     or the query is not permitted.
+
+    Also returns `usage_concentration`: vendor concentration by MEASURED USAGE, for
+    HKMA ART R.5.2. This is the dependency number — distinct from the catalog
+    availability share on /govern/models/catalog, which measures what Bedrock OFFERS.
+    Every share ships with its denominator (`attributed_invocations`) and with the
+    floor flags (`window_is_floor` — note this route caps `hours` at 168 while the log
+    group retains 120 days — and `models_truncated`).
     """
     return get_service().get_invocation_aggregates(hours=hours)

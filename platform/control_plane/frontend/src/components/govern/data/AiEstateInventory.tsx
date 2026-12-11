@@ -9,15 +9,46 @@
  * `govern/DataGovernance.tsx`, so it was unreachable in the app while the docs described
  * it as shipped. It is now a first-class route (`/govern/data/inventory`) and the only
  * consumer of `governInventoryApi`.
+ *
+ * THE TRUNCATION. `response.total` is NOT an account total — it is the page size this
+ * component asked for. Measured directly against the running backend:
+ *
+ *     max_resources=100 -> total 100     max_resources=300 -> total 300
+ *     max_resources=500 -> total 500     (and total === resources.length in all three)
+ *
+ * So every tile on this page — TOTAL RESOURCES, AI-RELATED, DISTINCT SERVICES, DISTINCT
+ * TAG KEYS — is an artefact of an arbitrary cut-off, and all four were rendered as account
+ * facts under a `LiveDataBadge`. They now render with a `≥` and a `FloorCountBadge`, the
+ * same vocabulary the SSM-runbook and Security-Hub truncations already use, so a floor
+ * reads as a floor everywhere in the module.
+ *
+ * THIS FIX IS PRESENTATIONAL AND THAT IS NOT THE PROPER FIX. The response carries no
+ * `truncated` flag and no `note` when it caps (verified: `note` is null at every cap), so
+ * truncation can only be INFERRED here from `total >= REQUESTED_MAX`. That inference is
+ * ambiguous in exactly one case: an account holding precisely 500 tagged resources is
+ * reported as a floor. The proper fix belongs in
+ * `GET /api/v1/govern/governance/inventory` — return the real total from a paginated
+ * count alongside `truncated: true` and a `note`, as the SSM `list_documents` endpoint
+ * already does. Until then the page overstates uncertainty rather than overstating the
+ * estate, which is the correct direction to be wrong in.
  */
 
 import { useEffect, useState } from 'react';
 import { governInventoryApi, type AwsResourceInventoryResponse } from '../../../api/client';
 import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
+import { FloorCountBadge } from '../RegionCoverageBadge';
 import { Icon, type IconName } from '../icons';
 import GovernPageLayout from '../GovernPageLayout';
 import StatCard from '../StatCard';
 import EmptyState from '../EmptyState';
+
+/**
+ * The page size requested from the tagging API, and therefore the cap every count on this
+ * page is subject to. Named once because it is both the request parameter and the
+ * truncation threshold — passing 500 to the fetch while comparing against a different
+ * literal is how a cap silently stops being disclosed.
+ */
+const REQUESTED_MAX = 500;
 
 /** Shorten an ARN to its resource tail for display — never render the full,
  * account-bearing ARN (the backend already masks the account id). */
@@ -38,7 +69,7 @@ export default function AiEstateInventory() {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    governInventoryApi.resources(500)
+    governInventoryApi.resources(REQUESTED_MAX)
       .then(res => { if (!cancelled) setData(res); })
       .catch(err => { if (!cancelled) setError(err?.message || 'Failed to load resource inventory'); })
       .finally(() => { if (!cancelled) setLoading(false); });
@@ -50,11 +81,42 @@ export default function AiEstateInventory() {
   const maxCount = services.length ? services[0][1] : 0;
   const visible = data ? (aiOnly ? data.resources.filter(r => r.ai_related) : data.resources) : [];
 
-  const summaryTiles: { label: string; value: number; icon: IconName }[] = data ? [
-    { label: 'Total Resources', value: data.total, icon: 'server-stack' },
-    { label: 'AI-Related', value: data.ai_related, icon: 'sparkles' },
-    { label: 'Distinct Services', value: Object.keys(data.by_service).length, icon: 'squares-2x2' },
-    { label: 'Distinct Tag Keys', value: data.tag_keys.length, icon: 'tag' },
+  // Inferred, because the response does not say. See the file header: `total` is the
+  // requested page size, so hitting it means the scan stopped, not that the estate ended.
+  const truncated = !!data && data.total >= REQUESTED_MAX;
+  // `≥` goes on every count the cap can suppress — which is all of them. A service or a
+  // tag key that appears only on resource 501 is missing from `by_service` and `tag_keys`
+  // too, so those are floors in exactly the same way the resource count is.
+  const floor = truncated ? '≥' : '';
+
+  const summaryTiles: { label: string; value: number; icon: IconName; sub: string }[] = data ? [
+    {
+      // Relabelled: this is what was SCANNED, not what the account holds.
+      label: truncated ? `Resources Scanned (first ${REQUESTED_MAX})` : 'Total Resources',
+      value: data.total,
+      icon: 'server-stack',
+      sub: truncated
+        ? `Scan stopped at the ${REQUESTED_MAX}-resource request limit — more exist`
+        : 'Complete — the scan returned fewer resources than its limit',
+    },
+    {
+      label: 'AI-Related',
+      value: data.ai_related,
+      icon: 'sparkles',
+      sub: truncated ? `of the first ${REQUESTED_MAX} scanned` : 'across the full inventory',
+    },
+    {
+      label: 'Distinct Services',
+      value: Object.keys(data.by_service).length,
+      icon: 'squares-2x2',
+      sub: truncated ? 'observed within the scanned page' : 'across the full inventory',
+    },
+    {
+      label: 'Distinct Tag Keys',
+      value: data.tag_keys.length,
+      icon: 'tag',
+      sub: truncated ? 'observed within the scanned page' : 'across the full inventory',
+    },
   ] : [];
 
   return (
@@ -94,12 +156,35 @@ export default function AiEstateInventory() {
             </div>
           )}
 
+          {/* Truncation disclosure. The server returns neither a `truncated` flag nor a
+              note when it caps, so this is stated here rather than printed from the
+              payload — the one place in this module where the caveat is not the server's
+              own words, which is itself the argument for fixing the endpoint. */}
+          {truncated && (
+            <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-sm text-amber-800 flex items-start gap-2">
+              <Icon name="exclamation-triangle" className="w-4 h-4 mt-0.5 flex-shrink-0" strokeWidth={2} />
+              <span>
+                This inventory is the <strong>first {REQUESTED_MAX.toLocaleString()} tagged resources</strong> the
+                Resource Groups Tagging API returned, not the whole account. Every count below is a floor:
+                the account holds at least this many, and the service and tag-key breakdowns only cover
+                resources inside the scanned page. Raise the scan limit or page the endpoint to exhaustion
+                for an account total.
+              </span>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             {summaryTiles.map(t => (
               <StatCard
                 key={t.label}
                 label={t.label}
-                value={t.value}
+                value={
+                  <span className="inline-flex items-baseline gap-1.5">
+                    <span>{floor}{t.value.toLocaleString()}</span>
+                    <FloorCountBadge truncated={truncated} scanned={REQUESTED_MAX} noun="resources" />
+                  </span>
+                }
+                sub={t.sub}
                 icon={<Icon name={t.icon} className="w-4 h-4 text-slate-400" strokeWidth={2} />}
               />
             ))}
@@ -120,6 +205,9 @@ export default function AiEstateInventory() {
                 <div className="flex items-center gap-2 mb-4">
                   <Icon name="squares-2x2" className="w-4 h-4 text-slate-500" strokeWidth={2} />
                   <h3 className="text-sm font-semibold text-slate-900">Resources by Service</h3>
+                  {/* Per-service counts are floors for the same reason the total is: a
+                      service only present beyond the cap is absent from this breakdown. */}
+                  <FloorCountBadge truncated={truncated} scanned={REQUESTED_MAX} noun="resources" />
                 </div>
                 <div className="space-y-2">
                   {services.map(([svc, count]) => (
@@ -142,6 +230,7 @@ export default function AiEstateInventory() {
                   <div className="flex items-center gap-2">
                     <Icon name="server-stack" className="w-4 h-4 text-slate-500" strokeWidth={2} />
                     <h3 className="text-sm font-semibold text-slate-900">Tagged Resources</h3>
+                    <FloorCountBadge truncated={truncated} scanned={REQUESTED_MAX} noun="resources" />
                   </div>
                   <div className="flex items-center gap-2">
                     <button
@@ -150,7 +239,7 @@ export default function AiEstateInventory() {
                         !aiOnly ? 'bg-slate-700 text-white' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      All ({data.total})
+                      All ({floor}{data.total.toLocaleString()})
                     </button>
                     <button
                       onClick={() => setAiOnly(true)}
@@ -159,7 +248,7 @@ export default function AiEstateInventory() {
                       }`}
                     >
                       <Icon name="sparkles" className="w-3 h-3" strokeWidth={2} />
-                      AI-related ({data.ai_related})
+                      AI-related ({floor}{data.ai_related.toLocaleString()})
                     </button>
                   </div>
                 </div>

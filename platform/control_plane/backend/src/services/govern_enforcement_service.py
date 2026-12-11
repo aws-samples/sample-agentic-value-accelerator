@@ -29,6 +29,7 @@ from models.govern_audit import AuditCategory, AuditEventCreate, AuditSeverity
 from models.govern_enforcement import (
     Disposition,
     EnforcementDecision,
+    EnforcementDecisionLog,
     EnforcementMode,
     EnforcementPolicy,
     EnforcementPolicyCreate,
@@ -37,6 +38,7 @@ from models.govern_enforcement import (
     gate_disposition,
 )
 from services.govern_audit_service import GovernAuditService
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +78,7 @@ class GovernEnforcementService:
         self.table_name = table_name
         self.region = region
         self.audit = audit_service
-        self._dynamodb = boto3.resource("dynamodb", region_name=region)
+        self._dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self._dynamodb.Table(table_name)
 
     # --- The decision engine ----------------------------------------------
@@ -160,28 +162,79 @@ class GovernEnforcementService:
                              f"{'A live intercept would have blocked this.' if d.enforcement_mode == EnforcementMode.BLOCKING else 'Advisory (no live intercept locally).'}",
         ), created_by=d.source_principal)
 
-    def list_decisions(self, agent_id: Optional[str] = None, limit: int = 200) -> List[EnforcementDecision]:
-        # Graceful when the decisions table isn't provisioned (local / no DynamoDB
-        # backend): the gate + dry-run evaluate work table-free, but the persisted
-        # decision history is empty until the table exists.
+    def list_decisions(self, agent_id: Optional[str] = None, limit: int = 200) -> EnforcementDecisionLog:
+        """The decision history, and WHETHER IT WAS READ.
+
+        CHANGED 2026-11-12, from `List[EnforcementDecision]` to a response that carries the
+        `live`/`source`/`note` triple. The old body was:
+
+            try:
+                resp = self.table.query(...)
+            except Exception:
+                return []
+
+        with the comment "Graceful when the decisions table isn't provisioned ... the
+        persisted decision history is empty until the table exists." The comment was
+        honest about the intent and the code was not graceful, it was SILENT: a failed
+        query and an empty decision log both produced `[]`, so no consumer could tell
+        "nothing has been decided" from "we could not find out". On an enforcement audit
+        trail those are opposite statements to a reviewer, and this module's standing rule
+        is that an unanswered read is UNKNOWN and never zero.
+
+        The shape change was free: `grep -rn "enforcement/decisions\\|listDecisions"` over
+        `frontend/src` found **zero callers** outside `api/client.ts`'s own (also uncalled)
+        `decisions` method, measured 2026-11-12.
+
+        MEASURED the same day, in-container, by running this query directly: it SUCCEEDED
+        with `Count = 0` against `fsi-control-plane-govern-enforcement`. So the empty list
+        this endpoint returns today is a genuine measured zero -- the bug was never a wrong
+        number, it was that the code could not say which kind of zero it had.
+        """
+        # A broad `except` is still correct here -- the table legitimately may not exist in
+        # a local run -- but it must now REPORT rather than return a bare empty list.
         try:
             resp = self.table.query(
                 KeyConditionExpression=Key("pk").eq(self.DEC_PK),
                 ScanIndexForward=False, Limit=max(1, min(limit, 1000)),
             )
-        except Exception:
-            return []
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            logger.info("Enforcement decision history unread: %s", type(exc).__name__)
+            return EnforcementDecisionLog.unread(type(exc).__name__)
         # link_resolution() writes linkage markers under the same partition with a
         # "link#..." sk and no "data" attribute — skip those; only decision rows
         # carry a serialized "data" blob.
+        raw_items = resp.get("Items", [])
         out = [
             EnforcementDecision.model_validate(_from_ddb(json.loads(i["data"])))
-            for i in resp.get("Items", [])
+            for i in raw_items
             if "data" in i
         ]
+        # TRUNCATION IS COMPUTED ON THE RAW PAGE, not on `out`, and not after the
+        # agent_id filter. Both of those are narrowing steps: the linkage-marker skip and
+        # the per-agent filter can each shrink the list below `limit` while the UNDERLYING
+        # history is still longer than one page. Measuring truncation after them would
+        # under-report it, and a history that silently stops is how a floor gets read as a
+        # total.
+        effective_limit = max(1, min(limit, 1000))
+        truncated = len(raw_items) >= effective_limit
         if agent_id:
             out = [d for d in out if d.agent_id == agent_id]
-        return out
+        note = (
+            f"The decision store answered and holds {len(out)} decision(s)"
+            + (f" for agent {agent_id}" if agent_id else "")
+            + ", so this count is MEASURED. "
+            + (
+                "This page is FULL, so the history may be longer than shown — treat the "
+                "count as a floor. "
+                if truncated else ""
+            )
+            + "Decisions are written by POST /govern/enforcement/evaluate; an advisory "
+              "decision records what WOULD have happened and does not intercept anything."
+        )
+        return EnforcementDecisionLog(
+            records=out, total=len(out), decisions_measured=True, truncated=truncated,
+            live=True, source="dynamodb(govern-enforcement)", note=note,
+        )
 
     def link_resolution(self, decision_id: str, handoff_id: Optional[str], resolved_decision_id: Optional[str]) -> None:
         """Record that a paused decision was routed to a handoff / resolved."""

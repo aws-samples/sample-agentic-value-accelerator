@@ -22,6 +22,7 @@ from models.organization_design import (
     OrganizationDesignUpdate,
     compute,
 )
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ class OrganizationDesignService:
     def __init__(self, table_name: str, region: str = "us-east-1"):
         self.table_name = table_name
         self.region = region
-        self._dynamodb = boto3.resource("dynamodb", region_name=region)
+        self._dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self._dynamodb.Table(table_name)
 
     # --- DDB shape ---------------------------------------------------------

@@ -1,6 +1,61 @@
 # Autonomy Ladder Reconciliation — Design Spec
 
-**Status:** COMPLETE (2026-06-30). Buckets A, B, C implemented, §5 graduation
+> ## STATUS HEADER — added 2026-10-26. Read before the 2026-06-30 status line below.
+>
+> **What this doc was a snapshot of:** a design spec written 2026-06-30 to reconcile six
+> disagreeing autonomy/agency ladders inside `components/govern`. It was authored as a *plan*,
+> then edited in place to declare itself **COMPLETE** on the same date. It was touched once
+> more on 2026-10-23 (`dbe300b1`) to correct an OSFI E-23 citation.
+>
+> **The COMPLETE claim is an OVERCLAIM on two counts.** Re-verified against source
+> 2026-10-26:
+>
+> 1. **The three typed overlays this spec's central implementation approach promises do not
+>    exist.** §4 Bucket A says `autonomyLadder.ts` will carry `SCOPE_RISK_MULTIPLIER`,
+>    `SCOPE_ERROR_THRESHOLDS` and `SCOPE_CONTROLS`. `Grep` over all of `frontend/src` finds
+>    **zero** occurrences of any of the three outside this document. `autonomyLadder.ts`
+>    exports `AGENT_SCOPE_META`, `AgentScopeLevel`, `SCOPE_LEVELS` (`:23`), `SCOPE_TAILWIND`
+>    (`:31`), `scopeName` (`:39`), `scopeColor` (`:42`), `LadderCitations` (`:57`) and
+>    `LADDER_CITATIONS` (`:63`) — and nothing else. The data the overlays were to hold is
+>    still local: `AUTONOMY_ERROR_THRESHOLDS` remains a string-keyed map at
+>    `finops/AgentROI.tsx:67-72`, unmoved and not keyed to `AgentScopeLevel`.
+>    `autonomyLadder.ts:10-12` still advertises all three in its own header comment, so that
+>    comment is wrong too.
+> 2. **§9's "All consumers" is false.** `useAgentRegistry.ts:39` pulls
+>    `type AgentScopeLevel` directly out of the `from './mockData'` import block, bypassing
+>    the ladder. It is not in §9's "Routed:" list, so it is an unrouted consumer rather than a
+>    regression of a listed one — but the claim as written is wrong.
+>
+> **What DID land, verified 2026-10-26:**
+>
+> | Spec item | Verdict | Evidence |
+> |---|---|---|
+> | §4 Bucket A — fold, no local hex colors | **DONE** | all three read `scopeColor(n)`: `risk/AgentRiskProfile.tsx:67-79`, `finops/AgentROI.tsx:79-84`, `AgenticGovernancePlaybook.tsx:85-129` |
+> | §4 Bucket A — `scopeLevel` on each record, mappings as specified | **DONE** | AgentRiskProfile supervised→2, semi→3, autonomous→3, fully→4 with multipliers 1.0/1.5/2.0/3.0 preserved (`:75-78`); AgentROI supervised→2, human-in-loop→3, co-pilot→2, autonomous→4 |
+> | §4 Bucket B — doc comments on the two non-ladder scales | **DONE** | `riskScoring.ts:174-179`, `finops/TaskAssessment.tsx:72-76`, both naming `AGENT_SCOPE_META` / `autonomyLadder.ts`. The risk-scoring autonomy dimension is still 5 levels (25/20/15/10/5 pts, `riskScoring.ts:184-190`), as Bucket B intended. |
+> | §4 Bucket C — delete `FleetRiskPosture` locals | **DONE**, differently | `FleetRiskPosture.tsx:19` imports `SCOPE_TAILWIND as SCOPE_COLORS, scopeName` from `./autonomyLadder` — routed through the ladder rather than through `mockData` as §4 prescribed, which is better. The old name survives only as an import alias. |
+> | §5 / §8 — `OVERSIGHT_SHIFT` + two-panel render | **DONE** | `graduationData.ts:103-127` (all 4 levels, both `relaxes` and `intensifies`); rendered `EarnedAutonomyView.tsx:297-307`; intro copy `:125` |
+> | §4 Bucket A note — "L{n} · {canonical name}" sub-line on every folded surface | **UNVERIFIED** at the render layer. Only the data-layer fold was re-checked on 2026-10-26. |
+>
+> **Still OPEN:** the two overclaims above, plus §10's eval-score compression (see the
+> correction inside §10).
+>
+> **Actively misleading, and annotated in place below:** every line citation in §3, §4 and §6
+> is stale by months of churn. §3's `mockData.ts:4121` / `:3489` are now `:5881` / `:5249`.
+> Stale citations are annotated where they appear rather than silently rewritten, so the drift
+> itself stays visible.
+>
+> **Verified CORRECT, do not "fix" it:** §2's OSFI E-23 citation. `§C.3` is a real heading —
+> `osfiE23Provenance.ts:170` records `'C. Risk-based approach to model risk management (C.1
+> Model identification, C.2 Model risk rating, C.3 Risk management intensity)'`, and E-23's
+> headings are lettered A–D (`:167-173`), not numbered. The parenthetical warning about
+> "Principle 2.3" is right as well: no such heading exists. **And note the asymmetry E-23
+> carries on purpose** (`osfiE23Provenance.ts:50-52`): E-23's AI/ML scope genuinely IS the
+> regulator's own stated scope, which is the *opposite* of the SR 26-2 finding. Do not hedge
+> E-23 by analogy to SR 26-2, and do not copy SR 26-2's carve-out disclaimer across.
+
+**Status (2026-06-30, as originally written — see the 2026-10-26 header above for what is
+actually true today):** COMPLETE. Buckets A, B, C implemented, §5 graduation
 enhancement shipped, and every consumer routed through autonomyLadder.ts. Verified
 in a headless browser against the built bundle (Playbook tree colors; AgentROI
 threshold-grid sub-lines; EarnedAutonomy oversight-shift panel).
@@ -45,7 +100,9 @@ Key principles to preserve in the UI:
   mature. This *is* our graduation model; keep the framing.
 - **Oversight inverts, it doesn't vanish.** Real-time human touch *decreases* L1→L4, but
   governance/audit intensity *increases* (EU AI Act Art. 14(3): measures "commensurate
-  with the risks, level of autonomy and context of use"; OSFI E-23 Principle 2.3). L4
+  with the risks, level of autonomy and context of use"; OSFI E-23 §C.3, which requires
+  risk management intensity to be proportionate to a model's risk rating — "Principle 2.3"
+  was cited here and is not a heading E-23 has, see `osfiE23Provenance.ts`). L4
   needs the *most* rigorous controls despite the *least* per-action human involvement.
 - `AGENT_SCOPE_META` already matches AWS scopes (L2 "Prescribed Agency" fixed 2026-06-30).
   Per decision, we keep current names: L1 "No Agency", L3 "Supervised", L4 "Full Agency".
@@ -53,6 +110,13 @@ Key principles to preserve in the UI:
 ## 3. Canonical definition (unchanged)
 
 `mockData.ts:4121` — the single source of truth. Type `AgentScopeLevel = 1|2|3|4` (`mockData.ts:3489`).
+
+> **Citations re-measured 2026-10-26:** `AGENT_SCOPE_META` is at **`mockData.ts:5881`** and
+> `AgentScopeLevel` at **`mockData.ts:5249`**. The four names and hex values below are
+> unchanged and still match `mockData.ts:5882-5885` verbatim. Import both from
+> `autonomyLadder.ts`, never from `mockData.ts` — the physical definition staying in
+> `mockData.ts` is deliberate (§9), and `README.md` states it lives in `autonomyLadder.ts`,
+> which is true of the import path and not of the definition site.
 
 ```
 1: No Agency        #10b981 emerald  "Static responses, no tool use"
@@ -81,6 +145,19 @@ names, ordering, and colors. Their **extra per-level data is valuable and is ret
 `SCOPE_ERROR_THRESHOLDS`, `SCOPE_CONTROLS`. Each consumer reads names+colors from
 `AGENT_SCOPE_META` and its specialized data from the matching overlay. No consumer
 defines its own names/colors anymore.
+
+> **NOT IMPLEMENTED — verified 2026-10-26. This is the doc's main overclaim.** The module
+> exists and the second half landed (no consumer defines its own colors; all three read
+> `scopeColor(n)`). The **overlays never did**: `SCOPE_RISK_MULTIPLIER`,
+> `SCOPE_ERROR_THRESHOLDS` and `SCOPE_CONTROLS` have **zero** occurrences in
+> `frontend/src` outside this file. What shipped instead is a lighter shape —
+> `AGENT_SCOPE_META`, `AgentScopeLevel`, `SCOPE_LEVELS`, `SCOPE_TAILWIND`, `scopeName`,
+> `scopeColor`, `LADDER_CITATIONS` — with each consumer keeping its specialised data locally
+> but annotating it with `scopeLevel`. That is a defensible outcome, but it is NOT what this
+> paragraph says, and `AUTONOMY_ERROR_THRESHOLDS` (`finops/AgentROI.tsx:67-72`) is still a
+> string-keyed map not bound to `AgentScopeLevel` — so the drift risk this spec existed to
+> close is still open for that one map. Either build the overlays or rewrite this paragraph;
+> do not leave a third party reading it as done.
 
 **Mapping note — string-keyed → numeric levels.** AgentRiskProfile/AgentROI/Playbook
 data records currently key off strings ("supervised", "co-pilot", …). The fold adds a
@@ -150,7 +227,7 @@ this as a two-panel block (blue "relaxes" / amber "intensifies") in the agent de
 and the intro copy now states oversight steps from per-action approval → monitoring +
 audit rather than disappearing. The graduation UX no longer implies oversight vanishes.
 
-## 9. Single import path — DONE
+## 9. Single import path — DONE for the 10 listed consumers; ONE unrouted consumer remains
 
 All consumers import `AGENT_SCOPE_META` / `AgentScopeLevel` from `autonomyLadder.ts`
 (which re-exports the physical definitions that still live in `mockData.ts` — no risky
@@ -158,8 +235,42 @@ data move). Routed: AgentDrawer, AgentRegistry, FleetScaleView, fleetScaleData,
 graduationData, EarnedAutonomyView, AgentRiskProfile, AgentROI, AgenticGovernancePlaybook,
 FleetRiskPosture.
 
+> **CORRECTION, 2026-10-26.** "All consumers" was never true and is not true now.
+> **`useAgentRegistry.ts:39` imports `type AgentScopeLevel` directly from `'./mockData'`**,
+> inside the import block that closes at `:40`. It is not one of the ten named above, so this
+> is an unrouted consumer rather than a regression — but the sentence as written would let a
+> reader conclude the invariant is enforced, and nothing enforces it. The heading is amended
+> from "DONE" to name the exception.
+>
+> Six further consumers have been routed through `autonomyLadder.ts` since this was written
+> and are not in the list: `A2AGovernance.tsx:42`, `AttackSurfaceView.tsx:17`,
+> `handoffData.ts:25`, `HandoffWorkspace.tsx:25`, `useFleetScale.ts:16`,
+> `RuntimeEnforcementView.tsx:18`, `TrustStack3Layer.tsx:42`. No file anywhere defines its own
+> copy of the level names or colors, which was the real goal.
+>
+> **If this invariant matters, it needs a test**, not a doc line. There is none today: `Grep`
+> for an import-path gate over `src/tests/` finds nothing covering `AGENT_SCOPE_META`.
+
 ## 10. Open follow-ups (tracked separately — NOT part of this reconciliation)
 
 - AWS AgentCore runtime ARN `runtime/` vs `agent/` — held, low confidence.
 - Eval-score compression (97.5–99.6) making the deployment gate inert + the three-source
   fleet-quality ordering disagreement — separate dive.
+
+> **Re-checked 2026-10-26:**
+>
+> - **ARN `runtime/` vs `agent/` — PARTIALLY RESOLVED, and "low confidence" is now stale.**
+>   `AgentRegistry.tsx:400-401` records it as verified against the live account for BOTH
+>   `bedrock:…/agent/<id>` and `bedrock-agentcore:…/runtime/<id>`, with the regex handling
+>   both forms at `:409` and a second note at `:563`. The resolution is scoped to the tag-join
+>   path only, not to a general ARN-shape decision, so the general question is still open —
+>   but the confidence label is wrong.
+> - **Eval-score compression — STILL OPEN, and the figures in this bullet cannot be located.**
+>   `97.5` has exactly one hit in `frontend/src`, at `safety/agentSafetyControls.ts:291` as a
+>   `taskCompletionRate`, which is unrelated. `99.6` has **zero** hits. No "compression",
+>   "gate inert", "three-source" or "fleet-quality ordering" text exists outside this
+>   document. So this bullet is the only record of the finding, and its numbers have no
+>   reproducible source — treat the range as unverified.
+>   Adjacent work DID land but addresses a *different* inert gate: `agentEvalData.ts:10-57`
+>   documents deleting a fabricated eval fixture and establishes "gate on `scores_produced`,
+>   not `status`" (`:56`). Do not mark this bullet closed on the strength of that.

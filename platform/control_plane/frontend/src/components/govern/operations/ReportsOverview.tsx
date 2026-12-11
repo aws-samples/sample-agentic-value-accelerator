@@ -10,8 +10,8 @@
  *
  * Honesty rules this view follows, because it is the first thing anyone sees:
  *  - Framework and control counts come from the DEDUPLICATED framework list. The posture
- *    endpoint returns alias ids for three frameworks, so a naive count reports 17/318 for a
- *    real estate of 14/281 (see useFrameworkCompliance).
+ *    endpoint returns alias ids for three frameworks, so a naive count reports 18/932 for a
+ *    real estate of 15/826 (see useFrameworkCompliance).
  *  - Coverage bars render the measured split (pass / in-progress / fail / not started). The
  *    not-started share is drawn, not hidden, so a framework nobody has assessed looks empty
  *    rather than looking compliant.
@@ -144,7 +144,22 @@ export default function ReportsOverview({ onNavigate }: Props) {
       [...frameworks].sort((a, b) => {
         // Worst first: most failing controls, then least assessed.
         if (b.failCount !== a.failCount) return b.failCount - a.failCount;
-        return b.notStartedCount / (b.totalControls || 1) - a.notStartedCount / (a.totalControls || 1);
+        // `notStartedCount / (totalControls || 1)` invented a denominator of 1 for a
+        // framework with no controls, which made its unassessed RATIO 0 — the best
+        // possible value — so a framework nobody can say anything about sorted to the
+        // "least unassessed" end of a list whose whole premise is "worst first". There is
+        // no ratio without a denominator: those frameworks are unrankable on this key, so
+        // they are held at the END of the ordering explicitly rather than winning it by
+        // arithmetic accident. A framework with controls and 0 not-started still ranks
+        // best on this key, because that is a measured result.
+        const ratio = (f: typeof a): number | null =>
+          f.totalControls > 0 ? f.notStartedCount / f.totalControls : null;
+        const ra = ratio(a);
+        const rb = ratio(b);
+        if (ra === null && rb === null) return 0;
+        if (ra === null) return 1;
+        if (rb === null) return -1;
+        return rb - ra;
       }),
     [frameworks],
   );
@@ -211,7 +226,7 @@ export default function ReportsOverview({ onNavigate }: Props) {
               <div className="text-[11px] text-slate-500 mt-0.5">Worst first — most failing controls, then least assessed</div>
             </div>
             {isLive
-              ? <LiveDataBadge source="Compliance Posture API" detail="Control counts and attestation status from the control-plane backend; alias framework ids deduplicated" />
+              ? <LiveDataBadge source="Compliance Posture API" detail="Control counts and attestation status from the control-plane backend; alias framework ids deduplicated" live={isLive} />
               : <MockDataBadge integration="Attest at least one control to populate compliance posture" />}
           </div>
 

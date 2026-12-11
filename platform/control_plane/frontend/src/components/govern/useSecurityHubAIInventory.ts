@@ -26,6 +26,7 @@ import {
   type AwsFoundationModelCatalog,
 } from '../../api/client';
 import { usePollingKey } from './usePollingKey';
+import { lifecycleBucket } from './modelLifecycleStatus';
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -658,7 +659,9 @@ export function useSecurityHubAIInventory(
             region: 'us-east-1',
             lastSeen: new Date().toISOString(),
             registrationStatus: isRegistered ? 'registered' : 'unregistered',
-            awsStatus: model.lifecycle || 'ACTIVE',
+            // Through `lifecycleBucket`, not `|| 'ACTIVE'`: null means AWS published no
+            // lifecycle status, which must not render as a healthy one.
+            awsStatus: lifecycleBucket(model.lifecycle),
             findingsCount: 0,
             provider: model.provider,
             metadata: {

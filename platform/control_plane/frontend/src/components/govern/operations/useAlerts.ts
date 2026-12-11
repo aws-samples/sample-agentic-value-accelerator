@@ -2,14 +2,25 @@
  * useAlerts - Hooks for Alert Center live data from CloudWatch Alarms
  *
  * Provides three hooks:
- * - useActiveAlerts(): Fetches firing alerts from CloudWatch Alarms
- * - useAlertRules(): Fetches alert rule configurations
- * - useAlertMutations(): Provides acknowledge, silence, and createRule functions
+ * - useActiveAlerts():   Fetches firing alerts from CloudWatch Alarms
+ * - useSilences():       Fetches stored alert silences from the operations table
+ * - useAlertMutations(): Provides acknowledge / silence writes (rule writes have no route)
  *
  * When AWS is connected, alerts map from CloudWatch Alarms:
  * - Alarm state (ALARM, OK, INSUFFICIENT_DATA) maps to alert status
  * - Alarm configuration determines severity
  * - Real metric values show what triggered the alarm
+ *
+ * ## There is deliberately no useAlertRules here
+ *
+ * This file used to export one, and it was a `TODO` that called no API at all: it set
+ * `MOCK_ALERT_RULES` (15 invented rules, complete with fire counts and runbook URLs) and
+ * `live:false`, so AlertCenter's Alert Rules tab was a wholly fabricated surface. The real
+ * hook is `useAlertRules` in `./useOperationsApi`, backed by
+ * `GET /api/v1/govern/operations/alerts/rules`. Fourteen hook names collide across the five
+ * hook files in this directory with opposite contracts, so the import specifier is what
+ * decides whether a surface is honest - import the rules hook from `./useOperationsApi`,
+ * and map the wire rows with `mapWireAlertRule` below.
  *
  * Falls back to mock data when AWS is not connected or APIs unavailable.
  */
@@ -19,9 +30,15 @@ import { useAwsConnected } from '../useAwsConnected';
 import {
   governOperationsApi,
   type Alert as OpsCloudWatchAlert,
+  type AlertRule as ApiAlertRule,
   type AlertSilence as ApiAlertSilence,
   type AlertStoreSource,
 } from '../../../api/client';
+// settleRead classifies a rejected read instead of collapsing it to a boolean, which is
+// what lets these hooks tell "the browser stopped waiting" apart from "the backend said it
+// is not measuring". describeReadFailure also masks ARNs and account ids, so a backend
+// `detail` cannot reach the DOM unmasked through an error path.
+import { settleRead } from './readFailure';
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -39,7 +56,14 @@ export interface ActiveAlert {
   agentName: string;
   severity: AlertSeverity;
   message: string;
-  firedAt: string;
+  /**
+   * When the alarm last transitioned, from CloudWatch `StateUpdatedTimestamp`.
+   *
+   * `undefined` means AWS reported no transition time for this alarm. It is NOT "now" and
+   * it is NOT "recently": an alarm of unknown age must render as unknown. This used to be
+   * a required string defaulted to `new Date().toISOString()`.
+   */
+  firedAt?: string;
   status: AlertStatus;
   acknowledgedBy?: string;
   acknowledgedAt?: string;
@@ -54,27 +78,43 @@ export interface ActiveAlert {
   metricNamespace?: string;
 }
 
+/**
+ * An alert rule as AVA actually stores it.
+ *
+ * A 1:1 restatement of the backend `AlertRule` (models/govern_operations.py) and nothing
+ * more. It used to carry `channels`, `escalationPolicy`, `fireCount`, `lastFired`,
+ * `runbookUrl`, `createdBy`, `alarmArn` and `statistic` - none of which exist on the wire.
+ * They came entirely from MOCK_ALERT_RULES, and they are DROPPED rather than defaulted,
+ * because a defaulted `fireCount: 0` under a Live badge asserts that a rule has never
+ * fired when the truth is that nothing ever evaluated it.
+ *
+ * `metric` / `operator` / `durationMinutes` are gone for the same reason in reverse: the
+ * wire names an arbitrary CloudWatch namespace + metric, and folding that into the six-value
+ * `MetricType` invented a category. The raw namespace, metric name and dimensions are kept
+ * verbatim instead.
+ *
+ * What a row here is and is not: a stored description of a threshold. Recording one does
+ * NOT call cloudwatch:PutMetricAlarm, so it arms no alarm and pages nobody.
+ */
 export interface AlertRule {
   id: string;
   name: string;
   description: string;
-  metric: MetricType;
-  operator: Operator;
+  /** CloudWatch namespace the threshold is written against, verbatim. */
+  metricNamespace: string;
+  /** CloudWatch metric name, verbatim. */
+  metricName: string;
+  /** Metric dimensions, verbatim. Empty means the rule names no dimension. */
+  dimensions: Record<string, string>;
   threshold: number;
-  durationMinutes: number;
+  /** Raw CloudWatch ComparisonOperator, e.g. `GreaterThanThreshold`. */
+  comparison: string;
+  periodSeconds: number;
+  evaluationPeriods: number;
   severity: AlertSeverity;
-  status: RuleStatus;
-  channels: string[];
-  escalationPolicy?: string;
-  runbookUrl?: string;
-  lastFired?: string;
-  fireCount: number;
+  enabled: boolean;
   createdAt: string;
-  createdBy: string;
-  // CloudWatch-specific fields when live
-  alarmArn?: string;
-  metricNamespace?: string;
-  statistic?: string;
+  updatedAt: string;
 }
 
 /**
@@ -98,369 +138,35 @@ export interface Silence {
 
 // ─── Mock Data ─────────────────────────────────────────────────────────────────
 
-const MOCK_ALERT_RULES: AlertRule[] = [
-  {
-    id: 'rule-1',
-    name: 'High Latency',
-    description: 'Alert when p99 latency exceeds threshold for sustained period',
-    metric: 'latency',
-    operator: '>',
-    threshold: 2000,
-    durationMinutes: 5,
-    severity: 'warning',
-    status: 'enabled',
-    channels: ['slack-ops', 'pagerduty'],
-    escalationPolicy: 'standard',
-    runbookUrl: 'https://runbooks.internal/high-latency',
-    lastFired: '2026-08-11T10:15:00Z',
-    fireCount: 12,
-    createdAt: '2026-06-01T09:00:00Z',
-    createdBy: 'sarah.chen@bank.com',
-  },
-  {
-    id: 'rule-2',
-    name: 'Critical Error Rate',
-    description: 'Alert when error rate exceeds 5% for 3 minutes',
-    metric: 'error_rate',
-    operator: '>',
-    threshold: 5,
-    durationMinutes: 3,
-    severity: 'critical',
-    status: 'enabled',
-    channels: ['slack-ops', 'pagerduty', 'email-oncall'],
-    escalationPolicy: 'critical',
-    runbookUrl: 'https://runbooks.internal/error-spike',
-    lastFired: '2026-08-11T10:23:00Z',
-    fireCount: 8,
-    createdAt: '2026-05-15T14:00:00Z',
-    createdBy: 'mike.torres@bank.com',
-  },
-  {
-    id: 'rule-3',
-    name: 'Invocation Drop',
-    description: 'Alert when invocation rate drops more than 50% vs baseline',
-    metric: 'invocations',
-    operator: '<',
-    threshold: 50,
-    durationMinutes: 10,
-    severity: 'high',
-    status: 'enabled',
-    channels: ['slack-ops'],
-    lastFired: '2026-08-10T08:30:00Z',
-    fireCount: 3,
-    createdAt: '2026-06-20T11:00:00Z',
-    createdBy: 'sarah.chen@bank.com',
-  },
-  {
-    id: 'rule-4',
-    name: 'Cost Overrun',
-    description: 'Alert when hourly cost exceeds budget threshold',
-    metric: 'cost',
-    operator: '>',
-    threshold: 500,
-    durationMinutes: 15,
-    severity: 'warning',
-    status: 'enabled',
-    channels: ['slack-finops', 'email-finance'],
-    runbookUrl: 'https://runbooks.internal/cost-overrun',
-    lastFired: '2026-08-09T16:00:00Z',
-    fireCount: 5,
-    createdAt: '2026-07-01T10:00:00Z',
-    createdBy: 'finance.ops@bank.com',
-  },
-  {
-    id: 'rule-5',
-    name: 'Token Exhaustion',
-    description: 'Alert when daily token usage exceeds 80% of allocation',
-    metric: 'token_usage',
-    operator: '>',
-    threshold: 80,
-    durationMinutes: 0,
-    severity: 'warning',
-    status: 'enabled',
-    channels: ['slack-ops'],
-    fireCount: 2,
-    createdAt: '2026-07-10T09:00:00Z',
-    createdBy: 'mike.torres@bank.com',
-  },
-  {
-    id: 'rule-6',
-    name: 'Queue Backup',
-    description: 'Alert when task queue depth exceeds threshold',
-    metric: 'queue_depth',
-    operator: '>',
-    threshold: 100,
-    durationMinutes: 5,
-    severity: 'high',
-    status: 'enabled',
-    channels: ['slack-ops', 'pagerduty'],
-    lastFired: '2026-08-11T11:15:00Z',
-    fireCount: 7,
-    createdAt: '2026-06-15T13:00:00Z',
-    createdBy: 'sarah.chen@bank.com',
-  },
-  {
-    id: 'rule-7',
-    name: 'Model Timeout',
-    description: 'Alert when model inference timeout rate exceeds 1%',
-    metric: 'error_rate',
-    operator: '>',
-    threshold: 1,
-    durationMinutes: 5,
-    severity: 'warning',
-    status: 'enabled',
-    channels: ['slack-ops'],
-    fireCount: 4,
-    createdAt: '2026-07-05T08:00:00Z',
-    createdBy: 'ml.team@bank.com',
-  },
-  {
-    id: 'rule-8',
-    name: 'Guardrail Breach',
-    description: 'Alert when guardrail intervention rate spikes',
-    metric: 'error_rate',
-    operator: '>',
-    threshold: 10,
-    durationMinutes: 2,
-    severity: 'critical',
-    status: 'enabled',
-    channels: ['slack-security', 'pagerduty', 'email-oncall'],
-    escalationPolicy: 'critical',
-    lastFired: '2026-08-08T14:20:00Z',
-    fireCount: 2,
-    createdAt: '2026-05-20T10:00:00Z',
-    createdBy: 'security.team@bank.com',
-  },
-  {
-    id: 'rule-9',
-    name: 'Memory Pressure',
-    description: 'Alert when agent memory usage exceeds 85%',
-    metric: 'token_usage',
-    operator: '>',
-    threshold: 85,
-    durationMinutes: 10,
-    severity: 'warning',
-    status: 'enabled',
-    channels: ['slack-ops'],
-    fireCount: 6,
-    createdAt: '2026-06-25T11:00:00Z',
-    createdBy: 'platform.team@bank.com',
-  },
-  {
-    id: 'rule-10',
-    name: 'Cold Start Spike',
-    description: 'Alert when cold start latency exceeds 5 seconds',
-    metric: 'latency',
-    operator: '>',
-    threshold: 5000,
-    durationMinutes: 3,
-    severity: 'info',
-    status: 'enabled',
-    channels: ['slack-ops'],
-    fireCount: 15,
-    createdAt: '2026-07-15T09:00:00Z',
-    createdBy: 'mike.torres@bank.com',
-  },
-  {
-    id: 'rule-11',
-    name: 'A2A Communication Failure',
-    description: 'Alert when agent-to-agent communication fails repeatedly',
-    metric: 'error_rate',
-    operator: '>',
-    threshold: 3,
-    durationMinutes: 5,
-    severity: 'high',
-    status: 'enabled',
-    channels: ['slack-ops', 'pagerduty'],
-    fireCount: 1,
-    createdAt: '2026-07-20T14:00:00Z',
-    createdBy: 'sarah.chen@bank.com',
-  },
-  {
-    id: 'rule-12',
-    name: 'KYC Processing Delay',
-    description: 'Alert when KYC agent processing time exceeds SLA',
-    metric: 'latency',
-    operator: '>',
-    threshold: 30000,
-    durationMinutes: 5,
-    severity: 'high',
-    status: 'enabled',
-    channels: ['slack-compliance', 'email-compliance'],
-    runbookUrl: 'https://runbooks.internal/kyc-delay',
-    fireCount: 3,
-    createdAt: '2026-06-10T10:00:00Z',
-    createdBy: 'compliance.ops@bank.com',
-  },
-  {
-    id: 'rule-13',
-    name: 'Fraud Detection Slowdown',
-    description: 'Alert when fraud detection latency impacts SLA',
-    metric: 'latency',
-    operator: '>',
-    threshold: 500,
-    durationMinutes: 2,
-    severity: 'critical',
-    status: 'enabled',
-    channels: ['slack-security', 'pagerduty', 'email-oncall'],
-    escalationPolicy: 'critical',
-    fireCount: 4,
-    createdAt: '2026-05-25T09:00:00Z',
-    createdBy: 'fraud.team@bank.com',
-  },
-  {
-    id: 'rule-14',
-    name: 'Daily Cost Budget',
-    description: 'Alert when daily spend exceeds budget allocation',
-    metric: 'cost',
-    operator: '>',
-    threshold: 10000,
-    durationMinutes: 0,
-    severity: 'warning',
-    status: 'disabled',
-    channels: ['slack-finops'],
-    fireCount: 0,
-    createdAt: '2026-07-25T10:00:00Z',
-    createdBy: 'finance.ops@bank.com',
-  },
-  {
-    id: 'rule-15',
-    name: 'Heartbeat Missing',
-    description: 'Alert when agent heartbeat is not received',
-    metric: 'invocations',
-    operator: '<',
-    threshold: 1,
-    durationMinutes: 5,
-    severity: 'critical',
-    status: 'enabled',
-    channels: ['slack-ops', 'pagerduty'],
-    escalationPolicy: 'critical',
-    lastFired: '2026-08-11T09:45:00Z',
-    fireCount: 2,
-    createdAt: '2026-05-10T08:00:00Z',
-    createdBy: 'platform.team@bank.com',
-  },
-];
+// MOCK_ALERT_RULES lived here: 15 invented alert rules with fire counts, runbook URLs,
+// escalation policies and channel lists, served by a useAlertRules hook that never called
+// the API. The rules tab now reads the real store through useAlertRules in
+// ./useOperationsApi, so there is nothing left to fall back to - and nothing should be
+// added back. An empty rule store is the honest first-run state and the Alert Rules tab
+// says so in words.
 
-const MOCK_ACTIVE_ALERTS: ActiveAlert[] = [
-  {
-    id: 'alert-1',
-    ruleId: 'rule-2',
-    ruleName: 'Critical Error Rate',
-    agentId: 'agent-trading',
-    agentName: 'Trading Assistant',
-    severity: 'critical',
-    message: 'Error rate at 7.2% (threshold: 5%) for 8 minutes',
-    firedAt: '2026-08-11T10:23:00Z',
-    status: 'firing',
-    value: 7.2,
-    threshold: 5,
-    metric: 'error_rate',
-  },
-  {
-    id: 'alert-2',
-    ruleId: 'rule-6',
-    ruleName: 'Queue Backup',
-    agentId: 'agent-doc',
-    agentName: 'Document Processor',
-    severity: 'high',
-    message: 'Queue depth at 156 items (threshold: 100)',
-    firedAt: '2026-08-11T11:15:00Z',
-    status: 'firing',
-    value: 156,
-    threshold: 100,
-    metric: 'queue_depth',
-  },
-  {
-    id: 'alert-3',
-    ruleId: 'rule-1',
-    ruleName: 'High Latency',
-    agentId: 'agent-kyc',
-    agentName: 'KYC Verification',
-    severity: 'warning',
-    message: 'P99 latency at 2450ms (threshold: 2000ms)',
-    firedAt: '2026-08-11T10:45:00Z',
-    status: 'acknowledged',
-    acknowledgedBy: 'mike.torres@bank.com',
-    acknowledgedAt: '2026-08-11T10:52:00Z',
-    value: 2450,
-    threshold: 2000,
-    metric: 'latency',
-  },
-  {
-    id: 'alert-4',
-    ruleId: 'rule-3',
-    ruleName: 'Invocation Drop',
-    agentId: 'agent-fraud',
-    agentName: 'Fraud Detection',
-    severity: 'high',
-    message: 'Invocation rate dropped 62% below baseline',
-    firedAt: '2026-08-11T11:02:00Z',
-    status: 'firing',
-    value: 38,
-    threshold: 50,
-    metric: 'invocations',
-  },
-  {
-    id: 'alert-5',
-    ruleId: 'rule-10',
-    ruleName: 'Cold Start Spike',
-    agentId: 'agent-support',
-    agentName: 'Customer Support',
-    severity: 'info',
-    message: 'Cold start latency at 6.2s (threshold: 5s)',
-    firedAt: '2026-08-11T11:20:00Z',
-    status: 'silenced',
-    value: 6200,
-    threshold: 5000,
-    metric: 'latency',
-  },
-  {
-    id: 'alert-6',
-    ruleId: 'rule-15',
-    ruleName: 'Heartbeat Missing',
-    agentId: 'agent-reporting',
-    agentName: 'Reporting Agent',
-    severity: 'critical',
-    message: 'No heartbeat received for 7 minutes',
-    firedAt: '2026-08-11T09:45:00Z',
-    status: 'acknowledged',
-    acknowledgedBy: 'sarah.chen@bank.com',
-    acknowledgedAt: '2026-08-11T09:50:00Z',
-    value: 0,
-    threshold: 1,
-    metric: 'invocations',
-  },
-];
-
-/**
- * Demo silences, used only when the silence store is unreachable or unconfigured.
- *
- * These moved here from AlertCenter so the fallback sits next to the hook that serves it.
- * The alarm-name patterns are illustrative, not real alarm names.
- */
-const MOCK_SILENCES: Silence[] = [
-  {
-    id: 'silence-1',
-    reason: 'Scheduled maintenance window - Document Processor upgrade',
-    createdBy: 'mike.torres@bank.com',
-    createdAt: '2026-08-11T11:00:00Z',
-    expiresAt: '2026-08-11T15:00:00Z',
-    alarmNamePattern: 'agent-doc-*',
-    status: 'active',
-  },
-  {
-    id: 'silence-2',
-    reason: 'Known cold start issue - investigating',
-    createdBy: 'sarah.chen@bank.com',
-    createdAt: '2026-08-11T10:30:00Z',
-    expiresAt: '2026-08-11T14:30:00Z',
-    alarmNamePattern: '*-cold-start-latency',
-    status: 'active',
-  },
-];
-
-// ─── Live mapping: CloudWatch alarm → ActiveAlert ──────────────────────────────
+// ─── No mock alert or silence data lives here (removed 2026-10-26) ────────────
+//
+// Two fabricated constants stood here and were served by useActiveAlerts and useSilences
+// on BOTH a non-live payload and a transport error:
+//
+//   MOCK_ACTIVE_ALERTS - invented firing alarms, including a 'critical' "Error rate at
+//     7.2% (threshold: 5%) for 8 minutes" against an agent ("Trading Assistant",
+//     agent-trading) that does not exist in this estate.
+//   MOCK_SILENCES - invented suppressions attributed to a named individual, and the
+//     source of a FABRICATED activeCount that a surface could render as
+//     "2 silences in force" having measured nothing.
+//
+// Both are gone, and neither may be reintroduced. The reasoning, in short: the rule that
+// a fall-through must not land on a reassuring verdict applies symmetrically, and an
+// invented SEV-critical is an ALARMING verdict reached with no evidence. A Demo badge over
+// the top does not fix it - it labels the provenance while leaving the content false, and
+// on the Alert Center the content is the whole point of the page. The hooks now hold the
+// list EMPTY and report WHY via `AlertsAbsence`, which keeps a read failure
+// distinguishable from a measured zero.
+//
+// MOCK_ALERT_RULES was removed earlier for the same reason; see the note above where it
+// used to live.
 
 /**
  * Map a live CloudWatch alarm (backend `Alert`) to the AlertCenter `ActiveAlert`
@@ -469,11 +175,9 @@ const MOCK_SILENCES: Silence[] = [
  * as "-" in the UI rather than fabricated.
  */
 function mapCloudWatchAlert(a: OpsCloudWatchAlert): ActiveAlert {
-  const severity: AlertSeverity =
-    a.severity === 'critical' ? 'critical'
-    : a.severity === 'high' ? 'high'
-    : a.severity === 'info' ? 'info'
-    : 'warning'; // medium/low collapse to warning
+  // Shared with the rule mapper (see mapWireSeverity) so an alarm and the rule that
+  // describes it cannot be painted different colours for the same wire severity.
+  const severity = mapWireSeverity(a.severity);
   const status: AlertStatus =
     a.silenced_until ? 'silenced'
     : a.acknowledged ? 'acknowledged'
@@ -489,7 +193,13 @@ function mapCloudWatchAlert(a: OpsCloudWatchAlert): ActiveAlert {
     agentName: a.alarm_name,
     severity,
     message: a.state_reason || a.alarm_name,
-    firedAt: a.state_updated ? asUtcIso(a.state_updated) : new Date().toISOString(),
+    /* D11. Was `: new Date().toISOString()` — an alarm whose state_updated AWS did not
+       report was stamped with NOW, so it rendered "0m ago" and read as having just fired.
+       That is the worst possible default for an age field: it makes an alarm of unknown
+       vintage look like the freshest thing on the page. `firedAt` is now optional and
+       `undefined` means the alarm carries no transition time, which every renderer below
+       treats as unknown rather than as recent. */
+    firedAt: a.state_updated ? asUtcIso(a.state_updated) : undefined,
     status,
     acknowledgedBy: a.acknowledged_by ?? undefined,
     acknowledgedAt: a.acknowledged_at ? asUtcIso(a.acknowledged_at) : undefined,
@@ -508,13 +218,62 @@ export interface UseActiveAlertsResult {
   error: string | null;
   live: boolean;
   source: string;
+  /**
+   * WHY the list is empty, when it is empty — and `null` when it is not empty or when a
+   * live read genuinely returned zero alarms.
+   *
+   * This is the field that makes the three states distinguishable. `alerts: []` alone is
+   * ambiguous between "CloudWatch was read and nothing is firing" (good news, measured)
+   * and "we never found out" (not news at all), and the renderer cannot tell them apart
+   * from the array. A measured-zero keeps `absence: null` so it still reads as the
+   * reassuring fact it legitimately is.
+   */
+  absence: AlertsAbsence | null;
   refresh: () => void;
 }
 
 /**
+ * Why no alert rows are being shown.
+ *
+ * `not-live` and `read-failed` are deliberately separate. A non-live answered response
+ * means the backend replied and told us it is not measuring CloudWatch on this account; a
+ * read failure means we do not know anything, possibly including whether alarms are
+ * firing right now. Collapsing them was the old behaviour and it pointed an operator at
+ * the wrong team.
+ */
+export interface AlertsAbsence {
+  reason: 'not-live' | 'read-failed';
+  /** One sentence, safe to render, already masked. Never a raw transport exception. */
+  message: string;
+  /** Masked original, for a tooltip. Null for `not-live`, which has no exception. */
+  detail: string | null;
+}
+
+/**
  * Hook to fetch active/firing alerts.
- * When AWS is connected, fetches from CloudWatch Alarms in ALARM state.
- * Falls back to mock data when disconnected.
+ *
+ * Three states, never two. When AWS is connected this renders mapped CloudWatch alarms in
+ * ALARM state; a live-but-empty response is a MEASURED ZERO and renders as the good news
+ * it is. Otherwise the list stays EMPTY and `absence` says why.
+ *
+ * WHAT WAS REMOVED, AND WHY IT MUST NOT COME BACK
+ * ----------------------------------------------
+ * This hook used to substitute `MOCK_ACTIVE_ALERTS` — invented rows about a "Trading
+ * Assistant" agent with "Error rate at 7.2% (threshold: 5%) for 8 minutes" — on BOTH a
+ * non-live payload and a transport error. Two things were wrong with it, and the badge
+ * was not a defence against either:
+ *
+ *  1. It fabricated ALARMING content. The doctrine that a fall-through may not land on a
+ *     reassuring verdict cuts equally the other way: a fabricated critical alert about an
+ *     agent that does not exist in this estate is a false finding. On the Alert Center,
+ *     whose entire purpose is live CloudWatch alarms, the failure mode of a backend
+ *     hiccup was a screen full of invented SEV-criticals.
+ *  2. It made a read failure indistinguishable from a measured state. Both arms set the
+ *     same rows, so "the backend did not answer" and "AWS is not connected here" looked
+ *     identical, and neither looked like an absence of data at all.
+ *
+ * `MockDataBadge` is reserved for a surface with genuinely zero measured sources. It is
+ * not a licence to invent the rows underneath it.
  */
 export function useActiveAlerts(pollIntervalMs = 30_000): UseActiveAlertsResult {
   const { awsConnected, loading: awsLoading } = useAwsConnected();
@@ -522,6 +281,7 @@ export function useActiveAlerts(pollIntervalMs = 30_000): UseActiveAlertsResult 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [live, setLive] = useState(false);
+  const [absence, setAbsence] = useState<AlertsAbsence | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
@@ -531,33 +291,59 @@ export function useActiveAlerts(pollIntervalMs = 30_000): UseActiveAlertsResult 
     const fetchAlerts = async () => {
       if (refreshKey === 0) setLoading(true);
 
-      try {
-        // Fetch active CloudWatch alarms from the backend. The backend maps
-        // cloudwatch.describe_alarms(StateValue='ALARM') to the Alert shape and
-        // reports live:true when AWS is actually connected.
-        const response = await governOperationsApi.activeAlerts();
-        if (cancelled) return;
+      // settleRead rather than try/catch so the failure arrives CLASSIFIED (client
+      // timeout vs network vs 403 vs 5xx) and already masked. A bare catch collapses all
+      // of those into one string, which is how the old code ended up with a single
+      // fall-through for four different causes.
+      const settled = await settleRead(
+        governOperationsApi.activeAlerts(),
+        'The active CloudWatch alarms read',
+      );
+      if (cancelled) return;
 
-        if (response.live) {
-          // Genuinely live: render mapped alarms (an empty-but-live set is honest).
-          setAlerts(response.alerts.map(mapCloudWatchAlert));
-          setLive(true);
-          setError(null);
-        } else {
-          // Not live (AWS not connected / stub) → keep demo data, never badge Live.
-          setAlerts(MOCK_ACTIVE_ALERTS);
-          setLive(false);
-          setError(null);
-        }
-      } catch (e) {
-        if (!cancelled) {
-          setError(e instanceof Error ? e.message : 'Failed to fetch alerts');
-          setAlerts(MOCK_ACTIVE_ALERTS);
-          setLive(false);
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
+      if (!settled.ok) {
+        // Read failed: we do not know whether anything is firing. EMPTY plus a stated
+        // reason - never invented rows, and never a bare empty list that would read as
+        // "nothing is wrong".
+        setAlerts([]);
+        setLive(false);
+        setError(settled.failure.message);
+        setAbsence({
+          reason: 'read-failed',
+          message: settled.failure.message,
+          detail: settled.failure.detail,
+        });
+        setLoading(false);
+        return;
       }
+
+      const response = settled.payload;
+      if (response.live) {
+        // Genuinely live. An empty-but-live set is a MEASURED ZERO: CloudWatch was read
+        // and nothing is in ALARM. absence stays null so it renders as that good news
+        // rather than as a gap.
+        setAlerts(response.alerts.map(mapCloudWatchAlert));
+        setLive(true);
+        setError(null);
+        setAbsence(null);
+      } else {
+        // The backend answered and said it is not measuring alarms here. That is a fact
+        // about configuration, not about the fleet, and it is NOT the same as the read
+        // failing. Empty, with the backend's own note when it sent one.
+        setAlerts([]);
+        setLive(false);
+        setError(null);
+        setAbsence({
+          reason: 'not-live',
+          message:
+            response.note ??
+            'The backend reported that CloudWatch alarms are not being read on this ' +
+              'account, so no alert could be measured. This is a configuration state, ' +
+              'not a statement that nothing is firing.',
+          detail: null,
+        });
+      }
+      setLoading(false);
     };
 
     fetchAlerts();
@@ -570,102 +356,160 @@ export function useActiveAlerts(pollIntervalMs = 30_000): UseActiveAlertsResult 
 
   const refresh = useCallback(() => setRefreshKey(k => k + 1), []);
 
+  const pending = loading || awsLoading;
+
   return {
     alerts,
-    loading: loading || awsLoading,
+    loading: pending,
     error,
     live,
-    source: live ? 'CloudWatch Alarms' : 'Mock data',
+    /**
+     * Three arms, not two.
+     *
+     * This was `live ? 'CloudWatch Alarms' : 'Mock data'`. `live` initialises to `false`
+     * and only becomes true once the response lands, so every consumer rendered
+     * "Mock data" for the whole in-flight window — on the Alert Center, whose entire
+     * purpose is live CloudWatch alarms. The read had not failed and nothing had fallen
+     * back to the mock set; the request simply had not returned.
+     *
+     * The pending arm names the store being read without grading it, which is the same
+     * contract as PendingDataBadge's `api=`.
+     *
+     * CORRECTED 2026-10-26. The non-live arm used to say "Mock data", and the comment
+     * here defended that as "now a true statement: the hook really does seed
+     * MOCK_ACTIVE_ALERTS". Both the string and the defence are gone, because the hook no
+     * longer seeds anything. Saying "Mock data" over an EMPTY list would be a new
+     * falsehood in the opposite direction - it would claim fabricated rows are present
+     * when none are, and it would badge a read FAILURE as a demo. The two non-live arms
+     * now name what actually happened; `absence.reason` is the machine-readable half.
+     */
+    source: pending
+      ? 'reading CloudWatch Alarms…'
+      : live
+        ? 'CloudWatch Alarms'
+        : absence?.reason === 'read-failed'
+          ? 'CloudWatch Alarms - read failed'
+          : 'CloudWatch Alarms - not measured here',
+    absence,
     refresh,
   };
 }
 
-// ─── useAlertRules Hook ────────────────────────────────────────────────────────
+// ─── Alert rules: mapping only, no hook ────────────────────────────────────────
+//
+// A useAlertRules hook stood here. Its body was a TODO: it set MOCK_ALERT_RULES and
+// live:false and never issued a request, so every number on the Alert Rules tab - fire
+// counts, last-fired times, notification channels - was invented. The real hook is
+// useAlertRules in ./useOperationsApi (the useApiHook factory over
+// GET /api/v1/govern/operations/alerts/rules, whose `live` is the payload's own flag).
+// What stays here is the wire -> UI mapping, because that is where the honesty work is:
+// five wire fields have no UI counterpart and, more importantly, five UI fields had no
+// wire counterpart and are now dropped instead of defaulted.
 
-export interface UseAlertRulesResult {
-  rules: AlertRule[];
-  loading: boolean;
-  error: string | null;
-  live: boolean;
-  source: string;
-  refresh: () => void;
+/**
+ * Collapse the backend's five-value AlarmSeverity onto the four the UI paints.
+ *
+ * `medium` and `low` both land on `warning`: the UI has four severity colours, and
+ * demoting `low` to `info` would understate a rule someone deliberately marked low rather
+ * than informational. Shared by the alarm and the rule mapper so the two surfaces cannot
+ * disagree about what `medium` looks like.
+ */
+function mapWireSeverity(severity: string): AlertSeverity {
+  return severity === 'critical' ? 'critical'
+    : severity === 'high' ? 'high'
+    : severity === 'info' ? 'info'
+    : 'warning';
 }
 
 /**
- * Hook to fetch alert rule configurations.
- * When AWS is connected, fetches from CloudWatch Alarms configuration.
- * Falls back to mock data when disconnected.
+ * Map a stored backend alert rule into the shape the UI renders.
+ *
+ * Every field here exists on the wire. Nothing is defaulted into existence: the fields the
+ * old mock carried and the wire does not (fireCount, lastFired, channels, escalationPolicy,
+ * runbookUrl, createdBy) are absent from the UI type, so a call site cannot render them at
+ * all - which is the point. A `fireCount: 0` next to a Live badge would have claimed a
+ * measurement that was never taken.
  */
-export function useAlertRules(): UseAlertRulesResult {
-  const { awsConnected, loading: awsLoading } = useAwsConnected();
-  const [rules, setRules] = useState<AlertRule[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [live, setLive] = useState(false);
-  const [refreshKey, setRefreshKey] = useState(0);
-
-  useEffect(() => {
-    if (awsLoading) return;
-
-    let cancelled = false;
-    const fetchRules = async () => {
-      if (refreshKey === 0) setLoading(true);
-
-      try {
-        // TODO: When backend API is available, fetch from:
-        // const response = await governAlertsApi.rules();
-        // if (response.live) { ... map CloudWatch alarm definitions to AlertRule[] }
-
-        // CloudWatch describe_alarms returns alarm configurations including:
-        // - AlarmName, AlarmDescription
-        // - MetricName, Namespace, Statistic
-        // - Threshold, ComparisonOperator, EvaluationPeriods
-        // - AlarmActions (SNS topics for notifications)
-        // - StateValue (for determining if currently firing)
-
-        if (!cancelled) {
-          setRules(MOCK_ALERT_RULES);
-          setLive(false);
-          setError(null);
-        }
-      } catch (e) {
-        if (!cancelled) {
-          setError(e instanceof Error ? e.message : 'Failed to fetch rules');
-          setRules(MOCK_ALERT_RULES);
-          setLive(false);
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-
-    fetchRules();
-    return () => { cancelled = true; };
-  }, [awsLoading, awsConnected, refreshKey]);
-
-  const refresh = useCallback(() => setRefreshKey(k => k + 1), []);
-
+export function mapWireAlertRule(rule: ApiAlertRule): AlertRule {
   return {
-    rules,
-    loading: loading || awsLoading,
-    error,
-    live,
-    source: live ? 'CloudWatch Alarms' : 'Mock data',
-    refresh,
+    id: rule.id,
+    name: rule.name,
+    description: rule.description ?? '',
+    metricNamespace: rule.metric_namespace,
+    metricName: rule.metric_name,
+    dimensions: rule.dimensions ?? {},
+    threshold: rule.threshold,
+    comparison: rule.comparison,
+    periodSeconds: rule.period_seconds,
+    evaluationPeriods: rule.evaluation_periods,
+    severity: mapWireSeverity(rule.severity),
+    enabled: rule.enabled,
+    createdAt: asUtcIso(rule.created_at),
+    updatedAt: asUtcIso(rule.updated_at),
   };
+}
+
+/** The four CloudWatch comparison operators that have an unambiguous symbol. */
+const COMPARISON_SYMBOLS: Record<string, string> = {
+  GreaterThanThreshold: '>',
+  GreaterThanOrEqualToThreshold: '>=',
+  LessThanThreshold: '<',
+  LessThanOrEqualToThreshold: '<=',
+};
+
+/**
+ * Render a CloudWatch ComparisonOperator for display.
+ *
+ * Replaces `mapComparisonOperator`, which mapped those same four and then returned `>` for
+ * everything else. That default INVERTED the band operators
+ * (LessThanLowerOrGreaterThanUpperThreshold, LessThanLowerThreshold,
+ * GreaterThanUpperThreshold), printing `metric > 5` for a rule that fires below 5. An
+ * unrecognised operator is now shown verbatim: an unfamiliar word is legible, a wrong
+ * symbol is not.
+ */
+export function comparisonSymbol(comparison: string): string {
+  return COMPARISON_SYMBOLS[comparison] ?? comparison;
+}
+
+/**
+ * The rule's evaluation window, stated literally from the two fields that define it.
+ *
+ * Not a derived "durationMinutes": `evaluation_periods` x `period_seconds` is how long the
+ * condition must hold, and showing both factors keeps a 3 x 60s rule distinguishable from a
+ * 1 x 180s one, which behave differently on missing data.
+ */
+export function evaluationWindow(rule: AlertRule): string {
+  const period = rule.periodSeconds % 60 === 0
+    ? `${rule.periodSeconds / 60}m`
+    : `${rule.periodSeconds}s`;
+  return rule.evaluationPeriods === 1 ? period : `${rule.evaluationPeriods} x ${period}`;
 }
 
 // ─── useSilences Hook ──────────────────────────────────────────────────────────
 
 export interface UseSilencesResult {
   silences: Silence[];
-  /** Count of silences still in force, as reported by the backend. */
-  activeCount: number;
+  /**
+   * Count of silences still in force, as reported by the backend — or `null` when it was
+   * NOT measured.
+   *
+   * Nullable on purpose, and it is the more important half of this fix. The old type was
+   * a plain `number`, and on both the non-live and the error arm it was assigned
+   * `MOCK_SILENCES.filter(s => s.status === 'active').length` — a fabricated integer
+   * computed from invented rows. A renderer cannot tell a defaulted 0 (or a fabricated 2)
+   * from a measured one, so an unmeasured count must be excluded rather than filled.
+   * Consumers must branch with `=== null`, never `|| 0` or `?? 0`: both would resurrect
+   * exactly the ambiguity this type removes, and `activeCount || 'none'` would also hide
+   * a genuinely measured zero.
+   */
+  activeCount: number | null;
   loading: boolean;
   error: string | null;
   live: boolean;
   source: string;
   note: string | null;
+  /** Why the list is empty, when it is. Null on a live read, including a measured zero. */
+  absence: AlertsAbsence | null;
   refresh: () => void;
 }
 
@@ -673,52 +517,82 @@ export interface UseSilencesResult {
  * Hook to fetch stored alert silences.
  *
  * Silences live in the operations DynamoDB table, so a live-but-empty response is a
- * measured zero and renders as an honest empty state. When the read is not live (table
- * unreachable or unconfigured) this falls back to demo silences and reports live:false,
- * matching how useActiveAlerts degrades.
+ * MEASURED ZERO and renders as an honest empty state.
+ *
+ * It no longer falls back to `MOCK_SILENCES`. That fallback invented silence rows
+ * attributed to a named individual ("mike.torres@bank.com") and, worse, derived
+ * `activeCount` from them — so a surface could render "2 silences in force" having
+ * measured nothing. Same reasoning as useActiveAlerts above, plus one specific to this
+ * payload: a silence suppresses alerting, so a fabricated active silence tells an
+ * operator that alarms are being withheld when they are not.
  */
 export function useSilences(includeExpired = true): UseSilencesResult {
   const [silences, setSilences] = useState<Silence[]>([]);
-  const [activeCount, setActiveCount] = useState(0);
+  // Starts null, not 0. Until a read answers, the number of silences in force is unknown,
+  // and 0 is a claim that none are - which is the reassuring direction.
+  const [activeCount, setActiveCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [live, setLive] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [absence, setAbsence] = useState<AlertsAbsence | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
 
     const fetchSilences = async () => {
-      try {
-        const response = await governOperationsApi.silences(includeExpired);
-        if (cancelled) return;
+      const settled = await settleRead(
+        governOperationsApi.silences(includeExpired),
+        'The alert silences read',
+      );
+      if (cancelled) return;
 
-        if (response.live) {
-          setSilences(response.silences.map(mapApiSilence));
-          setActiveCount(response.active_count);
-          setLive(true);
-          setNote(response.note ?? null);
-          setError(null);
-        } else {
-          // Store unreachable / unconfigured: show demo silences, never badge Live.
-          setSilences(MOCK_SILENCES);
-          setActiveCount(MOCK_SILENCES.filter(s => s.status === 'active').length);
-          setLive(false);
-          setNote(response.note ?? null);
-          setError(null);
-        }
-      } catch (e) {
-        if (cancelled) return;
-        const { detail } = httpErrorInfo(e);
-        setError(detail);
-        setSilences(MOCK_SILENCES);
-        setActiveCount(MOCK_SILENCES.filter(s => s.status === 'active').length);
+      if (!settled.ok) {
+        setSilences([]);
+        // null, NOT 0: a failed read measured nothing, and "0 silences in force" would
+        // tell an operator that no alarms are being suppressed - a reassuring claim made
+        // on no evidence.
+        setActiveCount(null);
         setLive(false);
         setNote(null);
-      } finally {
-        if (!cancelled) setLoading(false);
+        setError(settled.failure.message);
+        setAbsence({
+          reason: 'read-failed',
+          message: settled.failure.message,
+          detail: settled.failure.detail,
+        });
+        setLoading(false);
+        return;
       }
+
+      const response = settled.payload;
+      if (response.live) {
+        // Measured, including a measured zero: active_count is forwarded as-is so a real
+        // 0 survives and renders as "none in force".
+        setSilences(response.silences.map(mapApiSilence));
+        setActiveCount(response.active_count);
+        setLive(true);
+        setNote(response.note ?? null);
+        setError(null);
+        setAbsence(null);
+      } else {
+        setSilences([]);
+        setActiveCount(null);
+        setLive(false);
+        setNote(response.note ?? null);
+        setError(null);
+        setAbsence({
+          reason: 'not-live',
+          message:
+            response.note ??
+            'The operations table reported that stored alert silences could not be read, ' +
+              'so the number in force is unknown. This is not a statement that none are ' +
+              'in force.',
+          detail: null,
+        });
+      }
+      setLoading(false);
     };
 
     fetchSilences();
@@ -735,14 +609,32 @@ export function useSilences(includeExpired = true): UseSilencesResult {
     loading,
     error,
     live,
-    source: live ? 'Operations table (DynamoDB)' : 'Mock data',
+    // Was `live ? '...' : 'Mock data'`. Nothing is mocked here any more, so naming the
+    // non-live arm "Mock data" would assert the presence of fabricated rows that are gone.
+    source: loading
+      ? 'reading the operations table…'
+      : live
+        ? 'Operations table (DynamoDB)'
+        : absence?.reason === 'read-failed'
+          ? 'Operations table - read failed'
+          : 'Operations table - not measured',
     note,
+    absence,
     refresh,
   };
 }
 
 // ─── useAlertMutations Hook ────────────────────────────────────────────────────
 
+/**
+ * The shape the (disabled) Create Rule wizard collects.
+ *
+ * Deliberately NOT the same shape as `AlertRule`: it is what the demo form asks for, and it
+ * does not translate to the backend's `AlertRuleCreate`
+ * (metric_namespace / metric_name / comparison / period_seconds / evaluation_periods).
+ * `channels` and `runbookUrl` have no destination at all. That mismatch is why `createRule`
+ * below returns null instead of posting, and why the wizard's submit button is disabled.
+ */
 export interface CreateRuleInput {
   name: string;
   description: string;
@@ -1038,18 +930,10 @@ export function mapAlarmToSeverity(alarmName: string, alarmActions: string[]): A
   return 'info';
 }
 
-/**
- * Maps CloudWatch ComparisonOperator to our Operator type.
- */
-export function mapComparisonOperator(cwOperator: string): Operator {
-  const mapping: Record<string, Operator> = {
-    GreaterThanThreshold: '>',
-    GreaterThanOrEqualToThreshold: '>=',
-    LessThanThreshold: '<',
-    LessThanOrEqualToThreshold: '<=',
-  };
-  return mapping[cwOperator] || '>';
-}
+// `mapComparisonOperator` was here. It mapped the four simple CloudWatch operators and
+// then returned '>' for anything it did not recognise, which silently inverted every band
+// operator. It had no call sites; `comparisonSymbol` above is its honest replacement and
+// shows an unrecognised operator verbatim instead of guessing a direction.
 
 /**
  * Maps CloudWatch metric namespace/name to our MetricType.

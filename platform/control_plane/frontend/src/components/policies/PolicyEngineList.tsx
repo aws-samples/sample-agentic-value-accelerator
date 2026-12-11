@@ -1,16 +1,18 @@
 import { useState, useEffect } from 'react';
-import { policiesApi } from '../../api/client';
+import { policiesApi, type PolicyEngineRecord } from '../../api/client';
 
-interface PolicyEngine {
-  engine_id: string;
-  name: string;
-  status: string;
-  gateway_id: string | null;
-  gateway_name: string | null;
-  mode: string | null;
-  policy_count: number;
-  created_at: string;
-}
+/**
+ * The canonical response type, IMPORTED rather than restated.
+ *
+ * There used to be a local `interface PolicyEngine` here that duplicated
+ * `PolicyEngineRecord` field for field — except it declared `policy_count: number` and
+ * omitted `policy_count_measured`, `attachment_measured` and `note` entirely. Because the
+ * local shape structurally satisfied the API's return type, `tsc` was perfectly happy, and
+ * the three honesty fields the backend had been sending for weeks were invisible to this
+ * file: the one place they existed to be read. The duplicate is deleted rather than
+ * corrected so the drift cannot reopen.
+ */
+type PolicyEngine = PolicyEngineRecord;
 
 interface Gateway {
   gateway_id: string;
@@ -28,6 +30,10 @@ export default function PolicyEngineList({ onSelectEngine, onCreateEngine }: Pro
   const [engines, setEngines] = useState<PolicyEngine[]>([]);
   const [gateways, setGateways] = useState<Gateway[]>([]);
   const [loading, setLoading] = useState(true);
+  // A failed read is not an empty account. Kept separate so the empty state can say which
+  // of the two it is — the catch below used to paper over the difference with a fabricated
+  // ACTIVE engine.
+  const [readFailed, setReadFailed] = useState(false);
   const [attachingEngine, setAttachingEngine] = useState<string | null>(null);
   const [attachingGateway, setAttachingGateway] = useState(false);
   const [detaching, setDetaching] = useState(false);
@@ -45,19 +51,22 @@ export default function PolicyEngineList({ onSelectEngine, onCreateEngine }: Pro
         policiesApi.listGateways(),
       ]);
       setEngines(enginesData);
-      setGateways(gatewaysData);
+      // `.gateways` — the route is now an envelope carrying its own live/source/note.
+      setGateways(gatewaysData.gateways);
+      setReadFailed(!gatewaysData.live);
     } catch {
-      // Fallback
-      setEngines([{
-        engine_id: 'default',
-        name: 'FsiAgentKitPolicyEngine',
-        status: 'ACTIVE',
-        gateway_id: null,
-        gateway_name: null,
-        mode: null,
-        policy_count: 0,
-        created_at: new Date().toISOString(),
-      }]);
+      // EXCLUDE, DO NOT FABRICATE.
+      //
+      // This catch invented a policy engine — `name: 'FsiAgentKitPolicyEngine'`,
+      // `status: 'ACTIVE'`, `created_at: new Date()` — and rendered it as a real engine
+      // whenever the API was unreachable. Cedar is on no request path in this product, so
+      // a confident ACTIVE engine here asserted enforcement that does not exist even when
+      // the read succeeds; asserting it when the read FAILED compounds that. The sibling
+      // fabricated gateway in CreateEngineModal and the backend's own fabricated ACTIVE
+      // gateway were removed in the same pass.
+      setEngines([]);
+      setGateways([]);
+      setReadFailed(true);
     } finally {
       if (!opts?.silent) setLoading(false);
     }
@@ -297,6 +306,29 @@ export default function PolicyEngineList({ onSelectEngine, onCreateEngine }: Pro
                     Cancel
                   </button>
                 </div>
+              ) : engine.attachment_measured === false ? (
+                /* UNKNOWN attachment, not an unattached engine.
+                 *
+                 * A denied or throttled `ListGateways` arrives as `gateway_id: null`, which
+                 * is the SAME value as a genuinely unattached engine — and on an enforcement
+                 * surface "no gateway" is a finding, because Cedar attached to nothing
+                 * enforces nothing. Offering "Attach Gateway" here would state that finding
+                 * from a read that never happened, and the gateway picker it opens would be
+                 * empty anyway, since the same failed call populates it. */
+                <div className="w-full flex items-start gap-2 p-2.5 bg-slate-50 rounded-lg border border-slate-200 mb-3">
+                  <svg className="w-4 h-4 text-slate-400 mt-0.5 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636" />
+                  </svg>
+                  <div>
+                    <p className="text-[11px] text-slate-600 font-medium">
+                      Gateway attachment not measured
+                    </p>
+                    <p className="text-[10px] text-slate-500 leading-snug">
+                      The gateway list could not be read, so this engine is not known to be
+                      unattached — it is unknown. This is not a finding.
+                    </p>
+                  </div>
+                </div>
               ) : (
                 <button
                   onClick={(e) => { e.stopPropagation(); setAttachingEngine(engine.engine_id); }}
@@ -316,10 +348,34 @@ export default function PolicyEngineList({ onSelectEngine, onCreateEngine }: Pro
                     <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
                       <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" />
                     </svg>
-                    <span>{engine.policy_count} policies</span>
+                    {/* `=== null` and NOT truthiness.
+                      *
+                      * A measured `0` is falsy, so `engine.policy_count || '—'` would hide
+                      * the single most important finding this line can carry: a Cedar engine
+                      * that enforces no policy at all. The null arm is an unmeasured walk and
+                      * says so; the zero arm renders "0 policies" exactly as before. */}
+                    {engine.policy_count === null ? (
+                      <span
+                        className="text-slate-400 italic"
+                        title={
+                          engine.note
+                          ?? 'The policy walk did not complete, so the count is unmeasured. This is not a count of zero policies.'
+                        }
+                      >
+                        — policies not measured
+                      </span>
+                    ) : (
+                      <span>{engine.policy_count} policies</span>
+                    )}
                   </div>
                   <span className="text-slate-300">·</span>
-                  <span>Created {new Date(engine.created_at).toLocaleDateString()}</span>
+                  {/* An empty `created_at` means AWS supplied no timestamp. `new Date('')` is
+                    * Invalid Date, which renders the literal string "Invalid Date". */}
+                  <span>
+                    {engine.created_at
+                      ? `Created ${new Date(engine.created_at).toLocaleDateString()}`
+                      : 'Created date not reported'}
+                  </span>
                 </div>
                 <button
                   onClick={() => onSelectEngine(engine.engine_id, engine.name)}
@@ -344,11 +400,31 @@ export default function PolicyEngineList({ onSelectEngine, onCreateEngine }: Pro
               <path strokeLinecap="round" strokeLinejoin="round" d="M21 7.5l-9-5.25L3 7.5m18 0l-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9" />
             </svg>
           </div>
-          <h3 className="text-sm font-semibold text-slate-700 mb-1">No policy engines yet</h3>
-          <p className="text-xs text-slate-500 mb-4">Create a policy engine and attach it to a gateway to start enforcing Cedar policies</p>
-          <button onClick={onCreateEngine} className="btn-primary text-sm">
-            Create Your First Engine
-          </button>
+          {/* THREE states, not two. The fabricated ACTIVE engine in the catch meant this
+              empty state was only ever reached on a SUCCESSFUL empty read, so it could
+              assume that. With the fabrication gone, a failed read lands here too and must
+              not be told it has no engines. */}
+          {readFailed ? (
+            <>
+              <h3 className="text-sm font-semibold text-slate-700 mb-1">Policy engines could not be read</h3>
+              <p className="text-xs text-amber-600 mb-4">
+                The policy engine list did not load, so none can be shown. This is not a statement
+                that your account has none, and nothing here should be read as enforcement being
+                absent or present.
+              </p>
+              <button onClick={() => loadData()} className="btn-primary text-sm">
+                Retry
+              </button>
+            </>
+          ) : (
+            <>
+              <h3 className="text-sm font-semibold text-slate-700 mb-1">No policy engines yet</h3>
+              <p className="text-xs text-slate-500 mb-4">Create a policy engine and attach it to a gateway to start enforcing Cedar policies</p>
+              <button onClick={onCreateEngine} className="btn-primary text-sm">
+                Create Your First Engine
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

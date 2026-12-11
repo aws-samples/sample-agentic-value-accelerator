@@ -18,6 +18,7 @@
 
 import { useState, useMemo, useCallback, useEffect } from 'react';
 import { Icon, type IconName } from './icons';
+import { MockDataBadge } from './DataSourceIndicator';
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -281,7 +282,49 @@ const TEAMS = ['Platform Engineering', 'Data Science', 'Customer Success', 'Oper
 
 const STORAGE_KEY = 'agent-onboarding-drafts';
 
-// ─────────────────────────── Mock Data ───────────────────────────
+// ─────────────────────────── Sample Queue ───────────────────────────
+
+/**
+ * Flip to `false` for an honest empty queue.
+ *
+ * Nothing backs the sample queue below: this page issues zero API calls, and no
+ * onboarding store exists for it to read. The five requests are kept because the
+ * queue dashboard is this route's landing view and they are the only way it
+ * demonstrates the status model (in-progress / awaiting-approval / approved /
+ * deployed / rejected) that the 8-step wizard behind it produces. They are
+ * labelled as samples wherever they are rendered — see SAMPLE_QUEUE_NOTICE.
+ *
+ * With this `false`, the queue shows its real empty state and "New Onboarding"
+ * still works end to end; drafts persist to localStorage under STORAGE_KEY.
+ */
+const SHOW_SAMPLE_QUEUE = true;
+
+/**
+ * Sample timestamps, expressed as whole days before page load.
+ *
+ * Every date in this queue used to be a fixed January-2024 literal, so the table
+ * rendered "1/13/2024" — two years and nine months stale by the time anyone read
+ * it. A stale date is the first thing a reader notices, and it made the queue look
+ * abandoned rather than illustrative.
+ *
+ * Offsets from load time are only defensible HERE, because this queue is badged
+ * and disclosed as sample data at every render site. Do NOT copy this helper into
+ * a panel that claims to be measured: a date derived from `Date.now()` describes
+ * when the browser loaded, not when anything happened. That is precisely the
+ * defect removed from the Govern landing hero, which paired an unconditional
+ * "● Live" with "Updated {new Date().toLocaleTimeString()}".
+ *
+ * Anchored once at module load so a re-render cannot shuffle the ordering.
+ */
+const SAMPLE_LOAD_TIME = Date.now();
+const sampleDaysAgo = (days: number, hour = 9): string => {
+  const d = new Date(SAMPLE_LOAD_TIME - days * 24 * 60 * 60 * 1000);
+  d.setHours(hour, 0, 0, 0);
+  return d.toISOString();
+};
+
+const SAMPLE_QUEUE_NOTICE =
+  'Illustrative onboarding requests. This page reads no onboarding store — the owners, teams, and dates are sample values chosen to show each status in the workflow.';
 
 const MOCK_ONBOARDING_QUEUE: OnboardingRequest[] = [
   {
@@ -300,11 +343,11 @@ const MOCK_ONBOARDING_QUEUE: OnboardingRequest[] = [
     requestedDataSources: [],
     testingRequirements: [],
     sandboxValidated: true,
-    approvals: [{ id: 'APR-001', approverRole: 'team-lead', approverName: 'Mike Johnson', status: 'pending', timestamp: '2024-01-15T10:30:00Z' }],
+    approvals: [{ id: 'APR-001', approverRole: 'team-lead', approverName: 'Mike Johnson', status: 'pending', timestamp: sampleDaysAgo(7, 10) }],
     status: 'pending-approval',
     currentStep: 6,
-    createdAt: '2024-01-10T09:00:00Z',
-    updatedAt: '2024-01-15T10:30:00Z',
+    createdAt: sampleDaysAgo(12),
+    updatedAt: sampleDaysAgo(7, 10),
     createdBy: 'sarah.chen@example.com',
     auditTrail: [],
   },
@@ -324,11 +367,11 @@ const MOCK_ONBOARDING_QUEUE: OnboardingRequest[] = [
     requestedDataSources: [],
     testingRequirements: [],
     sandboxValidated: true,
-    approvals: [{ id: 'APR-002', approverRole: 'auto', approverName: 'System', status: 'auto-approved', timestamp: '2024-01-14T14:00:00Z' }],
+    approvals: [{ id: 'APR-002', approverRole: 'auto', approverName: 'System', status: 'auto-approved', timestamp: sampleDaysAgo(8, 14) }],
     status: 'approved',
     currentStep: 7,
-    createdAt: '2024-01-12T11:00:00Z',
-    updatedAt: '2024-01-14T14:00:00Z',
+    createdAt: sampleDaysAgo(10, 11),
+    updatedAt: sampleDaysAgo(8, 14),
     createdBy: 'alex.rivera@example.com',
     auditTrail: [],
   },
@@ -351,8 +394,8 @@ const MOCK_ONBOARDING_QUEUE: OnboardingRequest[] = [
     approvals: [],
     status: 'testing',
     currentStep: 5,
-    createdAt: '2024-01-08T08:00:00Z',
-    updatedAt: '2024-01-13T16:00:00Z',
+    createdAt: sampleDaysAgo(14, 8),
+    updatedAt: sampleDaysAgo(9, 16),
     createdBy: 'james.park@example.com',
     auditTrail: [],
   },
@@ -372,11 +415,11 @@ const MOCK_ONBOARDING_QUEUE: OnboardingRequest[] = [
     requestedDataSources: [],
     testingRequirements: [],
     sandboxValidated: true,
-    approvals: [{ id: 'APR-003', approverRole: 'auto', approverName: 'System', status: 'auto-approved', timestamp: '2024-01-16T09:00:00Z' }],
+    approvals: [{ id: 'APR-003', approverRole: 'auto', approverName: 'System', status: 'auto-approved', timestamp: sampleDaysAgo(6, 9) }],
     status: 'deployed',
     currentStep: 7,
-    createdAt: '2024-01-05T10:00:00Z',
-    updatedAt: '2024-01-16T11:00:00Z',
+    createdAt: sampleDaysAgo(17, 10),
+    updatedAt: sampleDaysAgo(6, 11),
     createdBy: 'emily.zhang@example.com',
     auditTrail: [],
   },
@@ -397,13 +440,13 @@ const MOCK_ONBOARDING_QUEUE: OnboardingRequest[] = [
     testingRequirements: [],
     sandboxValidated: false,
     approvals: [
-      { id: 'APR-004', approverRole: 'security', approverName: 'Security Team', status: 'approved', timestamp: '2024-01-14T10:00:00Z' },
-      { id: 'APR-005', approverRole: 'compliance', approverName: 'Compliance Team', status: 'rejected', timestamp: '2024-01-15T14:00:00Z', comments: 'Missing bias testing documentation' },
+      { id: 'APR-004', approverRole: 'security', approverName: 'Security Team', status: 'approved', timestamp: sampleDaysAgo(8, 10) },
+      { id: 'APR-005', approverRole: 'compliance', approverName: 'Compliance Team', status: 'rejected', timestamp: sampleDaysAgo(7, 14), comments: 'Missing bias testing documentation' },
     ],
     status: 'rejected',
     currentStep: 6,
-    createdAt: '2024-01-03T09:00:00Z',
-    updatedAt: '2024-01-15T14:00:00Z',
+    createdAt: sampleDaysAgo(19),
+    updatedAt: sampleDaysAgo(7, 14),
     createdBy: 'david.kim@example.com',
     auditTrail: [],
   },
@@ -1543,6 +1586,14 @@ interface QueueDashboardProps {
 function QueueDashboard({ queue, onSelectRequest, onNewRequest }: QueueDashboardProps) {
   const [filter, setFilter] = useState<'all' | 'pending' | 'my-approvals' | 'completed' | 'blocked'>('all');
 
+  // Does the rendered queue actually contain sample rows? Checked against the
+  // sample ids rather than reading SHOW_SAMPLE_QUEUE, so a queue made entirely of
+  // the user's own saved drafts is not labelled illustrative.
+  const hasSampleRows = useMemo(
+    () => queue.some(r => MOCK_ONBOARDING_QUEUE.some(s => s.id === r.id)),
+    [queue],
+  );
+
   const filteredQueue = useMemo(() => {
     switch (filter) {
       case 'pending':
@@ -1570,7 +1621,10 @@ function QueueDashboard({ queue, onSelectRequest, onNewRequest }: QueueDashboard
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">Agent Onboarding Queue</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">Agent Onboarding Queue</h1>
+            {hasSampleRows && <MockDataBadge integration={SAMPLE_QUEUE_NOTICE} />}
+          </div>
           <p className="text-sm text-slate-500">Onboard agents the governed way — intake, risk triage, owner verification, and approval tracking before an agent goes live.</p>
         </div>
         <button
@@ -1581,6 +1635,25 @@ function QueueDashboard({ queue, onSelectRequest, onNewRequest }: QueueDashboard
           New Onboarding
         </button>
       </div>
+
+      {/* Provenance disclosure. The four tiles below and the table under them are
+          computed from whatever is in `queue`, which is the sample rows plus any
+          drafts this browser has saved. Nothing here is read from a backend, so the
+          counters are stated as what they are rather than left to imply a measured
+          intake pipeline. */}
+      {hasSampleRows && (
+        <div className="flex items-start gap-2 p-3 rounded-lg bg-amber-50/60 border border-dashed border-amber-200">
+          <Icon name="information-circle" className="w-4 h-4 text-amber-500 flex-shrink-0 mt-0.5" />
+          <div className="text-[11px] text-amber-800 leading-relaxed">
+            <span className="font-semibold">Illustrative queue.</span> This page reads no
+            onboarding store — the {MOCK_ONBOARDING_QUEUE.length} requests below are sample
+            records, one per workflow status, and their owners, teams, and dates are sample
+            values rather than measurements. The counters are over those samples plus any
+            drafts saved in this browser. <span className="font-semibold">New Onboarding</span> is
+            fully functional and your drafts persist locally.
+          </div>
+        </div>
+      )}
 
       {/* Stats Cards */}
       <div className="grid grid-cols-4 gap-4">
@@ -1728,9 +1801,11 @@ export default function AgentOnboardingWorkflow({ embedded = false }: AgentOnboa
     setDrafts(loadDrafts());
   }, []);
 
-  // Combine mock queue with saved drafts
+  // Combine the sample queue with saved drafts. With SHOW_SAMPLE_QUEUE off this is
+  // just the user's own drafts, and the dashboard renders its real empty state.
   const fullQueue = useMemo(() => {
-    return [...MOCK_ONBOARDING_QUEUE, ...drafts].sort(
+    const samples = SHOW_SAMPLE_QUEUE ? MOCK_ONBOARDING_QUEUE : [];
+    return [...samples, ...drafts].sort(
       (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
     );
   }, [drafts]);

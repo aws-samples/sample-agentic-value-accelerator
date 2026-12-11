@@ -27,6 +27,7 @@ import { Link } from 'react-router-dom';
 import { rowButtonProps } from './a11y';
 import { Icon } from './icons';
 import LiveBedrockEvals from './safety/LiveBedrockEvals';
+import LiveModelEvalLeaderboard from './safety/LiveModelEvalLeaderboard';
 import { MockDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 
@@ -154,6 +155,12 @@ export default function ModelEvaluations({ modelId }: { modelId?: string } = {})
       {/* Live AWS — real Bedrock evaluation jobs + per-metric scores from S3 */}
       <LiveBedrockEvals />
 
+      {/* Live AWS — every completed ModelEvaluation job ranked on its real S3 scores,
+          grouped by metric set because they are not all on a comparable scale. This is
+          the surface that answers "which model actually scored best"; the studio below
+          is illustrative per-case detail only. */}
+      <LiveModelEvalLeaderboard />
+
       {/* ══ Illustrative deep-dive studio — grouped container that mirrors the live
           zone above, so the live/illustrative boundary reads at a glance. Per-case
           judge explanations are shaped like the live job-results contract; real
@@ -162,7 +169,7 @@ export default function ModelEvaluations({ modelId }: { modelId?: string } = {})
         <div className="flex items-center gap-2 px-1 flex-wrap">
           <span className="w-2 h-2 rounded-full bg-slate-300" />
           <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">Evaluation Studio · illustrative</span>
-          <MockDataBadge integration="Per-case judge detail illustrative — live jobs & scores are in the panel above" />
+          <MockDataBadge integration="Per-case judge detail illustrative — real jobs, scores and cross-model ranking are in the two panels above" />
           <span className="text-[10px] text-slate-400">deep-dive: per-test-case prompt/response + judge explanations</span>
         </div>
 

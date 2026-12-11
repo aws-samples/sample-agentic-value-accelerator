@@ -60,12 +60,34 @@ class AwsScpPolicy(BaseModel):
 
 
 class AwsScpResponse(BaseModel):
-    """Preventive controls — the org's Service Control Policies."""
+    """Preventive controls — the org's Service Control Policies.
+
+    `truncated` is EXPLICIT rather than inferable from `note` prose. Two frontend
+    surfaces in this module already parse note text to decide whether a count is a
+    floor (ComplianceCenter and operations/RemediationPlaybooks), and each one's own
+    comment calls that the argument for fixing the endpoint instead. This is that fix
+    for SCPs: when it is True, every count below is a FLOOR, not a total.
+
+    The ListPolicies walk is capped by `PaginationConfig={"MaxItems": max_policies}`,
+    which used to disclose nothing at all - `total` was `len(policies)` and `note` was
+    set only in the unrelated "no custom SCPs exist" case, so an org with more SCPs than
+    the cap published the cap as its total under live=True.
+    """
 
     policies: List[AwsScpPolicy] = Field(default_factory=list)
-    total: int = 0
+    total: int = Field(0, description="Policies returned. A FLOOR when `truncated`.")
     aws_managed_count: int = 0
     custom_count: int = 0
+    truncated: bool = Field(
+        False, description="The ListPolicies walk hit its cap, so every count here is a floor"
+    )
+    target_counts_complete: bool = Field(
+        True,
+        description=(
+            "False when the per-policy attachment walk ran out of budget. Policies past that "
+            "point carry attached_target_count=None (unknown), never 0."
+        ),
+    )
     live: bool
     source: str
     note: Optional[str] = None

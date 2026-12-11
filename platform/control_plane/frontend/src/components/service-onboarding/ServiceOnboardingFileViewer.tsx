@@ -132,7 +132,10 @@ export default function ServiceOnboardingFileViewer() {
             <div className="mt-1 flex items-baseline gap-3">
               <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">Phase: {phaseLabel}</h1>
               <span className="text-xs font-mono text-slate-400">{slug}</span>
-              <span className="text-xs text-slate-500">{totalFiles} file{totalFiles === 1 ? '' : 's'}</span>
+              {/* '—' until the tree has actually answered. `tree` is null while loading and
+                  after a failed read, and "0 files" is a claim about the phase rather than
+                  about the request. A tree that really holds nothing still reads "0 files". */}
+              <span className="text-xs text-slate-500">{tree ? `${totalFiles} file${totalFiles === 1 ? '' : 's'}` : '—'}</span>
             </div>
           </div>
           <a

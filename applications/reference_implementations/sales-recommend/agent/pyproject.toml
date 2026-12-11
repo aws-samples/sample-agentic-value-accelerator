@@ -7,7 +7,7 @@ dependencies = [
     "strands-agents-tools>=0.1.0,<1.0",
     "bedrock-agentcore>=1.9.0,<2.0",
     "pydantic-settings>=2.0.0,<3.0",
-    "langfuse>=2.0.0,<3.0",
+    "langfuse>=3.14.0,<4",
 ]
 
 [build-system]

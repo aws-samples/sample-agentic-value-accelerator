@@ -18,6 +18,7 @@ from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 
 from core.cloudtrail_paging import lookup_events_paged
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_trail import AiCaller, AiCallersResponse, TrailEvent, TrailResponse
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,7 @@ class GovernTrailService:
 
     def _client(self):
         if self._ct is None:
-            self._ct = boto3.client("cloudtrail", region_name=self.region)
+            self._ct = aws_clients.client("cloudtrail", self.region)
         return self._ct
 
     def get_ai_activity(self, hours: int = 24, per_source: int = 25) -> TrailResponse:
@@ -94,9 +95,26 @@ class GovernTrailService:
         """Roll up distinct identities invoking AI services (shadow-AI signal).
 
         Aggregates CloudTrail Bedrock/SageMaker events by invoking identity, with
-        the sources and most-frequent actions per identity. `recognized` is left
-        False here — the caller (frontend) marks identities that match a governed
-        agent, since the registry lives on that side.
+        the sources and most-frequent actions per identity.
+
+        ~~`recognized` is left False here - the caller (frontend) marks identities that match
+        a governed agent, since the registry lives on that side.~~ **THAT HAND-OFF NEVER
+        HAPPENED, and this docstring is why nobody noticed for so long: it made a fabricated
+        default read as a deliberate division of labour.** Measured 2026-12-01: no frontend
+        code assigns `recognized` anywhere. Two sites read it; the only assignments are in
+        the data-lineage hook, on a different field that shares the name.
+
+        So the `False` reached the screen unmodified, and because the response also published
+        `unrecognized=len(callers)`, the command centre rendered a 2xl AMBER figure labelled
+        "unrecognized AI callers" that was arithmetically identical to the total on every
+        possible response - a tile structurally incapable of showing a smaller number.
+
+        `recognized` is `None` now and `unrecognized` is `None`: nobody has classified these
+        identities, and that is a different fact from classifying them and finding no match.
+        If recognition is implemented later it belongs HERE, where the caller identities are,
+        not in a consumer - and note the measured obstacle before trying: every identity in
+        this estate is a shared role (`llm-gateway-litellm-*-ecs-task`, `AgentCore-MicroVM-*`)
+        carrying no agent id or use-case id, so there may be nothing to match against.
         """
         try:
             client = self._client()
@@ -143,7 +161,9 @@ class GovernTrailService:
                     sources=sorted(b["sources"]),
                     top_actions=[a for a, _ in sorted(b["actions"].items(), key=lambda kv: kv[1], reverse=True)[:3]],
                     last_seen=b["last"],
-                    recognized=False,
+                    # None, not False. `False` would be a measured "this is not a governed
+                    # agent" and no code produces that measurement - see the model.
+                    recognized=None,
                 )
                 for ident, b in agg.items()
             ]
@@ -157,7 +177,10 @@ class GovernTrailService:
                 lookup.note,
             ]
             return AiCallersResponse(
-                callers=callers, total_callers=len(callers), unrecognized=len(callers),
+                # `unrecognized=None`, NOT `len(callers)`. The old form made the field
+                # arithmetically identical to `total_callers` on every response, so a count
+                # rendered as a finding. None means no classification was performed.
+                callers=callers, total_callers=len(callers), unrecognized=None,
                 window_hours=hours,
                 # A per-source lookup that FAILED leaves that source's callers out
                 # entirely. That is not a live answer about the account, so it degrades

@@ -29,6 +29,11 @@ import {
   tooltipStyle,
 } from './mockData';
 import { AGENT_SCOPE_META, type AgentScopeLevel } from './autonomyLadder';
+// `riskTier` is the codebase's one score→band function and it is `null in, null out`
+// ("An unscored agent is NOT 'low' — that tier reads as a clean bill"). `NOT_DETERMINED`
+// is the one label every unmeasured grouping key renders. Both are imported rather than
+// re-declared so this page cannot drift into a second, more forgiving banding rule.
+import { riskTier, NOT_DETERMINED, type RiskTier } from './fleetScaleData';
 import { rowButtonProps } from './a11y';
 import FleetScaleView from './FleetScaleView';
 import AttackSurfaceView from './AttackSurfaceView';
@@ -37,6 +42,14 @@ import AgentDrawer from './AgentDrawer';
 import { useAgentPolicies, type AgentPolicySummary } from './useAgentPolicies';
 import GovernTabs, { type GovernTab } from './GovernTabs';
 import { useAgentRegistry } from './useAgentRegistry';
+import {
+  isOwnerUnmeasured,
+  isVersionUnmeasured,
+  registryPopulation,
+  registryPopulationSubLabel,
+  REGISTRY_POPULATION_SOURCES,
+} from './agentRegistryProvenance';
+import { useFleetGovernanceFacts } from './useFleetGovernanceFacts';
 import { useGovernModels } from './useGovernModels';
 import {
   governAgentCoreApi,
@@ -47,11 +60,20 @@ import {
 } from '../../api/client';
 import InventoryConnectorsCard from './InventoryConnectorsCard';
 import AgentCorePostureCard from './AgentCorePostureCard';
+import ActOnAgentLink from './ActOnAgentLink';
+// `killSwitchAgentId` is no longer imported here: the prefix mapping it provided now lives
+// in `registryRowId.FLEET_PREFIX_BY_PLATFORM`, which `fleetAgentIdFromRowId` uses. One
+// fewer surface deriving the act id for itself.
 import { useAwsConnected } from './useAwsConnected';
 import HumanOversight from './HumanOversight';
 import A2AGovernance from './A2AGovernance';
 import AgentCoreEvaluations from './AgentCoreEvaluations';
 import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
+// `isMeasured` is the codebase's one measured-ness predicate (`typeof x === 'number'`).
+// Reused rather than re-declared: a second copy could drift into a truthiness test, which
+// is the exact bug the nullable CloudWatch metrics exist to expose.
+import { isMeasured } from './aiOpsDerive';
+import { NOT_MEASURED } from './KpiProvenance';
 import CoreBadge from './CoreBadge';
 import Drawer from './Drawer';
 import GovernPageLayout from './GovernPageLayout';
@@ -59,6 +81,7 @@ import { Icon, type IconName } from './icons';
 import { useSecurityHubAIInventory, type SecurityHubAIAsset, type AIAssetType } from './useSecurityHubAIInventory';
 import { DataSourceInfo, getPageDataSources } from './DataSourceInfo';
 import type { Formatter, ValueType, NameType } from 'recharts/types/component/DefaultTooltipContent';
+import { fleetAgentIdFromRowId } from './registryRowId';
 
 type TabId = 'agents' | 'fleet-scale' | 'attack-surface' | 'tools' | 'mcp' | 'permissions' | 'human-oversight' | 'a2a' | 'evaluations' | 'providers';
 
@@ -128,15 +151,268 @@ function ScopeBadge({ level }: { level: AgentScopeLevel }) {
 }
 
 /**
+ * Band chips for a DETERMINED risk score. There is deliberately no `null` entry: an
+ * undetermined score has no band, and `riskBandMeta[band]` can therefore never be indexed
+ * with one. The undetermined arm is rendered separately, in neutral slate — not emerald
+ * (which would read as a clean bill) and not rose (which would read as a finding).
+ */
+const riskBandMeta: Record<RiskTier, { label: string; chip: string }> = {
+  critical: { label: 'Critical', chip: 'bg-rose-50 text-rose-700 ring-rose-200' },
+  high:     { label: 'High',     chip: 'bg-orange-50 text-orange-700 ring-orange-200' },
+  medium:   { label: 'Medium',   chip: 'bg-amber-50 text-amber-700 ring-amber-200' },
+  low:      { label: 'Low',      chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200' },
+};
+
+/** The composite's three inputs, so "1 of 3 measured" is a count rather than a feeling. */
+const RISK_INPUT_COUNT = 3;
+
+/**
+ * The agent risk composite: a 0-100 score, its band, and WHICH of its inputs were real.
+ *
+ * THE DEFECT THIS REPLACES
+ * ------------------------
+ * The score was derived inline, per row, as:
+ *
+ *   const scopeContribution        = ((a.scopeLevel ?? 1) - 1) * 15;
+ *   const openIncidentContribution = (a.incidents?.openCount ?? 0) * 12;
+ *   const recentIncidentContrib    = Math.min((a.incidents?.count90d ?? 0) * 4, 16);
+ *   const riskScore = Math.max(8, Math.min(100, …the three… + 8));
+ *
+ * under a comment saying it existed "so agents don't all show an identical score". On a
+ * real estate it produced precisely that: `riskScore === 8` for EVERY agent.
+ *
+ * WHY 8, EVERY TIME. `useAgentRegistry`'s live mappers write a literal
+ * `incidents: { count90d: 0, openCount: 0 }` onto every discovered agent, so both incident
+ * terms were 0 BY CONSTRUCTION rather than by measurement; and each mapper writes a
+ * constant `scopeLevel` (3 for runtimes/harnesses/frontier, 2 for MCP servers, 1 for
+ * skills and memory stores — `inferScopeLevel` is a keyword guess over a deployment name
+ * that defaults to 3). 8 lands in the 0-24 **Low** band of this page's own declared scale:
+ * the single most reassuring verdict on offer, published for a fleet nothing had assessed.
+ * It also made `isHighRisk` (`>= 75`) incapable of firing for any agent, ever.
+ *
+ * NOTE WHAT THE OLD `?.` / `??` WERE: TYPE no-ops. `scopeLevel` and `incidents` are both
+ * REQUIRED, non-nullable fields on `AgentRegistryEntry`, so nothing was ever actually
+ * coalesced. The values were PRESENT AND INVENTED, which is why widening a type was never
+ * going to be the fix. The fix is knowing which SOURCE produced each input, and excluding
+ * the ones no source did. The governing fact is stated on `ScaleAgent` in
+ * fleetScaleData.ts: "on a real Bedrock/AgentCore estate AWS publishes no environment tag,
+ * no autonomy scope and no per-agent incident count… Render null as 'not determined';
+ * never `?? 0`."
+ */
+interface AgentRiskComposite {
+  /**
+   * 0-100, or `null` when NOT ONE of the three inputs was measured. `number | null` and
+   * THE NULL IS THE POINT: an agent nobody could score is not a low-risk agent. Null is
+   * excluded from the band, from `isHighRisk` and from every count — never defaulted.
+   */
+  score: number | null;
+  /** The band of `score`. `null` when there is no score; never defaulted to 'low'. */
+  band: RiskTier | null;
+  /** How many of the three inputs were measured. `0` ⇒ `score` is `null`. */
+  measuredInputs: number;
+  /** Always `RISK_INPUT_COUNT`; carried so a renderer can print "1 of 3". */
+  totalInputs: number;
+  /**
+   * SOME inputs measured, but not all. Every contribution is non-negative and an
+   * unmeasured one contributes nothing, so a partial score is a FLOOR — it can only
+   * understate. It is therefore safe to compare against a high-risk threshold, but it must
+   * NOT be rendered as a confident band verdict.
+   */
+  partial: boolean;
+  /** Where the score came from. `'none'` ⇔ `score === null`. */
+  source: 'declared' | 'derived' | 'none';
+  /**
+   * Measured open-incident count for this agent: `number | null`, and a measured `0`
+   * stays `0`. Kept on the composite because the Incidents cell needs the same
+   * distinction and must not fall back to the mapper's literal zero.
+   */
+  openIncidents: number | null;
+  /** One line per input — what it contributed, or why it could not. For the cell title. */
+  basis: string[];
+}
+
+/**
+ * Build the composite from the inputs that were actually measured.
+ *
+ * `measuredOpenIncidents` is the fleet service's join against the Operations store
+ * (`useFleetGovernanceFacts.openIncidentsByName`), which is the ONLY real per-agent
+ * incident source in this page: a name absent from that map is unmeasured, and a name
+ * present with `0` is a measured zero.
+ */
+function deriveRiskComposite(
+  a: AgentRegistryEntry,
+  opts: { isDemo: boolean; measuredOpenIncidents: number | null },
+): AgentRiskComposite {
+  // INPUT 2 is resolved first because the Incidents cell needs it whether or not the
+  // composite scores. Seeded rows author their incident counts (the number IS the data);
+  // a live row is measured only when the fleet service reported it. `!== null`, never
+  // `|| 0`, so a measured zero survives.
+  const openIncidents: number | null = opts.isDemo
+    ? a.incidents.openCount
+    : opts.measuredOpenIncidents;
+
+  // A seeded row that DECLARES a score (all 11 EXTERNAL_AGENTS do; the 6 AGENT_REGISTRY
+  // rows do not) is taken at its word — the declaration is the datum. `!= null` rather
+  // than `??`-ing into the derivation so a declared `0` survives as 0 and bands Low.
+  if (opts.isDemo && a.riskScore != null) {
+    const declared = Math.max(0, Math.min(100, a.riskScore));
+    return {
+      score: declared,
+      band: riskTier(declared),
+      measuredInputs: RISK_INPUT_COUNT,
+      totalInputs: RISK_INPUT_COUNT,
+      partial: false,
+      source: 'declared',
+      openIncidents,
+      basis: ['Score is declared by the seeded registry entry, not derived.'],
+    };
+  }
+
+  // INPUT 1 — autonomy scope. Real only on a seeded row. No AWS API publishes an autonomy
+  // scope, which is exactly what the "High-Scope (L3+)" KPI card below says in its own
+  // badge; for a live row `a.scopeLevel` is the mapper's constant, so it is excluded.
+  const scopeLevel: AgentScopeLevel | null = opts.isDemo ? a.scopeLevel : null;
+
+  // INPUT 3 — incidents in the last 90 days. Seeded rows author it. Nothing measures it
+  // live: the fleet exceptions queue publishes an OPEN count only, and the live mapper's
+  // `count90d: 0` is a literal. Excluded rather than charged as "no recent incidents".
+  const incidents90d: number | null = opts.isDemo ? a.incidents.count90d : null;
+
+  const basis: string[] = [];
+  let measuredInputs = 0;
+
+  let scopeContribution = 0;
+  if (scopeLevel !== null) {
+    measuredInputs++;
+    scopeContribution = (scopeLevel - 1) * 15; // 0, 15, 30, 45
+    basis.push(`Autonomy scope L${scopeLevel} → +${scopeContribution}`);
+  } else {
+    basis.push('Autonomy scope NOT MEASURED — no AWS API publishes one, so it is excluded (not treated as L1).');
+  }
+
+  let openIncidentContribution = 0;
+  if (openIncidents !== null) {
+    measuredInputs++;
+    openIncidentContribution = openIncidents * 12;
+    basis.push(`${openIncidents} open incident${openIncidents === 1 ? '' : 's'} (measured) → +${openIncidentContribution}`);
+  } else {
+    basis.push('Open incidents NOT MEASURED — this agent was not in the fleet service’s incident join, so it is excluded (not treated as zero).');
+  }
+
+  let recentIncidentContribution = 0;
+  if (incidents90d !== null) {
+    measuredInputs++;
+    recentIncidentContribution = Math.min(incidents90d * 4, 16);
+    basis.push(`${incidents90d} incident${incidents90d === 1 ? '' : 's'} in 90d → +${recentIncidentContribution} (capped at 16)`);
+  } else {
+    basis.push('90-day incident count NOT MEASURED — no live source publishes one, so it is excluded.');
+  }
+
+  if (measuredInputs === 0) {
+    // Null, not 8, and not 0. Returning the old floor here is the whole defect: the `+8`
+    // baseline WAS the entire score for every live agent, and it banded Low.
+    return {
+      score: null,
+      band: null,
+      measuredInputs: 0,
+      totalInputs: RISK_INPUT_COUNT,
+      partial: false,
+      source: 'none',
+      openIncidents,
+      basis,
+    };
+  }
+
+  // The `+8` baseline means "any agent carries some inherent risk". It is charged ONLY
+  // once at least one input is measured, so it can no longer stand in for a score.
+  const score = Math.min(
+    100,
+    8 + scopeContribution + openIncidentContribution + recentIncidentContribution,
+  );
+  return {
+    score,
+    band: riskTier(score),
+    measuredInputs,
+    totalInputs: RISK_INPUT_COUNT,
+    partial: measuredInputs < RISK_INPUT_COUNT,
+    source: 'derived',
+    openIncidents,
+    basis,
+  };
+}
+
+/**
+ * Per-agent CloudWatch AgentCore telemetry (AWS/Bedrock-AgentCore), keyed by runtime name.
+ *
+ * Every field is `number | null` because the backend collector no longer coerces an empty
+ * CloudWatch series to 0.0: `null` means "the series was queried and returned no datapoints",
+ * `0` means "measured, and it is zero". The three series are measured INDEPENDENTLY, so a row
+ * is kept whenever CloudWatch knows the runtime at all and each value carries its own
+ * measured-ness. Dropping the row instead would conflate "this runtime published no
+ * datapoints" with "this runtime is not an AgentCore runtime at all", and coercing to 0 would
+ * turn an unmeasured error count into a clean bill of health. Test with `isMeasured`.
+ */
+type PerAgentMetric = { invocations: number | null; latencyMs: number | null; errors: number | null };
+
+/**
  * A registry row with every honesty-relevant field resolved.
  *  - `isDemo`            — row came from seeded data (AGENT_REGISTRY / EXTERNAL_AGENTS)
  *  - `invocationsKnown`  — we actually measured invocations (vs. a placeholder 0)
  *  - `tagEvidence`       — the Resource Groups Tagging record this agent joined to
  */
+/**
+ * The fleet kill-switch target for a registry row, or why there isn't one.
+ *
+ * THIS FUNCTION EXISTS BECAUSE THE TWO SURFACES DO NOT SHARE AN IDENTITY. A registry row
+ * id is minted client-side as `live-<platform>-<id>` (`useAgentRegistry.ts:281`), while
+ * every fleet and kill-switch endpoint keys agents as `agentcore-<runtimeId>` /
+ * `bedrock-<agentId>` (`killSwitchAgentId` in `agentKillSwitchDerive`). So the prefix has
+ * to be un-minted and re-minted, which is the same regex surgery `tagEvidenceFor` already
+ * performs a few hundred lines below. That is a defect in the module, not a helper worth
+ * being proud of: there are nine distinct ways this codebase names the same AWS agent, and
+ * the real fix is one id minted by one function. Until then, this is the honest conversion
+ * and it REFUSES rather than guesses.
+ *
+ * The bare id is not an acceptable fallback. The backend probes both control planes when
+ * given an unprefixed id and silently picks whichever answers, so a wrong-platform guess
+ * would arm a Deny against a different agent than the row the operator clicked.
+ *
+ * Every refusal carries a sentence. A disabled control with no reason is indistinguishable
+ * from a bug, and on this surface the commonest refusal (a seeded demo row) is a property
+ * of the ROW rather than a failure, which the operator cannot know unless told.
+ */
+export function fleetActTargetFor(
+  row: Pick<AgentRegistryEntry, 'id' | 'name'> & { isDemo?: boolean },
+): { killSwitchId: string | null; disabledReason?: string } {
+  // DELEGATES to `registryRowId.fleetAgentIdFromRowId`. This function used to carry its
+  // own `/^live-(agentcore-runtime|bedrock-agent)-(.+)$/` and its own prefix mapping —
+  // a third copy of the conversion, alongside `tagEvidenceFor`'s regex below and the two
+  // inline mint sites in `useAgentRegistry.ts`. The refusal reasons moved with it, so the
+  // sentences an operator reads are now defined once beside the conversion that produces
+  // them rather than restated per call site.
+  const target = fleetAgentIdFromRowId(row.id, { isDemo: row.isDemo });
+  return { killSwitchId: target.fleetAgentId, disabledReason: target.reason };
+}
+
 type RegistryRow = AgentRegistryEntry & {
   provider: AgentProvider;
   governanceStatus: GovernanceStatus;
-  riskScore: number;
+  /**
+   * The risk assessment, whose `score` is `number | null`.
+   *
+   * This REPLACES a `riskScore: number` field that every row carried. Two reasons it is a
+   * composite under a new name rather than a widened `riskScore`:
+   *
+   *  1. The score alone cannot say how much of itself was measured, and a partial score
+   *     must declare that it is a floor rather than a verdict.
+   *  2. `AgentRegistryEntry.riskScore` is `number | undefined`, which cannot express
+   *     "assessed, and the answer is no score". Intersecting a `number | null` over it
+   *     would collapse back to `number`, and three sibling components take these rows as
+   *     plain `AgentRegistryEntry[]`. The base field is therefore left exactly as the seed
+   *     wrote it — AUTHORED OR ABSENT, never fabricated — and nothing reads it directly.
+   *     Read `row.risk`, never `row.riskScore ?? 0`.
+   */
+  risk: AgentRiskComposite;
   isDemo: boolean;
   invocationsKnown: boolean;
   tagEvidence?: AwsGovernanceTaggedResource;
@@ -148,7 +424,14 @@ function normalizeDemoRow(a: AgentRegistryEntry): RegistryRow {
     ...a,
     provider: a.provider ?? ('aws' as AgentProvider),
     governanceStatus: a.governanceStatus ?? 'unknown',
-    riskScore: a.riskScore ?? 0,
+    // The old line here was `riskScore: a.riskScore ?? 0`, which rendered a fabricated
+    // `0` — the bottom of the Low band, i.e. "no risk at all" — for any seeded entry that
+    // declared no score. All 11 EXTERNAL_AGENTS happen to declare one, so it never fired
+    // today, but it is the dangerous form and it was the only thing standing between the
+    // next undeclared seed row and a confident zero. A seeded row's inputs are authored,
+    // so it is scored from them; `measuredOpenIncidents` is null because the live incident
+    // join does not cover seeded rows (and would be ignored: `isDemo` prefers the author).
+    risk: deriveRiskComposite(a, { isDemo: true, measuredOpenIncidents: null }),
     isDemo: true,
     invocationsKnown: true,
   };
@@ -182,6 +465,14 @@ function tagEvidenceFor(
  *     never reach it and we do not synthesize it.
  *  2. Open incidents > 0 → 'review_needed'. A real negative signal outranks good tags:
  *     an agent with an open incident is not "compliant" just because it is tagged.
+ *     THE COUNT MUST BE THE MEASURED ONE. This test used to read
+ *     `(a.incidents?.openCount ?? 0) > 0`, and `a.incidents.openCount` is the live
+ *     mapper's literal `0` for every discovered agent — so a documented precedence rule
+ *     could not fire for a single live row, and a tagged agent with a real open incident
+ *     was published 'compliant'. `measuredOpenIncidents` is the fleet service's join
+ *     against the Operations store: `null` means unmeasured (the rule abstains and
+ *     precedence falls through to the tag evidence), and a measured `0` correctly does
+ *     NOT trigger the rule.
  *  3. Joined to a tagged AI-estate resource:
  *       governed && has_owner → 'compliant'      (governance tag AND an accountable owner)
  *       otherwise             → 'review_needed'  (present in the estate, tags incomplete)
@@ -194,12 +485,27 @@ function tagEvidenceFor(
 function deriveGovernanceStatus(
   a: AgentRegistryEntry,
   evidence: AwsGovernanceTaggedResource | undefined,
+  /** Measured open incidents for this agent. `null` = unmeasured, so rule 2 abstains. */
+  measuredOpenIncidents: number | null,
 ): GovernanceStatus {
   if (a.governanceStatus) return a.governanceStatus;
-  if ((a.incidents?.openCount ?? 0) > 0) return 'review_needed';
+  if (measuredOpenIncidents !== null && measuredOpenIncidents > 0) return 'review_needed';
   if (evidence) return evidence.governed && evidence.has_owner ? 'compliant' : 'review_needed';
   return 'unknown';
 }
+
+// `PLACEHOLDER_OWNERS` and `isOwnerUnmeasured` MOVED to `agentRegistryProvenance.ts`,
+// where they are importable and value-assertable. Two reasons, both measured:
+//
+//   * the set covered exactly ONE of the five owner literals the mappers write
+//     ('AWS Account'), so 'Platform Team', 'AWS Frontier Agents', 'Build Module' x5 and
+//     'Platform' rendered as measured owners in the same column, beside rows correctly
+//     showing NOT MEASURED for the identical fabrication; and
+//   * `AgentDrawer` and `useFleetScale` both need the predicate, and neither could reach
+//     it from inside this component.
+//
+// See that module's header for the three-state argument and for why this is deliberately
+// NOT wired into `isOwnerless`.
 
 export default function AgentRegistry() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -373,48 +679,35 @@ export default function AgentRegistry() {
       highRiskCount: assets.filter(a => a.highestSeverity === 'HIGH').length,
     };
   }, [securityHubRaw]);
-  const [importDrawerOpen, setImportDrawerOpen] = useState(false);
-  const [selectedForImport, setSelectedForImport] = useState<Set<string>>(new Set());
-  const [importToast, setImportToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const [unregisteredDrawerOpen, setUnregisteredDrawerOpen] = useState(false);
 
-  // Clear toast after 4 seconds
-  useEffect(() => {
-    if (importToast) {
-      const timer = setTimeout(() => setImportToast(null), 4000);
-      return () => clearTimeout(timer);
-    }
-  }, [importToast]);
-
-  const handleToggleAssetSelection = (assetId: string) => {
-    setSelectedForImport(prev => {
-      const next = new Set(prev);
-      if (next.has(assetId)) {
-        next.delete(assetId);
-      } else {
-        next.add(assetId);
-      }
-      return next;
-    });
-  };
-
-  const handleSelectAllUnregistered = () => {
-    if (selectedForImport.size === securityHubInventory.unregisteredAssets.length) {
-      setSelectedForImport(new Set());
-    } else {
-      setSelectedForImport(new Set(securityHubInventory.unregisteredAssets.map(a => a.id)));
-    }
-  };
-
-  const handleImportSelected = () => {
-    // In a real implementation, this would call an API to create registry entries
-    // For now, simulate success and show toast
-    const count = selectedForImport.size;
-    setImportToast({ message: `Successfully imported ${count} asset${count !== 1 ? 's' : ''} to the registry`, type: 'success' });
-    setSelectedForImport(new Set());
-    setImportDrawerOpen(false);
-    // Refresh the Security Hub inventory to update registration status
-    securityHubInventory.refresh();
-  };
+  // THERE IS NO IMPORT ACT HERE, AND THIS SURFACE MUST NOT IMPLY ONE.
+  //
+  // Until 2026-11-12 this drawer carried asset checkboxes and an "Import N Assets to
+  // Registry" button whose handler was:
+  //
+  //     // In a real implementation, this would call an API to create registry entries
+  //     // For now, simulate success and show toast
+  //     setImportToast({ message: `Successfully imported ${count} assets...`, type: 'success' })
+  //
+  // i.e. it rendered an EMERALD SUCCESS TOAST asserting a write that never happened, then
+  // called securityHubInventory.refresh(), which returned the same unregistered assets --
+  // so the UI contradicted its own success message on the very next render. A user who
+  // clicked it would believe the registry had been populated and that the governance gap
+  // was closed. That is the worst class of defect this module can ship: not a wrong
+  // number, but a fabricated ACT.
+  //
+  // The selection state, the two selection handlers and the toast are all deleted rather
+  // than disabled, because act-SHAPED affordances that lead nowhere are the thing being
+  // removed. What remains is a read: the unregistered population is a real, measured
+  // finding and is worth surfacing on its own.
+  //
+  // Registration is a real capability and it lives elsewhere -- POST /api/v1/agents, via
+  // the "Deploy to Registry" button on /registry/agents (App.tsx route verified
+  // 2026-11-12; the button is AgentsLanding.tsx:481). The drawer now POINTS there instead
+  // of pretending to do it. Wiring Security Hub assets into that endpoint means mapping a
+  // SecurityHubAIAsset onto an AgentCreate payload and deciding the approval path, which
+  // is a feature, not a honesty fix, and is deliberately not done here.
 
   // Live CloudWatch AWS/Bedrock runtime metrics, joined to agents by their model.
   // agent.model is a keyword (opus/sonnet/haiku/nova/claude/bedrock); we match it
@@ -435,7 +728,13 @@ export default function AgentRegistry() {
             // one keyword pool by traffic (Σ(metric·invocations)/Σinvocations)
             // rather than reporting the single worst model.
             latencyMs: totalInv > 0 ? (prev.latencyMs * prev.invocations + m.avg_latency_ms * m.invocations) / totalInv : 0,
-            errorPct: totalInv > 0 ? (prev.errorPct * prev.invocations + m.error_rate_pct * m.invocations) / totalInv : 0,
+            // An unmeasured error rate contributes NOTHING to the weighted mean rather
+            // than contributing a zero. `(m.error_rate_pct ?? 0) * m.invocations` would
+            // drag the fleet rate toward 0 in proportion to how much traffic was
+            // unmeasured -- i.e. the more blind we are, the healthier it looks.
+            errorPct: m.error_rate_pct === null || totalInv === 0
+              ? prev.errorPct
+              : (prev.errorPct * prev.invocations + m.error_rate_pct * m.invocations) / totalInv,
           });
         }
       }
@@ -463,35 +762,99 @@ export default function AgentRegistry() {
   // Real PER-AGENT runtime metrics (CloudWatch AWS/Bedrock-AgentCore), keyed by
   // runtime name. Only agents with actual traffic emit these — the rest fall back
   // to the model-level number below. This is genuine per-agent telemetry.
-  const [agentMetrics, setAgentMetrics] = useState<Record<string, { invocations: number; latencyMs: number; errors: number }>>({});
+  //
+  // Every field is `number | null` (see PerAgentMetric): the row is kept even when a field
+  // is absent, because the three series are measured independently.
+  const [agentMetrics, setAgentMetrics] = useState<Record<string, PerAgentMetric>>({});
   useEffect(() => {
     let cancelled = false;
     governAgentCoreApi.agentMetrics(30)
       .then(r => {
         if (cancelled || !r.live) return;
-        const m: Record<string, { invocations: number; latencyMs: number; errors: number }> = {};
-        for (const a of r.by_agent) m[a.runtime_name.toLowerCase()] = { invocations: a.invocations, latencyMs: a.avg_latency_ms, errors: a.errors };
+        // KEYED BY LOWERCASED RUNTIME NAME, and that is legitimate here in a way most of
+        // this module's name joins are not: CloudWatch publishes AgentCore runtime metrics
+        // with the runtime NAME as the dimension value, so the name is AWS's own key for
+        // this series. There is no id to prefer.
+        //
+        // Two guards it lacked. An EMPTY name must never become a key: `m['']` would then
+        // exist, and the lookup at the row mapper below reads
+        // `agentMetrics[(a.name ?? '').toLowerCase()]`, so every nameless agent would be
+        // handed that row's invocations, latency and error count as its own measured
+        // telemetry. And a COLLISION must not silently overwrite: two runtimes whose names
+        // differ only by case collapse to one key, and the last one written would win
+        // while the other reported the first one's numbers. Measured against this account
+        // on 2026-11-12: 38 agents, 38 distinct lowercased names, 0 empty — so neither
+        // fires today, which makes them landmines rather than live faults.
+        const m: Record<string, PerAgentMetric> = {};
+        const collisions: string[] = [];
+        for (const a of r.by_agent) {
+          const key = (a.runtime_name ?? '').trim().toLowerCase();
+          if (!key) continue;
+          if (key in m) { collisions.push(key); continue; }
+          m[key] = { invocations: a.invocations, latencyMs: a.avg_latency_ms, errors: a.errors };
+        }
+        if (collisions.length > 0) {
+          // First writer wins and the rest are dropped rather than overwriting, because
+          // attributing one runtime's telemetry to another is worse than attributing it to
+          // neither. Logged so the ambiguity is discoverable instead of silent.
+          console.warn(
+            `[AgentRegistry] ${collisions.length} AgentCore runtime name(s) collide `
+            + `case-insensitively (${collisions.join(', ')}). Per-agent telemetry for the `
+            + `duplicates is dropped, not merged: CloudWatch keys these metrics by name, `
+            + `so there is no id to disambiguate them with.`,
+          );
+        }
         setAgentMetrics(m);
       })
       .catch(() => {});
     return () => { cancelled = true; };
   }, []);
 
-  // Normalized registry row. `provider` / `governanceStatus` / `riskScore` are optional on
+  // The authoritative ownership and incident measurements, which the discovery APIs
+  // cannot produce. `countAttention`'s `ownerless` is still correct for the FILTER CHIPS
+  // (it has to match the rows the table renders), but it is wrong as a KPI: the live
+  // mapper stamps `owner: 'AWS Account'` on every discovered agent, so the chip test
+  // never fires for a live row and the headline read 0 ownerless against a fleet the
+  // server measures as 8. The server joins the use-case declarations; trust it.
+  // Deliberately NOT gated on `awsConnected`: both fleet responses carry their own
+  // `live` flag, so gating on an unrelated ListFoundationModels probe would only add a
+  // render-order race in which the measured count briefly reads "unmeasured".
+  //
+  // MOVED ABOVE `awsAgents` (it used to sit below the KPI block): its
+  // `openIncidentsByName` map is the only MEASURED per-agent incident source on this page,
+  // and it is now an input to each row's risk composite rather than only a KPI sub-line.
+  const govFacts = useFleetGovernanceFacts();
+
+  // Normalized registry row. `provider` / `governanceStatus` are optional on
   // AgentRegistryEntry; we always resolve them here so every consumer sees one shape.
   // `isDemo` and `invocationsKnown` are the honesty flags the KPIs and table depend on.
   const awsAgents = useMemo<RegistryRow[]>(() => agentRegistry.agents.map(a => {
-    // Derive a 0-100 risk score from the agent's actual scope and incident posture
-    // (canonical scale: 0-24 Low / 25-49 Medium / 50-74 High / 75+ Critical) rather
-    // than a flat constant, so agents don't all show an identical score.
-    const scopeContribution = ((a.scopeLevel ?? 1) - 1) * 15; // 0,15,30,45
-    const openIncidentContribution = (a.incidents?.openCount ?? 0) * 12;
-    const recentIncidentContribution = Math.min((a.incidents?.count90d ?? 0) * 4, 16);
-    const riskScore = Math.max(8, Math.min(100, scopeContribution + openIncidentContribution + recentIncidentContribution + 8));
-
     const isDemo = !liveAgentIds.has(a.id);
+    // The risk composite, replacing an inline derivation that scored EVERY live agent 8
+    // (= Low) out of three invented inputs — see deriveRiskComposite for the full autopsy.
+    // Keyed by NAME, matching the drawer's lookup below: the fleet service keys agents as
+    // `bedrock-*`/`agentcore-*` while a registry row id is `live-<platform>-<id>`.
+    // `.get()` returning `undefined` means UNMEASURED (that map holds only the names the
+    // server actually answered for), so it is normalised to `null` — never to 0.
+    const measuredOpenIncidents = govFacts.openIncidentsByName.get(a.name ?? '') ?? null;
+    const risk = deriveRiskComposite(a, { isDemo, measuredOpenIncidents });
+
     const evidence = tagEvidenceFor(a.id, tagEvidenceByResourceId);
-    const perAgentMetric = agentMetrics[(a.name ?? '').toLowerCase()];
+    // `a.name ? … : undefined`, not `agentMetrics[(a.name ?? '').toLowerCase()]`. The old
+    // form looked up the EMPTY-STRING key for a nameless agent, which the sibling lookup
+    // further down this same file already guarded against — the two call sites disagreed
+    // about whether `''` is a valid key. The map no longer stores an empty key either, so
+    // this is belt-and-braces rather than the only defence, but a lookup that can ask for
+    // `''` is one refactor away from handing an arbitrary runtime's telemetry to every
+    // unnamed agent.
+    const perAgentMetric = a.name ? agentMetrics[a.name.trim().toLowerCase()] : undefined;
+    // The invocation count is only usable when CloudWatch actually measured it. A row that
+    // exists with `invocations: null` is NOT evidence of traffic and NOT evidence of idleness
+    // — it is the absence of a datapoint, so it must not replace the mapper's placeholder or
+    // flip `invocationsKnown`. A measured 0 is kept: that one genuinely means "ran nothing".
+    const measuredInvocations = perAgentMetric && isMeasured(perAgentMetric.invocations)
+      ? perAgentMetric.invocations
+      : null;
 
     return {
       ...a,
@@ -499,23 +862,30 @@ export default function AgentRegistry() {
       // used to push them into the AWS bucket. They keep 'aws' for table display (they
       // model AWS-hosted agents) but `isDemo` keeps them out of every live rollup.
       provider: a.provider ?? ('aws' as AgentProvider),
-      governanceStatus: deriveGovernanceStatus(a, evidence),
-      riskScore,
+      // `risk.openIncidents` is the measured count (or null) — the same value rule 2 of
+      // deriveGovernanceStatus needs, so the two verdicts can never disagree about it.
+      governanceStatus: deriveGovernanceStatus(a, evidence, risk.openIncidents),
+      risk,
       isDemo,
       tagEvidence: evidence,
       // Real CloudWatch AgentCore telemetry wins over the mapper's placeholder zero.
       // Only invocations are substituted: the endpoint reports avg_latency_ms, which is
       // not a p95, so p95LatencyMs is deliberately left alone rather than mislabelled.
-      metrics: perAgentMetric && !isDemo
-        ? { ...a.metrics, invocations30d: perAgentMetric.invocations }
+      metrics: measuredInvocations !== null && !isDemo
+        ? { ...a.metrics, invocations30d: measuredInvocations }
         : a.metrics,
       // Honesty: every live mapper in useAgentRegistry hardcodes invocations30d: 0, so a
       // zero there means "not measured", not "idle". Only claim the count is known when
-      // the entry is seeded demo data (where the number IS the data) or when real
-      // per-agent CloudWatch AgentCore telemetry exists for it.
-      invocationsKnown: isDemo || !!perAgentMetric,
+      // the entry is seeded demo data (where the number IS the data) or when CloudWatch
+      // AgentCore returned a MEASURED per-agent count. The presence of a metrics row is not
+      // enough — an existing row whose `invocations` is null measured nothing, and treating
+      // it as known would put the placeholder 0 on screen as a confident "idle".
+      invocationsKnown: isDemo || measuredInvocations !== null,
     };
-  }), [agentRegistry.agents, liveAgentIds, tagEvidenceByResourceId, agentMetrics]);
+    // `govFacts.openIncidentsByName` is in the dep list because the rows' risk composites
+    // are built from it: without it the first paint's unmeasured scores would stick after
+    // the incident join arrived.
+  }), [agentRegistry.agents, liveAgentIds, tagEvidenceByResourceId, agentMetrics, govFacts.openIncidentsByName]);
 
   const allAgents = useMemo<RegistryRow[]>(
     () => [...awsAgents, ...EXTERNAL_AGENTS.map(normalizeDemoRow)],
@@ -594,10 +964,29 @@ export default function AgentRegistry() {
   }, [mcpLive, mcpGateways, buildMcpServers]);
 
   // Prefer real per-agent metrics (matched by name); else model-level fallback.
-  const liveMetricsFor = (a: { provider?: AgentProvider; model?: string; name?: string }) => {
+  //
+  // The per-agent branch returns nullable figures on purpose: each CloudWatch series is
+  // measured independently, so invocations / latency / error rate can each be absent while
+  // the others are real. Callers must render an absent one as NOT_MEASURED.
+  const liveMetricsFor = (a: { provider?: AgentProvider; model?: string; name?: string }): {
+    invocations: number | null;
+    latencyMs: number | null;
+    errorPct: number | null;
+    perAgent: boolean;
+  } | undefined => {
     if (a.provider !== 'aws') return undefined;
     const pa = a.name ? agentMetrics[a.name.toLowerCase()] : undefined;
-    if (pa) return { invocations: pa.invocations, latencyMs: pa.latencyMs, errorPct: pa.invocations > 0 ? +(pa.errors / pa.invocations * 100).toFixed(2) : 0, perAgent: true };
+    if (pa) {
+      // An error RATE needs both operands measured and a non-zero denominator. The old
+      // `pa.invocations > 0 ? … : 0` reported "0% errors" whenever either side was missing,
+      // which is the most reassuring number this cell could invent.
+      const errorPct = isMeasured(pa.errors) && isMeasured(pa.invocations) && pa.invocations > 0
+        ? +((pa.errors / pa.invocations) * 100).toFixed(2)
+        : null;
+      return { invocations: pa.invocations, latencyMs: pa.latencyMs, errorPct, perAgent: true };
+    }
+    // Model-level metrics (AwsModelRuntimeMetrics) are non-nullable on the wire, so this
+    // branch has no unmeasured state — it is absent or it is measured.
     const ml = metricsLive ? modelMetricsByKeyword.get((a.model || '').toLowerCase()) : undefined;
     return ml ? { ...ml, perAgent: false } : undefined;
   };
@@ -609,9 +998,30 @@ export default function AgentRegistry() {
     // that zero as "idle" would mark the whole discovered fleet inactive. Only assert
     // inactivity when the invocation count was actually measured.
     const isInactive = a.invocationsKnown && a.metrics.invocations30d === 0 && a.status === 'production';
-    const isHighRisk = (a.riskScore ?? 0) >= 75 || a.incidents.openCount > 0;
+    // THE OLD TEST: `(a.riskScore ?? 0) >= 75 || a.incidents.openCount > 0`.
+    //
+    // Both halves were unmeasurable. `riskScore` was the 8-for-everyone constant, so the
+    // first half could not fire for any agent in the estate; `a.incidents.openCount` is
+    // the live mapper's literal `0`, so neither could the second. The chip therefore read
+    // "High Risk 0" on a fleet nothing had assessed — and the `?? 0` meant that even once
+    // the score became nullable, an UNSCORED agent would have been silently classified
+    // SAFE by falling to 0.
+    //
+    // Now: null is excluded from the verdict entirely (it is counted as
+    // `riskNotDetermined` below instead, so "0 high risk" is never read as a clean bill),
+    // and each half must be MEASURED to fire. A partial score is allowed to trip the
+    // threshold because every contribution is non-negative — a partial score is a floor,
+    // so `>= 75` on one is still a true statement about the agent.
+    const isHighRisk =
+      (a.risk.score !== null && a.risk.score >= 75)
+      || (a.risk.openIncidents !== null && a.risk.openIncidents > 0);
+    // Measured ABSENCE of a score. Deliberately NOT folded into `isHighRisk` (that would
+    // invent ~38 critical findings) and deliberately not left implicit (that would let an
+    // unassessed fleet render as an assessed-and-fine one). It is reported as its own
+    // number, the way FleetSummary.riskNotDetermined is kept out of `risk.low`.
+    const riskNotDetermined = a.risk.score === null;
     const needsReview = a.governanceStatus === 'review_needed' || a.governanceStatus === 'blocked';
-    return { isOwnerless, isInactive, isHighRisk, needsReview, needsAttention: isOwnerless || isInactive || isHighRisk || needsReview };
+    return { isOwnerless, isInactive, isHighRisk, riskNotDetermined, needsReview, needsAttention: isOwnerless || isInactive || isHighRisk || needsReview };
   };
 
   const filteredAgents = useMemo(() => allAgents.filter(a => {
@@ -636,20 +1046,29 @@ export default function AgentRegistry() {
   //  • tableAttention — the filter chips, which must match the rows the table renders
   //                     (the table intentionally shows live + demo)
   const countAttention = (list: RegistryRow[]) => {
-    let ownerless = 0, inactive = 0, highRisk = 0, total = 0;
+    // `riskNotDetermined` and `riskScored` are the denominator for `highRisk`. Without
+    // them "High Risk 0" is indistinguishable from "nothing was scored", which is the
+    // state this fleet is actually in — so both are counted and rendered.
+    let ownerless = 0, inactive = 0, highRisk = 0, riskNotDetermined = 0, riskScored = 0, riskPartial = 0, total = 0;
     list.forEach(a => {
       const attn = agentNeedsAttention(a);
       if (attn.isOwnerless) ownerless++;
       if (attn.isInactive) inactive++;
       if (attn.isHighRisk) highRisk++;
+      if (attn.riskNotDetermined) riskNotDetermined++; else riskScored++;
+      if (a.risk.partial) riskPartial++;
       if (attn.needsAttention) total++;
     });
-    return { ownerless, inactive, highRisk, total };
+    return { ownerless, inactive, highRisk, riskNotDetermined, riskScored, riskPartial, total };
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const kpiAttention = useMemo(() => countAttention(kpiAgents), [kpiAgents]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const tableAttention = useMemo(() => countAttention(allAgents), [allAgents]);
+
+  // `govFacts` is declared ABOVE `awsAgents` — see the note there. Its measured
+  // per-agent open-incident map is an input to every row's risk composite, so it can no
+  // longer be fetched after the rows are built.
 
   // ── Headline KPIs — computed over the LIVE-ONLY list whenever live data exists, so the
   // 6 AGENT_REGISTRY + 11 EXTERNAL_AGENTS demo entries can no longer inflate them. The
@@ -658,12 +1077,25 @@ export default function AgentRegistry() {
   const registryTotal = allAgents.length;
   const registryExternalCount = EXTERNAL_AGENTS.length;
   const totalAgents = kpiAgents.length;
-  const awsAgentCount = kpiAgents.filter(a => a.provider === 'aws').length;
-  const externalAgentCount = kpiAgents.filter(a => a.provider !== 'aws').length;
+  // WHAT THE HEADLINE IS ACTUALLY COUNTING, split by the id prefixes the mappers assign.
+  //
+  // `awsAgentCount` / `externalAgentCount` are DELETED rather than left unused. They were
+  // `kpiAgents.filter(a => a.provider === 'aws').length` and its complement, and no mapper
+  // set `provider`, so `a.provider ?? 'aws'` made the first EQUAL to `totalAgents` and the
+  // second a constant 0 — the tile printed the same number twice as if the second
+  // corroborated the first. The provider pills below read `providerCounts`, which is
+  // derived separately and keeps working. Deleting them is what stops the figure drifting
+  // back into a card, which is the same reason the fabricated open-incident sum was
+  // deleted rather than commented out a few blocks up.
+  const kpiPopulation = useMemo(() => registryPopulation(kpiAgents), [kpiAgents]);
   // Number of seeded rows kept out of the KPIs above (real numbers from the hook).
   const kpiExcludedDemoCount = kpiIsLiveOnly ? agentRegistry.demoCount + registryExternalCount : 0;
   const inProduction = kpiAgents.filter(a => a.status === 'production').length;
-  const openIncidents = kpiAgents.reduce((s, a) => s + a.incidents.openCount, 0);
+  // The fleet-wide open-incident total used to be summed from `a.incidents.openCount`,
+  // which the live mapper hardcodes to 0 — so on a live fleet it was always 0, by
+  // construction rather than by measurement. It now comes from `govFacts`, which reads
+  // the summary's real join. The derivation is deleted rather than left unused so the
+  // fabricated figure cannot drift back into a card.
   const highScope = kpiAgents.filter(a => a.scopeLevel >= 3).length;
   // Agents whose invocation count was never measured — surfaced so an "0 inactive"
   // reading is not mistaken for "everything is busy".
@@ -702,10 +1134,22 @@ export default function AgentRegistry() {
   return (
     <GovernPageLayout
       title="Agent Registry"
-      description="One inventory for every agent — AWS, Azure, GCP, ServiceNow, Salesforce, and more, with identity, ownership, and governance status."
+      // THE SUBTITLE STATES THE POPULATION, not the product. Measured by driving the page
+      // on 2026-11-12: the first table row sat at y=1282px on a 1000px viewport, so an
+      // operator scrolled a full screen of chrome before seeing an agent. Four stacked
+      // context strips ran before the first number -- a six-item pill row, the collapsed
+      // guide, the PROVIDERS strip and a scope caveat -- and the reconciliation an
+      // operator actually needs ("how many are real?") was spread across three of them.
+      // It is one sentence now, and the separate caveat strip below was deleted rather
+      // than reworded because it said the same thing in more words.
+      description={
+        kpiIsLiveOnly
+          ? `${registryTotal} in the registry: ${agentRegistry.liveCount} live-discovered from AWS and ${kpiExcludedDemoCount} seeded demo rows. Every KPI below covers the live-discovered agents only; demo rows stay in the table, marked.`
+          : `${registryTotal} in the registry, none live-discovered — every number on this page is seeded demo data.`
+      }
       badge={
         <>
-          <CoreBadge pillar="see" />
+          <CoreBadge module="agents" />
           {agentDataSource === 'live' ? <LiveDataBadge /> : agentDataSource === 'mixed' ? (
             <span className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded bg-sky-50 text-sky-600 border border-sky-200">
               <span className="w-1 h-1 rounded-full bg-sky-400" />
@@ -716,33 +1160,23 @@ export default function AgentRegistry() {
       }
       actions={
         <>
-          {/* Registry-wide counts (these describe the table, which shows live + demo rows).
-              The headline KPI cards below are live-only — see kpiAgents. */}
-          <span
-            className="text-xs px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 font-medium"
-            title={`${agentRegistry.liveCount} live-discovered + ${agentRegistry.demoCount + registryExternalCount} demo rows in the registry table`}
-          >
-            {registryTotal} agents
-          </span>
-          {agentRegistry.liveCount > 0 && (
-            <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-medium">
-              {agentRegistry.liveCount} live
-            </span>
-          )}
-          {registryExternalCount > 0 && (
-            <span className="text-xs px-2 py-0.5 rounded-full bg-purple-100 text-purple-700 font-medium">
-              {registryExternalCount} external
-            </span>
-          )}
+          {/* The three count pills that used to live here -- "{registryTotal} agents",
+              "{liveCount} live", "{external} external" -- are gone. They restated the
+              subtitle's reconciliation in three separate chips, and splitting one
+              population across three pills is what made the top unreadable: an operator
+              had to add them up to find out whether the numbers agreed. The subtitle
+              states it once, as a sentence. */}
           <Link to="/govern/fleet" className="text-xs text-purple-600 hover:text-purple-700 font-medium">
-            Fleet Overview →
+            Fleet controls →
           </Link>
+          {/* Read-shaped label on purpose: this opens a list, it does not import.
+              See the comment on unregisteredDrawerOpen. */}
           <button
-            onClick={() => setImportDrawerOpen(true)}
-            className="relative inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-lg transition-colors shadow-sm"
+            onClick={() => setUnregisteredDrawerOpen(true)}
+            className="relative inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors"
           >
             <Icon name="shield-check" className="w-4 h-4" />
-            Import from Security Hub
+            Unregistered AI assets
             {securityHubInventory.unregisteredCount > 0 && (
               <span className="absolute -top-1.5 -right-1.5 inline-flex items-center justify-center w-5 h-5 text-[10px] font-bold text-white bg-rose-500 rounded-full">
                 {securityHubInventory.unregisteredCount}
@@ -763,11 +1197,321 @@ export default function AgentRegistry() {
         {/* KPIs - hide when on tabs with their own metrics */}
         {!['human-oversight', 'a2a', 'evaluations', 'fleet-scale'].includes(tab) && (
           <>
-            {/* Provider summary bar — the bold number is the LIVE count for that provider;
-                any seeded rows are shown separately as "+N demo" so the pill never passes
-                demo agents off as discovered inventory. Pills are still rendered for
-                demo-only providers so the table's provider filter stays usable. */}
-            <div className="flex items-center gap-2 mb-4 flex-wrap">
+            {/* MOVED on 2026-11-12 to sit with the table's other filter chips, further
+                down. It is a FILTER, not a summary -- clicking a pill sets
+                `providerFilter` -- and it was the second of four context strips stacked
+                above the first number, which is why it read as a header. Grouping it with
+                the search box and the attention chips puts every control that narrows the
+                table in one place. The pill semantics are unchanged: the bold number is
+                the LIVE count, seeded rows show separately as "+N demo" so a pill never
+                passes demo agents off as discovered inventory, and demo-only providers
+                still get a pill so the filter stays reachable. */}
+            {/* The KPI scope disclosure that stood here is now the page subtitle -- same
+                claim, same two arms (live-only vs all-seeded), one copy. It was a third
+                of the pre-data vertical space and it explained the cards before the
+                cards existed on screen. */}
+
+            {/* TWO TIERS, FOUR CARDS ON TOP. The previous comment here read "Seven KPIs,
+                so lg:grid-cols-6 left a single orphan card wrapping onto a second row.
+                Seven columns keeps the hero on one line" -- and by 2026-11-12 there were
+                EIGHT, so a seven-column grid orphaned one card again. The orphan was
+                'Needs Attention': the only actionable card on the page, alone on row two.
+                Measured by driving the build: at seven columns each card was ~133px wide,
+                so every `sub` string wrapped to 5-6 lines and the attention caption
+                ("8 ownerless · 0 inactive of 9 measured · 32 unmeasured · 0 high risk of
+                39 scored · 2 risk not determined") was six lines in a 133px column.
+                Chasing the column count was the wrong fix twice; the problem was eight
+                equal-weight numbers competing, not their arrangement.
+                Four primary cards at ~370px read without wrapping, and the remaining five
+                become a compact strip below rather than being deleted -- each still
+                carries its own provenance badge, which is where this page's honesty work
+                lives. */}
+            {(() => {
+              const KPI_CARDS = ([
+                {
+                  // "Total Agents" is eight concatenated buckets — AWS runtimes, AVA
+                  // deployments, and the Build registries for agents, MCP servers,
+                  // skills, memory stores and harnesses. An MCP server is not an agent
+                  // and neither is a memory store, and the badge named only the two AWS
+                  // list calls. The sub-line now publishes the per-bucket split and the
+                  // badge enumerates every contributing source.
+                  //
+                  // It also stops printing `awsAgentCount` beside `totalAgents`: no
+                  // mapper set `provider`, so `a.provider ?? 'aws'` made those two EQUAL
+                  // by construction and the tile showed the same number twice as if the
+                  // second corroborated the first.
+                  label: 'Registered Resources',
+                  tier: 'primary',
+                  value: totalAgents,
+                  sub: kpiIsLiveOnly
+                    ? `${registryPopulationSubLabel(kpiPopulation)} · ${kpiExcludedDemoCount} demo excluded`
+                    : registryPopulationSubLabel(kpiPopulation),
+                  badge: kpiIsLiveOnly
+                    ? <LiveDataBadge source="Bedrock + AgentCore + Build" detail={REGISTRY_POPULATION_SOURCES} />
+                    : <MockDataBadge integration="AWS Bedrock AgentCore" />,
+                },
+                {
+                  // The number the label "Total Agents" was reaching for: rows that are
+                  // a RUNNING runtime. Same `live-` predicate the per-row Live badge
+                  // uses, so a row badged Live and a row counted here cannot disagree.
+                  label: 'Running Agents',
+                  tier: 'secondary',
+                  value: kpiPopulation.runtimeAgents,
+                  sub: `of ${kpiPopulation.total} registered resources`,
+                  badge: kpiIsLiveOnly
+                    ? <LiveDataBadge source="Bedrock + AgentCore" detail="bedrock-agent:ListAgents + bedrock-agentcore:ListAgentRuntimes, plus AVA deployments — the rows with a running runtime behind them. Build definitions, MCP servers, skills, memory stores and harnesses are excluded." />
+                    : <MockDataBadge integration="AWS Bedrock AgentCore" />,
+                },
+                {
+                  label: 'In Production',
+                  tier: 'secondary',
+                  value: inProduction,
+                  sub: totalAgents > 0 ? `${Math.round((inProduction / totalAgents) * 100)}% of ${kpiIsLiveOnly ? 'live fleet' : 'fleet'}` : 'no agents',
+                  badge: kpiIsLiveOnly
+                    ? <LiveDataBadge source="Bedrock + AgentCore" detail="Derived from each agent's real AWS status (PREPARED / READY / ACTIVE)" />
+                    : <MockDataBadge integration="AWS Bedrock AgentCore" />,
+                },
+                {
+                  label: 'Compliant',
+                  tier: 'primary',
+                  value: governanceBreakdown.compliant,
+                  sub: totalAgents > 0 ? `${Math.round((governanceBreakdown.compliant / totalAgents) * 100)}% governed · ${governanceBreakdown.unknown} unknown` : 'no agents',
+                  color: 'emerald',
+                  // Now REAL for any agent that joins a tagged AI-estate resource: compliant =
+                  // ResourceGroupsTaggingAPI says the resource carries a governance tag AND an
+                  // owner tag. Gate the badge on the resource-tags call's own `live` flag, and
+                  // only claim Live when at least one agent actually joined evidence.
+                  badge: governanceEvidenceLive
+                    ? <LiveDataBadge source="Resource Groups Tagging" detail="Real governance-tag evidence (GetResources): governance tag + owner tag present on the agent's own AWS resource" />
+                    : <MockDataBadge integration="AWS Resource Groups Tagging (GetResources)" />,
+                },
+                {
+                  label: 'Review Needed',
+                  tier: 'secondary',
+                  value: governanceBreakdown.reviewNeeded,
+                  sub: governanceBreakdown.reviewNeeded > 0 ? 'missing owner/scope tags or open incident' : 'all reviewed',
+                  color: governanceBreakdown.reviewNeeded > 0 ? 'amber' : undefined,
+                  badge: governanceEvidenceLive
+                    ? <LiveDataBadge source="Resource Groups Tagging" detail="Agent is present in the tagged AI estate but its governance tags are incomplete, or it has an open incident" />
+                    : <MockDataBadge integration="AWS Resource Groups Tagging (GetResources)" />,
+                },
+                {
+                  label: 'High-Scope (L3+)',
+                  tier: 'secondary',
+                  value: highScope,
+                  // The incident half is now measured — the fleet summary joins the
+                  // Operations store — so it no longer reports the mapper's hardcoded
+                  // zero. The SCOPE half is still a constant (`scopeLevel: 3`), which is
+                  // why this card keeps a Mock badge: the headline number is the
+                  // unmeasured part, and only the sub-line became real.
+                  sub: govFacts.openIncidentsTotal !== null
+                    ? `${govFacts.openIncidentsTotal} open incident${govFacts.openIncidentsTotal !== 1 ? 's' : ''} (measured)`
+                    : 'open incidents unmeasured',
+                  badge: <MockDataBadge integration="Autonomy scope is not exposed by any AWS API — live agents default to L3, so the headline count is not measured. The open-incident sub-line IS measured, from the fleet summary's join against the Operations store." />,
+                },
+                {
+                  label: 'Blocked',
+                  tier: 'secondary',
+                  value: governanceBreakdown.blocked,
+                  sub: governanceBreakdown.blocked > 0 ? 'governance violations' : 'no live source',
+                  color: governanceBreakdown.blocked > 0 ? 'rose' : undefined,
+                  // 'blocked' is the one governance state with NO real AWS source. Seeded demo
+                  // agents are its only origin, so on a live-only fleet this is always 0 — say so
+                  // rather than letting a zero read as "nothing is blocked" evidence.
+                  badge: <MockDataBadge integration="No AWS API attests a blocked agent — demo agents are the only source" />,
+                },
+                {
+                  label: 'Needs Attention',
+                  tier: 'primary',
+                  // A FLOOR, NOT A TOTAL, and the distinction was a live defect until
+                  // 2026-11-12. `kpiAttention.total` is `needsAttention = isOwnerless ||
+                  // isInactive || isHighRisk || needsReview` counted over ROWS -- and
+                  // `isOwnerless` tests `!a.owner || 'Unknown' || 'Unassigned' || ''`
+                  // while the live mapper stamps `owner: 'AWS Account'`, so it CANNOT
+                  // fire for any live row. The server measures 8 ownerless agents by
+                  // joining the use-case declarations, this card printed that 8 in its
+                  // own sub-line and its own badge detail, and the headline above them
+                  // excluded all 8. The card advertised a population it then left out.
+                  //
+                  // A UNION IS NOT COMPUTABLE HERE, which is why this is a floor rather
+                  // than a sum. The two populations share no join key: a row id is
+                  // `live-<platform>-<id>` while the server's ownership is keyed by
+                  // use-case declaration, so an agent that is both ownerless AND inactive
+                  // cannot be identified as one agent. Adding would double-count;
+                  // ignoring understates. `max` is the tightest defensible lower bound on
+                  // the union, and the detail string says "at least" so the number is not
+                  // read as exact. Fixing this properly needs the identity spine, not a
+                  // different arithmetic.
+                  value: Math.max(kpiAttention.total, govFacts.ownerless ?? 0),
+                  // "inactive" is a PARTIAL count: it can only be asserted for agents whose
+                  // invocation count CloudWatch actually measured, so the denominator is
+                  // spelled out rather than leaving "0 inactive" to imply a clean fleet.
+                  // Ownership now comes from the server's join against the use-case
+                  // declarations, not from the mapper's 'AWS Account' placeholder. Null
+                  // means the declarations were unreadable, which is NOT zero - so it
+                  // says "unmeasured" rather than printing a reassuring 0.
+                  // `loading` is kept distinct from `null`: during the first paint the
+                  // count is not yet known, which is not the same claim as "the server
+                  // could not measure it".
+                  // The risk half is disclosed the same way `inactive` already is: a
+                  // high-risk count means nothing without the number of agents that could
+                  // actually be scored. On this estate that is 0 of 38, and the card used
+                  // to fold those 38 silently into "not high risk".
+                  sub: `${govFacts.loading ? 'ownerless…' : govFacts.ownerless !== null ? `${govFacts.ownerless} ownerless` : 'ownerless unmeasured'} · ${kpiAttention.inactive} inactive${invocationsUnmeasured > 0 ? ` of ${totalAgents - invocationsUnmeasured} measured · ${invocationsUnmeasured} unmeasured` : ''} · ${kpiAttention.riskScored > 0 ? `${kpiAttention.highRisk} high risk of ${kpiAttention.riskScored} scored` : 'risk not scored'}${kpiAttention.riskNotDetermined > 0 ? ` · ${kpiAttention.riskNotDetermined} risk ${NOT_DETERMINED}` : ''}`,
+                  color: Math.max(kpiAttention.total, govFacts.ownerless ?? 0) > 0 ? 'orange' : undefined,
+                  // Still mixed derivation, so still not a blanket Live badge: the
+                  // review-needed component is real (resource tags), 'inactive' is real
+                  // only for the agents CloudWatch measured, and ownerless is now real
+                  // from the declarations. The badge names which part is measured.
+                  badge: govFacts.ownerlessLive
+                    ? <LiveDataBadge source="Fleet summary" detail={`At least this many agents need attention — it is a FLOOR, not a total. Ownerless is measured: ${govFacts.ownerless} of ${govFacts.fleetTotal ?? '?'} agents have no named accountable owner in their use-case declaration (HKMA A.2). That population and the row-derived one (${kpiAttention.total}) share no join key, so an agent in both cannot be recognised as one agent and the two cannot be summed. 'Inactive' remains partial — it can only be asserted for agents CloudWatch measured.`} />
+                    : govFacts.loading
+                      ? <MockDataBadge integration="Reading the fleet summary…" />
+                      : <MockDataBadge integration="The fleet summary did not answer, so the ownerless count is unmeasured — not zero" />,
+                  onClick: () => setAttentionFilter(attentionFilter === 'needs-attention' ? 'all' : 'needs-attention'),
+                },
+                {
+                  // PROMOTED TO A CARD on 2026-11-12. This was previously reachable only
+                  // as a red count-bubble on a header button, which made the single
+                  // largest finding on the page -- AI assets AWS can see that the registry
+                  // does not know about -- the least prominent number on it. It is a
+                  // governance gap, not a navigation detail.
+                  label: 'Unregistered',
+                  tier: 'primary',
+                  value: securityHubInventory.unregisteredCount,
+                  sub: `of ${securityHubInventory.totalDiscovered} AI assets Security Hub discovered`,
+                  color: securityHubInventory.unregisteredCount > 0 ? 'rose' : undefined,
+                  badge: securityHubInventory.isLive
+                    ? <LiveDataBadge source="Security Hub" detail="AI assets discovered by Security Hub that have no corresponding registry record. Registration is a write and is not reachable from this card — see the drawer." />
+                    : <MockDataBadge integration="Security Hub not connected — this discovery is seeded" />,
+                  onClick: () => setUnregisteredDrawerOpen(true),
+                },
+              ] as Array<{
+                label: string;
+                // REQUIRED, not optional, and that is the point: a ninth KPI cannot
+                // compile until someone decides whether it is one of the four an operator
+                // reads first or part of the supporting strip. The page grew to eight
+                // equal-weight cards in a seven-column grid precisely because nothing ever
+                // forced that decision -- the eighth card, 'Needs Attention', was the only
+                // actionable one and it wrapped onto a row of its own.
+                tier: 'primary' | 'secondary';
+                value: number;
+                sub: string;
+                color?: string;
+                badge?: ReactNode;
+                onClick?: () => void;
+              }>);
+
+              const colorClass = (c?: string) =>
+                c === 'emerald' ? 'text-emerald-600' :
+                c === 'amber' ? 'text-amber-600' :
+                c === 'rose' ? 'text-rose-600' :
+                c === 'orange' ? 'text-orange-600' :
+                'text-slate-900';
+
+              const primary = KPI_CARDS.filter(k => k.tier === 'primary');
+              const secondary = KPI_CARDS.filter(k => k.tier === 'secondary');
+
+              // An ACCOUNTING IDENTITY, not a cosmetic check. `tier` is a required field
+              // so a new KPI cannot compile untiered, but a typo in the string would
+              // silently drop a card off the page entirely -- a number vanishing is
+              // exactly the failure this module keeps re-learning. Rendering the shortfall
+              // is louder than a console warning nobody reads.
+              const unplaced = KPI_CARDS.length - primary.length - secondary.length;
+
+              return (
+                <>
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 mb-2.5">
+                    {primary.map(k => {
+                      const isClickable = !!k.onClick;
+                      const CardWrapper = isClickable ? 'button' : 'div';
+                      return (
+                        <CardWrapper
+                          key={k.label}
+                          onClick={k.onClick}
+                          className={`bg-white/80 backdrop-blur-sm rounded-xl border shadow-sm p-3.5 border-slate-200/60 text-left flex flex-col ${
+                            isClickable ? 'cursor-pointer hover:border-slate-300 hover:shadow-md transition-all' : ''
+                          } ${
+                            isClickable && attentionFilter === 'needs-attention' ? 'ring-2 ring-orange-400 border-orange-300' : ''
+                          }`}
+                        >
+                          <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">
+                            {k.label}
+                          </div>
+                          <div className={`text-2xl font-semibold mt-1 ${colorClass(k.color)}`}>{k.value}</div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">{k.sub}</div>
+                          {/* Provenance sits at the foot of the card. `mt-auto` pins it to
+                              the bottom so the badges line up across the row even though
+                              the `sub` strings wrap to different heights. */}
+                          {k.badge && <div className="mt-auto pt-2">{k.badge}</div>}
+                        </CardWrapper>
+                      );
+                    })}
+                  </div>
+
+                  {/* The supporting five. Same values, same provenance badges, less
+                      visual weight -- a strip rather than cards, because they answer
+                      "what is the fleet made of" and the four above answer "what needs a
+                      decision". Nothing here was deleted in the 2026-11-12 restructure. */}
+                  <div className="flex flex-wrap items-stretch gap-2 mb-6">
+                    {secondary.map(k => {
+                      const isClickable = !!k.onClick;
+                      const Wrapper = isClickable ? 'button' : 'div';
+                      return (
+                        <Wrapper
+                          key={k.label}
+                          onClick={k.onClick}
+                          title={k.sub}
+                          className={`flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-200/60 bg-white/70 text-left ${
+                            isClickable ? 'cursor-pointer hover:border-slate-300' : ''
+                          }`}
+                        >
+                          <span className={`text-lg font-semibold ${colorClass(k.color)}`}>{k.value}</span>
+                          <span className="flex flex-col">
+                            <span className="text-[10px] font-medium text-slate-500 uppercase tracking-wide">
+                              {k.label}
+                            </span>
+                            {k.badge && <span className="mt-0.5">{k.badge}</span>}
+                          </span>
+                        </Wrapper>
+                      );
+                    })}
+                  </div>
+
+                  {unplaced !== 0 && (
+                    <div className="mb-4 text-[11px] text-rose-600">
+                      {unplaced} KPI{unplaced === 1 ? '' : 's'} could not be placed in a tier and
+                      {unplaced === 1 ? ' is' : ' are'} not rendered above. This is a bug in this
+                      component, not a fact about the fleet.
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+          </>
+        )}
+
+        {/* Tab switcher */}
+        <GovernTabs
+          tabs={TABS}
+          activeTab={tab}
+          onTabChange={(tabId) => handleTabChange(tabId as TabId)}
+          ariaLabel="Agent Registry sections"
+        />
+
+        {/* ─────────── Agents tab ─────────── */}
+        {tab === 'agents' && (
+          <>
+            {/* `InventoryConnectorsCard` and `AgentCorePostureCard` used to render HERE,
+                between the tab bar and the table, and together they were ~400px of the
+                1282px an operator scrolled before reaching a row. Both are
+                provider/connector diagnostics rather than anything about an individual
+                agent, so they moved to the Providers tab -- the tab whose whole subject
+                they are. Nothing was deleted and no number changed. */}
+
+            {/* Everything that NARROWS the table, in one row: free text, the provider
+                pills (moved down from the header), then the attention chips. */}
+            <div className="flex flex-wrap items-center gap-3 mb-3">
               <span className="text-xs font-medium text-slate-500 uppercase">Providers:</span>
               {(Object.keys(providerCountsAll) as AgentProvider[])
                 .filter(p => providerCountsAll[p] > 0)
@@ -812,162 +1556,6 @@ export default function AgentRegistry() {
               )}
             </div>
 
-            {/* Scope disclosure for every KPI card below. */}
-            <div className="flex items-center gap-2 mb-2 text-[11px] text-slate-500">
-              {kpiIsLiveOnly ? (
-                <>
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  <span>
-                    KPIs below cover the <span className="font-semibold text-slate-700">{agentRegistry.liveCount}</span> live-discovered
-                    agents only. {kpiExcludedDemoCount} demo agent{kpiExcludedDemoCount !== 1 ? 's' : ''} (seeded AWS + other-provider
-                    examples) are excluded from every number, but still appear in the table below marked
-                    <span className="mx-1 text-[9px] px-1 py-0.5 rounded bg-amber-50 text-amber-600 border border-dashed border-amber-300">Demo</span>.
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 border border-dashed border-amber-500" />
-                  <span>No live agents discovered — every KPI below is seeded demo data.</span>
-                </>
-              )}
-            </div>
-
-            {/* Seven KPIs, so lg:grid-cols-6 left a single orphan card wrapping onto a second
-                row. Seven columns keeps the hero on one line; the provenance badge moved to
-                the foot of each card (see below) because sharing the label row with it forced
-                "Total Agents", "In Production" and "Review Needed" to wrap mid-label. */}
-            <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2.5 mb-6">
-              {([
-                {
-                  label: 'Total Agents',
-                  value: totalAgents,
-                  sub: kpiIsLiveOnly
-                    ? `${awsAgentCount} AWS discovered · ${kpiExcludedDemoCount} demo excluded`
-                    : `${awsAgentCount} AWS · ${externalAgentCount} external`,
-                  badge: kpiIsLiveOnly
-                    ? <LiveDataBadge source="Bedrock + AgentCore" detail="Live agent inventory from bedrock-agent:ListAgents + bedrock-agentcore:ListAgentRuntimes" />
-                    : <MockDataBadge integration="AWS Bedrock AgentCore" />,
-                },
-                {
-                  label: 'In Production',
-                  value: inProduction,
-                  sub: totalAgents > 0 ? `${Math.round((inProduction / totalAgents) * 100)}% of ${kpiIsLiveOnly ? 'live fleet' : 'fleet'}` : 'no agents',
-                  badge: kpiIsLiveOnly
-                    ? <LiveDataBadge source="Bedrock + AgentCore" detail="Derived from each agent's real AWS status (PREPARED / READY / ACTIVE)" />
-                    : <MockDataBadge integration="AWS Bedrock AgentCore" />,
-                },
-                {
-                  label: 'Compliant',
-                  value: governanceBreakdown.compliant,
-                  sub: totalAgents > 0 ? `${Math.round((governanceBreakdown.compliant / totalAgents) * 100)}% governed · ${governanceBreakdown.unknown} unknown` : 'no agents',
-                  color: 'emerald',
-                  // Now REAL for any agent that joins a tagged AI-estate resource: compliant =
-                  // ResourceGroupsTaggingAPI says the resource carries a governance tag AND an
-                  // owner tag. Gate the badge on the resource-tags call's own `live` flag, and
-                  // only claim Live when at least one agent actually joined evidence.
-                  badge: governanceEvidenceLive
-                    ? <LiveDataBadge source="Resource Groups Tagging" detail="Real governance-tag evidence (GetResources): governance tag + owner tag present on the agent's own AWS resource" />
-                    : <MockDataBadge integration="AWS Resource Groups Tagging (GetResources)" />,
-                },
-                {
-                  label: 'Review Needed',
-                  value: governanceBreakdown.reviewNeeded,
-                  sub: governanceBreakdown.reviewNeeded > 0 ? 'missing owner/scope tags or open incident' : 'all reviewed',
-                  color: governanceBreakdown.reviewNeeded > 0 ? 'amber' : undefined,
-                  badge: governanceEvidenceLive
-                    ? <LiveDataBadge source="Resource Groups Tagging" detail="Agent is present in the tagged AI estate but its governance tags are incomplete, or it has an open incident" />
-                    : <MockDataBadge integration="AWS Resource Groups Tagging (GetResources)" />,
-                },
-                {
-                  label: 'High-Scope (L3+)',
-                  value: highScope,
-                  sub: `${openIncidents} open incident${openIncidents !== 1 ? 's' : ''}`,
-                  // No AWS API exposes an agent's autonomy scope or its incident history, so
-                  // useAgentRegistry's live mapper hardcodes scopeLevel: 3 and zero incidents.
-                  // On a live-only fleet that makes this card a constant, not a measurement.
-                  badge: <MockDataBadge integration="No AWS API exposes agent autonomy scope or incident history — live agents default to L3 with zero incidents" />,
-                },
-                {
-                  label: 'Blocked',
-                  value: governanceBreakdown.blocked,
-                  sub: governanceBreakdown.blocked > 0 ? 'governance violations' : 'no live source',
-                  color: governanceBreakdown.blocked > 0 ? 'rose' : undefined,
-                  // 'blocked' is the one governance state with NO real AWS source. Seeded demo
-                  // agents are its only origin, so on a live-only fleet this is always 0 — say so
-                  // rather than letting a zero read as "nothing is blocked" evidence.
-                  badge: <MockDataBadge integration="No AWS API attests a blocked agent — demo agents are the only source" />,
-                },
-                {
-                  label: 'Needs Attention',
-                  value: kpiAttention.total,
-                  sub: `${kpiAttention.ownerless} ownerless · ${kpiAttention.inactive} inactive${invocationsUnmeasured > 0 ? ` · ${invocationsUnmeasured} unmeasured` : ''}`,
-                  color: kpiAttention.total > 0 ? 'orange' : undefined,
-                  // Mixed derivation: the review-needed component is real (resource tags) and
-                  // 'inactive' is real for the agents CloudWatch actually measured, but the
-                  // live mapper stamps every discovered agent with owner 'AWS Account', so
-                  // "0 ownerless" is an absent signal rather than a clean bill of health.
-                  badge: <MockDataBadge integration="Ownership is not discoverable from the agent APIs — live agents are stamped 'AWS Account', so the ownerless count is not measured" />,
-                  onClick: () => setAttentionFilter(attentionFilter === 'needs-attention' ? 'all' : 'needs-attention'),
-                },
-              ] as Array<{
-                label: string;
-                value: number;
-                sub: string;
-                color?: string;
-                badge?: ReactNode;
-                onClick?: () => void;
-              }>).map(k => {
-                const isClickable = !!k.onClick;
-                const CardWrapper = isClickable ? 'button' : 'div';
-                return (
-                  <CardWrapper
-                    key={k.label}
-                    onClick={k.onClick}
-                    className={`bg-white/80 backdrop-blur-sm rounded-xl border shadow-sm p-3.5 border-slate-200/60 text-left flex flex-col ${
-                      isClickable ? 'cursor-pointer hover:border-slate-300 hover:shadow-md transition-all' : ''
-                    } ${
-                      isClickable && attentionFilter === 'needs-attention' ? 'ring-2 ring-orange-400 border-orange-300' : ''
-                    }`}
-                  >
-                    <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">
-                      {k.label}
-                    </div>
-                    <div className={`text-2xl font-semibold mt-1 ${
-                      k.color === 'emerald' ? 'text-emerald-600' :
-                      k.color === 'amber' ? 'text-amber-600' :
-                      k.color === 'rose' ? 'text-rose-600' :
-                      k.color === 'orange' ? 'text-orange-600' :
-                      'text-slate-900'
-                    }`}>{k.value}</div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">{k.sub}</div>
-                    {/* Provenance sits at the foot of the card. `mt-auto` pins it to the
-                        bottom so the badges line up across the row even though the `sub`
-                        strings wrap to different heights. */}
-                    {k.badge && <div className="mt-auto pt-2">{k.badge}</div>}
-                  </CardWrapper>
-                );
-              })}
-            </div>
-          </>
-        )}
-
-        {/* Tab switcher */}
-        <GovernTabs
-          tabs={TABS}
-          activeTab={tab}
-          onTabChange={(tabId) => handleTabChange(tabId as TabId)}
-          ariaLabel="Agent Registry sections"
-        />
-
-        {/* ─────────── Agents tab ─────────── */}
-        {tab === 'agents' && (
-          <>
-            {/* Inventory connectors — one registry, every provider (governance/inventory step 1) */}
-            <InventoryConnectorsCard agents={allAgents} awsLive={awsConnected || agentRegistry.source !== 'demo'} />
-
-            {/* Live AgentCore control-plane posture — gateways/memories/identities/policy/KBs */}
-            <AgentCorePostureCard />
-
             <div className="flex flex-wrap items-center gap-3 mb-4">
               <input
                 type="text"
@@ -982,14 +1570,22 @@ export default function AgentRegistry() {
                   "Needs Attention" KPI above is live-only; the two are meant to differ. */}
               <div className="flex gap-1">
                 {([
-                  { id: 'all', label: 'All', count: null, color: undefined },
-                  { id: 'needs-attention', label: 'Needs Attention', count: tableAttention.total, color: 'orange' },
-                  { id: 'ownerless', label: 'Ownerless', count: tableAttention.ownerless, color: 'rose' },
-                  { id: 'inactive', label: 'Inactive', count: tableAttention.inactive, color: 'amber' },
-                  { id: 'high-risk', label: 'High Risk', count: tableAttention.highRisk, color: 'red' },
+                  { id: 'all', label: 'All', count: null, color: undefined, title: 'Every row in the registry — live and seeded.' },
+                  { id: 'needs-attention', label: 'Needs Attention', count: tableAttention.total, color: 'orange', title: 'Ownerless, inactive, high-risk or review-needed.' },
+                  { id: 'ownerless', label: 'Ownerless', count: tableAttention.ownerless, color: 'rose', title: 'No owner recorded. A mapper placeholder is NOT counted here — it is unmeasured ownership, not an ownerless finding.' },
+                  { id: 'inactive', label: 'Inactive', count: tableAttention.inactive, color: 'amber', title: 'In production with a MEASURED invocation count of zero. Agents whose count was never measured are excluded.' },
+                  // The denominator is on the chip, because "High Risk 0" over an
+                  // unassessed fleet is the exact misreading this whole fix exists to stop.
+                  {
+                    id: 'high-risk', label: 'High Risk', count: tableAttention.highRisk, color: 'red',
+                    title: tableAttention.riskScored === 0
+                      ? `No agent in this registry could be risk-scored: all ${tableAttention.riskNotDetermined} have unmeasured autonomy scope and unmeasured incident counts. This is 0 of 0 assessed, NOT a clean bill of health.`
+                      : `${tableAttention.highRisk} of ${tableAttention.riskScored} scored agent${tableAttention.riskScored === 1 ? '' : 's'} score 75+ or carry a measured open incident. ${tableAttention.riskNotDetermined} agent${tableAttention.riskNotDetermined === 1 ? ' is' : 's are'} NOT DETERMINED and are excluded from both numbers${tableAttention.riskPartial > 0 ? `; ${tableAttention.riskPartial} scored agent${tableAttention.riskPartial === 1 ? ' has a partial score (a floor)' : 's have partial scores (floors)'}` : ''}.`,
+                  },
                 ] as const).map(f => (
                   <button
                     key={f.id}
+                    title={f.title}
                     onClick={() => setAttentionFilter(f.id)}
                     className={`px-2 py-1.5 rounded-lg text-xs font-medium transition flex items-center gap-1 ${
                       attentionFilter === f.id
@@ -1012,6 +1608,20 @@ export default function AgentRegistry() {
                   </button>
                 ))}
               </div>
+
+              {/* The excluded population, ON SCREEN rather than only in the High Risk
+                  chip's tooltip. The chip hides a zero count, so without this an
+                  unassessed fleet and a clean fleet render as the same pixels. Neutral
+                  slate and a dashed border: this is an open question, not a finding. */}
+              {tableAttention.riskNotDetermined > 0 && (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] text-slate-500 px-2 py-1.5 rounded-lg bg-slate-50 border border-dashed border-slate-300 cursor-help"
+                  title={`Risk could not be scored for ${tableAttention.riskNotDetermined} of ${tableAttention.riskNotDetermined + tableAttention.riskScored} agents: the composite needs autonomy scope, open incidents and a 90-day incident count, and no AWS API publishes any of the three for a discovered agent. Excluded from the High Risk chip rather than scored Low.`}
+                >
+                  <Icon name="exclamation-triangle" className="w-3 h-3 text-slate-400" />
+                  {tableAttention.riskNotDetermined} risk {NOT_DETERMINED}
+                </span>
+              )}
 
               {/* Status filters */}
               <div className="flex gap-1">
@@ -1044,9 +1654,14 @@ export default function AgentRegistry() {
                     <th scope="col" className="text-left py-2.5 px-2 font-medium">Owner</th>
                     <th scope="col" className="text-center py-2.5 px-2 font-medium">Scope</th>
                     <th scope="col" className="text-center py-2.5 px-2 font-medium">Governance</th>
+                    {/* New column. The composite had no renderer at all, so a score that
+                        was 8/Low for every agent drove `isHighRisk` and the filter chips
+                        from off screen — unauditable by the operator it misinformed. */}
+                    <th scope="col" className="text-center py-2.5 px-2 font-medium">Risk</th>
                     <th scope="col" className="text-right py-2.5 px-2 font-medium">Invocations</th>
                     <th scope="col" className="text-center py-2.5 px-2 font-medium">Incidents</th>
                     <th scope="col" className="text-left py-2.5 px-3 font-medium">Status</th>
+                    <th scope="col" className="text-right py-2.5 px-3 font-medium whitespace-nowrap">Act</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1086,7 +1701,15 @@ export default function AgentRegistry() {
                             </span>
                           )}
                         </div>
-                        <div className="text-[11px] text-slate-400">{a.framework} · {a.version}</div>
+                        {/* Version only when AWS published one. The mapper used to write
+                            'v1' for an agent with no version, which is indistinguishable
+                            from a real first version. */}
+                        <div className="text-[11px] text-slate-400">
+                          {a.framework}
+                          {isVersionUnmeasured(a.version)
+                            ? <span title="AWS publishes no version for this agent. The registry does not invent one."> · version not recorded</span>
+                            : ` · ${a.version}`}
+                        </div>
                       </td>
                       <td className="py-2.5 px-2 text-center">
                         {providerConfig && (
@@ -1100,7 +1723,19 @@ export default function AgentRegistry() {
                         )}
                       </td>
                       <td className="py-2.5 px-2 text-xs">
-                        {agentNeedsAttention(a).isOwnerless ? (
+                        {/* THREE states, checked in this order on purpose — see
+                          * PLACEHOLDER_OWNERS. A mapper placeholder is UNMEASURED: it is
+                          * neither an owner name nor an "Ownerless" finding, and this cell
+                          * used to render it as the former for all 38 live rows while
+                          * fleet/summary measured 8 of them ownerless. */}
+                        {isOwnerUnmeasured(a.owner) ? (
+                          <span
+                            className="inline-flex items-center text-slate-400 border-b border-dashed border-slate-300 cursor-help"
+                            title={`Ownership NOT measured. ListAgents / ListAgentRuntimes return no owner field, so the live mapper stamps "${a.owner}" as a placeholder. That is not a reading and it is not evidence this agent has an owner — it is also not evidence that it lacks one. The fleet summary measures ownership for real by joining the use-case declarations (HKMA Principle A.2); the measured ownerless count is on the "Needs Attention" card above.`}
+                          >
+                            {NOT_MEASURED}
+                          </span>
+                        ) : agentNeedsAttention(a).isOwnerless ? (
                           <span className="inline-flex items-center gap-1 text-rose-600">
                             <Icon name="exclamation-triangle" className="w-3.5 h-3.5" />
                             <span className="font-medium">Ownerless</span>
@@ -1129,46 +1764,158 @@ export default function AgentRegistry() {
                           {govStatus === 'review_needed' ? 'Review' : govStatus}
                         </span>
                       </td>
+                      {/* Risk — three arms, and NONE of them is a verdict by default.
+                          1. no score            → neutral slate "not determined"
+                          2. partial score       → the number in neutral slate with a "≥"
+                                                   and "n of 3", because a floor is not a band
+                          3. complete score      → the number in its band colour
+                          A measured 0 reaches arm 3 and renders "0 · Low", which is the
+                          correct reading of a fully-measured, genuinely low-risk agent. */}
+                      <td className="py-2.5 px-2 text-center">
+                        {/* `score === null || band === null` together, so there is no
+                            unreachable final arm that would have to render *something*.
+                            `riskTier` is null-in/null-out, so the two are equivalent — the
+                            test is written as a disjunction rather than relying on it. */}
+                        {a.risk.score === null || a.risk.band === null ? (
+                          <span
+                            className="text-[10px] font-semibold px-2 py-0.5 rounded-full ring-1 bg-slate-50 text-slate-400 ring-slate-200 cursor-help"
+                            title={`Risk ${NOT_DETERMINED}. None of the composite's ${a.risk.totalInputs} inputs was measured for this agent, so it has no score — this is an absence of assessment, not a low score.\n\n${a.risk.basis.join('\n')}`}
+                          >
+                            {NOT_DETERMINED}
+                          </span>
+                        ) : a.risk.partial ? (
+                          <span
+                            className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full ring-1 bg-slate-50 text-slate-500 ring-slate-200 cursor-help tabular-nums"
+                            title={`PARTIAL score: ${a.risk.measuredInputs} of ${a.risk.totalInputs} inputs measured. Unmeasured inputs contribute nothing, so ${a.risk.score} is a FLOOR — the real score can only be higher. Not banded, because a floor is not a verdict.\n\n${a.risk.basis.join('\n')}`}
+                          >
+                            ≥{a.risk.score}
+                            <span className="text-[8px] font-normal text-slate-400">
+                              {a.risk.measuredInputs}/{a.risk.totalInputs}
+                            </span>
+                          </span>
+                        ) : (
+                          <span
+                            className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full ring-1 cursor-help tabular-nums ${riskBandMeta[a.risk.band].chip}`}
+                            title={`${a.risk.score} / 100 — ${riskBandMeta[a.risk.band].label} (0-24 Low · 25-49 Medium · 50-74 High · 75+ Critical).${a.risk.source === 'declared' ? ' Declared by the seeded registry entry.' : ''}\n\n${a.risk.basis.join('\n')}`}
+                          >
+                            {a.risk.score}
+                            <span className="text-[8px] font-normal opacity-70">{riskBandMeta[a.risk.band].label}</span>
+                          </span>
+                        )}
+                      </td>
                       <td className="py-2.5 px-2 text-right text-slate-700 tabular-nums text-xs">
                         {(() => {
                           const lm = liveMetricsFor(a);
-                          if (lm && lm.invocations > 0) {
-                            const lat = lm.latencyMs >= 1000 ? (lm.latencyMs / 1000).toFixed(1) + 's' : Math.round(lm.latencyMs) + 'ms';
+                          // `isMeasured` before `> 0`: a null invocation count must never
+                          // reach a threshold comparison (`null > 0` is false, so it would
+                          // quietly fall through as if the runtime were idle rather than
+                          // unmeasured) — and a null latency would round to a fake "0ms".
+                          if (lm && isMeasured(lm.invocations) && lm.invocations > 0) {
+                            const invocations = lm.invocations;
+                            const lat = isMeasured(lm.latencyMs)
+                              ? (lm.latencyMs >= 1000 ? (lm.latencyMs / 1000).toFixed(1) + 's' : Math.round(lm.latencyMs) + 'ms')
+                              : `${NOT_MEASURED} (no latency datapoints)`;
+                            const errs = isMeasured(lm.errorPct)
+                              ? `${lm.errorPct}% errors`
+                              : `${NOT_MEASURED} errors (the error series returned no datapoints — not zero errors)`;
                             const title = lm.perAgent
-                              ? `Live per-agent (CloudWatch AgentCore): ${lm.invocations.toLocaleString()} invocations, ${lat} avg latency, ${lm.errorPct}% errors — this agent specifically.`
-                              : `NOT this agent's own figure. This is the model-level total for ${a.model} from CloudWatch: ${lm.invocations.toLocaleString()} invocations, ${lat} avg latency, ${lm.errorPct}% errors, summed across every caller of that model. Every agent pinned to ${a.model} shows the same number — no AWS metric attributes model invocations to an individual agent.`;
+                              ? `Live per-agent (CloudWatch AgentCore): ${invocations.toLocaleString()} invocations, ${lat} avg latency, ${errs} — this agent specifically.`
+                              : `NOT this agent's own figure. This is the model-level total for ${a.model} from CloudWatch: ${invocations.toLocaleString()} invocations, ${lat} avg latency, ${errs}, summed across every caller of that model. Every agent pinned to ${a.model} shows the same number — no AWS metric attributes model invocations to an individual agent.`;
                             return (
                               <span className="inline-flex items-center gap-1" title={title}>
                                 <span className={`w-1 h-1 rounded-full ${lm.perAgent ? 'bg-emerald-500' : 'bg-emerald-400'}`} />
-                                {lm.invocations.toLocaleString()}
+                                {invocations.toLocaleString()}
                                 <span className="text-[8px] text-slate-400">{lm.perAgent ? 'per-agent' : `~${a.model}`}</span>
                               </span>
                             );
                           }
                           // No measurement for this agent. A bare "0" would read as
                           // "idle"; it actually means "never measured", so say that.
+                          // Two distinct ways to land here, both unmeasured: no CloudWatch
+                          // AgentCore row for the runtime at all, or a row whose invocation
+                          // series returned no datapoints (`invocations: null`).
                           if (!a.invocationsKnown) {
                             return (
                               <span
                                 className="text-slate-300 cursor-help"
-                                title="No CloudWatch AgentCore invocation metric exists for this agent (classic Bedrock Agents do not publish to AWS/Bedrock-AgentCore at all). Not measured, not necessarily idle."
+                                title="No measured CloudWatch AgentCore invocation count for this agent — either the runtime publishes no metric (classic Bedrock Agents do not publish to AWS/Bedrock-AgentCore at all) or the invocation series returned no datapoints. Not measured, not necessarily idle."
                               >
-                                —
+                                {NOT_MEASURED}
                               </span>
                             );
                           }
                           return a.metrics.invocations30d.toLocaleString();
                         })()}
                       </td>
+                      {/* THE OLD CELL: `a.incidents.openCount > 0 ? '<n> open' : '<count90d> / 90d'`.
+                          Both operands are the live mapper's literals — every discovered
+                          agent is written `incidents: { count90d: 0, openCount: 0 }` — so
+                          every live row fell to the else arm and printed a confident
+                          "0 / 90d". That is the same pixels as a measured clean record for
+                          an agent whose incident history nothing had read.
+                          `a.risk.openIncidents` is the MEASURED count (the fleet service's
+                          join against the Operations store) or null; a measured 0 renders
+                          "0 open" rather than vanishing. */}
                       <td className="py-2.5 px-2 text-center">
-                        {a.incidents.openCount > 0 ? (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-100 text-rose-700">{a.incidents.openCount} open</span>
+                        {a.risk.openIncidents === null ? (
+                          <span
+                            className="text-[10px] text-slate-300 cursor-help"
+                            title="Open incidents NOT MEASURED for this agent. No agent-discovery API returns an incident count, and the fleet service's incident join did not report this agent — so this is unread, not a clean record."
+                          >
+                            {NOT_MEASURED}
+                          </span>
+                        ) : a.risk.openIncidents > 0 ? (
+                          <span
+                            className="text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-100 text-rose-700"
+                            title={a.isDemo ? 'Authored by the seeded registry entry.' : 'Measured by the fleet service’s join against the Operations incident store.'}
+                          >
+                            {a.risk.openIncidents} open
+                          </span>
                         ) : (
-                          <span className="text-[10px] text-slate-400">{a.incidents.count90d} / 90d</span>
+                          <span
+                            className="text-[10px] text-slate-500 tabular-nums"
+                            title={a.isDemo
+                              ? `Authored by the seeded registry entry: 0 open, ${a.incidents.count90d} in the last 90 days.`
+                              : 'MEASURED zero: the fleet service reported this agent with no open incidents. The 90-day count has no live source and is not shown.'}
+                          >
+                            0 open{a.isDemo ? ` · ${a.incidents.count90d} / 90d` : ''}
+                          </span>
                         )}
                       </td>
                       <td className="py-2.5 px-3">
                         <span className={`text-[10px] font-semibold px-2 py-0.5 rounded border capitalize ${statusBg[a.status]}`}>{a.status}</span>
+                      </td>
+                      {/* THE ACT COLUMN. Until 2026-11-12 this registry had no act
+                          affordance of any kind: 4 reads, 0 writes, and the one
+                          act-SHAPED control on the page was a fake "Import to Registry"
+                          button that showed a success toast and wrote nothing.
+                          `ActOnAgentLink` is the bridge that was already built, already
+                          gated, and rendered in exactly ONE place in the whole
+                          application (`components/agents/AgentContextPanel.tsx:310`, on
+                          the non-Govern `/registry/agents` route, behind a row expand) —
+                          so neither Govern core surface reached it. Reusing it is
+                          deliberate: a second act path to the same kill switch would be
+                          a second thing to keep correct, and its rule ("a URL may
+                          PRESELECT, a URL may never ACT") is the property that makes a
+                          link safe to put on 58 rows. */}
+                      {/* `whitespace-nowrap` is load-bearing, not tidying: this table has
+                          ten columns, so without it the browser hands this cell ~40px and
+                          the link's own label wraps to three lines on every row —
+                          measured by driving the page on the first attempt at this
+                          column. The link is an `inline-flex`, so it cannot shrink
+                          gracefully; the cell has to refuse to wrap. */}
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        {(() => {
+                          const target = fleetActTargetFor(a);
+                          return (
+                            <ActOnAgentLink
+                              killSwitchId={target.killSwitchId}
+                              agentLabel={a.name}
+                              disabledReason={target.disabledReason}
+                              compact
+                            />
+                          );
+                        })()}
                       </td>
                     </tr>
                     );
@@ -1215,6 +1962,23 @@ export default function AgentRegistry() {
         {/* ─────────── Tools tab ─────────── */}
         {tab === 'tools' && (
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden mb-6">
+            {/* THIS TAB HAD NO BADGE OF ANY KIND and every column of it is fixture data:
+                `TOOL_REGISTRY` supplies the risk level, the authorized-agent count, the
+                human-approval flag and the data domains. An unbadged table of risk ratings
+                is the most credible-looking thing on the page, and `GoLiveGuide.tsx:31`
+                already told the reader this registry is mock — the tab just never said so
+                where the numbers are. For a reference implementation that is the worst
+                case: a customer reads eight columns of governance posture, finds no
+                disclaimer, and carries the shape forward believing it was measured.
+                The badge names the REAL source so the swap is actionable rather than just
+                disclosed. */}
+            <div className="flex flex-wrap items-center gap-2 px-5 py-2.5 border-b border-slate-100">
+              <span className="text-sm font-semibold text-slate-900">Tool inventory</span>
+              <MockDataBadge integration="AgentCore Gateway target listings — every column here (risk, authorized agents, human approval, data domains) comes from the TOOL_REGISTRY fixture, not from AWS" />
+              <span className="text-[10px] text-slate-500">
+                {TOOL_REGISTRY.length} seeded tools · nothing on this tab is read from your account
+              </span>
+            </div>
             <table className="w-full text-sm">
               <thead>
                 <tr className="text-[11px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
@@ -1351,15 +2115,23 @@ export default function AgentRegistry() {
 
         {/* ─────────── Providers tab ─────────── */}
         {tab === 'providers' && (
-          <ProvidersTab
-            agents={allAgents}
-            providerCounts={providerCounts}
-            providerCountsAll={providerCountsAll}
-            kpiIsLiveOnly={kpiIsLiveOnly}
-            excludedDemoCount={kpiExcludedDemoCount}
-            awsCost={awsCost}
-            governanceEvidenceLive={governanceEvidenceLive}
-          />
+          <>
+            {/* Both cards moved here from above the agent table on 2026-11-12. They are
+                connector and control-plane diagnostics -- which providers are wired, and
+                what the AWS AgentCore control plane reports -- so this is the tab they
+                describe. On the Agents tab they pushed the first table row to y=1282px. */}
+            <InventoryConnectorsCard agents={allAgents} awsLive={awsConnected || agentRegistry.source !== 'demo'} />
+            <AgentCorePostureCard />
+            <ProvidersTab
+              agents={allAgents}
+              providerCounts={providerCounts}
+              providerCountsAll={providerCountsAll}
+              kpiIsLiveOnly={kpiIsLiveOnly}
+              excludedDemoCount={kpiExcludedDemoCount}
+              awsCost={awsCost}
+              governanceEvidenceLive={governanceEvidenceLive}
+            />
+          </>
         )}
 
       {/* Resolve the row here and hand it over. The drawer used to re-look-up by id via
@@ -1368,22 +2140,30 @@ export default function AgentRegistry() {
           silently refused to open. `allAgents` is the same list the table renders, so
           anything clickable resolves, and the honesty flags (isDemo, invocationsKnown) come
           along with it. */}
+      {/* `openIncidents` is joined by NAME, not id: the fleet service keys agents as
+          `bedrock-*`/`agentcore-*` while a registry row id is `live-<platform>-<id>`.
+          `undefined` is passed deliberately when the name is absent from the server's
+          map - that means unmeasured, and the drawer must not render it as zero. */}
       <AgentDrawer
         agentId={openAgent}
         agent={openAgent ? allAgents.find(a => a.id === openAgent) ?? null : null}
         onClose={() => setOpenAgent(null)}
         policy={openAgent ? policies.byResourceId[openAgent] : undefined}
         policyLive={policyKnown}
+        openIncidents={
+          openAgent
+            ? govFacts.openIncidentsByName.get(
+                allAgents.find(a => a.id === openAgent)?.name ?? '',
+              )
+            : undefined
+        }
       />
 
-      {/* Import from Security Hub Drawer */}
+      {/* Unregistered AI assets drawer — a READ. No act is reachable from here. */}
       <Drawer
-        open={importDrawerOpen}
-        onClose={() => {
-          setImportDrawerOpen(false);
-          setSelectedForImport(new Set());
-        }}
-        title="Import from Security Hub"
+        open={unregisteredDrawerOpen}
+        onClose={() => setUnregisteredDrawerOpen(false)}
+        title="Unregistered AI assets"
         subtitle={`${securityHubInventory.unregisteredCount} AI assets discovered that are not yet registered`}
         width="lg"
       >
@@ -1427,26 +2207,6 @@ export default function AgentRegistry() {
             </div>
           )}
 
-          {/* Selection controls */}
-          {securityHubInventory.unregisteredAssets.length > 0 && (
-            <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-              <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={selectedForImport.size === securityHubInventory.unregisteredAssets.length}
-                  onChange={handleSelectAllUnregistered}
-                  className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
-                />
-                Select all ({securityHubInventory.unregisteredAssets.length})
-              </label>
-              {selectedForImport.size > 0 && (
-                <span className="text-xs font-medium text-amber-600">
-                  {selectedForImport.size} selected
-                </span>
-              )}
-            </div>
-          )}
-
           {/* Assets list */}
           <div className="space-y-2 max-h-[400px] overflow-y-auto">
             {securityHubInventory.unregisteredAssets.length === 0 ? (
@@ -1456,39 +2216,36 @@ export default function AgentRegistry() {
               </div>
             ) : (
               securityHubInventory.unregisteredAssets.map(asset => (
-                <AssetImportRow
-                  key={asset.id}
-                  asset={asset}
-                  selected={selectedForImport.has(asset.id)}
-                  onToggle={() => handleToggleAssetSelection(asset.id)}
-                />
+                <AssetImportRow key={asset.id} asset={asset} />
               ))
             )}
           </div>
 
-          {/* Import button */}
-          {selectedForImport.size > 0 && (
-            <div className="pt-4 border-t border-slate-200">
-              <button
-                onClick={handleImportSelected}
-                className="w-full py-2.5 px-4 bg-amber-600 hover:bg-amber-700 text-white text-sm font-medium rounded-lg transition-colors flex items-center justify-center gap-2"
+          {/* Where registration actually happens. This replaced a button that claimed to
+              do it here and wrote nothing. */}
+          {securityHubInventory.unregisteredAssets.length > 0 && (
+            <div className="pt-4 border-t border-slate-200 space-y-2">
+              <p className="text-xs text-slate-600">
+                This list is a read. Registering an agent is a write and it is not reachable
+                from this drawer: it goes through <code className="text-[11px] bg-slate-100 px-1 py-0.5 rounded">POST /api/v1/agents</code>,
+                which creates an AWS Agent Registry record in <span className="font-medium">DRAFT</span> and
+                submits it for approval.
+              </p>
+              <Link
+                to="/registry/agents"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-purple-600 hover:text-purple-700"
               >
-                <Icon name="plus" className="w-4 h-4" />
-                Import {selectedForImport.size} Asset{selectedForImport.size !== 1 ? 's' : ''} to Registry
-              </button>
+                Register an agent on the Agents page
+                <Icon name="arrow-right" className="w-3.5 h-3.5" />
+              </Link>
             </div>
           )}
         </div>
       </Drawer>
 
-      {/* Toast notification */}
-      {importToast && (
-        <div className={`fixed bottom-6 right-6 px-4 py-3 rounded-lg shadow-lg text-sm font-medium z-50 transition-all ${
-          importToast.type === 'success' ? 'bg-emerald-500 text-white' : 'bg-rose-500 text-white'
-        }`}>
-          {importToast.message}
-        </div>
-      )}
+      {/* No toast here. The only thing that ever raised one was the fabricated import
+          success described above; this surface issues no writes, so it has no outcome to
+          report. Do not reintroduce a toast without a write behind it. */}
 
       {/* Data Source Info Panel */}
       <DataSourceInfo
@@ -1504,8 +2261,6 @@ export default function AgentRegistry() {
 
 interface AssetImportRowProps {
   asset: SecurityHubAIAsset;
-  selected: boolean;
-  onToggle: () => void;
 }
 
 const ASSET_TYPE_ICONS: Record<AIAssetType, IconName> = {
@@ -1526,7 +2281,7 @@ const ASSET_TYPE_LABELS: Record<AIAssetType, string> = {
   'sagemaker-model': 'SageMaker Model',
 };
 
-function AssetImportRow({ asset, selected, onToggle }: AssetImportRowProps) {
+function AssetImportRow({ asset }: AssetImportRowProps) {
   const riskColors = {
     low: 'bg-emerald-50 text-emerald-700',
     medium: 'bg-amber-50 text-amber-700',
@@ -1545,19 +2300,9 @@ function AssetImportRow({ asset, selected, onToggle }: AssetImportRowProps) {
   const lastSeenStr = lastSeenDate.toLocaleDateString() + ' ' + lastSeenDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
   return (
-    <div
-      className={`flex items-start gap-3 p-3 rounded-lg border transition-colors cursor-pointer ${
-        selected ? 'bg-amber-50 border-amber-300' : 'bg-white border-slate-200 hover:border-slate-300'
-      }`}
-      onClick={onToggle}
-    >
-      <input
-        type="checkbox"
-        checked={selected}
-        onChange={onToggle}
-        onClick={e => e.stopPropagation()}
-        className="mt-1 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
-      />
+    // Not clickable and not selectable: the row had a checkbox only to feed the
+    // fabricated import. The only interactive element left is the console link.
+    <div className="flex items-start gap-3 p-3 rounded-lg border bg-white border-slate-200">
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
           <Icon name={ASSET_TYPE_ICONS[asset.type]} className="w-4 h-4 text-slate-500" />
@@ -1630,7 +2375,7 @@ function ProvidersTab({
 
   // Calculate provider stats
   const providerStats = useMemo(() => {
-    const stats: Record<AgentProvider, {
+    type ProviderStat = {
       count: number;
       demo: number;
       compliant: number;
@@ -1641,26 +2386,47 @@ function ProvidersTab({
       production: number;
       pilot: number;
       development: number;
-    }> = {
-      aws: { count: 0, demo: 0, compliant: 0, reviewNeeded: 0, blocked: 0, totalCost: 0, costLive: false, production: 0, pilot: 0, development: 0 },
-      azure: { count: 0, demo: 0, compliant: 0, reviewNeeded: 0, blocked: 0, totalCost: 0, costLive: false, production: 0, pilot: 0, development: 0 },
-      gcp: { count: 0, demo: 0, compliant: 0, reviewNeeded: 0, blocked: 0, totalCost: 0, costLive: false, production: 0, pilot: 0, development: 0 },
-      servicenow: { count: 0, demo: 0, compliant: 0, reviewNeeded: 0, blocked: 0, totalCost: 0, costLive: false, production: 0, pilot: 0, development: 0 },
-      salesforce: { count: 0, demo: 0, compliant: 0, reviewNeeded: 0, blocked: 0, totalCost: 0, costLive: false, production: 0, pilot: 0, development: 0 },
-      copilot_studio: { count: 0, demo: 0, compliant: 0, reviewNeeded: 0, blocked: 0, totalCost: 0, costLive: false, production: 0, pilot: 0, development: 0 },
-      custom: { count: 0, demo: 0, compliant: 0, reviewNeeded: 0, blocked: 0, totalCost: 0, costLive: false, production: 0, pilot: 0, development: 0 },
+      // MEASURED-ONLY COUNTERS, added 2026-11-12, and the reason is a live honesty
+      // violation. `compliant / count` was rendered as this provider's compliance rate
+      // beside a LiveDataBadge("Resource Groups Tagging") whenever
+      // `governanceEvidenceLive` -- but both sides of that fraction ran over `allAgents`,
+      // which includes the seeded `AGENT_REGISTRY` rows, and those rows are stamped
+      // `provider: 'aws'` with an AUTHORED `governanceStatus` (the table's own tooltip
+      // says "Seeded demo agent — governance status is authored, not measured"). So a
+      // Live badge sat on a rate whose numerator and denominator were both part fiction.
+      // The card already rendered "(N demo)" next to the count, i.e. the contamination
+      // was disclosed one line above the number it invalidated.
+      //
+      // The cost path got this right and is the model copied here: `stats.aws.totalCost`
+      // is REPLACED wholesale when Cost Explorer is live (`= awsCost.monthly`), never
+      // `+=`, precisely so seeded per-agent estimates cannot contribute. Governance now
+      // has the same separation, as a parallel pair rather than a replacement, because
+      // the blended rate is still wanted for the demo arm.
+      measured: number;
+      measuredCompliant: number;
+    };
+    const blank = (): ProviderStat => ({
+      count: 0, demo: 0, compliant: 0, reviewNeeded: 0, blocked: 0, totalCost: 0,
+      costLive: false, production: 0, pilot: 0, development: 0,
+      measured: 0, measuredCompliant: 0,
+    });
+    const stats: Record<AgentProvider, ProviderStat> = {
+      aws: blank(), azure: blank(), gcp: blank(), servicenow: blank(),
+      salesforce: blank(), copilot_studio: blank(), custom: blank(),
     };
 
     agents.forEach(agent => {
       const provider = agent.provider || 'aws';
       stats[provider].count++;
       if (agent.isDemo) stats[provider].demo++;
+      else stats[provider].measured++;
       stats[provider].totalCost += agent.metrics.avgCostPerDay * 30; // Monthly cost
 
       // Governance status
       if (agent.governanceStatus === 'compliant') stats[provider].compliant++;
       else if (agent.governanceStatus === 'review_needed') stats[provider].reviewNeeded++;
       else if (agent.governanceStatus === 'blocked') stats[provider].blocked++;
+      if (!agent.isDemo && agent.governanceStatus === 'compliant') stats[provider].measuredCompliant++;
 
       // Deployment status
       if (agent.status === 'production') stats[provider].production++;
@@ -1811,7 +2577,19 @@ function ProvidersTab({
           {Object.entries(AGENT_PROVIDER_CONFIG).map(([provider, config]) => {
             const stats = providerStats[provider as AgentProvider];
             if (stats.count === 0) return null;
-            const complianceRate = stats.count > 0 ? Math.round((stats.compliant / stats.count) * 100) : 0;
+            // The rate must run over the SAME population the badge beside it claims.
+            // When this provider's governance is measured (AWS + live tag evidence) the
+            // rate is over measured rows only, so a seeded row can neither inflate nor
+            // dilute a Live-badged number. `null` when the measured population is empty:
+            // "0% compliant" and "nothing was measured" must not render identically, and
+            // on this metric 0 is the alarming direction, so a fabricated 0 would read as
+            // a critical finding rather than as missing data.
+            const governanceMeasuredHere = provider === 'aws' && governanceEvidenceLive;
+            const rateDenominator = governanceMeasuredHere ? stats.measured : stats.count;
+            const rateNumerator = governanceMeasuredHere ? stats.measuredCompliant : stats.compliant;
+            const complianceRate = rateDenominator > 0
+              ? Math.round((rateNumerator / rateDenominator) * 100)
+              : null;
             return (
               <div
                 key={provider}
@@ -1846,13 +2624,22 @@ function ProvidersTab({
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-[10px] text-slate-500 flex items-center gap-1">
                       Compliant
-                      {provider === 'aws' && governanceEvidenceLive
-                        ? <LiveDataBadge source="Resource Groups Tagging" detail="Derived from real AWS tags (governance + owner) on each discovered agent's resource" />
+                      {governanceMeasuredHere
+                        ? <LiveDataBadge source="Resource Groups Tagging" detail={`Derived from real AWS tags (governance + owner) on each discovered agent's resource. Rate is over the ${stats.measured} measured agent${stats.measured === 1 ? '' : 's'} only; ${stats.demo} seeded demo row${stats.demo === 1 ? '' : 's'} carry an authored status and are excluded from both sides.`} />
                         : <MockDataBadge integration="No governance connector for this provider" />}
                     </span>
-                    <span className={`text-xs font-semibold ${complianceRate >= 90 ? 'text-emerald-600' : complianceRate >= 70 ? 'text-amber-600' : 'text-rose-600'}`}>
-                      {complianceRate}%
-                    </span>
+                    {complianceRate === null ? (
+                      <span
+                        className="text-xs font-semibold text-slate-400"
+                        title={`${stats.count} agent${stats.count === 1 ? '' : 's'} on this provider, none with a measured governance status. A rate would be over an empty population.`}
+                      >
+                        not measured
+                      </span>
+                    ) : (
+                      <span className={`text-xs font-semibold ${complianceRate >= 90 ? 'text-emerald-600' : complianceRate >= 70 ? 'text-amber-600' : 'text-rose-600'}`}>
+                        {complianceRate}%
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-[10px] text-slate-500 flex items-center gap-1">
@@ -2142,6 +2929,22 @@ function PermissionsMatrix({ agents, policyMap, policyKnown, policyIsLive, agent
     <div className="space-y-6 mb-6">
       <div className="bg-blue-50/60 border border-blue-200/60 rounded-xl p-4 text-xs text-slate-600">
         <span className="font-semibold text-blue-700">Why this matters:</span> Agents must only invoke tools and other agents they are explicitly authorized for, and tool calls must respect both the agent's identity <em>and</em> the invoking user's access rights. The grids below make those authorization boundaries auditable.
+      </div>
+
+      {/* THE TOOL AXIS OF EVERY GRID BELOW IS A FIXTURE, and this surface had no badge
+          saying so. The sentence immediately above promises the grids "make those
+          authorization boundaries auditable" — which is exactly the claim a seeded tool
+          axis cannot support, so the disclosure belongs next to the promise rather than
+          buried in a legend. Note the policy/agent provenance IS already disclosed below
+          (the enforcement banner states live vs demo for both); it was only the TOOLS
+          whose origin went unstated, which made the pair read as "two of three axes
+          measured" when the third is the one the grid is indexed by. */}
+      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+        <span className="font-medium text-slate-700">Tool axis:</span>
+        <MockDataBadge integration="AgentCore Gateway target listings — the TOOL_REGISTRY fixture supplies every tool in the grids below, so an authorization boundary drawn against it is illustrative, not auditable" />
+        <span className="text-[11px] text-slate-500">
+          {tools.length} seeded tools. Agent and policy provenance is stated separately below.
+        </span>
       </div>
 
       {/* Policy enforcement banner — ties the matrices to the Cedar policies authored in Secure */}

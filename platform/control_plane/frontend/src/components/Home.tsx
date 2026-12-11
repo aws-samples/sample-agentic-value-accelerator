@@ -176,7 +176,7 @@ const PILLARS: Pillar[] = [
       { label: 'Deployments',              to: '/deployments',             note: 'Pipeline runs · Status',     tags: ['CI/CD'],   icon: ICON.rocketBoost },
       { label: 'AgentCore Observability',  to: '/observability/agentcore', note: 'CloudWatch · X-Ray',         tags: ['AWS'],     icon: ICON.chip },
       { label: 'Langfuse Observability',   to: '/observability/langfuse',  note: 'Traces · Evals · Cost',      tags: ['Tracing'], icon: ICON.eye },
-      { label: 'Prompt Optimization',      to: '/prompt-optimization',     note: 'Bedrock AdvPO',              tags: ['AdvPO'],   icon: ICON.wand },
+      { label: 'Evaluations',              to: '/operate/evaluation',      note: 'Scores · Gates · Verdicts',  tags: ['Eval'],    icon: ICON.chartBar },
       { label: 'Approval Queue',           to: '/operate/approvals',       note: 'HITL inbox · Approve · Deny',tags: ['HITL'],    icon: ICON.eye },
     ],
   },

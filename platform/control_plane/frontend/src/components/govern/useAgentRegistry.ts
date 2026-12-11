@@ -38,6 +38,17 @@ import {
   type AgentStatus,
   type AgentScopeLevel,
 } from './mockData';
+import {
+  OWNER_AWS_ACCOUNT,
+  OWNER_AWS_FRONTIER,
+  OWNER_BUILD_MODULE,
+  OWNER_PLATFORM_TEAM,
+  PRODUCT_OWNER_AWS,
+  PRODUCT_OWNER_PLATFORM,
+  PRODUCT_OWNER_UNKNOWN,
+  UNMEASURED_VERSION,
+} from './agentRegistryProvenance';
+import { deploymentRowId, discoveredRowId } from './registryRowId';
 
 export interface AgentRegistryResult {
   /** Loading state */
@@ -147,8 +158,10 @@ function deploymentToAgent(d: Deployment, index: number): AgentRegistryEntry {
   const scopeLevel = inferScopeLevel(d);
   const framework = extractFramework(d.template_id);
 
-  // Generate a consistent ID
-  const id = `live-${d.deployment_id}`;
+  // Minted by `registryRowId`, not inline. This and the discovered-agent id below were
+  // two of the nine ways this codebase names an agent, and both were built by string
+  // interpolation in this file while every act endpoint speaks a third form.
+  const id = deploymentRowId(d.deployment_id);
 
   // Infer tools from template (simplified - real implementation would query actual tool bindings)
   const tools = inferToolsFromTemplate(d.template_id);
@@ -157,9 +170,15 @@ function deploymentToAgent(d: Deployment, index: number): AgentRegistryEntry {
     id,
     name: d.deployment_name || `Deployment ${index + 1}`,
     description: `Live deployment from ${d.template_id || 'custom template'}`,
-    owner: d.created_by || 'Platform Team',
-    productOwner: d.created_by || 'Unknown',
+    // PLACEHOLDER CONSTANTS, not free-typed strings. `AgentRegistryEntry.owner` is a
+    // non-nullable `string`, so a deployment with no `created_by` has to carry something
+    // - and the something has to be a value `isOwnerUnmeasured` recognises, or the table
+    // renders it as a measured owner. It renders 'Platform Team' exactly that way today,
+    // beside rows that correctly show NOT MEASURED for the identical fabrication.
+    owner: d.created_by || OWNER_PLATFORM_TEAM,
+    productOwner: d.created_by || PRODUCT_OWNER_UNKNOWN,
     businessPurpose: `Deployed via AVA Build module on ${d.aws_region}`,
+    provider: 'aws',
     status,
     scopeLevel,
     securityClassification: scopeLevel >= 3 ? 'confidential' : 'internal',
@@ -192,6 +211,21 @@ function deploymentToAgent(d: Deployment, index: number): AgentRegistryEntry {
 }
 
 /**
+ * Is this catalog entry available? CASE-INSENSITIVE, and that is the whole fix.
+ *
+ * `FrontierAgentCatalogEntry.status` is typed `string` and the API returns `'Available'`
+ * with a capital A. Both the inventory filter and the status mapper compared it to the
+ * lowercase `'available'`, so BOTH catalog agents were silently dropped from the registry
+ * and three downstream branches (the frontier tab's counts, the provider pill, the
+ * `getAgentSource(id) === 'frontier'` arm) were dead on this account.
+ *
+ * Exported so the gate can assert the real casing rather than a fixture's.
+ */
+export function isFrontierAvailable(status: string | null | undefined): boolean {
+  return (status ?? '').trim().toLowerCase() === 'available';
+}
+
+/**
  * Maps a Frontier Agent catalog entry to an AgentRegistryEntry
  */
 function frontierAgentToAgent(agent: FrontierAgentCatalogEntry): AgentRegistryEntry {
@@ -201,10 +235,13 @@ function frontierAgentToAgent(agent: FrontierAgentCatalogEntry): AgentRegistryEn
     id,
     name: agent.name,
     description: agent.description,
-    owner: 'AWS Frontier Agents',
-    productOwner: 'AWS',
+    owner: OWNER_AWS_FRONTIER,
+    productOwner: PRODUCT_OWNER_AWS,
+    provider: 'aws',
     businessPurpose: 'Pre-built AWS Frontier Agent from catalog',
-    status: agent.status === 'available' ? 'production' : 'development',
+    // CASE-INSENSITIVE. The API returns 'Available' with a capital A, so this comparison
+    // was false for every catalog entry and both of them were classified 'development'.
+    status: isFrontierAvailable(agent.status) ? 'production' : 'development',
     scopeLevel: 3,
     securityClassification: 'confidential',
     framework: 'AWS Frontier Agents',
@@ -244,7 +281,7 @@ function discoveredAgentToAgent(a: AwsDiscoveredAgent): AgentRegistryEntry {
   const ready = /READY|PREPARED|ACTIVE|AVAILABLE/i.test(a.status);
   const date = (a.updated_at || new Date().toISOString()).split('T')[0];
   return {
-    id: `live-${a.platform}-${a.id}`,
+    id: discoveredRowId(a.platform, a.id),
     name: a.name,
     // The agent's real description when AWS has one (both list calls return it at no extra
     // cost; 13 of 36 agents on the reference account carry one). The previous value was a
@@ -255,8 +292,12 @@ function discoveredAgentToAgent(a: AwsDiscoveredAgent): AgentRegistryEntry {
       || (isCore
         ? 'No description recorded on this AgentCore runtime.'
         : 'No description recorded on this Bedrock agent.'),
-    owner: 'AWS Account',
-    productOwner: 'Platform',
+    owner: OWNER_AWS_ACCOUNT,
+    productOwner: PRODUCT_OWNER_PLATFORM,
+    // Set EXPLICITLY. No mapper set `provider`, so `a.provider ?? 'aws'` downstream made
+    // `totalAgents` and `awsAgentCount` equal by construction and the Total Agents tile
+    // printed the same number twice as if the second corroborated the first.
+    provider: 'aws',
     // A business purpose is something a person records during onboarding; AWS holds no such
     // field. This used to read "Discovered from Bedrock AgentCore in the connected account",
     // which is provenance, not a purpose - and the drawer renders it under a "Business
@@ -269,7 +310,13 @@ function discoveredAgentToAgent(a: AwsDiscoveredAgent): AgentRegistryEntry {
     securityClassification: 'confidential',
     framework: isCore ? 'Bedrock AgentCore' : 'Bedrock Agents',
     model: 'bedrock',
-    version: a.version ? `v${a.version}` : 'v1',
+    // A SENTINEL, not 'v1'. 'v1' is indistinguishable from a real first version, and
+    // `AgentDrawer` rendered it raw in the subtitle directly under a badge stating that
+    // "identity, framework, version and status are read live from AWS". Most agents on
+    // the reference account carry no version, so for most of the fleet that subtitle
+    // asserted a version AWS does not publish. Test with `isVersionUnmeasured`, never
+    // with truthiness - the sentinel is a non-empty string.
+    version: a.version ? `v${a.version}` : UNMEASURED_VERSION,
     firstDeployed: date,
     lastUpdated: date,
     rateLimit: { rpm: 100, tpm: 50000 },
@@ -280,7 +327,7 @@ function discoveredAgentToAgent(a: AwsDiscoveredAgent): AgentRegistryEntry {
     guardrailId: undefined,
     metrics: { invocations30d: 0, errorRate: 0, p95LatencyMs: 0, avgCostPerDay: 0 },
     incidents: { count90d: 0, openCount: 0 },
-    versionHistory: [{ version: a.version ? `v${a.version}` : 'v1', date, change: `Discovered live from ${a.platform}` }],
+    versionHistory: [{ version: a.version ? `v${a.version}` : UNMEASURED_VERSION, date, change: `Discovered live from ${a.platform}` }],
   };
 }
 
@@ -293,8 +340,9 @@ function buildAgentToEntry(agent: BuildRegistryAgent): AgentRegistryEntry {
     id: `build-agent-${agent.agent_id}`,
     name: agent.name,
     description: agent.description || 'Agent from Build Registry',
-    owner: 'Build Module',
-    productOwner: 'Platform',
+    owner: OWNER_BUILD_MODULE,
+    productOwner: PRODUCT_OWNER_PLATFORM,
+    provider: 'aws',
     businessPurpose: `Registered agent using ${agent.runtime} runtime`,
     status: agent.status === 'active' ? 'production' : agent.status === 'pending' ? 'pilot' : 'development',
     scopeLevel: 3,
@@ -325,8 +373,9 @@ function buildMcpToEntry(server: BuildMcpServer): AgentRegistryEntry {
     id: `build-mcp-${server.server_id}`,
     name: `MCP: ${server.name}`,
     description: server.description || `MCP Server (${server.transport})`,
-    owner: 'Build Module',
-    productOwner: 'Platform',
+    owner: OWNER_BUILD_MODULE,
+    productOwner: PRODUCT_OWNER_PLATFORM,
+    provider: 'aws',
     businessPurpose: `MCP tool server providing ${(server.capabilities || []).length} capabilities`,
     status: server.status === 'active' ? 'production' : 'development',
     scopeLevel: 2,
@@ -357,8 +406,9 @@ function buildSkillToEntry(skill: BuildSkill): AgentRegistryEntry {
     id: `build-skill-${skill.skill_id}`,
     name: `Skill: ${skill.name}`,
     description: skill.description || `${skill.type} skill`,
-    owner: 'Build Module',
-    productOwner: 'Platform',
+    owner: OWNER_BUILD_MODULE,
+    productOwner: PRODUCT_OWNER_PLATFORM,
+    provider: 'aws',
     businessPurpose: `Reusable skill of type ${skill.type}`,
     status: skill.status === 'active' ? 'production' : 'development',
     scopeLevel: 1,
@@ -389,8 +439,9 @@ function buildMemoryToEntry(memory: BuildMemory): AgentRegistryEntry {
     id: `build-memory-${memory.memory_id}`,
     name: `Memory: ${memory.name}`,
     description: memory.description || `${memory.strategy} memory store`,
-    owner: 'Build Module',
-    productOwner: 'Platform',
+    owner: OWNER_BUILD_MODULE,
+    productOwner: PRODUCT_OWNER_PLATFORM,
+    provider: 'aws',
     businessPurpose: `Memory persistence using ${memory.strategy} strategy`,
     status: memory.status === 'active' ? 'production' : 'development',
     scopeLevel: 1,
@@ -421,8 +472,9 @@ function buildHarnessToEntry(harness: BuildHarness): AgentRegistryEntry {
     id: `build-harness-${harness.harness_id}`,
     name: `Harness: ${harness.name}`,
     description: harness.description || `${harness.harness_type} harness`,
-    owner: 'Build Module',
-    productOwner: 'Platform',
+    owner: OWNER_BUILD_MODULE,
+    productOwner: PRODUCT_OWNER_PLATFORM,
+    provider: 'aws',
     businessPurpose: `Agent harness using ${harness.foundation_model || 'default'} foundation model`,
     status: harness.status === 'active' ? 'production' : 'development',
     scopeLevel: 3,
@@ -613,9 +665,12 @@ export function useAgentRegistry(): AgentRegistryResult {
       ...buildHarnessEntries,
     ];
 
-    // Convert frontier agents to agent format (only those with deployments or marked available)
+    // Convert frontier agents to agent format — only those the catalog reports as
+    // AVAILABLE. The comment here used to say "only those with deployments or marked
+    // available"; there is no deployments predicate in this filter and never was, so the
+    // comment described a condition the code does not have.
     const catalogAgents = frontierAgents
-      .filter(a => a.status === 'available')
+      .filter(a => isFrontierAvailable(a.status))
       .map(frontierAgentToAgent);
 
     // Determine what to show:

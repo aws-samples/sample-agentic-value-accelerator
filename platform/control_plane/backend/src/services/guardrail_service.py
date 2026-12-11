@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from core import region_config
 from core.aws_paging import paginate_bounded
 from core.config import settings
+from core import aws_clients
 from models.guardrail import (
     GuardrailTemplate,
     GuardrailTemplateCreate,
@@ -51,6 +52,45 @@ _GUARDRAIL_PAGE = 1000
 # guardrails, so reaching it means something is wrong, and reaching it is disclosed rather
 # than quietly turning a total into a floor.
 _MAX_GUARDRAILS = 2000
+
+
+# --- Bedrock input limits, read off the service model rather than remembered ---------
+#
+# Every constant below is the `max` on the corresponding member of
+# `CreateGuardrailRequest` / `UpdateGuardrailRequest` in the botocore 1.43.118 service
+# model, obtained with:
+#
+#   boto3.client("bedrock").meta.service_model \
+#       .operation_model("CreateGuardrail").input_shape \
+#       .members["<member>"].metadata["max"]
+#
+# They are named and cited because the previous name cap was 63 - a number that is not
+# the API's limit in any version of the model and that nothing in the file justified. A
+# cap LOOSER than the API's is worse than no cap at all: it is a guard that cannot fire,
+# so the value it waves through is rejected by AWS instead, and the truncation that
+# exists to prevent a failure becomes the only reason the failure is a surprise.
+
+#: `name` max=50, pattern `[0-9a-zA-Z-_]+`. Was 63 here.
+_BEDROCK_NAME_MAX = 50
+#: `description` max=200. The template model allows 500, so this one really does truncate.
+_BEDROCK_DESCRIPTION_MAX = 200
+#: `topicPolicyConfig.topicsConfig[].name` max=100, pattern `[0-9a-zA-Z-_ !?.]+`.
+_BEDROCK_TOPIC_NAME_MAX = 100
+#: `topicPolicyConfig.topicsConfig[].definition` max=200. `DeniedTopic.definition` is
+#: declared max_length=500, so a definition between 201 and 500 chars validates in AVA
+#: and is then rejected by AWS. Same defect shape as the name cap, different field.
+_BEDROCK_TOPIC_DEFINITION_MAX = 200
+#: `topicPolicyConfig.topicsConfig[].examples` max=5 items.
+_BEDROCK_TOPIC_EXAMPLES_MAX = 5
+#: `sensitiveInformationPolicyConfig.regexesConfig[].description` max=1000.
+_BEDROCK_REGEX_DESCRIPTION_MAX = 1000
+
+#: The characters Bedrock accepts in a denied-topic name, from the pattern above.
+#: Everything else is folded to a space. Sanitizing the NAME is safe because Bedrock
+#: classifies a topic from its `definition` and `examples`; the name is the label that
+#: comes back in the guardrail trace. An unsanitized name is a hard ValidationException,
+#: so a topic called "Insider Trading (MNPI)" could not be created at all.
+_TOPIC_NAME_DISALLOWED = re.compile(r"[^0-9a-zA-Z\-_ !?.]+")
 
 
 # --- FSI Presets ---
@@ -177,10 +217,10 @@ class GuardrailService:
         self.governed_region = (
             governed_region or settings.GOVERN_AWS_REGION or self.control_region
         ).strip()
-        self.dynamodb = boto3.resource("dynamodb", region_name=self.control_region)
+        self.dynamodb = aws_clients.resource("dynamodb", self.control_region)
         self.table = self.dynamodb.Table(table_name)
-        self.bedrock_client = boto3.client("bedrock", region_name=self.governed_region)
-        self.cloudwatch_client = boto3.client("cloudwatch", region_name=self.governed_region)
+        self.bedrock_client = aws_clients.client("bedrock", self.governed_region)
+        self.cloudwatch_client = aws_clients.client("cloudwatch", self.governed_region)
         # None until a store call proves otherwise. Set to a human-readable reason
         # when the backing table cannot be read, so store_status() can report the
         # failure instead of a caller inferring "no guardrails exist" from [].
@@ -204,6 +244,25 @@ class GuardrailService:
             "reachable": self._store_error is None,
             "note": self._store_error,
         }
+
+    def store_failure(self) -> Optional[str]:
+        """The reason the LAST store call could not read the table, or None if it read it.
+
+        The same single field `store_status()` publishes as `reachable` / `note`, exposed
+        on its own for the in-process callers that need only the DISTINCTION rather than
+        the whole provenance block. `store_status()` stays the wire-facing shape; this is
+        what a handler asks before it turns `list_templates()`'s `[]` into a published
+        count or an `in_sync` verdict.
+
+        READ IT IMMEDIATELY AFTER A STORE CALL. It carries the outcome of the last one,
+        and both `get_template` and `list_templates` clear it on success, so it is only
+        meaningful next to the call it describes. It is also per-SERVICE, and the route
+        singletons are process-cached and shared across requests, so a concurrent
+        successful read in another thread can clear it - a pre-existing property of
+        `store_status()` that this accessor inherits rather than introduces. The failure
+        mode of that race is the old behaviour (a believable zero), never a false alarm.
+        """
+        return self._store_error
 
     def _record_store_failure(self, operation: str) -> str:
         """Log and remember an unreadable-table failure; returns the note."""
@@ -415,6 +474,27 @@ class GuardrailService:
         wrong number, so the walk is bounded and the abort covers incompleteness of any kind.
         """
         templates = self.list_templates(auto_sync=False)
+        # AN UNREADABLE STORE IS A FAILED READ, NOT ZERO ROWS, and this method already
+        # has the right shape for that: it aborts rather than guessing when the OTHER
+        # side of the diff cannot be read. `list_templates` returns [] for an absent
+        # table as well as an empty one - deliberately, its signature is a list - so
+        # without this check `tracked` is empty, the diff is vacuous, and the result says
+        # `aborted: False, tracked_active_rows: 0, orphans: []`, i.e. "no drift" measured
+        # against a table that does not exist. Checked BEFORE the Bedrock listing so an
+        # unreadable store does not also spend a list_guardrails walk.
+        store_error = self.store_failure()
+        if store_error:
+            return {
+                "dry_run": dry_run,
+                "aborted": True,
+                "reason": (
+                    "The guardrail template store could not be read, so there is no "
+                    "'tracked rows' side to diff against AWS and no row was touched. "
+                    "This is NOT a measurement that zero rows exist. " + store_error
+                ),
+                "orphans": [],
+                "updated": [],
+            }
         tracked = {t.guardrail_id: t for t in templates
                    if t.guardrail_id and t.status != GuardrailStatus.DELETED}
 
@@ -501,14 +581,41 @@ class GuardrailService:
 
     # --- Bedrock SDK integration ---
 
+    @staticmethod
+    def bedrock_name_for(name: str, template_id: str) -> str:
+        """Template name + id -> a Bedrock-legal guardrail name.
+
+        Bedrock's `name` must match `[0-9a-zA-Z-_]+` (no spaces, no punctuation beyond
+        hyphen and underscore) and be at most `_BEDROCK_NAME_MAX` characters. Template
+        names routinely contain spaces, commas and em-dashes, so the slug is sanitized
+        hard and the whole thing is truncated to the API's limit.
+
+        A `@staticmethod` rather than an inline expression so the length invariant has
+        somewhere to be tested from.
+
+        TWO caps became one, on purpose. The previous inline version truncated the final
+        name to 63 - not the API's limit in any version of the model - and separately
+        clamped the slug to 30. The 30 is why the 63 never produced a rejected call:
+        `"ava-"` + 8 uuid characters + `"-"` is 13, so the output could not exceed 43 and
+        the 63 was unreachable dead code. A cap that cannot fire is not a safe cap, it is
+        an untested one: widening the slug or lengthening the prefix would have made names
+        of 51 to 63 characters reachable, and every one of those passes AVA's own guard and
+        is then rejected by AWS - the truncation creating the failure it exists to prevent.
+
+        So the only cap now is `_BEDROCK_NAME_MAX`, which is the API's. Removing the 30
+        also means more of the operator's chosen name survives (up to 37 slug characters
+        rather than 30), which is a side effect rather than the point.
+        """
+        name_slug = re.sub(r"[^0-9a-zA-Z]+", "-", name).strip("-").lower()
+        # strip("-") again AFTER truncation: slicing can land on a hyphen, and while
+        # `[0-9a-zA-Z-_]+` does tolerate a trailing hyphen, a name that ends in one reads
+        # as a bug when an operator sees it in the console.
+        return f"ava-{template_id[:8]}-{name_slug}".strip("-")[:_BEDROCK_NAME_MAX].strip("-")
+
     def _build_bedrock_params(self, template: GuardrailTemplate) -> dict:
-        # Bedrock guardrail name must match [0-9a-zA-Z-_]+ (no spaces or
-        # punctuation) and description must be <= 200 chars. Template names
-        # contain spaces/em-dashes/commas, so sanitize hard and truncate.
-        name_slug = re.sub(r"[^0-9a-zA-Z]+", "-", template.name)[:30].strip("-").lower()
-        safe_name = f"ava-{template.template_id[:8]}-{name_slug}".strip("-")[:63]
+        safe_name = self.bedrock_name_for(template.name, template.template_id)
         raw_desc = template.description or f"AVA Guardrail: {template.name}"
-        safe_desc = raw_desc[:200]
+        safe_desc = raw_desc[:_BEDROCK_DESCRIPTION_MAX]
         params: Dict = {
             "name": safe_name,
             "description": safe_desc,
@@ -535,13 +642,19 @@ class GuardrailService:
         if template.denied_topics:
             topics = []
             for topic in template.denied_topics:
+                # The name is sanitized to Bedrock's charset and the definition truncated
+                # to Bedrock's 200. `DeniedTopic` permits 500 for the definition, so this
+                # is the only place the two contracts are reconciled.
+                safe_topic_name = _TOPIC_NAME_DISALLOWED.sub(
+                    " ", topic.name
+                ).strip()[:_BEDROCK_TOPIC_NAME_MAX].strip()
                 t = {
-                    "name": topic.name,
-                    "definition": topic.definition,
+                    "name": safe_topic_name or "denied-topic",
+                    "definition": (topic.definition or "")[:_BEDROCK_TOPIC_DEFINITION_MAX],
                     "type": "DENY",
                 }
                 if topic.examples:
-                    t["examples"] = topic.examples[:5]  # Bedrock allows max 5 examples
+                    t["examples"] = topic.examples[:_BEDROCK_TOPIC_EXAMPLES_MAX]
                 topics.append(t)
             params["topicPolicyConfig"] = {"topicsConfig": topics}
 
@@ -574,13 +687,22 @@ class GuardrailService:
 
         if template.sensitive_regexes:
             for regex in template.sensitive_regexes:
+                # `pattern` is NOT truncated, deliberately. Bedrock caps it at 500 and
+                # `SensitiveRegexConfig.pattern` declares no maximum, so an over-long
+                # pattern is rejected by AWS - and that is the correct outcome. Slicing a
+                # regex does not shorten it, it changes what it matches: `(?:a|bb){3,}`
+                # cut mid-token is either a syntax error or a different filter, and a
+                # silently different PII filter installed under the operator's name is a
+                # far worse failure than a visible ValidationException. Same reasoning
+                # applies to `wordPolicyConfig.wordsConfig[].text` (max 100) below.
                 r = {
                     "name": regex.name,
                     "pattern": regex.pattern,
                     "action": regex.action.value,
                 }
                 if regex.description:
-                    r["description"] = regex.description
+                    # A description is a label, so truncating it loses nothing enforceable.
+                    r["description"] = regex.description[:_BEDROCK_REGEX_DESCRIPTION_MAX]
                 regex_config.append(r)
 
         if pii_config or regex_config:
@@ -618,10 +740,35 @@ class GuardrailService:
         return resp
 
     def _update_bedrock_guardrail(self, template: GuardrailTemplate):
+        """UpdateGuardrail. `name` is RESENT, because the API requires it.
+
+        This method used to `params.pop("name")` under the comment "cannot change name
+        after creation". The premise is wrong and the consequence was total:
+        `UpdateGuardrailRequest.required` is
+
+            ['blockedInputMessaging', 'blockedOutputsMessaging', 'guardrailIdentifier',
+             'name']
+
+        verified against the botocore 1.43.118 service model. So stripping `name` did not
+        make the rename a no-op, it made the whole call a client-side
+        `ParamValidationError: Missing required parameter in input: "name"` that never
+        left the process. Every guardrail update AVA has ever attempted failed on that
+        line, and `update_template`'s `except Exception` turned it into a FAILED status
+        row plus an HTTP 200, so nothing above it could tell.
+
+        The same mistake is called out in `scripts/guardrail_mechanism_probe.py::_update`,
+        which resends `name` for exactly this reason. That comment was written and this
+        caller was not fixed.
+
+        KNOWN DEBT, not fixed here: UpdateGuardrail is a FULL REPLACEMENT, and these params
+        are rebuilt from `GuardrailTemplate`, which models six policy blocks but not
+        `crossRegionConfig` or `kmsKeyId`. Updating a guardrail that has either would drop
+        it. `govern_fleet_actions_service._guardrail_update_params` is the correct pattern -
+        it round-trips GetGuardrail output and REFUSES rather than writing a lossy update -
+        and this path should be moved onto it.
+        """
         params = self._build_bedrock_params(template)
         params["guardrailIdentifier"] = template.guardrail_id
-        # Remove 'name' from update — cannot change name after creation
-        params.pop("name", None)
         self.bedrock_client.update_guardrail(**params)
 
     def _delete_bedrock_guardrail(self, guardrail_id: str):

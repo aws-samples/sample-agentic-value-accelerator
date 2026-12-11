@@ -4,9 +4,18 @@ import {
   RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar,
 } from 'recharts';
 import Drawer from './Drawer';
-import { MODELS, MODEL_DETAILS, tooltipStyle, AI_GOVERNANCE_GATES } from './mockData';
+import { MODELS, MODEL_DETAILS, tooltipStyle } from './mockData';
 import { Icon } from './icons';
-import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
+import { ProvenanceBadge } from './DataSourceIndicator';
+// Shared from ModelComparison DELIBERATELY, rather than copied. Each of these four is a
+// nullability guard over the same two AWS responses this drawer reads, and a guard that
+// exists twice is a guard that drifts: `CLAUDE.md`'s own rule for a check that must hold in
+// two places is to COUNT the copies, which is an admission that two copies is the hazard.
+// One definition, one gate, one docblock carrying the measurement.
+import {
+  formatErrorRatePct, measuredLatencyMs, provenanceDetail, runtimeGapTitle,
+} from './ModelComparison';
+import ModelApprovalPanel from './approvals/ModelApprovalPanel';
 import {
   governSageMakerApi,
   governModelsApi,
@@ -57,11 +66,10 @@ const tierBg: Record<string, string> = {
   'Tier 3': 'bg-emerald-50 text-emerald-700 ring-emerald-200',
 };
 
-const stepStatusBg: Record<string, string> = {
-  approved: 'bg-emerald-100 text-emerald-700',
-  pending:  'bg-amber-100 text-amber-700',
-  'n/a':    'bg-slate-100 text-slate-500',
-};
+// `stepStatusBg` was removed with the seeded approval chain it coloured: its only three keys
+// were the mock `approved`/`pending`/`n/a` statuses, none of which the live approval store
+// uses. ModelApprovalPanel carries its own classes, where a NOT-MEASURED state is slate and
+// a fail-open is amber — distinctions the old three-colour map could not express.
 
 export default function ModelDrawer({ modelId, onClose }: Props) {
   const model = modelId ? MODELS.find(m => m.id === modelId) : null;
@@ -73,9 +81,18 @@ export default function ModelDrawer({ modelId, onClose }: Props) {
   const [smModels, setSmModels] = useState<AwsSageMakerModelsResponse | null>(null);
   const [smEndpoints, setSmEndpoints] = useState<AwsSageMakerEndpointsResponse | null>(null);
   const [metrics, setMetrics] = useState<AwsModelMetricsResponse | null>(null);
+  // THE STATE THAT WAS MISSING, and its absence was a rendered lie rather than a cosmetic
+  // gap. Both badges below read `live` alone, which is `false` before any response exists,
+  // so every open of this drawer began by telling the reader "Integration needed:
+  // SageMaker ListModels / ListEndpoints" over an account where that integration is
+  // already live. Measured 2026-11-10: GET /api/v1/govern/sagemaker/models returns
+  // `live: true, total: 1` and /sagemaker/endpoints returns `live: true, in_service: 1`.
+  // In-flight is a third state and must not borrow either verdict.
+  const [reading, setReading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
+    setReading(true);
     Promise.allSettled([
       governSageMakerApi.models(),
       governSageMakerApi.endpoints(),
@@ -85,12 +102,17 @@ export default function ModelDrawer({ modelId, onClose }: Props) {
       if (m.status === 'fulfilled') setSmModels(m.value);
       if (e.status === 'fulfilled') setSmEndpoints(e.value);
       if (r.status === 'fulfilled') setMetrics(r.value);
-    });
+    }).finally(() => { if (!cancelled) setReading(false); });
     return () => { cancelled = true; };
   }, []);
 
   const inventoryLive = !!smModels?.live || !!smEndpoints?.live;
   const metricsLive = !!metrics?.live;
+  // `reading && !payload`, never bare `reading`: once a verdict has landed a later request
+  // must not retract it, and a `reading` that never settles would pin the badge on Pending
+  // forever while the data sat on screen.
+  const inventoryPending = reading && !smModels && !smEndpoints;
+  const metricsPending = reading && !metrics;
 
   // This model's live runtime row, matched by fuzzy id/name against CloudWatch.
   const liveRuntime = (() => {
@@ -248,60 +270,129 @@ export default function ModelDrawer({ modelId, onClose }: Props) {
             </table>
           </div>
 
-          <p className="text-sm text-slate-600 leading-relaxed">{detail.description}</p>
+          {/* A `div`, not a paragraph. This is the MODEL's own description — data the
+              drawer exists to show, and the whole content of its slot — so there is no
+              element for it to qualify as a tooltip and no version of it that is shorter. */}
+          <div className="text-sm text-slate-600 leading-relaxed">{detail.description}</div>
 
           {/* Deployed Inventory — live SageMaker deployments + CloudWatch runtime */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
             <div className="flex items-center justify-between mb-3">
               <div className="text-sm font-semibold text-slate-900">Deployed Inventory</div>
-              {inventoryLive
-                ? <LiveDataBadge source="SageMaker ListModels / ListEndpoints" />
-                : <MockDataBadge integration="SageMaker ListModels / ListEndpoints" />}
+              {/* The not-live arm KEEPS the SageMaker integration string, verbatim: SageMaker
+                  models are a different estate from Bedrock foundation models and no Bedrock
+                  read may be substituted for it. What changed is that the three states are
+                  now three states - `ProvenanceBadge` renders the same `MockDataBadge` on the
+                  not-live arm, and a Pending pill while the read is in flight. */}
+              <ProvenanceBadge
+                loading={inventoryPending}
+                live={inventoryLive}
+                source="SageMaker ListModels / ListEndpoints"
+                integration="SageMaker ListModels / ListEndpoints"
+                detail={provenanceDetail(smEndpoints ?? smModels)}
+              />
             </div>
+            {/* Every count carries its denominator. `in_service`, `creating` and `failed`
+                partition `total`, so printing them bare left the reader unable to tell one
+                InService endpoint out of one from one out of forty. */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
               <div className="bg-slate-50 rounded-lg p-3">
                 <div className="text-[10px] text-slate-500 uppercase">SageMaker Models</div>
-                <div className="text-xl font-bold text-slate-900">{smModels?.live ? smModels.total : '—'}</div>
+                <div className="text-xl font-bold text-slate-900" title={smModels?.live ? 'Count of SageMaker Model resources returned by ListModels. Distinct from Bedrock foundation models, which are not deployed by this account.' : undefined}>
+                  {smModels?.live ? smModels.total : <span className="text-sm italic text-slate-400">Not measured</span>}
+                </div>
               </div>
               <div className="bg-emerald-50 rounded-lg p-3">
                 <div className="text-[10px] text-emerald-600 uppercase">Endpoints InService</div>
-                <div className="text-xl font-bold text-emerald-700">{smEndpoints?.live ? smEndpoints.in_service : '—'}</div>
+                <div className="text-xl font-bold text-emerald-700 tabular-nums" title={smEndpoints?.live ? 'Endpoints whose EndpointStatus is InService, over every endpoint ListEndpoints returned.' : undefined}>
+                  {smEndpoints?.live
+                    ? `${smEndpoints.in_service} of ${smEndpoints.total}`
+                    : <span className="text-sm italic text-slate-400">Not measured</span>}
+                </div>
               </div>
               <div className="bg-blue-50 rounded-lg p-3">
                 <div className="text-[10px] text-blue-600 uppercase">Creating</div>
-                <div className="text-xl font-bold text-blue-700">{smEndpoints?.live ? smEndpoints.creating : '—'}</div>
+                <div className="text-xl font-bold text-blue-700 tabular-nums" title={smEndpoints?.live ? 'Endpoints whose EndpointStatus is Creating, over every endpoint ListEndpoints returned.' : undefined}>
+                  {smEndpoints?.live
+                    ? `${smEndpoints.creating} of ${smEndpoints.total}`
+                    : <span className="text-sm italic text-slate-400">Not measured</span>}
+                </div>
               </div>
               <div className="bg-rose-50 rounded-lg p-3">
                 <div className="text-[10px] text-rose-600 uppercase">Failed</div>
-                <div className="text-xl font-bold text-rose-700">{smEndpoints?.live ? smEndpoints.failed : '—'}</div>
+                <div className="text-xl font-bold text-rose-700 tabular-nums" title={smEndpoints?.live ? 'Endpoints whose EndpointStatus is Failed, over every endpoint ListEndpoints returned.' : undefined}>
+                  {smEndpoints?.live
+                    ? `${smEndpoints.failed} of ${smEndpoints.total}`
+                    : <span className="text-sm italic text-slate-400">Not measured</span>}
+                </div>
               </div>
             </div>
 
-            {/* This model's runtime — live from CloudWatch when matched, else illustrative */}
+            {/* This model's runtime, LIVE from CloudWatch AWS/Bedrock via
+                GET /api/v1/govern/models/runtime-metrics?days=7. */}
             <div className="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between">
               <div className="text-xs font-medium text-slate-600 flex items-center gap-2">
                 Runtime ({metrics?.window_days ?? 7}d)
-                {liveRuntime
-                  ? <LiveDataBadge source="CloudWatch AWS/Bedrock" />
-                  : <MockDataBadge integration="CloudWatch per-model runtime" />}
+                {/* `live` is the PAYLOAD's flag, not `liveRuntime`. Those are two different
+                    claims and the old ternary conflated them: a successful read that simply
+                    had no row for THIS model was badged "Integration needed: CloudWatch
+                    per-model runtime", which is false twice over - the integration exists
+                    and it answered. Whether a row matched is stated beside it instead. */}
+                <ProvenanceBadge
+                  loading={metricsPending}
+                  live={metricsLive}
+                  source="CloudWatch AWS/Bedrock"
+                  integration="CloudWatch per-model runtime"
+                  detail={provenanceDetail(metrics)}
+                />
+                {metricsLive && !liveRuntime && (
+                  <span
+                    className="text-[10px] italic text-slate-400"
+                    title="The CloudWatch read succeeded and returned no by_model row matching this model's id or name over the window. That is not a measurement of zero traffic: nothing was read for this model."
+                  >
+                    no row for this model
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-5">
                 <div className="text-right">
                   <div className="text-[10px] text-slate-500 uppercase">Invocations</div>
                   <div className="text-sm font-bold text-slate-900">
-                    {liveRuntime ? liveRuntime.invocations.toLocaleString() : '—'}
+                    {/* A measured 0 STAYS a 0: the ModelId dimension existed and summed to
+                        zero over the window, which is a finding. Only an absent row is
+                        unmeasured. */}
+                    {liveRuntime
+                      ? <span title={`CloudWatch AWS/Bedrock Invocations over ${metrics?.window_days ?? 7} days.`}>{liveRuntime.invocations.toLocaleString()}</span>
+                      : <span className="italic text-slate-400 font-normal" title={runtimeGapTitle(false, 'Invocations')}>Not measured</span>}
                   </div>
                 </div>
                 <div className="text-right">
                   <div className="text-[10px] text-slate-500 uppercase">Avg Latency</div>
                   <div className="text-sm font-bold text-slate-900">
-                    {liveRuntime ? `${Math.round(liveRuntime.avg_latency_ms)}ms` : '—'}
+                    {/* `measuredLatencyMs`, not `liveRuntime.avg_latency_ms`. The raw field
+                        is NOT nullable and the backend publishes 0.0 as its no-datapoint
+                        sentinel, so this strip rendered "0ms" - instant - under a Live badge
+                        for five of today's nine models, one of which (sonnet-4-5) is a
+                        seeded id this drawer opens. See the helper's docblock for the
+                        measurement and the backend line. */}
+                    {measuredLatencyMs(liveRuntime) === null
+                      ? <span className="italic text-slate-400 font-normal" title={runtimeGapTitle(!!liveRuntime, 'Average latency')}>Not measured</span>
+                      : <span title={`Invocation-weighted mean of CloudWatch AWS/Bedrock InvocationLatency over ${metrics?.window_days ?? 7} days.`}>{`${Math.round(measuredLatencyMs(liveRuntime) as number)}ms`}</span>}
                   </div>
                 </div>
                 <div className="text-right">
                   <div className="text-[10px] text-slate-500 uppercase">Error Rate</div>
                   <div className="text-sm font-bold text-slate-900">
-                    {liveRuntime ? `${liveRuntime.error_rate_pct.toFixed(2)}%` : '—'}
+                    {/* Two different reasons for an absent number, and both are honest: no
+                        live runtime row at all, or a row whose error series was never
+                        published. Neither is 0.00%. Measured 2026-11-10: AWS/Bedrock
+                        answered 0 of 20 InvocationClientErrors/InvocationServerErrors reads,
+                        so `error_rate_pct` is null on ALL NINE rows and
+                        `fleet_error_rate_pct` is null too. The distinction used to live only
+                        in this comment; it is a tooltip now, so it reaches the reader. */}
+                    {formatErrorRatePct(liveRuntime?.error_rate_pct) === null
+                      ? <span className="italic text-slate-400 font-normal" title={runtimeGapTitle(!!liveRuntime, 'Error rate')}>Not measured</span>
+                      : <span title="client_errors + server_errors over invocations, both read from CloudWatch AWS/Bedrock.">{formatErrorRatePct(liveRuntime?.error_rate_pct)}</span>}
                   </div>
                 </div>
               </div>
@@ -382,78 +473,17 @@ export default function ModelDrawer({ modelId, onClose }: Props) {
             </div>
           </div>
 
-          {/* AI Governance Approval Pipeline */}
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <div className="text-sm font-semibold text-slate-900">AI Governance Approval Pipeline</div>
-              <div className="text-[10px] text-slate-500">
-                {detail.approvalChain.filter(a => a.status === 'approved').length}/{detail.approvalChain.filter(a => a.status !== 'n/a').length} gates complete
-              </div>
-            </div>
-
-            {/* Pipeline progress bar */}
-            <div className="flex gap-1 mb-3">
-              {detail.approvalChain.filter(a => a.status !== 'n/a').map((a, i) => {
-                const isAIGov = a.approver === 'AI Governance';
-                return (
-                  <div
-                    key={i}
-                    className={`h-1.5 flex-1 rounded-full ${
-                      a.status === 'approved' ? (isAIGov ? 'bg-violet-500' : 'bg-emerald-500') :
-                      a.status === 'pending' ? 'bg-amber-400' : 'bg-slate-200'
-                    }`}
-                    title={`${a.step}: ${a.status}`}
-                  />
-                );
-              })}
-            </div>
-
-            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm divide-y divide-slate-100">
-              {detail.approvalChain.map((a, i) => {
-                const gateInfo = AI_GOVERNANCE_GATES.find(g => g.gate === a.step);
-                const isAIGov = a.approver === 'AI Governance';
-                return (
-                  <div key={i} className={`px-4 py-3 ${a.status === 'n/a' ? 'opacity-50' : ''}`}>
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        {isAIGov && (
-                          <div className="w-5 h-5 rounded bg-violet-100 flex items-center justify-center">
-                            <span className="text-[10px] text-violet-600">AI</span>
-                          </div>
-                        )}
-                        <div>
-                          <div className="text-sm text-slate-900 font-medium">{a.step}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {a.approver}
-                            {gateInfo && <span className="text-slate-400"> · SLA: {gateInfo.sla}</span>}
-                            {a.date && <span className="text-slate-400"> · {a.date}</span>}
-                          </div>
-                        </div>
-                      </div>
-                      <span className={`text-[10px] font-semibold px-2 py-0.5 rounded uppercase ${stepStatusBg[a.status]}`}>
-                        {a.status}
-                      </span>
-                    </div>
-                    {gateInfo && a.status !== 'n/a' && (
-                      <div className="mt-2 pl-7 flex flex-wrap gap-1">
-                        {gateInfo.checks.slice(0, 4).map((check, j) => (
-                          <span key={j} className={`text-[9px] px-1.5 py-0.5 rounded ${
-                            a.status === 'approved' ? 'bg-emerald-50 text-emerald-600' :
-                            a.status === 'pending' ? 'bg-amber-50 text-amber-600' : 'bg-slate-50 text-slate-500'
-                          }`}>
-                            {a.status === 'approved' && <Icon name="check" className="w-2.5 h-2.5 inline-block mr-0.5" />}{check.check.split('(')[0].trim()}
-                          </span>
-                        ))}
-                        {gateInfo.checks.length > 4 && (
-                          <span className="text-[9px] text-slate-400">+{gateInfo.checks.length - 4} more</span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          {/* Approval Pipeline — LIVE.
+              Until 2026-11-02 this block rendered "N/M gates complete" by counting
+              `detail.approvalChain`, a hand-typed array in mockData.ts whose nine steps are
+              all 'approved' with January 2026 dates, decorated with AI_GOVERNANCE_GATES'
+              seeded SLAs and checklists. It carried NO badge of any kind — the drawer's only
+              LiveDataBadges are on Deployed Inventory and Runtime above — so a reader had
+              nothing on screen telling them the chain was invented, and the fabricated ratio
+              always read 9/9 complete.
+              ModelApprovalPanel reads the real policy store, the real request queue and the
+              onboarding spine's nullable `approved`, and badges each one honestly. */}
+          <ModelApprovalPanel modelId={model.id} modelName={model.name} />
 
           {/* Lifecycle Evidence - Compact Horizontal */}
           {detail.lifecycleEvidence && (

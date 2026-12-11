@@ -7,11 +7,27 @@
  * - DDQ detail view with questionnaire sections
  * - DDQ builder for generating new questionnaires
  * - Response tracking timeline
+ *
+ * PROVENANCE — EVERY QUESTIONNAIRE HERE IS SEEDED
+ * -----------------------------------------------
+ * This panel calls NO endpoint. There is no DDQ, questionnaire or TPRM API in
+ * this build, so nothing was sent to a vendor and no response was received:
+ * the six questionnaires, their section answer counts, their timelines and the
+ * sample question responses are all fixtures defined below.
+ *
+ * It previously imported no provenance badge at all, which meant a customer
+ * opening Due Diligence Questionnaires read "Total DDQs 6", "Pending / Complete
+ * 1 / 3" and a per-vendor completion bar as the state of their own vendor
+ * programme. Each tile and panel now carries a `MockDataBadge` at the point of
+ * the number — the panel mounts inside a collapsible on one sub-tab and inside
+ * a vendor drawer on another, so it cannot rely on a disclosure anywhere else
+ * on the page being mounted at the same time.
  */
 
 import { useState, useMemo } from 'react';
 import { Icon, type IconName } from '../icons';
 import { rowButtonProps } from '../a11y';
+import { MockDataBadge } from '../DataSourceIndicator';
 
 type DDQStatus = 'draft' | 'sent' | 'in-progress' | 'complete' | 'overdue';
 type RiskTier = 'lower' | 'moderate' | 'higher';
@@ -47,8 +63,20 @@ interface DDQ {
   vendorName: string;
   riskTier: RiskTier;
   templateUsed: 'basic' | 'standard' | 'comprehensive';
+  /* The questionnaire's own lifecycle state as seeded. NOT what the UI renders
+   * — see `effectiveStatus()` for why `overdue` has to be derived from
+   * `dueDate` instead of trusted from this literal. */
   status: DDQStatus;
-  completionPercent: number;
+  /* There is deliberately NO stored `completionPercent` here.
+   *
+   * This interface used to carry one, populated on all six questionnaires
+   * (100/100/68/32/100/15). Those six literals DID all reproduce exactly from
+   * the section answer counts — 105/105, 105/105, 34/50, 16/50, 50/50, 3/20 —
+   * so nothing wrong was rendering. But it was two independent sources for one
+   * fact: the list row read the literal while the detail modal's section bars
+   * computed from `answeredCount`, so editing any section count would have made
+   * the table and the modal disagree about the same questionnaire, silently.
+   * `completionPercent()` below is now the only derivation. */
   dueDate: string;
   lastUpdated: string;
   createdDate: string;
@@ -58,6 +86,35 @@ interface DDQ {
 
 interface DDQManagementProps {
   vendorId?: string;
+}
+
+/** Completion for one questionnaire, from its own section answer counts.
+ *  Same expression the detail modal already used per section, applied to the
+ *  whole questionnaire, so the table bar and the modal bars cannot diverge. */
+function completionPercent(ddq: DDQ): number {
+  const total = ddq.sections.reduce((sum, s) => sum + s.questionCount, 0);
+  if (total === 0) return 0;
+  const answered = ddq.sections.reduce((sum, s) => sum + s.answeredCount, 0);
+  return Math.round((answered / total) * 100);
+}
+
+/** The status the UI should show, with `overdue` derived rather than trusted.
+ *
+ *  The seeded `status` field was written when the fixture's `dueDate` values
+ *  were authored. Those dates are frozen while today moves, so the literals
+ *  drifted out from under the Overdue tile: that tile is captioned "past due
+ *  date" and counted only the two rows whose literal happened to read
+ *  `'overdue'`, while DDQ-003 (due 2026-08-15, 68% answered) sat in the table
+ *  badged "In Progress" months after its deadline. A tile whose caption states
+ *  its own derivation has to actually perform it, so overdue is now computed
+ *  from the date — which makes the tile, the status badge and the status filter
+ *  all read from one rule.
+ *
+ *  `complete` and `draft` are exempt: a finished questionnaire cannot be
+ *  overdue, and a draft has not been sent to anyone to be late. */
+function effectiveStatus(ddq: DDQ): DDQStatus {
+  if (ddq.status === 'complete' || ddq.status === 'draft') return ddq.status;
+  return new Date(ddq.dueDate).getTime() < Date.now() ? 'overdue' : ddq.status;
 }
 
 // Template definitions by risk tier
@@ -113,7 +170,6 @@ const MOCK_DDQS: DDQ[] = [
     riskTier: 'higher',
     templateUsed: 'comprehensive',
     status: 'complete',
-    completionPercent: 100,
     dueDate: '2026-03-01',
     lastUpdated: '2026-02-28',
     createdDate: '2026-01-15',
@@ -145,7 +201,6 @@ const MOCK_DDQS: DDQ[] = [
     riskTier: 'higher',
     templateUsed: 'comprehensive',
     status: 'complete',
-    completionPercent: 100,
     dueDate: '2026-03-15',
     lastUpdated: '2026-03-10',
     createdDate: '2026-02-01',
@@ -175,7 +230,6 @@ const MOCK_DDQS: DDQ[] = [
     riskTier: 'moderate',
     templateUsed: 'standard',
     status: 'in-progress',
-    completionPercent: 68,
     dueDate: '2026-08-15',
     lastUpdated: '2026-07-28',
     createdDate: '2026-07-01',
@@ -202,7 +256,6 @@ const MOCK_DDQS: DDQ[] = [
     riskTier: 'moderate',
     templateUsed: 'standard',
     status: 'overdue',
-    completionPercent: 32,
     dueDate: '2026-07-01',
     lastUpdated: '2026-06-15',
     createdDate: '2026-05-01',
@@ -230,7 +283,6 @@ const MOCK_DDQS: DDQ[] = [
     riskTier: 'moderate',
     templateUsed: 'standard',
     status: 'complete',
-    completionPercent: 100,
     dueDate: '2026-02-28',
     lastUpdated: '2026-02-25',
     createdDate: '2026-01-20',
@@ -256,7 +308,6 @@ const MOCK_DDQS: DDQ[] = [
     riskTier: 'lower',
     templateUsed: 'basic',
     status: 'overdue',
-    completionPercent: 15,
     dueDate: '2026-05-01',
     lastUpdated: '2026-04-10',
     createdDate: '2026-03-15',
@@ -357,16 +408,23 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
       ddqs = ddqs.filter(d => d.vendorId === vendorId);
     }
     if (filterStatus !== 'all') {
-      ddqs = ddqs.filter(d => d.status === filterStatus);
+      // Filter on the derived status, so picking "Overdue" returns the same set
+      // the Overdue tile counted. Filtering the literal while counting the
+      // derivation would make the two disagree by one row.
+      ddqs = ddqs.filter(d => effectiveStatus(d) === filterStatus);
     }
-    return ddqs.sort((a, b) => new Date(b.lastUpdated).getTime() - new Date(a.lastUpdated).getTime());
+    return [...ddqs].sort((a, b) => new Date(b.lastUpdated).getTime() - new Date(a.lastUpdated).getTime());
   }, [vendorId, filterStatus]);
 
-  // KPIs
+  // KPIs — all three counted from the derived status, and they partition the
+  // set exactly: pending + complete + overdue === allDDQs.length.
   const allDDQs = vendorId ? MOCK_DDQS.filter(d => d.vendorId === vendorId) : MOCK_DDQS;
-  const pendingCount = allDDQs.filter(d => d.status === 'sent' || d.status === 'in-progress' || d.status === 'draft').length;
-  const completeCount = allDDQs.filter(d => d.status === 'complete').length;
-  const overdueCount = allDDQs.filter(d => d.status === 'overdue').length;
+  const pendingCount = allDDQs.filter(d => {
+    const s = effectiveStatus(d);
+    return s === 'sent' || s === 'in-progress' || s === 'draft';
+  }).length;
+  const completeCount = allDDQs.filter(d => effectiveStatus(d) === 'complete').length;
+  const overdueCount = allDDQs.filter(d => effectiveStatus(d) === 'overdue').length;
 
   // Get suggested template based on vendor risk
   const getSuggestedTemplate = (vId: string): 'basic' | 'standard' | 'comprehensive' => {
@@ -404,7 +462,12 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
       setTimeout(() => setToast(null), 2800);
       return;
     }
-    setToast(`DDQ created for ${vendor.name} using ${DDQ_TEMPLATES[builderTemplate].name} template`);
+    // Not "DDQ created" — nothing is created. The builder is a working preview
+    // of the template/section choice; there is no store to write it to.
+    setToast(
+      `Demo — nothing was created or sent. A ${DDQ_TEMPLATES[builderTemplate].name} DDQ for ` +
+      `${vendor.name} would need a TPRM / questionnaire endpoint, which this build does not have.`
+    );
     setShowBuilder(false);
     setBuilderVendor('');
     setBuilderDueDate('');
@@ -414,21 +477,27 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
         <div>
-          <h3 className="text-sm font-semibold text-slate-900">DDQ Management</h3>
-          <p className="text-xs text-slate-500 mt-1">Due Diligence Questionnaires for vendor risk assessment</p>
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-semibold text-slate-900">DDQ Management</h3>
+            <MockDataBadge integration="Connect a TPRM / questionnaire platform — this build has no DDQ endpoint" />
+          </div>
+          <p className="text-xs text-slate-500 mt-1">
+            Counted from {MOCK_DDQS.length} illustrative questionnaires defined in this page — not your
+            vendor programme. Nothing was sent to a vendor and no response was received.
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={() => {
-              setToast('Exporting all DDQ responses to ZIP archive...');
-              setTimeout(() => setToast(null), 2800);
-            }}
-            className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors flex items-center gap-1.5"
+            type="button"
+            disabled
+            title="Demo — there is no DDQ store to export from in this build"
+            className="px-3 py-1.5 text-xs font-medium bg-slate-100 text-slate-400 rounded-lg cursor-not-allowed flex items-center gap-1.5"
           >
             <Icon name="document-arrow-down" className="w-3.5 h-3.5" />
             Export All
+            <span className="text-[9px] px-1 py-0.5 rounded bg-slate-200 text-slate-500 font-medium">Demo</span>
           </button>
           <button
             onClick={() => setShowBuilder(true)}
@@ -440,28 +509,42 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
         </div>
       </div>
 
-      {/* KPI Cards */}
+      {/* KPI Cards — one badge per tile. This panel renders inside a
+        * collapsible on the Vendor Inventory sub-tab and inside the vendor
+        * drawer, so there is no reliable ancestor header to carry a single
+        * disclosure for all three numbers. */}
       <div className="grid grid-cols-3 gap-4">
         <div className="bg-white rounded-xl border border-slate-200 p-4">
-          <div className="text-xs text-slate-500 mb-1">Total DDQs</div>
+          <div className="flex items-start justify-between gap-2 mb-1">
+            <span className="text-xs text-slate-500">Total DDQs</span>
+            <MockDataBadge integration="Demo questionnaire list defined in this page — no DDQ store is read" />
+          </div>
           <div className="text-2xl font-bold text-slate-900">{allDDQs.length}</div>
-          <div className="text-xs text-slate-500 mt-1">{vendorId ? 'for this vendor' : 'across all vendors'}</div>
+          <div className="text-xs text-slate-500 mt-1">
+            {vendorId ? 'demo entries for this vendor' : 'across 6 demo vendors'}
+          </div>
         </div>
         <div className="bg-white rounded-xl border border-slate-200 p-4">
-          <div className="text-xs text-slate-500 mb-1">Pending / Complete</div>
+          <div className="flex items-start justify-between gap-2 mb-1">
+            <span className="text-xs text-slate-500">Pending / Complete</span>
+            <MockDataBadge integration="Counted from demo questionnaire states — no responses are tracked" />
+          </div>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-bold text-amber-600">{pendingCount}</span>
             <span className="text-slate-400">/</span>
             <span className="text-2xl font-bold text-emerald-600">{completeCount}</span>
           </div>
-          <div className="text-xs text-slate-500 mt-1">in progress / finished</div>
+          <div className="text-xs text-slate-500 mt-1">in progress / finished (demo)</div>
         </div>
         <div className="bg-white rounded-xl border border-slate-200 p-4">
-          <div className="text-xs text-slate-500 mb-1">Overdue</div>
+          <div className="flex items-start justify-between gap-2 mb-1">
+            <span className="text-xs text-slate-500">Overdue</span>
+            <MockDataBadge integration="Derived from demo due dates — no questionnaire system is connected" />
+          </div>
           <div className={`text-2xl font-bold ${overdueCount > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
             {overdueCount}
           </div>
-          <div className="text-xs text-slate-500 mt-1">past due date</div>
+          <div className="text-xs text-slate-500 mt-1">unfinished past their due date</div>
         </div>
       </div>
 
@@ -486,7 +569,14 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
       {/* DDQ List Table */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
-          <h4 className="text-sm font-semibold text-slate-800">DDQ List</h4>
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-sm font-semibold text-slate-800">DDQ List</h4>
+            <MockDataBadge integration="Demo questionnaires — the Completion column is derived from seeded answer counts" />
+          </div>
+          <p className="text-[10px] text-slate-500 mt-0.5">
+            Completion is computed from each questionnaire's seeded section answer counts, not
+            reported by a vendor.
+          </p>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
@@ -503,7 +593,10 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
               </tr>
             </thead>
             <tbody>
-              {filteredDDQs.map(ddq => (
+              {filteredDDQs.map(ddq => {
+                const pct = completionPercent(ddq);
+                const shownStatus = effectiveStatus(ddq);
+                return (
                 <tr
                   key={ddq.id}
                   className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors"
@@ -519,8 +612,8 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
                   </td>
                   <td className="px-4 py-3 text-slate-600 capitalize">{ddq.templateUsed}</td>
                   <td className="px-4 py-3">
-                    <span className={`px-2 py-0.5 rounded text-[10px] font-medium ${statusColors[ddq.status].bg} ${statusColors[ddq.status].text}`}>
-                      {statusColors[ddq.status].label}
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-medium ${statusColors[shownStatus].bg} ${statusColors[shownStatus].text}`}>
+                      {statusColors[shownStatus].label}
                     </span>
                   </td>
                   <td className="px-4 py-3">
@@ -528,13 +621,13 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
                       <div className="w-16 h-1.5 bg-slate-200 rounded-full overflow-hidden">
                         <div
                           className={`h-full rounded-full ${
-                            ddq.completionPercent >= 100 ? 'bg-emerald-500' :
-                            ddq.completionPercent >= 50 ? 'bg-amber-500' : 'bg-rose-500'
+                            pct >= 100 ? 'bg-emerald-500' :
+                            pct >= 50 ? 'bg-amber-500' : 'bg-rose-500'
                           }`}
-                          style={{ width: `${ddq.completionPercent}%` }}
+                          style={{ width: `${pct}%` }}
                         />
                       </div>
-                      <span className="text-slate-600">{ddq.completionPercent}%</span>
+                      <span className="text-slate-600">{pct}%</span>
                     </div>
                   </td>
                   <td className="px-4 py-3 text-slate-600">{ddq.dueDate}</td>
@@ -548,32 +641,33 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
                       >
                         <Icon name="eye" className="w-4 h-4 text-slate-500" />
                       </button>
-                      {(ddq.status === 'sent' || ddq.status === 'in-progress' || ddq.status === 'overdue') && (
+                      {/* Reminder and export are disabled rather than toasting
+                        * a success they cannot deliver — same treatment the
+                        * sibling Monitoring table gives its config button. */}
+                      {(shownStatus === 'sent' || shownStatus === 'in-progress' || shownStatus === 'overdue') && (
                         <button
-                          onClick={() => {
-                            setToast(`Reminder sent to ${ddq.vendorName}`);
-                            setTimeout(() => setToast(null), 2800);
-                          }}
-                          className="p-1 hover:bg-slate-100 rounded transition-colors"
-                          title="Send Reminder"
+                          type="button"
+                          disabled
+                          title={`Demo — no reminder is sent to ${ddq.vendorName}; this build has no DDQ endpoint`}
+                          className="p-1 text-slate-300 rounded cursor-not-allowed"
                         >
-                          <Icon name="bell" className="w-4 h-4 text-amber-500" />
+                          <Icon name="bell" className="w-4 h-4" />
                         </button>
                       )}
                       <button
-                        onClick={() => {
-                          setToast(`Exporting ${ddq.id} to PDF...`);
-                          setTimeout(() => setToast(null), 2800);
-                        }}
-                        className="p-1 hover:bg-slate-100 rounded transition-colors"
-                        title="Export PDF"
+                        type="button"
+                        disabled
+                        title={`Demo — ${ddq.id} cannot be exported; PDF export is not wired to a backend in this build`}
+                        className="p-1 text-slate-300 rounded cursor-not-allowed flex items-center gap-1"
                       >
-                        <Icon name="document-arrow-down" className="w-4 h-4 text-slate-500" />
+                        <Icon name="document-arrow-down" className="w-4 h-4" />
+                        <span className="text-[9px] text-slate-400 font-medium">Demo</span>
                       </button>
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -594,9 +688,10 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
               <div>
                 <div className="flex items-center gap-2">
                   <h3 className="text-lg font-semibold text-white">{selectedDDQ.vendorName}</h3>
-                  <span className={`px-2 py-0.5 rounded text-[10px] font-medium ${statusColors[selectedDDQ.status].bg} ${statusColors[selectedDDQ.status].text}`}>
-                    {statusColors[selectedDDQ.status].label}
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-medium ${statusColors[effectiveStatus(selectedDDQ)].bg} ${statusColors[effectiveStatus(selectedDDQ)].text}`}>
+                    {statusColors[effectiveStatus(selectedDDQ)].label}
                   </span>
+                  <MockDataBadge integration="Demo questionnaire — no response was received from this vendor" />
                 </div>
                 <p className="text-xs text-indigo-200 mt-0.5">
                   {selectedDDQ.id} - {DDQ_TEMPLATES[selectedDDQ.templateUsed].name}
@@ -625,12 +720,15 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
                   <div className="text-sm font-medium text-slate-900">{selectedDDQ.dueDate}</div>
                 </div>
                 <div className="bg-slate-50 rounded-lg p-3">
-                  <div className="text-[10px] text-slate-400 uppercase">Completion</div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="text-[10px] text-slate-400 uppercase">Completion</div>
+                    <MockDataBadge integration="Derived from seeded section answer counts — not reported by the vendor" />
+                  </div>
                   <div className={`text-sm font-medium ${
-                    selectedDDQ.completionPercent >= 100 ? 'text-emerald-600' :
-                    selectedDDQ.completionPercent >= 50 ? 'text-amber-600' : 'text-rose-600'
+                    completionPercent(selectedDDQ) >= 100 ? 'text-emerald-600' :
+                    completionPercent(selectedDDQ) >= 50 ? 'text-amber-600' : 'text-rose-600'
                   }`}>
-                    {selectedDDQ.completionPercent}%
+                    {completionPercent(selectedDDQ)}%
                   </div>
                 </div>
                 <div className="bg-slate-50 rounded-lg p-3">
@@ -641,7 +739,10 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
 
               {/* Sections */}
               <div>
-                <div className="text-sm font-semibold text-slate-900 mb-3">Questionnaire Sections</div>
+                <div className="flex items-center gap-2 mb-3">
+                  <div className="text-sm font-semibold text-slate-900">Questionnaire Sections</div>
+                  <MockDataBadge integration="Seeded answer counts and sample responses — no questionnaire was answered" />
+                </div>
                 <div className="space-y-2">
                   {selectedDDQ.sections.map(section => {
                     const progress = (section.answeredCount / section.questionCount) * 100;
@@ -733,7 +834,13 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
 
               {/* Response Timeline */}
               <div>
-                <div className="text-sm font-semibold text-slate-900 mb-3">Response Timeline</div>
+                {/* The timeline attributes events to named actors ("Risk Team",
+                  * the vendor). None of it happened, so the badge sits on the
+                  * heading rather than being left to the modal header. */}
+                <div className="flex items-center gap-2 mb-3">
+                  <div className="text-sm font-semibold text-slate-900">Response Timeline</div>
+                  <MockDataBadge integration="Illustrative event history — no DDQ was created, sent or answered" />
+                </div>
                 <div className="relative">
                   <div className="absolute left-4 top-3 bottom-3 w-px bg-slate-200" />
                   <div className="space-y-4">
@@ -760,38 +867,42 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
 
             {/* Modal Footer */}
             <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-between flex-shrink-0">
+              {/* These three used to fire success toasts — "Reminder sent to
+                * OpenAI", "Exporting DDQ-003 to PDF..." — for side effects that
+                * never occur. Nothing leaves the browser, so they are disabled
+                * with a Demo chip, matching the sibling panels on this tab. */}
               <button
-                onClick={() => {
-                  setToast(`Flagging concerning responses for ${selectedDDQ.vendorName}`);
-                  setTimeout(() => setToast(null), 2800);
-                }}
-                className="px-3 py-1.5 text-xs font-medium text-rose-700 border border-rose-200 rounded-lg hover:bg-rose-50 transition-colors flex items-center gap-1.5"
+                type="button"
+                disabled
+                title="Demo — flagging a response is not wired to a backend in this build"
+                className="px-3 py-1.5 text-xs font-medium bg-slate-100 text-slate-400 border border-slate-200 rounded-lg cursor-not-allowed flex items-center gap-1.5"
               >
                 <Icon name="flag" className="w-3.5 h-3.5" />
                 Flag for Follow-up
+                <span className="text-[9px] px-1 py-0.5 rounded bg-slate-200 text-slate-500 font-medium">Demo</span>
               </button>
               <div className="flex items-center gap-2">
-                {selectedDDQ.status !== 'complete' && (
+                {effectiveStatus(selectedDDQ) !== 'complete' && (
                   <button
-                    onClick={() => {
-                      setToast(`Reminder sent to ${selectedDDQ.vendorName}`);
-                      setTimeout(() => setToast(null), 2800);
-                    }}
-                    className="px-3 py-1.5 text-xs font-medium text-amber-700 border border-amber-200 rounded-lg hover:bg-amber-50 transition-colors flex items-center gap-1.5"
+                    type="button"
+                    disabled
+                    title="Demo — no reminder is sent; this build has no DDQ endpoint"
+                    className="px-3 py-1.5 text-xs font-medium bg-slate-100 text-slate-400 border border-slate-200 rounded-lg cursor-not-allowed flex items-center gap-1.5"
                   >
                     <Icon name="bell" className="w-3.5 h-3.5" />
                     Send Reminder
+                    <span className="text-[9px] px-1 py-0.5 rounded bg-slate-200 text-slate-500 font-medium">Demo</span>
                   </button>
                 )}
                 <button
-                  onClick={() => {
-                    setToast(`Exporting ${selectedDDQ.id} to PDF...`);
-                    setTimeout(() => setToast(null), 2800);
-                  }}
-                  className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition-colors flex items-center gap-1.5"
+                  type="button"
+                  disabled
+                  title="Demo — PDF export is not wired to a backend in this build"
+                  className="px-3 py-1.5 text-xs font-medium bg-slate-100 text-slate-400 border border-slate-200 rounded-lg cursor-not-allowed flex items-center gap-1.5"
                 >
                   <Icon name="document-arrow-down" className="w-3.5 h-3.5" />
                   Export PDF
+                  <span className="text-[9px] px-1 py-0.5 rounded bg-slate-200 text-slate-500 font-medium">Demo</span>
                 </button>
               </div>
             </div>
@@ -807,8 +918,13 @@ export default function DDQManagement({ vendorId }: DDQManagementProps) {
             {/* Builder Header */}
             <div className="px-6 py-4 border-b border-slate-200 bg-gradient-to-r from-indigo-600 to-indigo-700 flex items-center justify-between flex-shrink-0">
               <div>
-                <h3 className="text-lg font-semibold text-white">Generate New DDQ</h3>
-                <p className="text-xs text-indigo-200 mt-0.5">Create a Due Diligence Questionnaire for a vendor</p>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-lg font-semibold text-white">Generate New DDQ</h3>
+                  <MockDataBadge integration="Template preview only — no questionnaire is stored or sent in this build" />
+                </div>
+                <p className="text-xs text-indigo-200 mt-0.5">
+                  Preview the template and section selection. Nothing is stored or sent.
+                </p>
               </div>
               <button
                 onClick={() => setShowBuilder(false)}

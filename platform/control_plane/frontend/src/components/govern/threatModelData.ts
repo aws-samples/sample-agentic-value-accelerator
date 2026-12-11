@@ -4,8 +4,13 @@
  * Turns the platform from threat-AWARE (OWASP T1–T17 tagged in the risk register)
  * into threat-FIRST: for a given autonomous CAPABILITY (web-search sub-agent, tool
  * use, memory, multi-agent delegation, code execution, etc.) it enumerates the
- * applicable OWASP Agentic threats, maps each to the platform CONTROLS that
- * mitigate it, and computes residual exposure once those controls are applied.
+ * applicable OWASP Agentic threats and maps each to the platform CONTROLS that
+ * COULD mitigate it.
+ *
+ * It does NOT compute residual exposure, and the header used to claim it did.
+ * Nothing in this file knows whether a control is attached to any agent, so there
+ * is no honest second number to put next to the inherent one. See the note on
+ * `built` below and the PER_CONTROL_REDUCTION gravestone further down.
  *
  * Threat taxonomy is the official OWASP Agentic AI — Threats & Mitigations v1.1
  * (T1–T17), reused from risk/riskData.ts AGENTIC_RISK_CATEGORIES.
@@ -14,7 +19,10 @@
 import { AGENTIC_RISK_CATEGORIES, type AgenticRiskCategory } from './risk/riskData';
 
 /** Platform controls that can mitigate agentic threats — each maps to a real
- *  Govern/Secure surface, so a threat's coverage is honest, not aspirational. */
+ *  Govern/Secure surface. That is a statement about AVA, not about the customer:
+ *  it says the surface exists, never that it is attached to an agent. The old
+ *  wording here ("a threat's coverage is honest, not aspirational") is exactly the
+ *  conflation that produced the fabricated residual numbers. */
 export type ControlId =
   | 'guardrails'        // Bedrock guardrails (content/PII/prompt-attack/grounding)
   | 'autonomy-gate'     // Runtime enforcement AUTONOMY_GATE (allow/pause/deny)
@@ -32,7 +40,25 @@ export interface ControlMeta {
   name: string;
   surface: string;   // where it lives in the platform
   to: string;        // deep-link route
-  built: boolean;    // is the surface actually present today?
+  /**
+   * TRUE means "AVA ships a surface for this control today". It does NOT mean the
+   * control is attached to, or enforced on, any agent in the reader's fleet.
+   *
+   * This distinction used to be invisible, and the consequence was severe: `built`
+   * fed a 35%-per-control residual-risk reduction (see the deleted
+   * PER_CONTROL_REDUCTION below), so `'guardrails': built: true` knocked a third off
+   * every guardrail-mapped threat and printed verdicts like "T6 · 12 → 5.1 ·
+   * Mitigated" — identical on every load, for every account, before a single AWS
+   * call. The authoritative fleet reading on the account this was built against is
+   * 0 of 7 agents with READABLE guardrail attachment protected, with 31 more whose
+   * attachment cannot be read at all (`GET /api/v1/govern/fleet/summary`:
+   * total 38 / unprotected 7 / policy_unmeasured 31).
+   *
+   * So `built` is now presentation-only: it labels a control chip "surface exists"
+   * or "roadmap" and nothing else. Per-agent control coverage is NOT measured on
+   * this page — Trust Stack Layer 1 and the Agentic Fleet view measure it.
+   */
+  built: boolean;
 }
 
 export const CONTROLS: Record<ControlId, ControlMeta> = {
@@ -147,11 +173,20 @@ export const CAPABILITIES: Capability[] = [
 ];
 
 // ── Computation helpers ──────────────────────────────────────────────────────
-
-/** Control effectiveness: each applied+built control knocks down inherent risk.
- *  Residual = inherent × Π(1 − perControl), floored — matches the residual-risk
- *  philosophy used elsewhere (controls reduce, never fully eliminate). */
-const PER_CONTROL_REDUCTION = 0.35; // each built control reduces residual ~35%
+//
+// THERE IS NO RESIDUAL RISK ON THIS PAGE, BY DESIGN.
+//
+// `PER_CONTROL_REDUCTION = 0.35` used to live here and multiply inherent risk down
+// by 35% for every mapped control whose SURFACE existed in AVA. That turned a
+// shipped-feature inventory into a quantitative claim about the reader's fleet. It
+// could not react to anything: the numbers were byte-identical on every load, on
+// every account, including accounts where no agent has a guardrail attached at all.
+//
+// A residual figure here would need per-agent, per-control attachment and efficacy
+// evidence. AVA measures exactly one of those inputs today (Bedrock guardrail
+// attachment, and only for the 7 classic agents whose attachment is readable), and
+// it measures it on OTHER surfaces. So this module computes INHERENT risk only and
+// says plainly that control coverage is unmeasured here. See `COVERAGE_NOT_MEASURED`.
 
 export function threatName(t: AgenticRiskCategory): string {
   return AGENTIC_RISK_CATEGORIES.find(c => c.id === t)?.name ?? t;
@@ -160,58 +195,75 @@ export function threatMeta(t: AgenticRiskCategory) {
   return AGENTIC_RISK_CATEGORIES.find(c => c.id === t);
 }
 
+/** Where per-agent control coverage IS measured, for the "not measured here" note. */
+export const COVERAGE_NOT_MEASURED = {
+  note:
+    'Control coverage is not measured on this page. A control listed against a threat means AVA ships a '
+    + 'surface for it — not that it is attached to, or enforced on, any agent in your fleet. Nothing here '
+    + 'reduces the inherent score.',
+  measuredAt: [
+    { label: 'Trust Stack · Layer 1 (fleet guardrail coverage)', to: '/govern/trust-stack' },
+    { label: 'Agentic Fleet (per-agent policy attachment)', to: '/govern/fleet' },
+  ],
+} as const;
+
 export interface ScoredThreat {
   threat: AgenticRiskCategory;
   name: string;
   inherent: number;        // likelihood × impact (max 25)
-  residual: number;        // after applied+built controls
   controls: ControlMeta[];
-  builtControls: number;   // how many mapped controls are actually built
-  coverageGap: boolean;    // any mapped control not built
+  /** Mapped controls AVA ships a surface for. Presentation only — never a score input. */
+  surfacesPresent: number;
+  /** Any mapped control has no AVA surface at all (roadmap). */
+  coverageGap: boolean;
   likelihood: number;
   impact: number;
 }
 
 export function scoreCapability(cap: Capability): ScoredThreat[] {
   return cap.threats.map(t => {
-    const inherent = t.likelihood * t.impact;
     const controls = t.controls.map(id => CONTROLS[id]);
-    const built = controls.filter(c => c.built).length;
-    // Only built controls reduce residual; unbuilt ones are a coverage gap.
-    const residual = Math.round(inherent * Math.pow(1 - PER_CONTROL_REDUCTION, built) * 10) / 10;
     return {
       threat: t.threat,
       name: threatName(t.threat),
-      inherent,
-      residual,
+      inherent: t.likelihood * t.impact,
       controls,
-      builtControls: built,
+      surfacesPresent: controls.filter(c => c.built).length,
       coverageGap: controls.some(c => !c.built),
       likelihood: t.likelihood,
       impact: t.impact,
     };
-  }).sort((a, b) => b.residual - a.residual);
+  }).sort((a, b) => b.inherent - a.inherent);
 }
 
 export function capabilityExposure(cap: Capability): {
   inherentMax: number;
-  residualMax: number;
-  meanResidual: number;
+  meanInherent: number;
   gaps: number;
+  controlsMapped: number;
 } {
   const scored = scoreCapability(cap);
   const inherentMax = Math.max(...scored.map(s => s.inherent));
-  const residualMax = Math.max(...scored.map(s => s.residual));
-  const meanResidual = Math.round((scored.reduce((s, x) => s + x.residual, 0) / scored.length) * 10) / 10;
+  const meanInherent = Math.round((scored.reduce((s, x) => s + x.inherent, 0) / scored.length) * 10) / 10;
   const gaps = scored.filter(s => s.coverageGap).length;
-  return { inherentMax, residualMax, meanResidual, gaps };
+  const controlsMapped = new Set(cap.threats.flatMap(t => t.controls)).size;
+  return { inherentMax, meanInherent, gaps, controlsMapped };
 }
 
-/** RAG for a residual threat score (max 25 scale). */
-export function threatRag(residual: number): 'green' | 'amber' | 'red' {
-  if (residual <= 6) return 'green';
-  if (residual <= 12) return 'amber';
-  return 'red';
+/**
+ * Severity band for an INHERENT threat score on the 1–25 L×I scale.
+ *
+ * Deliberately NOT called a RAG and deliberately not labelled "Mitigated": the old
+ * `threatRag` graded a fabricated residual, so a threat with a roadmap-only control
+ * set could print an emerald "Mitigated" chip next to its own "gap" marker — which
+ * is what T17 Supply Chain Compromise did, credited to Bedrock Guardrails, a
+ * content-safety filter. Bands describe exposure before controls; nothing here
+ * asserts a control worked.
+ */
+export function inherentBand(inherent: number): 'moderate' | 'elevated' | 'severe' {
+  if (inherent <= 6) return 'moderate';
+  if (inherent <= 12) return 'elevated';
+  return 'severe';
 }
 
 // ── MAESTRO 7-layer reference architecture ───────────────────────────────────

@@ -77,3 +77,23 @@ variable "ava_ui_login_url" {
   type        = string
   default     = ""
 }
+
+# =============================================================================
+# Container image refresh
+# =============================================================================
+# The Langfuse and ClickHouse images are mirrored into ECR with a thin layer of
+# OS security updates on top (see modules/langfuse/ecr.tf). Because the image
+# tag does not change when only the base layers are patched, picking up newly
+# published advisories needs an explicit nudge:
+#
+#   terraform apply -var force_image_rebuild=true
+#
+# Run that periodically, or from the scheduled rebuild, to keep the mirrored
+# images current. Deployments created before the patch layer existed also need
+# one such run to replace their unpatched images.
+
+variable "force_image_rebuild" {
+  description = "Re-pull, re-patch and re-push the container images even if the tag already exists in ECR."
+  type        = bool
+  default     = false
+}

@@ -40,14 +40,18 @@ def get_service() -> GovernRegionDiscoveryService:
     return _svc
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/discovery", response_model=RegionDiscoveryResponse)
-async def discover_regions(_=Depends(require_role(Role.VIEWER))):
+def discover_regions(_=Depends(require_role(Role.VIEWER))):
     """Scan enabled AWS regions for governed-AI resources (TTL-cached)."""
     return get_service().discover()
 
 
 @router.get("/governed", response_model=GovernedRegionsResponse)
-async def get_governed(_=Depends(require_role(Role.VIEWER))):
+def get_governed(_=Depends(require_role(Role.VIEWER))):
     """Return the current governed-region set."""
     return GovernedRegionsResponse(
         regions=get_governed_regions(),
@@ -57,7 +61,7 @@ async def get_governed(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/scope", response_model=RegionScopeResponse)
-async def get_region_scope(_=Depends(require_role(Role.VIEWER))):
+def get_region_scope(_=Depends(require_role(Role.VIEWER))):
     """Declared region coverage for every Govern surface.
 
     Reads the in-process registry that each route module populates at import time
@@ -86,7 +90,7 @@ async def get_region_scope(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.post("/govern", response_model=GovernedRegionsResponse)
-async def govern_regions(req: SetGovernedRegionsRequest, _=Depends(require_role(Role.ADMIN))):
+def govern_regions(req: SetGovernedRegionsRequest, _=Depends(require_role(Role.ADMIN))):
     """Bring region(s) under governance (persisted to the config file).
 
     Region ids are validated against the account's ENABLED regions before being persisted.

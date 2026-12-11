@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Access Admin — Secure Agentic App</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="app admin-app">
+      <header class="header">
+        <div>
+          <h1>Access Admin</h1>
+          <p>Who can reach the Orders API, and what role they hold</p>
+        </div>
+        <div class="auth-section">
+          <div id="user-info" style="display: none; margin-right: 10px;"></div>
+          <a href="index.html" class="auth-link">&larr; Back to chat</a>
+          <button id="signin" onclick="signIn()" style="display: none;">Sign in</button>
+          <button id="signout" onclick="signOut()" style="display: none;">Sign out</button>
+        </div>
+      </header>
+
+      <!-- Gate states: exactly one of these is visible at a time. -->
+      <div class="login-prompt" id="admin-signin-prompt" style="display: none;">
+        <p>Please sign in to continue.</p>
+      </div>
+
+      <div class="admin-denied" id="admin-denied" style="display: none;">
+        <h2>Not an Admin</h2>
+        <p id="admin-denied-detail"></p>
+        <p class="admin-denied-note">
+          This page is informational — the Orders API itself already refuses
+          Customer-role tokens on <code>/admin/*</code>. Signing in as an
+          Admin-group user is the only way to see this page do anything.
+        </p>
+      </div>
+
+      <div class="admin-content" id="admin-content" style="display: none;">
+        <div class="admin-status" id="admin-status">loading…</div>
+        <div class="admin-workspace">
+          <section class="admin-graph-panel">
+            <div id="admin-graph" class="admin-graph"></div>
+            <p class="admin-graph-legend">
+              <span class="legend-dot legend-admin"></span> Admin
+              <span class="legend-dot legend-customer"></span> Customer
+              <span class="legend-dot legend-agent"></span> Agent (read-only)
+              <span class="legend-dot legend-unassigned"></span> No role yet
+            </p>
+          </section>
+
+          <aside class="admin-edit-panel" id="admin-edit-panel">
+            <div id="admin-edit-empty" class="admin-edit-empty">
+              Click a node to view or change its access.
+            </div>
+            <div id="admin-edit-form" style="display: none;">
+              <h3 id="admin-edit-title"></h3>
+              <p id="admin-edit-sub" class="admin-edit-sub"></p>
+
+              <!-- Human principal: editable role -->
+              <div id="admin-edit-human" style="display: none;">
+                <label for="admin-role-select">Role</label>
+                <select id="admin-role-select">
+                  <option value="Customer">Customer</option>
+                  <option value="Admin">Admin</option>
+                </select>
+                <button id="admin-save-role" type="button">Save</button>
+                <p id="admin-edit-error" class="admin-edit-error" style="display:none;"></p>
+              </div>
+
+              <!-- Agent: gateway-scope toggle -->
+              <div id="admin-edit-agent" style="display: none;">
+                <div class="admin-kv"><span>OAuth scope</span><code id="admin-agent-scope"></code></div>
+                <div class="admin-kv"><span>M2M client ID</span><code id="admin-agent-client"></code></div>
+                <label for="admin-agent-enabled">Gateway access</label>
+                <select id="admin-agent-enabled">
+                  <option value="true">Enabled</option>
+                  <option value="false">Disabled</option>
+                </select>
+                <button id="admin-save-agent-scope" type="button">Save</button>
+                <p class="admin-edit-note">
+                  Applied, then verified with a real token request against
+                  Cognito before it's reported as successful — a mismatch is
+                  automatically rolled back rather than left half-done.
+                </p>
+                <p id="admin-agent-error" class="admin-edit-error" style="display:none;"></p>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </main>
+
+    <!-- Same CDN + script order as index.html, minus markdown (not needed here). -->
+    <script src="https://cdn.jsdelivr.net/npm/cytoscape@3.28.1/dist/cytoscape.min.js"></script>
+    <script src="config.generated.js"></script>
+    <script src="configAccessor.js"></script>
+    <script src="config.js"></script>
+    <script src="authConfig.js"></script>
+    <script src="auth.js"></script>
+    <script src="admin.js"></script>
+  </body>
+</html>

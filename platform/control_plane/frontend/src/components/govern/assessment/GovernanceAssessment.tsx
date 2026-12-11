@@ -15,11 +15,18 @@
 import { useState, useMemo, useCallback, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { Icon, type IconName } from '../icons';
-import { saveAssessmentResult, loadAssessmentResult, clearAssessmentResult } from './useAssessmentState';
+import {
+  saveAssessmentResult,
+  loadAssessmentResult,
+  clearAssessmentResult,
+  ASSESSMENT_PERSISTENCE_NOTICE,
+} from './useAssessmentState';
 import {
   type MaturityLevel,
   type AssessmentResponse,
+  type AssessmentScoreBasis,
   type DomainAssessment,
+  type DomainAnswerBasis,
   type AssessmentResult,
   type Gap,
   type Recommendation,
@@ -35,6 +42,9 @@ import {
   STAKEHOLDER_VIEWS,
   calculateDomainMaturity,
   calculateComplianceScore,
+  countDomainAnswers,
+  blendDomainScores,
+  sumAnswerBases,
   identifyGaps,
   generateRecommendations,
   filterByStakeholder,
@@ -43,9 +53,18 @@ import {
 } from './governanceAssessmentFramework';
 import {
   useAssessmentAutoPopulate,
+  narrowSuggestedFrameworks,
   type AutoPopulateSignal,
+  type AbsentSignal,
   type ModuleStatus,
 } from './useAssessmentAutoPopulate';
+import {
+  FRAMEWORK_CONTROL_COVERAGE,
+  FRAMEWORK_COVERAGE,
+  frameworkControlCoverageNote,
+  frameworkCoverageNote,
+  frameworkReachNote,
+} from './assessmentFrameworkCatalog';
 
 // ============================================================================
 // Types
@@ -70,23 +89,30 @@ const OPERATING_REGIONS: { id: OperatingRegion; name: string; description: strin
   { id: 'north_america', name: 'North America', description: 'US, Mexico' },
   { id: 'canada', name: 'Canada', description: 'Canada' },
   { id: 'eu', name: 'Europe', description: 'EU, EEA, UK, Switzerland' },
-  { id: 'apac', name: 'Asia-Pacific', description: 'Australia, Japan, Singapore, etc.' },
+  { id: 'apac', name: 'Asia-Pacific', description: 'Australia, Hong Kong, Japan, Singapore, etc.' },
   { id: 'latam', name: 'Latin America', description: 'Brazil, Argentina, Chile, etc.' },
   { id: 'mea', name: 'Middle East & Africa', description: 'UAE, Saudi Arabia, South Africa, etc.' },
 ];
 
+// SR_11_7 is deliberately ABSENT from every arm of this map and of
+// INDUSTRY_FRAMEWORK_MAP below. SR 26-2 supersedes and replaces SR 11-7 (and SR 21-8) in
+// the agencies' own words, so suggesting both to a US banking profile recommended a
+// letter and its own replacement as two concurrent obligations — a contradiction the
+// wizard asserted on its first screen. `SR_11_7` remains in `REGULATORY_FRAMEWORKS` (as
+// `mandatory: false`, named "superseded by SR 26-2") so a STORED assessment scoped to it
+// still renders; it is simply never suggested for a new one. See ../sr26Provenance.
 const REGION_FRAMEWORK_MAP: Record<OperatingRegion, FrameworkId[]> = {
-  north_america: ['NIST_AI_RMF', 'SR_26_2', 'SR_11_7', 'CRI_FS_AI_RMF'],
+  north_america: ['NIST_AI_RMF', 'SR_26_2', 'CRI_FS_AI_RMF'],
   canada: ['NIST_AI_RMF', 'ISO_42001', 'OSFI_E23'],
   eu: ['EU_AI_ACT', 'ISO_42001'],
-  apac: ['ISO_42001', 'NIST_AI_RMF', 'MAS_FEAT', 'SG_AI_FRAMEWORK', 'APRA_CPG235'],
+  apac: ['ISO_42001', 'NIST_AI_RMF', 'MAS_FEAT', 'SG_AI_FRAMEWORK', 'APRA_CPG235', 'HKMA_ART'],
   latam: ['ISO_42001', 'NIST_AI_RMF'],
   mea: ['ISO_42001', 'NIST_AI_RMF'],
 };
 
 const INDUSTRY_FRAMEWORK_MAP: Record<string, FrameworkId[]> = {
-  'Financial Services': ['SR_26_2', 'SR_11_7', 'CRI_FS_AI_RMF'],
-  'Banking': ['SR_26_2', 'SR_11_7', 'CRI_FS_AI_RMF'],
+  'Financial Services': ['SR_26_2', 'CRI_FS_AI_RMF'],
+  'Banking': ['SR_26_2', 'CRI_FS_AI_RMF'],
   'Insurance': ['SR_26_2', 'NAIC_AI_BULLETIN', 'CRI_FS_AI_RMF'],
   'Healthcare': ['NIST_AI_RMF', 'ISO_42001'],
   'Government': ['NIST_AI_RMF'],
@@ -146,12 +172,28 @@ const SEVERITY_CONFIG: Record<Gap['severity'], { label: string; color: string; b
   high: { label: 'High', color: 'text-orange-700', bgColor: 'bg-orange-100' },
   medium: { label: 'Medium', color: 'text-amber-700', bgColor: 'bg-amber-100' },
   low: { label: 'Low', color: 'text-blue-700', bgColor: 'bg-blue-100' },
+  // SLATE, deliberately. Not blue (which would read as a mild-but-graded `low`) and not
+  // red (which would inflate a gap nobody graded into the most alarming band). Neutral is
+  // the only honest colour for "not assessed" — the same choice ScorecardStrip makes for
+  // its NOT ASSESSED verdict. `gapSeverity` explains when this value is produced.
+  undetermined: { label: 'Undetermined', color: 'text-slate-600', bgColor: 'bg-slate-100' },
 };
+
+/** Hover text for the undetermined chip, so the chip is never a bare word. */
+const UNDETERMINED_SEVERITY_TITLE =
+  'Severity could not be derived: the question carries no usable weight, or it declares a '
+  + 'framework this catalog cannot state a binding status for. Excluded from the '
+  + 'critical/high/medium/low counts rather than defaulted into one of them.';
 
 const EFFORT_CONFIG: Record<string, { label: string; color: string; bgColor: string }> = {
   low: { label: 'Low Effort', color: 'text-emerald-700', bgColor: 'bg-emerald-100' },
   medium: { label: 'Medium Effort', color: 'text-amber-700', bgColor: 'bg-amber-100' },
   high: { label: 'High Effort', color: 'text-red-700', bgColor: 'bg-red-100' },
+  // REQUIRED, not optional: `Gap['effort']` includes `'undetermined'` and the gap row
+  // dereferences `EFFORT_CONFIG[gap.effort].bgColor` directly. Without this entry that is
+  // a runtime crash, and the only alternative — defaulting to 'Low Effort' — is the
+  // reassuring fall-through the union exists to prevent.
+  undetermined: { label: 'Effort Undetermined', color: 'text-slate-600', bgColor: 'bg-slate-100' },
 };
 
 const IMPACT_CONFIG: Record<string, { label: string; color: string; bgColor: string }> = {
@@ -188,14 +230,50 @@ function getMaturityBgColor(level: MaturityLevel): string {
   return colors[level];
 }
 
+/**
+ * True only if `value` carries every field the wizard dereferences without guarding.
+ *
+ * `JSON.parse` succeeding says nothing about shape, and this reader fed its result
+ * straight into three `useState` initialisers. A draft written by an older build — or by
+ * one of the repo's console seeders — can parse cleanly and still have `responses` as a
+ * string or `organizationInfo.operatingRegions` absent, and the wizard reaches straight
+ * in: `responses[q.id]`, `organizationInfo.selectedFrameworks.includes(...)`,
+ * `organizationInfo.name.trim()`. Any of those throws inside the render tree, the
+ * ErrorBoundary swallows the route, and its "Try again" re-reads the same bad
+ * localStorage — the identical crash loop `useAssessmentState.isRenderableAssessmentResult`
+ * was added to close for the RESULT key. Treating a malformed draft as absent degrades to
+ * a fresh wizard instead.
+ */
+function isUsableDraft(value: unknown): value is DraftState {
+  if (!value || typeof value !== 'object') return false;
+  const d = value as Partial<DraftState>;
+  const org = d.organizationInfo;
+  if (!org || typeof org !== 'object') return false;
+  if (typeof org.name !== 'string' || typeof org.industry !== 'string') return false;
+  if (!Array.isArray(org.operatingRegions) || !Array.isArray(org.selectedFrameworks)) return false;
+  if (!d.responses || typeof d.responses !== 'object' || Array.isArray(d.responses)) return false;
+  if (typeof d.currentStep !== 'number' || !Number.isFinite(d.currentStep)) return false;
+  // Every stored response must carry the fields the inputs read, or the control renders
+  // against a value of the wrong kind.
+  return Object.values(d.responses).every(
+    (r) => r && typeof r === 'object' && typeof (r as AssessmentResponse).questionId === 'string',
+  );
+}
+
 function loadDraft(): DraftState | null {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved) {
-      return JSON.parse(saved);
+    if (!saved) return null;
+    const parsed: unknown = JSON.parse(saved);
+    if (!isUsableDraft(parsed)) {
+      console.warn('Discarding malformed assessment draft; starting a new assessment.');
+      return null;
     }
+    return parsed;
   } catch {
-    // Ignore parse errors
+    // A parse failure is the same outcome as an absent draft: there is nothing usable to
+    // resume. Returning null is the honest answer, not a defaulted empty draft that would
+    // overwrite whatever is on disk on the next save.
   }
   return null;
 }
@@ -227,25 +305,57 @@ function filterDomainsByFramework(domains: GovernanceDomain[], selectedFramework
   );
 }
 
-function getQuestionCountByFramework(domains: GovernanceDomain[]): Record<FrameworkId, number> {
-  const counts: Partial<Record<FrameworkId, number>> = {};
-  for (const domain of domains) {
-    for (const question of domain.questions) {
-      if (question.frameworks) {
-        for (const framework of question.frameworks) {
-          counts[framework] = (counts[framework] || 0) + 1;
-        }
-      }
-    }
-  }
-  return counts as Record<FrameworkId, number>;
+// ─────────────────────── Unmeasured-value presentation ───────────────────────
+//
+// One place that decides how "not assessed" looks, so no surface can style it green by
+// accident. Slate and dashed for unmeasured (it is neither good news nor bad news), amber
+// for a measured gap, and emerald reserved for a measured pass.
+
+const NOT_ASSESSED_LABEL = 'Not assessed';
+const NOT_ASSESSED_CHIP = 'bg-slate-50 text-slate-500 border border-dashed border-slate-300';
+const NOT_ASSESSED_TEXT = 'text-slate-400';
+
+/** Em dash, never `0` or `0%`, for a value that was never measured. */
+const DASH = '—';
+
+/**
+ * Compact statement of what a score was computed from.
+ *
+ * Every score in this view is rendered with one of these beneath it, so "3.4" is never
+ * shown without "9 of 14 domains". `governProgram`/`governanceSourceLiveness` established
+ * the `ScoreBasis` shape; this is its one-line rendering.
+ */
+function basisLine(basis: AssessmentScoreBasis | undefined, unit: string): string {
+  if (!basis) return `Basis not recorded for this stored result`;
+  if (basis.fabricated) return `No ${unit} could be scored`;
+  return `${basis.termsMeasured} of ${basis.termsTotal} ${unit} scored${
+    basis.excluded.length > 0 ? `; ${basis.excluded.length} excluded as not assessed` : ''
+  }`;
 }
 
 /**
  * Compute an assessment result deterministically from the user's recorded responses
  * (including any auto-populated signals). No Math.random — identical responses always
- * produce the identical score, so the value is stable across reloads. Domains and
- * questions with no recorded response are simply skipped by the scoring helpers.
+ * produce the identical score, so the value is stable across reloads.
+ *
+ * THE DEFECT THIS FIXES
+ * ---------------------
+ * The weighted average divided by `totalWeight`, the sum of EVERY in-scope domain's
+ * weight, while the numerator summed `da.maturityScore * weight` over domains whose score
+ * was a hard-coded `1` because nobody had answered them. So an unanswered domain was not
+ * skipped, as the old comment claimed — it contributed a full-weight Level 1 to the
+ * numerator and its full weight to the denominator.
+ *
+ * That is reachable in one click: the wizard's "View as" stakeholder filter runs
+ * `filterByStakeholder`, which keeps only the domains that view prioritises, so a Board
+ * run visits a subset of the fourteen and `canProceed` only ever demanded answers for
+ * those. The other domains then arrived at the results dashboard graded "Level 1 —
+ * ad-hoc, undocumented processes" in rose, with "0% compliant" on a rose bar and "0 gaps
+ * identified" in emerald, all from zero answers.
+ *
+ * The house rule is that an unmeasured term is excluded from the numerator AND the
+ * denominator. `blendDomainScores` does that and returns the basis, which is persisted
+ * with the result so the shrinking denominator travels with the number.
  */
 function computeAssessmentResult(
   organizationInfo: OrganizationInfo,
@@ -265,11 +375,31 @@ function computeAssessmentResult(
       maturityScore: calculateDomainMaturity(domainResponses, domain),
       complianceScore: calculateComplianceScore(domainResponses, domain),
       gaps: identifyGaps(domainResponses, domain),
+      answerBasis: countDomainAnswers(domainResponses, domain),
     };
   });
 
+  const domainName = (i: number) => domainsToAssess[i]?.name ?? domainAssessments[i].domainId;
+
+  const maturity = blendDomainScores(
+    domainAssessments.map((da, i) => ({
+      name: domainName(i),
+      value: da.maturityScore,
+      weight: domainsToAssess[i].weight,
+    })),
+  );
+  const compliance = blendDomainScores(
+    domainAssessments.map((da, i) => ({
+      name: domainName(i),
+      value: da.complianceScore,
+      weight: domainsToAssess[i].weight,
+    })),
+  );
+
+  const allGaps = domainAssessments.flatMap((da) => da.gaps);
   const now = new Date().toISOString();
-  const baseResult: AssessmentResult = {
+
+  const result: AssessmentResult = {
     id: `assessment-${Date.now()}`,
     name: 'AI Governance Assessment',
     createdAt: now,
@@ -277,35 +407,27 @@ function computeAssessmentResult(
     assessor: 'current-user',
     organization: organizationInfo.name || 'Organization',
     domainAssessments,
-    overallMaturity: 0,
-    overallCompliance: 0,
-    totalGaps: 0,
-    criticalGaps: 0,
+    overallMaturity: maturity.score,
+    // Rounded only when there is something to round. `Math.round(null)` is 0, which is
+    // exactly the coercion this change exists to remove.
+    overallCompliance: compliance.score === null ? null : Math.round(compliance.score),
+    maturityBasis: maturity.basis,
+    complianceBasis: compliance.basis,
+    answerBasis: sumAnswerBases(
+      domainAssessments.map((da) => da.answerBasis).filter((b): b is DomainAnswerBasis => b !== undefined),
+    ),
+    totalGaps: allGaps.length,
+    criticalGaps: allGaps.filter((g) => g.severity === 'critical').length,
+    // Carried BESIDE criticalGaps, not folded into it. With `gapSeverity` able to return
+    // 'undetermined', `criticalGaps` became a floor rather than a total, and a renderer
+    // printing "0 critical" over a register of ungraded gaps would read as an all-clear.
+    undeterminedSeverityGaps: allGaps.filter((g) => g.severity === 'undetermined').length,
     recommendations: [],
   };
 
-  const recommendations = generateRecommendations(baseResult);
-
-  // Weighted maturity across in-scope domains; deterministic given fixed responses.
-  const totalWeight = domainsToAssess.reduce((sum, d) => sum + d.weight, 0);
-  const overallMaturity = totalWeight > 0
-    ? domainAssessments.reduce((sum, da, i) => sum + da.maturityScore * domainsToAssess[i].weight, 0) / totalWeight
-    : 0;
-
-  const overallCompliance = totalWeight > 0
-    ? Math.round(domainAssessments.reduce((sum, da, i) => sum + da.complianceScore * domainsToAssess[i].weight, 0) / totalWeight)
-    : 0;
-
-  const allGaps = domainAssessments.flatMap((da) => da.gaps);
-
-  return {
-    ...baseResult,
-    overallMaturity,
-    overallCompliance,
-    totalGaps: allGaps.length,
-    criticalGaps: allGaps.filter((g) => g.severity === 'critical').length,
-    recommendations,
-  };
+  // Recommendations read the finished scores (including the nulls), so they are generated
+  // last rather than off a zeroed placeholder result.
+  return { ...result, recommendations: generateRecommendations(result) };
 }
 
 // ============================================================================
@@ -318,7 +440,10 @@ interface ProgressBarProps {
 }
 
 function ProgressBar({ currentStep, totalSteps }: ProgressBarProps) {
-  const percentage = Math.round((currentStep / totalSteps) * 100);
+  // `0 / 0` is NaN, which reaches `width: NaN%` and renders no bar and "NaN% Complete".
+  // Reachable whenever the framework selection maps to no domain — see the HKMA ART note
+  // on `canProceed`. Zero steps is honestly 0% complete, not an unrepresentable number.
+  const percentage = totalSteps > 0 ? Math.round((currentStep / totalSteps) * 100) : 0;
 
   return (
     <div className="mb-6">
@@ -514,7 +639,15 @@ function SingleSelectInput({ question, value, onChange }: SingleSelectInputProps
 }
 
 interface RadarChartProps {
-  data: { domain: string; score: number }[];
+  /**
+   * `score: null` means the domain was NOT ASSESSED.
+   *
+   * It is kept in the array rather than filtered out by the caller so the chart still
+   * shows every in-scope domain on its axis — a missing axis would understate the scope
+   * of the assessment. It is excluded from the polygon and gets no dot: a dot at radius 0
+   * is indistinguishable from a measured Level 1, which is the whole defect in one pixel.
+   */
+  data: { domain: string; score: number | null }[];
 }
 
 function RadarChart({ data }: RadarChartProps) {
@@ -551,8 +684,9 @@ function RadarChart({ data }: RadarChartProps) {
     );
   });
 
-  // Generate axis lines
-  const axisLines = data.map((_, i) => {
+  // Generate axis lines. A not-assessed axis is dashed and slate, so the shape of the
+  // chart itself says which domains contributed.
+  const axisLines = data.map((d, i) => {
     const point = getPoint(i, 5);
     return (
       <line
@@ -561,15 +695,23 @@ function RadarChart({ data }: RadarChartProps) {
         y1={center}
         x2={point.x}
         y2={point.y}
-        stroke="#e5e7eb"
+        stroke={d.score === null ? '#cbd5e1' : '#e5e7eb'}
         strokeWidth="1"
+        strokeDasharray={d.score === null ? '3 3' : undefined}
       />
     );
   });
 
-  // Generate data polygon
-  const polygonPoints = data
-    .map((d, i) => {
+  // Generate data polygon over the MEASURED axes only.
+  //
+  // A null score used to reach `getPoint(i, null)`, where `(null / 5) * maxRadius` is 0,
+  // so every unassessed domain pulled a polygon vertex to the centre — visually identical
+  // to a domain measured below Level 1, which does not exist on this ladder.
+  const measured = data
+    .map((d, i) => ({ d, i }))
+    .filter((e): e is { d: { domain: string; score: number }; i: number } => e.d.score !== null);
+  const polygonPoints = measured
+    .map(({ d, i }) => {
       const point = getPoint(i, d.score);
       return `${point.x},${point.y}`;
     })
@@ -591,7 +733,7 @@ function RadarChart({ data }: RadarChartProps) {
         y={point.y}
         textAnchor={textAnchor}
         dominantBaseline="middle"
-        className="text-xs fill-gray-600"
+        className={d.score === null ? 'text-xs fill-slate-400' : 'text-xs fill-gray-600'}
         style={{ fontSize: '10px' }}
       >
         {d.domain.length > 15 ? d.domain.slice(0, 15) + '...' : d.domain}
@@ -599,8 +741,8 @@ function RadarChart({ data }: RadarChartProps) {
     );
   });
 
-  // Generate score dots
-  const scoreDots = data.map((d, i) => {
+  // Score dots for measured axes only.
+  const scoreDots = measured.map(({ d, i }) => {
     const point = getPoint(i, d.score);
     return (
       <circle
@@ -615,20 +757,33 @@ function RadarChart({ data }: RadarChartProps) {
     );
   });
 
+  const unmeasuredCount = data.length - measured.length;
+
   return (
-    <div className="flex justify-center">
+    <div className="flex flex-col items-center">
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
         {levelCircles}
         {axisLines}
-        <polygon
-          points={polygonPoints}
-          fill="rgba(59, 130, 246, 0.2)"
-          stroke="#3b82f6"
-          strokeWidth="2"
-        />
+        {/* A polygon needs three vertices. With fewer, the fill is meaningless and the
+            dots alone are the honest rendering — two measured domains do not describe a
+            shape. */}
+        {measured.length >= 3 && (
+          <polygon
+            points={polygonPoints}
+            fill="rgba(59, 130, 246, 0.2)"
+            stroke="#3b82f6"
+            strokeWidth="2"
+          />
+        )}
         {scoreDots}
         {labels}
       </svg>
+      <p className="mt-1 text-xs text-slate-500">
+        {measured.length} of {data.length} domains plotted
+        {unmeasuredCount > 0 && (
+          <span className={NOT_ASSESSED_TEXT}> · {unmeasuredCount} not assessed (dashed axes)</span>
+        )}
+      </p>
     </div>
   );
 }
@@ -639,73 +794,105 @@ interface DomainCardProps {
 }
 
 function DomainCard({ domain, assessment }: DomainCardProps) {
-  const maturityInfo = MATURITY_LEVELS[assessment.maturityScore];
+  const maturity = assessment.maturityScore;
+  const compliance = assessment.complianceScore;
+  const basis = assessment.answerBasis;
+  // A domain is "assessed" only if something was answered. The response array is the
+  // authority rather than the score, so a domain with answers but no maturity question
+  // still reports its compliance instead of being written off wholesale.
+  const answered = assessment.responses.length;
+  const notAssessed = answered === 0;
 
   return (
-    <div className="bg-white border border-gray-200 rounded-lg p-4 hover:shadow-md transition-shadow">
+    <div
+      className={`bg-white rounded-lg p-4 hover:shadow-md transition-shadow ${
+        notAssessed ? 'border border-dashed border-slate-300' : 'border border-gray-200'
+      }`}
+    >
       <div className="flex items-start gap-3">
-        <div className="p-2 rounded-lg bg-gray-100">
+        <div className={`p-2 rounded-lg ${notAssessed ? 'bg-slate-50' : 'bg-gray-100'}`}>
           <Icon
             name={DOMAIN_ICONS[domain.id] || 'cube'}
-            className="w-5 h-5 text-gray-700"
+            className={`w-5 h-5 ${notAssessed ? 'text-slate-400' : 'text-gray-700'}`}
           />
         </div>
         <div className="flex-1 min-w-0">
-          <h4 className="font-medium text-gray-900 truncate">{domain.name}</h4>
+          <h4 className={`font-medium truncate ${notAssessed ? 'text-slate-500' : 'text-gray-900'}`}>
+            {domain.name}
+          </h4>
           <p className="text-sm text-gray-500 truncate">{domain.avaModule}</p>
         </div>
       </div>
 
       <div className="mt-4 space-y-3">
-        {/* Maturity Badge */}
+        {/* Maturity Badge. `MATURITY_LEVELS[null]` is undefined and the old code
+            dereferenced `.label` off it, so the null arm is explicit and first. */}
         <div className="flex items-center justify-between">
           <span className="text-sm text-gray-600">Maturity</span>
-          <span
-            className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${getMaturityBgColor(
-              assessment.maturityScore
-            )}`}
-          >
-            Level {assessment.maturityScore} - {maturityInfo.label}
-          </span>
+          {maturity === null ? (
+            <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${NOT_ASSESSED_CHIP}`}>
+              {NOT_ASSESSED_LABEL}
+            </span>
+          ) : (
+            <span
+              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${getMaturityBgColor(maturity)}`}
+            >
+              Level {maturity} - {MATURITY_LEVELS[maturity].label}
+            </span>
+          )}
         </div>
 
         {/* Compliance Score */}
         <div className="flex items-center justify-between">
           <span className="text-sm text-gray-600">Compliance</span>
-          <span className="text-sm font-medium text-gray-900">
-            {assessment.complianceScore}%
+          <span className={`text-sm font-medium ${compliance === null ? NOT_ASSESSED_TEXT : 'text-gray-900'}`}>
+            {compliance === null ? DASH : `${compliance}%`}
           </span>
         </div>
 
-        {/* Compliance Bar */}
-        <div className="h-2 bg-gray-200 rounded-full overflow-hidden">
-          <div
-            className={`h-full transition-all ${
-              assessment.complianceScore >= 80
-                ? 'bg-emerald-500'
-                : assessment.complianceScore >= 60
-                ? 'bg-amber-500'
-                : 'bg-rose-500'
-            }`}
-            style={{ width: `${assessment.complianceScore}%` }}
-          />
+        {/* Compliance Bar. An unmeasured score gets an empty slate track rather than a
+            zero-width rose bar, which read as "measured 0%". */}
+        <div className={`h-2 rounded-full overflow-hidden ${compliance === null ? 'bg-slate-100' : 'bg-gray-200'}`}>
+          {compliance !== null && (
+            <div
+              className={`h-full transition-all ${
+                compliance >= 80 ? 'bg-emerald-500' : compliance >= 60 ? 'bg-amber-500' : 'bg-rose-500'
+              }`}
+              style={{ width: `${compliance}%` }}
+            />
+          )}
         </div>
 
-        {/* Gap Count */}
+        {/* Gap Count.
+            `gaps.length === 0` used to be emerald unconditionally, so a domain nobody
+            opened printed "0 identified" in green — the reassuring arm of the chain was
+            also its fall-through. Zero gaps is only good news when something was
+            answered; otherwise it is slate and says so. */}
         <div className="flex items-center justify-between">
           <span className="text-sm text-gray-600">Gaps</span>
           <span
             className={`text-sm font-medium ${
-              assessment.gaps.length === 0
-                ? 'text-emerald-600'
-                : assessment.gaps.length <= 2
-                ? 'text-amber-600'
-                : 'text-rose-600'
+              notAssessed
+                ? NOT_ASSESSED_TEXT
+                : assessment.gaps.length === 0
+                  ? 'text-emerald-600'
+                  : assessment.gaps.length <= 2
+                    ? 'text-amber-600'
+                    : 'text-rose-600'
             }`}
           >
-            {assessment.gaps.length} identified
+            {notAssessed ? `${DASH} not assessed` : `${assessment.gaps.length} identified`}
           </span>
         </div>
+
+        {/* The basis. Shown always, so "Level 4" is never read without knowing it came
+            from two of eight questions. */}
+        {basis && (
+          <p className="text-xs text-slate-500 pt-1 border-t border-slate-100">
+            {basis.questionsAnswered} of {basis.questionsTotal} questions answered
+            {basis.answeredByAuto > 0 && ` · ${basis.answeredByAuto} pre-filled by AVA`}
+          </p>
+        )}
       </div>
     </div>
   );
@@ -745,6 +932,7 @@ function GapRow({ gap, domain, question, isExpanded, onToggle }: GapRowProps) {
         <td className="px-4 py-3">
           <span
             className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${severityConfig.bgColor} ${severityConfig.color}`}
+            title={gap.severity === 'undetermined' ? UNDETERMINED_SEVERITY_TITLE : undefined}
           >
             {severityConfig.label}
           </span>
@@ -892,7 +1080,11 @@ interface WizardViewProps {
   onComplete: () => void;
   onSaveDraft: () => void;
   autoPopulateSignals?: AutoPopulateSignal[];
+  /** Questions an auto-populate rule covers but could not answer, with the reason. */
+  absentSignals?: AbsentSignal[];
   moduleStatuses?: ModuleStatus[];
+  /** Suggested frameworks, offered for the user to tick. Never applied automatically. */
+  suggestedFromData?: FrameworkId[];
   onAutoPopulate?: () => void;
   isAutoPopulating?: boolean;
 }
@@ -907,7 +1099,9 @@ function WizardView({
   onComplete,
   onSaveDraft,
   autoPopulateSignals,
+  absentSignals,
   moduleStatuses,
+  suggestedFromData,
   onAutoPopulate,
   isAutoPopulating,
 }: WizardViewProps) {
@@ -921,9 +1115,11 @@ function WizardView({
     return domains;
   }, [organizationInfo.selectedFrameworks, stakeholderFilter]);
 
-  const questionCounts = useMemo(() => {
-    return getQuestionCountByFramework(GOVERNANCE_DOMAINS);
-  }, []);
+  const absentById = useMemo(() => {
+    const map = new Map<string, AbsentSignal>();
+    for (const a of absentSignals ?? []) if (!map.has(a.questionId)) map.set(a.questionId, a);
+    return map;
+  }, [absentSignals]);
 
   const getFilteredQuestions = useCallback((domain: GovernanceDomain) => {
     if (stakeholderFilter === 'all') return domain.questions;
@@ -935,6 +1131,11 @@ function WizardView({
 
   const canProceed = useMemo(() => {
     if (currentStep === 0) {
+      // `totalSteps === 0` means the framework selection maps to no domain, so "Continue"
+      // would have gone straight to onComplete and persisted an assessment scored over
+      // nothing. Reachable today by selecting only HKMA ART. The org-info requirements
+      // are unchanged.
+      if (totalSteps === 0) return false;
       return organizationInfo.name.trim() !== '' && organizationInfo.industry !== '';
     }
     if (currentDomain) {
@@ -949,7 +1150,7 @@ function WizardView({
       });
     }
     return true;
-  }, [currentStep, organizationInfo, currentDomain, responses, getFilteredQuestions]);
+  }, [currentStep, totalSteps, organizationInfo, currentDomain, responses, getFilteredQuestions]);
 
   const handleFrameworkToggle = (frameworkId: FrameworkId) => {
     const current = organizationInfo.selectedFrameworks;
@@ -981,8 +1182,14 @@ function WizardView({
       industryFrameworks.forEach((fw) => suggestions.add(fw));
     }
 
+    // Frameworks the Plan-module profile suggests. These used to be MERGED STRAIGHT INTO
+    // `selectedFrameworks` by handleAutoPopulate, so AVA silently chose the frameworks a
+    // finished assessment then reported as its own scope. They are suggestions here, in
+    // the amber panel that already exists for exactly this, and the user ticks them.
+    (suggestedFromData ?? []).forEach((fw) => suggestions.add(fw));
+
     return Array.from(suggestions);
-  }, [organizationInfo.operatingRegions, organizationInfo.industry]);
+  }, [organizationInfo.operatingRegions, organizationInfo.industry, suggestedFromData]);
 
   const handleApplySuggestions = () => {
     const merged = new Set([...organizationInfo.selectedFrameworks, ...suggestedFrameworks]);
@@ -1121,65 +1328,116 @@ function WizardView({
                 Auto-populate assessment based on your existing work in Plan, Build, Secure, and Operate modules.
               </p>
 
-              {/* Module Status Cards */}
+              {/* Module Status Cards.
+                  `connected: dataPoints > 0` could not distinguish a dead endpoint from a
+                  healthy read of an empty estate — both rendered the same grey "Not
+                  connected". The state is now a tri-state computed in
+                  assessmentSignalDerive with no fall-through arm, and a failed read names
+                  the endpoint and the error instead of disappearing into a `catch {}`. */}
               {moduleStatuses && moduleStatuses.length > 0 && (
                 <div className="grid grid-cols-2 md:grid-cols-5 gap-2 mb-4">
-                  {moduleStatuses.map((status) => (
-                    <div
-                      key={status.module}
-                      className={`p-2 rounded-lg border ${
-                        status.connected
-                          ? 'border-emerald-200 bg-emerald-50'
-                          : 'border-gray-200 bg-gray-50'
-                      }`}
-                    >
-                      <div className="flex items-center gap-1.5">
-                        <div
-                          className={`w-2 h-2 rounded-full ${
-                            status.connected ? 'bg-emerald-500' : 'bg-gray-300'
-                          }`}
-                        />
-                        <span className="text-xs font-medium text-gray-700">{status.module}</span>
+                  {moduleStatuses.map((status) => {
+                    const style =
+                      status.state === 'measured'
+                        ? { box: 'border-emerald-200 bg-emerald-50', dot: 'bg-emerald-500' }
+                        : status.state === 'failed'
+                          ? { box: 'border-rose-200 bg-rose-50', dot: 'bg-rose-500' }
+                          : status.state === 'seeded'
+                            ? { box: 'border-amber-200 bg-amber-50', dot: 'bg-amber-500' }
+                            : { box: 'border-dashed border-slate-300 bg-slate-50', dot: 'bg-slate-300' };
+                    const detail =
+                      status.state === 'failed'
+                        ? `${status.readsAttempted - status.readsAnswered} of ${status.readsAttempted} reads failed`
+                        : status.state === 'seeded'
+                          ? 'answered, but not live'
+                          : status.dataPoints === null
+                            ? 'nothing measured'
+                            : `${status.dataPoints.toLocaleString()} data points`;
+                    return (
+                      <div
+                        key={status.module}
+                        className={`p-2 rounded-lg border ${style.box}`}
+                        title={status.failures.map((f) => `${f.label}: ${f.error}`).join('\n') || undefined}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <div className={`w-2 h-2 rounded-full ${style.dot}`} />
+                          <span className="text-xs font-medium text-gray-700">{status.module}</span>
+                        </div>
+                        <p className="text-xs text-gray-500 mt-0.5">{detail}</p>
                       </div>
-                      <p className="text-xs text-gray-500 mt-0.5">
-                        {status.connected ? `${status.dataPoints} data points` : 'Not connected'}
-                      </p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
-              {/* Auto-Populate Signals Summary */}
-              {autoPopulateSignals && autoPopulateSignals.length > 0 && (
+              {/* Named read failures. A partial outage is specific rather than a grey dot. */}
+              {moduleStatuses && moduleStatuses.some((m) => m.failures.length > 0) && (
+                <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-lg">
+                  <div className="flex items-start gap-2">
+                    <Icon name="exclamation-triangle" className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-medium text-rose-800">
+                        Some reads failed, so the questions they cover are left unanswered
+                      </p>
+                      <ul className="mt-1 space-y-0.5">
+                        {moduleStatuses
+                          .flatMap((m) => m.failures)
+                          .map((f) => (
+                            <li key={f.label} className="text-xs text-rose-700 break-words">
+                              <span className="font-mono">{f.label}</span> — {f.error}
+                            </li>
+                          ))}
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Auto-Populate Signals Summary.
+                  Now states its own basis: how many questions were pre-filled out of how
+                  many a rule covers, and how many were deliberately left blank. "12
+                  questions can be pre-filled" on its own hid the fact that five more were
+                  covered by a rule that declined to answer. */}
+              {autoPopulateSignals && (autoPopulateSignals.length > 0 || absentById.size > 0) && (
                 <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg">
                   <div className="flex items-start gap-2">
                     <Icon name="sparkles" className="w-5 h-5 text-emerald-600 flex-shrink-0 mt-0.5" />
                     <div className="flex-1">
                       <p className="text-sm font-medium text-emerald-800">
-                        {autoPopulateSignals.length} questions can be pre-filled
+                        {autoPopulateSignals.length} of {autoPopulateSignals.length + absentById.size}{' '}
+                        covered questions pre-filled from measured data
                       </p>
-                      <p className="text-sm text-emerald-700 mt-0.5">
-                        Based on data from{' '}
-                        {[...new Set(autoPopulateSignals.map((s) => s.source.split(' > ')[0]))].join(', ')}
-                      </p>
+                      {autoPopulateSignals.length > 0 && (
+                        <p className="text-sm text-emerald-700 mt-0.5">
+                          Measured in{' '}
+                          {[...new Set(autoPopulateSignals.map((s) => s.source.split(' > ')[0]))].join(', ')}
+                        </p>
+                      )}
+                      {absentById.size > 0 && (
+                        <p className="text-sm text-amber-700 mt-0.5">
+                          {absentById.size} left blank on purpose — each says why on the question itself.
+                          An unmeasured input is not pre-filled with a low or neutral answer.
+                        </p>
+                      )}
                       <div className="mt-2 flex flex-wrap gap-1">
-                        {autoPopulateSignals.slice(0, 5).map((signal) => (
+                        {autoPopulateSignals.slice(0, 6).map((signal) => (
                           <span
                             key={signal.questionId}
+                            title={signal.basis}
                             className={`inline-flex items-center px-2 py-0.5 rounded text-xs ${
                               signal.confidence === 'high'
                                 ? 'bg-emerald-100 text-emerald-700'
                                 : signal.confidence === 'medium'
-                                ? 'bg-amber-100 text-amber-700'
-                                : 'bg-gray-100 text-gray-600'
+                                  ? 'bg-amber-100 text-amber-700'
+                                  : 'bg-slate-100 text-slate-600'
                             }`}
                           >
                             {signal.source.split(' > ')[1] || signal.source}
                           </span>
                         ))}
-                        {autoPopulateSignals.length > 5 && (
+                        {autoPopulateSignals.length > 6 && (
                           <span className="inline-flex items-center px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-600">
-                            +{autoPopulateSignals.length - 5} more
+                            +{autoPopulateSignals.length - 6} more
                           </span>
                         )}
                       </div>
@@ -1270,12 +1528,40 @@ function WizardView({
 
               <p className="text-sm text-gray-500 mb-4">
                 Select the frameworks that apply to your organization. Questions will be filtered accordingly.
-                Leave all unchecked to see all questions.
+                Leave all unchecked to see all questions. Each row states how many questions this wizard
+                actually asks for it and how many of the {DOMAIN_COUNT} governance domains it reaches, and
+                whether the Compliance Center holds a control catalog it can be attested against. Coverage
+                varies widely between frameworks — the numbers on each row, not the fact that a framework
+                is offered, are what the assessment will be worth.
               </p>
               <div className="space-y-3">
                 {REGULATORY_FRAMEWORKS.map((framework) => {
                   const isSelected = organizationInfo.selectedFrameworks.includes(framework.id);
-                  const questionCount = questionCounts[framework.id];
+                  const coverage = FRAMEWORK_COVERAGE[framework.id];
+                  // `questionCounts[framework.id]` was `undefined` for any framework no
+                  // question maps to, and React renders undefined as nothing — so
+                  // HKMA ART's row read " questions" with no number. The count now comes
+                  // from a record keyed by the whole union, so it is always an integer.
+                  //
+                  // REACHABLE, not declared. `coverage.questionCount` counts every
+                  // question citing the framework anywhere in the wizard, but the wizard
+                  // filters DOMAINS — so the chip promised 36 questions for ISO 42001
+                  // while selecting it alone asks 16 of them. The chip now renders the
+                  // number the selection delivers and `reachNote` reconciles the two.
+                  const questionCount = coverage.questionsReachable;
+                  const note = frameworkCoverageNote(coverage);
+                  const reachNote = frameworkReachNote(coverage);
+                  // Control-level coverage, where a control-by-control mapping has been
+                  // done (HKMA ART only, today). `null` means NOT STATED, which is why
+                  // this is a separate line from `note` rather than folded into it: the
+                  // framework-level verdict goes 'assessable-and-attestable' on ONE scoped
+                  // question and then discloses nothing, so for a framework whose 20
+                  // controls are 6 fully evidenced and 14 partial, that arm alone would
+                  // overstate what selecting it achieves.
+                  const controlNote = frameworkControlCoverageNote(
+                    FRAMEWORK_CONTROL_COVERAGE[framework.id],
+                    coverage,
+                  );
 
                   return (
                     <label
@@ -1293,14 +1579,74 @@ function WizardView({
                         className="mt-1 w-4 h-4 text-blue-600 rounded"
                       />
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-medium text-gray-900">{framework.shortName}</span>
-                          <span className="text-xs text-gray-500 bg-gray-100 px-2 py-0.5 rounded">
-                            {questionCount} questions
+                          <span
+                            className={`text-xs px-2 py-0.5 rounded ${
+                              questionCount === 0
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-gray-100 text-gray-500'
+                            }`}
+                          >
+                            {questionCount} question{questionCount === 1 ? '' : 's'} asked here
+                          </span>
+                          {/* The denominator the question chip is otherwise read against.
+                              Scoping is per DOMAIN, so "1 of 14 domains" is the honest
+                              at-a-glance measure of how much of this framework a run
+                              covers — and it is a fraction, not a severity label: which
+                              depth is acceptable is not this surface's call. */}
+                          <span
+                            className={`text-xs px-2 py-0.5 rounded ${
+                              coverage.domainCount === 0
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-gray-100 text-gray-500'
+                            }`}
+                          >
+                            {coverage.domainCount} of {coverage.domainsTotal} domains
+                          </span>
+                          <span
+                            className={`text-xs px-2 py-0.5 rounded ${
+                              coverage.catalogControls === null
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-gray-100 text-gray-500'
+                            }`}
+                          >
+                            {coverage.catalogControls === null
+                              ? 'no control catalog'
+                              : `${coverage.catalogControls} controls in Compliance Center`}
                           </span>
                         </div>
                         <p className="mt-0.5 text-sm text-gray-600">{framework.name}</p>
                         <p className="mt-1 text-xs text-gray-500">{framework.applicability}</p>
+                        {/* Always rendered, for every framework. A disclosure that appears
+                            only on the weak rows makes its own absence a pass. */}
+                        <p
+                          className={`mt-1 text-xs flex items-start gap-1 ${
+                            coverage.questionsReachable === 0 ? 'text-amber-700' : 'text-slate-600'
+                          }`}
+                        >
+                          <Icon
+                            name={
+                              coverage.questionsReachable === 0
+                                ? 'exclamation-triangle'
+                                : 'information-circle'
+                            }
+                            className="w-3.5 h-3.5 flex-shrink-0 mt-0.5"
+                          />
+                          <span>{reachNote}</span>
+                        </p>
+                        {note && (
+                          <p className="mt-1 text-xs text-amber-700 flex items-start gap-1">
+                            <Icon name="exclamation-triangle" className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                            <span>{note}</span>
+                          </p>
+                        )}
+                        {controlNote && (
+                          <p className="mt-1 text-xs text-slate-600 flex items-start gap-1">
+                            <Icon name="information-circle" className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                            <span>{controlNote}</span>
+                          </p>
+                        )}
                         <div className="mt-1 flex flex-wrap gap-1">
                           {framework.regions.map((region) => (
                             <span
@@ -1318,16 +1664,65 @@ function WizardView({
               </div>
 
               {organizationInfo.selectedFrameworks.length > 0 && (
-                <div className="mt-4 p-3 bg-blue-50 rounded-lg">
-                  <div className="flex items-center gap-2 text-sm text-blue-800">
-                    <Icon name="information-circle" className="w-4 h-4" />
-                    <span>
-                      {filteredDomains.reduce((sum, d) => sum + d.questions.length, 0)} questions across{' '}
-                      {filteredDomains.length} domains will be included based on your selection.
-                    </span>
-                  </div>
+                <div
+                  className={`mt-4 p-3 rounded-lg ${
+                    filteredDomains.length === 0 ? 'bg-amber-50 border border-amber-200' : 'bg-blue-50'
+                  }`}
+                >
+                  {/* A selection that maps to no domain is reachable today: HKMA ART is in
+                      the FrameworkId union and in REGULATORY_FRAMEWORKS but in zero domain
+                      mappings, so selecting only it filtered the wizard to no steps — and
+                      with `totalSteps === 0`, the first "Continue" click ran onComplete and
+                      persisted a result scored over nothing. */}
+                  {filteredDomains.length === 0 ? (
+                    <div className="flex items-start gap-2 text-sm text-amber-800">
+                      <Icon name="exclamation-triangle" className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                      <span>
+                        No assessment question is scoped to the framework(s) you selected, so there is
+                        nothing for this wizard to score. Add a framework with questions, or clear the
+                        selection to assess all {DOMAIN_COUNT} domains.
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex items-start gap-2 text-sm text-blue-800">
+                      <Icon name="information-circle" className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                      <div>
+                        <span>
+                          {filteredDomains.reduce((sum, d) => sum + d.questions.length, 0)} questions across{' '}
+                          {filteredDomains.length} domains will be included based on your selection.
+                        </span>
+                        {/* The filter is DOMAIN-level: a domain is in scope if any of its
+                            regulatoryMappings cites a selected framework, and it then
+                            contributes every one of its questions. Stated because the
+                            count above is otherwise read as "questions about the
+                            frameworks I picked", which it is not — selecting HKMA ART
+                            alone brings in 92 questions, of which 89 are scoped to it. */}
+                        <span className="block mt-1 text-xs text-blue-700">
+                          {(() => {
+                            const all = filteredDomains.flatMap((d) => d.questions);
+                            const scoped = all.filter((q) =>
+                              (q.frameworks ?? []).some((f) =>
+                                organizationInfo.selectedFrameworks.includes(f),
+                              ),
+                            ).length;
+                            return all.length === scoped
+                              ? 'Every included question is scoped to a framework you selected.'
+                              : `${scoped} of those ${all.length} are scoped to a framework you selected; the other ${
+                                  all.length - scoped
+                                } come in because scoping is per domain, not per question.`;
+                          })()}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
+
+              {/* Defect 3 disclosure, at the point the user is about to invest effort. */}
+              <div className="mt-4 p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-start gap-2">
+                <Icon name="information-circle" className="w-4 h-4 text-slate-500 flex-shrink-0 mt-0.5" />
+                <p className="text-xs text-slate-600">{ASSESSMENT_PERSISTENCE_NOTICE}</p>
+              </div>
             </div>
           </div>
         </div>
@@ -1390,8 +1785,15 @@ function WizardView({
           <div className="space-y-8">
             {getFilteredQuestions(currentDomain).map((question, idx) => {
               const response = responses[question.id];
-              const isAutoPopulated = response?.assessedBy === 'ava-auto-populate';
+              // `origin` rather than sniffing `assessedBy`, with the old string kept as a
+              // fallback so a draft saved by the previous build still shows its chip.
+              const isAutoPopulated =
+                response?.origin === 'auto' ||
+                (response?.origin === undefined && response?.assessedBy === 'ava-auto-populate');
               const autoPopulateSignal = autoPopulateSignals?.find((s) => s.questionId === question.id);
+              // Only shown while the question is STILL unanswered. Once a human answers
+              // it, the reason a machine could not is noise.
+              const absent = response === undefined ? absentById.get(question.id) : undefined;
 
               return (
                 <div key={question.id} className="border-b border-gray-100 pb-6 last:border-0">
@@ -1406,9 +1808,22 @@ function WizardView({
                         <p className="font-medium text-gray-900">{question.text}</p>
                         <div className="flex items-center gap-1 flex-shrink-0">
                           {isAutoPopulated && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-700" title={autoPopulateSignal?.reasoning}>
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-700"
+                              title={
+                                [autoPopulateSignal?.reasoning, response?.signalBasis]
+                                  .filter(Boolean)
+                                  .join('\n\n') || undefined
+                              }
+                            >
                               <Icon name="sparkles" className="w-3 h-3" />
-                              Auto
+                              AVA suggested
+                            </span>
+                          )}
+                          {absent && (
+                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs ${NOT_ASSESSED_CHIP}`}>
+                              <Icon name="minus" className="w-3 h-3" />
+                              No signal
                             </span>
                           )}
                           {question.planModuleLink && (
@@ -1419,6 +1834,42 @@ function WizardView({
                           )}
                         </div>
                       </div>
+
+                      {/* The basis of an AVA-suggested answer, stated inline rather than
+                          hidden in a tooltip. A suggestion a reviewer cannot check is a
+                          suggestion they will simply click past. */}
+                      {isAutoPopulated && response?.signalBasis && (
+                        <p className="mt-1 text-xs text-emerald-700">
+                          <span className="font-medium">AVA suggested this.</span> {response.signalBasis}{' '}
+                          Change it if you disagree — your answer replaces the suggestion.
+                        </p>
+                      )}
+
+                      {/* Why there is no suggestion. This is the whole point of the fix:
+                          an unmeasured input leaves the question blank AND says why, so a
+                          person answers it instead of confirming a number AVA invented. */}
+                      {absent && (
+                        <div className="mt-2 p-2 bg-slate-50 border border-dashed border-slate-300 rounded text-xs text-slate-600">
+                          <p>
+                            <span className="font-medium text-slate-700">
+                              Not pre-filled ({absent.source}).
+                            </span>{' '}
+                            {absent.reason}
+                          </p>
+                          {absent.relatedEvidence && (
+                            <p className="mt-1">
+                              <span className="font-medium text-slate-700">Related, for context:</span>{' '}
+                              {absent.relatedEvidence}
+                            </p>
+                          )}
+                          {absent.wouldNeed && (
+                            <p className="mt-1">
+                              <span className="font-medium text-slate-700">Would need:</span>{' '}
+                              {absent.wouldNeed}
+                            </p>
+                          )}
+                        </div>
+                      )}
                       {question.frameworks && question.frameworks.length > 0 && (
                         <div className="mt-1 flex flex-wrap gap-1">
                           {question.frameworks.map((fwId) => {
@@ -1568,12 +2019,23 @@ function ResultsDashboard({ result, selectedFrameworks, operatingRegions, onView
     });
   }, [result]);
 
-  const overallMaturityLevel = Math.max(1, Math.round(result.overallMaturity)) as MaturityLevel;
-  const maturityInfo = MATURITY_LEVELS[overallMaturityLevel] || MATURITY_LEVELS[1];
+  // `null` when nothing was scored. `Math.max(1, Math.round(null))` was 1, so an
+  // assessment over zero answered domains rendered "0.0 / Initial" with a rose icon
+  // chip — a verdict derived from no answer at all.
+  const overallMaturityLevel =
+    result.overallMaturity === null
+      ? null
+      : (Math.min(5, Math.max(1, Math.round(result.overallMaturity))) as MaturityLevel);
+  const maturityInfo = overallMaturityLevel === null ? null : MATURITY_LEVELS[overallMaturityLevel];
 
-  // Framework coverage summary - only show selected frameworks (or all if none selected)
+  // Framework coverage summary - only show selected frameworks (or all if none selected).
+  //
+  // `da.complianceScore >= 70` with a null score is FALSE in JavaScript, so an unassessed
+  // domain used to count against the framework's coverage as if it had been measured and
+  // failed. A null-scored domain is now excluded from both sides, and the surviving
+  // denominator is reported next to the bar.
   const frameworkCoverage = useMemo(() => {
-    const frameworks = new Map<string, { total: number; compliant: number }>();
+    const frameworks = new Map<string, { measured: number; compliant: number; excluded: number }>();
     const frameworksToShow = selectedFrameworks.length > 0 ? selectedFrameworks : null;
 
     result.domainAssessments.forEach((da) => {
@@ -1584,10 +2046,12 @@ function ResultsDashboard({ result, selectedFrameworks, operatingRegions, onView
         if (frameworksToShow && !frameworksToShow.includes(mapping.framework)) return;
 
         const key = mapping.framework.replace(/_/g, ' ');
-        const current = frameworks.get(key) || { total: 0, compliant: 0 };
-        current.total += 1;
-        if (da.complianceScore >= 70) {
-          current.compliant += 1;
+        const current = frameworks.get(key) || { measured: 0, compliant: 0, excluded: 0 };
+        if (da.complianceScore === null) {
+          current.excluded += 1;
+        } else {
+          current.measured += 1;
+          if (da.complianceScore >= 70) current.compliant += 1;
         }
         frameworks.set(key, current);
       });
@@ -1595,7 +2059,10 @@ function ResultsDashboard({ result, selectedFrameworks, operatingRegions, onView
 
     return Array.from(frameworks.entries()).map(([framework, data]) => ({
       framework,
-      coverage: Math.round((data.compliant / data.total) * 100),
+      // `0/0` is undefined, not 0 and not 100 — the `ratioTerm` rule.
+      coverage: data.measured > 0 ? Math.round((data.compliant / data.measured) * 100) : null,
+      measured: data.measured,
+      total: data.measured + data.excluded,
     }));
   }, [result, selectedFrameworks, filteredDomains]);
 
@@ -1606,17 +2073,45 @@ function ResultsDashboard({ result, selectedFrameworks, operatingRegions, onView
     [result],
   );
 
+  const unassessedDomains = useMemo(
+    () => result.domainAssessments.filter((da) => da.responses.length === 0).length,
+    [result],
+  );
+
   return (
     <div className="space-y-6">
       {!hasResponses && (
         <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 flex items-start gap-2">
           <Icon name="information-circle" className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
           <p className="text-sm text-amber-800">
-            <strong>Assessment not completed.</strong> No responses were recorded, so the scores below are
-            placeholders, not a measured result. Complete the wizard to generate a scored assessment.
+            <strong>Assessment not completed.</strong> No responses were recorded, so every score below
+            reads "{NOT_ASSESSED_LABEL}" rather than a number. Complete the wizard to generate a scored
+            assessment.
           </p>
         </div>
       )}
+
+      {/* A partially-answered assessment is the common case and used to be invisible: the
+          banner above only fired when NOTHING was answered, so twelve answered domains
+          and two unanswered ones looked identical to fourteen answered ones. */}
+      {hasResponses && unassessedDomains > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 flex items-start gap-2">
+          <Icon name="exclamation-triangle" className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+          <p className="text-sm text-amber-800">
+            <strong>
+              {unassessedDomains} of {result.domainAssessments.length} domains were not assessed.
+            </strong>{' '}
+            They are excluded from the scores below rather than counted as weak, so the overall figures
+            describe only the domains that were answered. {basisLine(result.maturityBasis, 'domains')}.
+          </p>
+        </div>
+      )}
+
+      {/* Defect 3: this result exists in this browser and nowhere else. */}
+      <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex items-start gap-2">
+        <Icon name="information-circle" className="w-4 h-4 text-slate-500 flex-shrink-0 mt-0.5" />
+        <p className="text-xs text-slate-600">{ASSESSMENT_PERSISTENCE_NOTICE}</p>
+      </div>
 
       {/* Selected Frameworks Banner */}
       {(selectedFrameworks.length > 0 || operatingRegions.length > 0) && (
@@ -1657,64 +2152,225 @@ function ResultsDashboard({ result, selectedFrameworks, operatingRegions, onView
               })}
             </div>
           )}
+
+          {/* ─────────── What this result is worth, per framework ───────────
+              THE DEFECT THIS FIXES
+              ---------------------
+              The chips above were the whole disclosure. A user who selected APRA CPG 235
+              — which reaches 1 of the 14 governance domains and asks 4 questions scoped to
+              it — got a blue pill reading "APRA CPG 235" sitting above an overall maturity
+              score, rendered identically to EU AI Act's pill at 13 of 14 domains and 63
+              questions. Coverage was stated in the PICKER and then dropped on the way to
+              the result, so the one surface a reader is most likely to export or screenshot
+              was the one that asserted the most and disclosed the least.
+              Every selected framework gets a row. No framework is exempted for being
+              broad: an exemption would make a missing row the reassuring arm. */}
+          {selectedFrameworks.length > 0 && (
+            <div className="mt-3 pt-3 border-t border-blue-200 space-y-2">
+              <p className="text-xs font-medium text-blue-900">
+                What this assessment covers for each framework
+              </p>
+              {selectedFrameworks.map((fwId) => {
+                const fw = REGULATORY_FRAMEWORKS.find((f) => f.id === fwId);
+                const coverage = FRAMEWORK_COVERAGE[fwId];
+                // A stored result can name a framework this build no longer offers. That
+                // is UNKNOWN coverage, not full coverage — say so rather than skipping the
+                // row, because a skipped row is indistinguishable from a covered one.
+                if (!coverage) {
+                  return (
+                    <div key={fwId} className="text-xs text-amber-700 flex items-start gap-1">
+                      <Icon
+                        name="exclamation-triangle"
+                        className="w-3.5 h-3.5 flex-shrink-0 mt-0.5"
+                      />
+                      <span>
+                        <strong>{fwId.replace(/_/g, ' ')}</strong> — this result was scoped to a
+                        framework this build no longer offers. Its coverage cannot be stated, so do
+                        not read the scores above as an assessment of it.
+                      </span>
+                    </div>
+                  );
+                }
+                const unassessable = coverage.questionsReachable === 0;
+                const controlNote = frameworkControlCoverageNote(
+                  FRAMEWORK_CONTROL_COVERAGE[fwId],
+                  coverage,
+                );
+                const catalogNote = frameworkCoverageNote(coverage);
+                return (
+                  <div
+                    key={fwId}
+                    className={`text-xs flex items-start gap-1 ${
+                      unassessable ? 'text-amber-800' : 'text-blue-800'
+                    }`}
+                  >
+                    <Icon
+                      name={unassessable ? 'exclamation-triangle' : 'information-circle'}
+                      className="w-3.5 h-3.5 flex-shrink-0 mt-0.5"
+                    />
+                    <span>
+                      <strong>{fw?.shortName || fwId.replace(/_/g, ' ')}</strong>
+                      {unassessable && ' — NOT ASSESSED. '}
+                      {!unassessable && ' — '}
+                      {frameworkReachNote(coverage)}
+                      {catalogNote && <span className="block mt-0.5">{catalogNote}</span>}
+                      {controlNote && <span className="block mt-0.5">{controlNote}</span>}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
+
+      {/* The hard gate. A framework the wizard cannot put a single scoped question to
+          must not sit under a completed assessment at all — the per-framework rows above
+          disclose depth, but depth is a spectrum and ZERO is a different claim: the result
+          is not an assessment of that framework in any degree. Filtered on the measured
+          count, with no threshold, so it fires on exactly the condition that made the
+          HKMA ART regression shippable and on nothing else. */}
+      {(() => {
+        const unassessable = selectedFrameworks.filter(
+          (fwId) => FRAMEWORK_COVERAGE[fwId]?.questionsReachable === 0,
+        );
+        if (unassessable.length === 0) return null;
+        return (
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 flex items-start gap-2">
+            <Icon
+              name="exclamation-triangle"
+              className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5"
+            />
+            <p className="text-sm text-amber-800">
+              <strong>
+                This is not a completed assessment of{' '}
+                {unassessable
+                  .map(
+                    (fwId) =>
+                      REGULATORY_FRAMEWORKS.find((f) => f.id === fwId)?.shortName ||
+                      fwId.replace(/_/g, ' '),
+                  )
+                  .join(', ')}
+                .
+              </strong>{' '}
+              The wizard holds no question scoped to{' '}
+              {unassessable.length === 1 ? 'it' : 'them'} that this selection reaches, so none of
+              the scores below describes {unassessable.length === 1 ? 'it' : 'them'}. Treat the
+              result as covering only the other frameworks in scope.
+            </p>
+          </div>
+        );
+      })()}
 
       {/* Header Stats */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="bg-white border border-gray-200 rounded-lg p-4">
           <div className="flex items-center gap-3">
-            <div className={`p-2 rounded-lg ${getMaturityColor(overallMaturityLevel)}`}>
+            <div
+              className={`p-2 rounded-lg ${
+                overallMaturityLevel === null ? 'bg-slate-300' : getMaturityColor(overallMaturityLevel)
+              }`}
+            >
               <Icon name="chart-line" className="w-5 h-5 text-white" />
             </div>
             <div>
               <p className="text-sm text-gray-500">Overall Maturity</p>
-              <p className="text-2xl font-bold text-gray-900">
-                {result.overallMaturity.toFixed(1)}
+              <p
+                className={`text-2xl font-bold ${
+                  result.overallMaturity === null ? NOT_ASSESSED_TEXT : 'text-gray-900'
+                }`}
+              >
+                {result.overallMaturity === null ? DASH : result.overallMaturity.toFixed(1)}
               </p>
-              <p className="text-xs text-gray-500">{maturityInfo.label}</p>
+              <p className="text-xs text-gray-500">
+                {maturityInfo ? maturityInfo.label : NOT_ASSESSED_LABEL}
+              </p>
             </div>
           </div>
+          <p className="mt-2 text-xs text-slate-500">{basisLine(result.maturityBasis, 'domains')}</p>
         </div>
 
         <div className="bg-white border border-gray-200 rounded-lg p-4">
           <div className="flex items-center gap-3">
+            {/* The old chain had no unmeasured arm, so a null compliance fell through
+                `>= 80` and `>= 60` to the ROSE "At Risk" verdict — an unanswered
+                assessment was styled as a failing one. */}
             <div
               className={`p-2 rounded-lg ${
-                result.overallCompliance >= 80
-                  ? 'bg-emerald-500'
-                  : result.overallCompliance >= 60
-                  ? 'bg-amber-500'
-                  : 'bg-rose-500'
+                result.overallCompliance === null
+                  ? 'bg-slate-300'
+                  : result.overallCompliance >= 80
+                    ? 'bg-emerald-500'
+                    : result.overallCompliance >= 60
+                      ? 'bg-amber-500'
+                      : 'bg-rose-500'
               }`}
             >
               <Icon name="document-check" className="w-5 h-5 text-white" />
             </div>
             <div>
               <p className="text-sm text-gray-500">Compliance Score</p>
-              <p className="text-2xl font-bold text-gray-900">{result.overallCompliance}%</p>
+              <p
+                className={`text-2xl font-bold ${
+                  result.overallCompliance === null ? NOT_ASSESSED_TEXT : 'text-gray-900'
+                }`}
+              >
+                {result.overallCompliance === null ? DASH : `${result.overallCompliance}%`}
+              </p>
               <p className="text-xs text-gray-500">
-                {result.overallCompliance >= 80
-                  ? 'On Track'
-                  : result.overallCompliance >= 60
-                  ? 'Needs Improvement'
-                  : 'At Risk'}
+                {result.overallCompliance === null
+                  ? NOT_ASSESSED_LABEL
+                  : result.overallCompliance >= 80
+                    ? 'On Track'
+                    : result.overallCompliance >= 60
+                      ? 'Needs Improvement'
+                      : 'At Risk'}
               </p>
             </div>
           </div>
+          <p className="mt-2 text-xs text-slate-500">{basisLine(result.complianceBasis, 'domains')}</p>
         </div>
 
         <div className="bg-white border border-gray-200 rounded-lg p-4">
           <div className="flex items-center gap-3">
-            <div className="p-2 rounded-lg bg-amber-500">
+            {/* Amber for a measured gap, slate when nothing was answered — a gap count of
+                zero across an unassessed assessment is not an all-clear. */}
+            <div className={`p-2 rounded-lg ${hasResponses ? 'bg-amber-500' : 'bg-slate-300'}`}>
               <Icon name="exclamation-triangle" className="w-5 h-5 text-white" />
             </div>
             <div>
               <p className="text-sm text-gray-500">Total Gaps</p>
-              <p className="text-2xl font-bold text-gray-900">{result.totalGaps}</p>
-              <p className="text-xs text-gray-500">{result.criticalGaps} critical</p>
+              <p className={`text-2xl font-bold ${hasResponses ? 'text-gray-900' : NOT_ASSESSED_TEXT}`}>
+                {hasResponses ? result.totalGaps : DASH}
+              </p>
+              {/* "N critical" is a FLOOR, not a total, whenever any gap's severity could
+                  not be derived — so the undetermined count is rendered next to it rather
+                  than left for the reader to infer from its absence. `undefined` (a result
+                  persisted before severity derivation existed) is NOT printed as 0: it
+                  says "cannot state", which is a different claim from "none". */}
+              <p className="text-xs text-gray-500">
+                {!hasResponses
+                  ? NOT_ASSESSED_LABEL
+                  : result.undeterminedSeverityGaps === undefined
+                    ? `${result.criticalGaps} critical · undetermined count unavailable`
+                    : result.undeterminedSeverityGaps > 0
+                      ? `${result.criticalGaps} critical of ${result.totalGaps - result.undeterminedSeverityGaps} graded`
+                      : `${result.criticalGaps} critical`}
+              </p>
+              {hasResponses && (result.undeterminedSeverityGaps ?? 0) > 0 && (
+                <p className="text-xs text-slate-500" title={UNDETERMINED_SEVERITY_TITLE}>
+                  {result.undeterminedSeverityGaps} severity undetermined
+                </p>
+              )}
             </div>
           </div>
+          {result.answerBasis && (
+            <p className="mt-2 text-xs text-slate-500">
+              Over {result.answerBasis.questionsAnswered} of {result.answerBasis.questionsTotal} questions
+              {result.answerBasis.answeredByAuto > 0 &&
+                ` · ${result.answerBasis.answeredByHuman} answered by you, ${result.answerBasis.answeredByAuto} pre-filled by AVA`}
+            </p>
+          )}
         </div>
 
         <div className="bg-white border border-gray-200 rounded-lg p-4">
@@ -1756,22 +2412,41 @@ function ResultsDashboard({ result, selectedFrameworks, operatingRegions, onView
               <div key={fw.framework}>
                 <div className="flex justify-between text-sm mb-1">
                   <span className="text-gray-700">{fw.framework}</span>
-                  <span className="font-medium text-gray-900">{fw.coverage}%</span>
+                  <span
+                    className={`font-medium ${fw.coverage === null ? NOT_ASSESSED_TEXT : 'text-gray-900'}`}
+                  >
+                    {fw.coverage === null ? NOT_ASSESSED_LABEL : `${fw.coverage}%`}
+                  </span>
                 </div>
-                <div className="h-2 bg-gray-200 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full transition-all ${
-                      fw.coverage >= 80
-                        ? 'bg-emerald-500'
-                        : fw.coverage >= 60
-                        ? 'bg-amber-500'
-                        : 'bg-rose-500'
-                    }`}
-                    style={{ width: `${fw.coverage}%` }}
-                  />
+                <div
+                  className={`h-2 rounded-full overflow-hidden ${
+                    fw.coverage === null ? 'bg-slate-100' : 'bg-gray-200'
+                  }`}
+                >
+                  {fw.coverage !== null && (
+                    <div
+                      className={`h-full transition-all ${
+                        fw.coverage >= 80
+                          ? 'bg-emerald-500'
+                          : fw.coverage >= 60
+                            ? 'bg-amber-500'
+                            : 'bg-rose-500'
+                      }`}
+                      style={{ width: `${fw.coverage}%` }}
+                    />
+                  )}
                 </div>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {fw.measured} of {fw.total} mapped domains scored
+                  {fw.total > fw.measured && ` · ${fw.total - fw.measured} not assessed`}
+                </p>
               </div>
             ))}
+            {frameworkCoverage.length === 0 && (
+              <p className={`text-sm ${NOT_ASSESSED_TEXT}`}>
+                No framework is mapped to the domains in this assessment's scope.
+              </p>
+            )}
           </div>
         </div>
       </div>
@@ -1847,6 +2522,13 @@ function GapAnalysisView({ result, onBack }: GapAnalysisViewProps) {
     return [...new Set(allGaps.map((g) => g.domainId))];
   }, [allGaps]);
 
+  // Rendered in the register header. `GAP_SEVERITY_RANK` puts these rows last, so the
+  // count is what keeps them from vanishing below the fold — see the comment on that rank.
+  const undeterminedCount = useMemo(
+    () => allGaps.filter((g) => g.severity === 'undetermined').length,
+    [allGaps],
+  );
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -1863,6 +2545,11 @@ function GapAnalysisView({ result, onBack }: GapAnalysisViewProps) {
             <p className="text-sm text-gray-500">
               {filteredGaps.length} gaps identified
               {severityFilter !== 'all' || domainFilter !== 'all' ? ' (filtered)' : ''}
+              {undeterminedCount > 0 && (
+                <span className="text-slate-500" title={UNDETERMINED_SEVERITY_TITLE}>
+                  {' '}· {undeterminedCount} with severity undetermined
+                </span>
+              )}
             </p>
           </div>
         </div>
@@ -1884,6 +2571,9 @@ function GapAnalysisView({ result, onBack }: GapAnalysisViewProps) {
           <option value="high">High</option>
           <option value="medium">Medium</option>
           <option value="low">Low</option>
+          {/* `gapSeverity` sorts undetermined gaps to the END of the register, so without
+              a filter of their own they are the rows most easily scrolled past. */}
+          <option value="undetermined">Undetermined</option>
         </select>
         <select
           value={domainFilter}
@@ -2080,6 +2770,11 @@ export default function GovernanceAssessment({ initialResult }: GovernanceAssess
           notes,
           assessedAt: new Date().toISOString(),
           assessedBy: 'current-user',
+          // A person touched this control, so the answer is theirs. Writing `origin`
+          // here and `'auto'` in applySignalsToResponses is what lets the score say how
+          // many of its inputs a human actually stood behind — and it correctly flips a
+          // pre-filled answer to human the moment someone edits it.
+          origin: 'human',
         },
       }));
     },
@@ -2090,25 +2785,42 @@ export default function GovernanceAssessment({ initialResult }: GovernanceAssess
     try {
       const result = await runAutoPopulate();
       if (result) {
-        // Apply signals to responses
+        // Only MEASURED signals are written. `result.absent` is a separate array of a
+        // separate type and nothing here can turn one into a response.
         const updatedResponses = applySignalsToResponses(result.signals, responses);
         setResponses(updatedResponses);
 
-        // Update organization info with plan context and suggested frameworks
+        // Plan context and the profile fields it can fill — but NOT the framework
+        // selection.
+        //
+        // This used to merge `result.applicableFrameworks` into `selectedFrameworks`, and
+        // because `getApplicableFrameworks` seeded NIST_AI_RMF and ISO_42001
+        // unconditionally, every run silently ticked two frameworks the user never chose
+        // and the finished assessment reported them as its scope. The suggestions now go
+        // to the wizard's existing amber "Recommended frameworks" panel, which has an
+        // explicit "Apply all suggestions" button.
         setOrganizationInfo((prev) => ({
           ...prev,
           planContext: result.planContext,
           name: prev.name || result.planContext.organizationProfile?.companyName || '',
           industry: prev.industry || result.planContext.organizationProfile?.industry || '',
-          selectedFrameworks: [
-            ...new Set([...prev.selectedFrameworks, ...result.applicableFrameworks]),
-          ],
         }));
       }
     } catch (err) {
       console.error('Auto-populate failed:', err);
     }
   }, [runAutoPopulate, applySignalsToResponses, responses]);
+
+  // Narrowed once here rather than inside the memo, so an unknown id from the derivation
+  // is dropped instead of being cast into the user's selection.
+  const suggestedFromData = useMemo(
+    () =>
+      narrowSuggestedFrameworks(
+        autoPopulateResult?.suggestedFrameworks ?? [],
+        REGULATORY_FRAMEWORKS.map((f) => f.id),
+      ),
+    [autoPopulateResult],
+  );
 
   // Auto-run on mount if no draft exists AND we are not showing a finished assessment.
   //
@@ -2231,7 +2943,9 @@ export default function GovernanceAssessment({ initialResult }: GovernanceAssess
             onComplete={handleComplete}
             onSaveDraft={handleSaveDraft}
             autoPopulateSignals={autoPopulateResult?.signals}
+            absentSignals={autoPopulateResult?.absent}
             moduleStatuses={autoPopulateResult?.moduleStatuses}
+            suggestedFromData={suggestedFromData}
             onAutoPopulate={handleAutoPopulate}
             isAutoPopulating={isAutoPopulating}
           />

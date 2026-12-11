@@ -130,7 +130,7 @@ const AI_SECURITY_CONTROLS: AISecurityControl[] = [
     },
     frameworkMappings: [
       { framework: 'NIST AI RMF', controls: ['GOVERN 5.1', 'MEASURE 2.4'], section: 'GOVERN / MEASURE' },
-      { framework: 'SR 26-2', controls: ['GOV-1', 'USE-2'], section: 'IV.C' },
+      { framework: 'SR 26-2', controls: ['GOV-1', 'USE-2'], section: '§IV Model Use' },
       { framework: 'EU AI Act', controls: ['EU-MON-1'], section: 'Art. 72' },
     ],
   },
@@ -178,7 +178,7 @@ const AI_SECURITY_CONTROLS: AISecurityControl[] = [
     },
     frameworkMappings: [
       { framework: 'NIST AI RMF', controls: ['MANAGE 2.2'], section: 'MANAGE' },
-      { framework: 'SR 26-2', controls: ['DEV-3'], section: 'IV.A' },
+      { framework: 'SR 26-2', controls: ['DEV-3'], section: '§IV Model Development' },
       { framework: 'CIS AWS', controls: ['CIS 5.1', 'CIS 5.4'], section: 'Networking' },
     ],
   },
@@ -201,7 +201,7 @@ const AI_SECURITY_CONTROLS: AISecurityControl[] = [
     },
     frameworkMappings: [
       { framework: 'NIST AI RMF', controls: ['GOVERN 6.1'], section: 'GOVERN' },
-      { framework: 'SR 26-2', controls: ['DEV-2'], section: 'IV.A' },
+      { framework: 'SR 26-2', controls: ['DEV-2'], section: '§IV Model Development' },
       { framework: 'PCI DSS', controls: ['3.4', '3.5'], section: 'Requirement 3' },
     ],
   },
@@ -248,7 +248,7 @@ const AI_SECURITY_CONTROLS: AISecurityControl[] = [
     },
     frameworkMappings: [
       { framework: 'NIST AI RMF', controls: ['GOVERN 1.5', 'MANAGE 2.1'], section: 'GOVERN / MANAGE' },
-      { framework: 'SR 26-2', controls: ['GOV-2'], section: 'VI' },
+      { framework: 'SR 26-2', controls: ['GOV-2'], section: '§VI Roles and Responsibilities' },
       { framework: 'CIS AWS', controls: ['CIS 1.16', 'CIS 1.22'], section: 'IAM' },
     ],
   },
@@ -271,7 +271,7 @@ const AI_SECURITY_CONTROLS: AISecurityControl[] = [
     },
     frameworkMappings: [
       { framework: 'NIST AI RMF', controls: ['GOVERN 5.1', 'MAP 1.1'], section: 'GOVERN / MAP' },
-      { framework: 'SR 26-2', controls: ['GOV-1'], section: 'V' },
+      { framework: 'SR 26-2', controls: ['GOV-1'], section: '§VI Model Inventory' },
       { framework: 'EU AI Act', controls: ['EU-REG-1'], section: 'Art. 49' },
     ],
   },
@@ -717,11 +717,23 @@ export default function AISecurityControlsPanel({
     return { total, compliant, nonCompliant, partial, notEvaluated, criticalHighTotal };
   }, [controlStatuses]);
 
-  const complianceScore = summary.total > 0
-    ? Math.round((summary.compliant / (summary.total - summary.notEvaluated)) * 100) || 0
-    : 0;
+  // The rate is over EVALUATED controls, and that denominator is 0 whenever no finding
+  // matched any control's keywords — the state on a cold load, on a failed Security Hub
+  // read, and on a live account whose findings match nothing. The old guard tested
+  // `summary.total > 0`, a static array length that can never be false, so
+  // `Math.round(0 / 0) || 0` laundered NaN into a red "0%" Compliance Score beside a Live
+  // badge. `null` means "no control was evaluated"; a real 0 (controls evaluated, none
+  // compliant) still renders a red 0%.
+  const evaluatedControls = summary.total - summary.notEvaluated;
+  const complianceScore = evaluatedControls > 0
+    ? Math.round((summary.compliant / evaluatedControls) * 100)
+    : null;
 
-  const scoreColor = complianceScore >= 80 ? '#10b981' : complianceScore >= 60 ? '#f59e0b' : '#ef4444';
+  // Slate for unmeasured — never a RAG colour, which would make absence read as a verdict.
+  const scoreColor =
+    complianceScore == null ? '#94a3b8' :
+    complianceScore >= 80 ? '#10b981' :
+    complianceScore >= 60 ? '#f59e0b' : '#ef4444';
 
   // Group controls by category
   const controlsByCategory = useMemo(() => {
@@ -775,9 +787,14 @@ export default function AISecurityControlsPanel({
               </div>
               <div className="flex items-center gap-2">
                 <div className="text-2xl font-bold tabular-nums" style={{ color: scoreColor }}>
-                  {complianceScore}%
+                  {complianceScore == null ? '—' : `${complianceScore}%`}
                 </div>
               </div>
+              {complianceScore == null ? (
+                <div className="text-[9px] text-slate-400">no control evaluated yet</div>
+              ) : (
+                <div className="text-[9px] text-slate-400">of {evaluatedControls} evaluated</div>
+              )}
             </div>
 
             {/* Total Controls */}

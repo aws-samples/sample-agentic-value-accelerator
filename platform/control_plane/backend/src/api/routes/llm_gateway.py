@@ -19,18 +19,24 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from core import aws_clients
 from core import region_config
 from core.config import settings
-from core.rbac import Role, require_role
+from core.rbac import Role, authenticated_principal, require_role
 
 if TYPE_CHECKING:  # annotations only; core.safe_fetch is imported where it is used
     from core.safe_fetch import SafeResponse
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/llm-gateway", tags=["llm-gateway"])
+
+# Exact LiteLLM release deployed by the llm-gateway template. Must match the
+# template's `litellm_version` default, which rejects floating tags. v1.106.6
+# includes the fixes for CVE-2026-114612, GHSA-g5ff-637f-6q2m, GHSA-hhww-mrg2-969h.
+DEFAULT_LITELLM_VERSION = "v1.106.6"
 
 
 # ---------------------------------------------------------------------------
@@ -67,7 +73,7 @@ class DeployRequest(BaseModel):
     langfuse_host: Optional[str] = ""
     existing_vpc_id: Optional[str] = ""
     cognito_user_pool_id: Optional[str] = ""
-    litellm_version: Optional[str] = "main-stable"
+    litellm_version: Optional[str] = DEFAULT_LITELLM_VERSION
 
 
 class ConfigUpdate(BaseModel):
@@ -262,8 +268,12 @@ def _upstream_error_text(resp: "SafeResponse") -> str:
 # Health
 # ---------------------------------------------------------------------------
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/health")
-async def health(_=Depends(require_role(Role.VIEWER))) -> Dict[str, Any]:
+def health(_=Depends(require_role(Role.VIEWER))) -> Dict[str, Any]:
     """Probe the configured gateway endpoint. Returns deployed=false when
     the gateway isn't provisioned yet."""
     endpoint = os.getenv("LLM_GATEWAY_ENDPOINT", "") or os.getenv("LITELLM_GATEWAY_URL", "")
@@ -289,14 +299,14 @@ async def health(_=Depends(require_role(Role.VIEWER))) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 @router.get("/instances", response_model=List[GatewayInstance])
-async def list_instances(_=Depends(require_role(Role.VIEWER))) -> List[GatewayInstance]:
+def list_instances(_=Depends(require_role(Role.VIEWER))) -> List[GatewayInstance]:
     """List deployed LLM Gateway instances. In local mode (LOCAL_MODE=true),
     returns a stub instance without calling DynamoDB. In production mode,
     reads from the deployments DDB table."""
-    return await _list_instances_internal()
+    return _list_instances_internal()
 
 
-async def _list_instances_internal() -> List[GatewayInstance]:
+def _list_instances_internal() -> List[GatewayInstance]:
     """Internal helper — fetches instances without auth check."""
 
     # Local mode: skip DynamoDB entirely — only Bedrock calls go to AWS
@@ -306,8 +316,6 @@ async def _list_instances_internal() -> List[GatewayInstance]:
         return [_stub_instance(gid)]
 
     try:
-        import boto3
-
         # table_region("DEPLOYMENTS") for the table specifically, not _aws_region(). The
         # tier is the same (this is AVA's own deployments table), but _aws_region() reads
         # AWS_REGION with no way to override it per table, so DEPLOYMENTS_TABLE_REGION was
@@ -315,7 +323,7 @@ async def _list_instances_internal() -> List[GatewayInstance]:
         # readers then scanned different regions and this one returned no gateway
         # instances - an empty list, not an error. _aws_region() stays correct for the
         # ssm / ecs / s3 / logs clients below, which are the gateway's own infra.
-        ddb = boto3.resource("dynamodb", region_name=region_config.table_region("DEPLOYMENTS"))
+        ddb = aws_clients.resource("dynamodb", region_config.table_region("DEPLOYMENTS"))
         table_name = getattr(settings, "DEPLOYMENTS_TABLE_NAME", None) or os.getenv("DEPLOYMENTS_TABLE_NAME")
         if not table_name:
             return []
@@ -374,7 +382,7 @@ async def _list_instances_internal() -> List[GatewayInstance]:
                             },
                         })
                         logger.info("Auto-registered LLM gateway at %s", endpoint)
-                        return await _list_instances_internal()
+                        return _list_instances_internal()
                 except Exception as reg_exc:
                     logger.debug("Auto-registration failed: %s", _fetch_log_detail(reg_exc))
 
@@ -386,13 +394,13 @@ async def _list_instances_internal() -> List[GatewayInstance]:
 
 
 @router.get("/instances/{gateway_id}", response_model=GatewayInstance)
-async def get_instance(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> GatewayInstance:
-    return await _get_instance_by_id(gateway_id)
+def get_instance(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> GatewayInstance:
+    return _get_instance_by_id(gateway_id)
 
 
-async def _get_instance_by_id(gateway_id: str) -> GatewayInstance:
+def _get_instance_by_id(gateway_id: str) -> GatewayInstance:
     """Internal helper to look up a gateway instance (no auth check)."""
-    for inst in await _list_instances_internal():
+    for inst in _list_instances_internal():
         if inst.id == gateway_id or inst.name == gateway_id:
             return inst
     raise HTTPException(status_code=404, detail="Gateway not found")
@@ -403,7 +411,7 @@ async def _get_instance_by_id(gateway_id: str) -> GatewayInstance:
 # ---------------------------------------------------------------------------
 
 @router.post("/deploy")
-async def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
+def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
     """Kick off a deployment of the `llm-gateway` template.
 
     Delegates to the same `DeploymentService.create_deployment` path every
@@ -425,7 +433,7 @@ async def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> 
             "aws_region": req.aws_region,
             "environment": req.environment,
             "master_key": req.master_key,
-            "litellm_version": req.litellm_version or "main-stable",
+            "litellm_version": req.litellm_version or DEFAULT_LITELLM_VERSION,
         }
         if req.enabled_models:
             parameters["enabled_models"] = req.enabled_models
@@ -466,8 +474,8 @@ async def deploy(req: DeployRequest, _=Depends(require_role(Role.OPERATOR))) -> 
 # ---------------------------------------------------------------------------
 
 @router.get("/{gateway_id}/config")
-async def get_config(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> Dict[str, Any]:
-    inst = await _get_instance_by_id(gateway_id)
+def get_config(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> Dict[str, Any]:
+    inst = _get_instance_by_id(gateway_id)
     logger.info(
         "get_config: id=%s config_parameter_name=%r endpoint=%r",
         inst.id, inst.config_parameter_name, inst.endpoint,
@@ -476,14 +484,13 @@ async def get_config(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> D
     # Local mode: read config from mounted file (no AWS calls)
     local_config_path = os.getenv("LITELLM_LOCAL_CONFIG_PATH", "")
     if os.getenv("LOCAL_MODE", "").lower() in ("true", "1", "yes") and local_config_path and os.path.isfile(local_config_path):
-        with open(local_config_path, "r") as f:
+        with open(local_config_path, "r", encoding="utf-8") as f:
             return {"config_yaml": f.read(), "version": 0}
 
     # Primary path: read from SSM Parameter (production / Terraform-deployed gateways)
     if inst.config_parameter_name:
         try:
-            import boto3
-            ssm = boto3.client("ssm", region_name=_aws_region())
+            ssm = aws_clients.client("ssm", _aws_region())
             resp = ssm.get_parameter(Name=inst.config_parameter_name)
             return {"config_yaml": resp["Parameter"]["Value"], "version": resp["Parameter"]["Version"]}
         except Exception:
@@ -503,8 +510,7 @@ async def get_config(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> D
     # Try S3 first (most reliable for AWS deployments)
     if s3_bucket:
         try:
-            import boto3
-            s3 = boto3.client("s3", region_name=_aws_region())
+            s3 = aws_clients.client("s3", _aws_region())
             s3_key = f"{s3_prefix}/config-latest.yaml"
             logger.info("Reading config from S3: s3://%s/%s", s3_bucket, s3_key)
             resp = s3.get_object(Bucket=s3_bucket, Key=s3_key)
@@ -586,18 +592,16 @@ async def get_config(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> D
 
 
 @router.put("/{gateway_id}/config")
-async def update_config(gateway_id: str, req: ConfigUpdate, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
+def update_config(gateway_id: str, req: ConfigUpdate, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
     """Write a new config.yaml to SSM and trigger an ECS service redeploy
     so the proxy picks it up. This keeps the container image immutable and
     every edit lands in CloudTrail."""
-    inst = await _get_instance_by_id(gateway_id)
+    inst = _get_instance_by_id(gateway_id)
 
     # Primary path: write to SSM + redeploy ECS (production / Terraform-deployed)
     if inst.config_parameter_name:
         try:
-            import boto3
-
-            ssm = boto3.client("ssm", region_name=_aws_region())
+            ssm = aws_clients.client("ssm", _aws_region())
             ssm.put_parameter(
                 Name=inst.config_parameter_name,
                 Value=req.config_yaml,
@@ -606,7 +610,7 @@ async def update_config(gateway_id: str, req: ConfigUpdate, _=Depends(require_ro
                 Tier="Advanced",
             )
 
-            ecs = boto3.client("ecs", region_name=_aws_region())
+            ecs = aws_clients.client("ecs", _aws_region())
             if inst.cluster_name and inst.service_name:
                 ecs.update_service(
                     cluster=inst.cluster_name,
@@ -630,9 +634,7 @@ async def update_config(gateway_id: str, req: ConfigUpdate, _=Depends(require_ro
     # Write to S3 + trigger ECS redeploy (AWS deployment without SSM)
     if s3_bucket:
         try:
-            import boto3
-
-            s3 = boto3.client("s3", region_name=_aws_region())
+            s3 = aws_clients.client("s3", _aws_region())
             s3_key = f"{s3_prefix}/config-latest.yaml"
             version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             versioned_key = f"{s3_prefix}/config-{version}.yaml"
@@ -646,7 +648,7 @@ async def update_config(gateway_id: str, req: ConfigUpdate, _=Depends(require_ro
             ecs_cluster = inst.cluster_name or os.getenv("LITELLM_ECS_CLUSTER", "")
             ecs_service = inst.service_name or os.getenv("LITELLM_ECS_SERVICE", "")
             if ecs_cluster and ecs_service:
-                ecs = boto3.client("ecs", region_name=_aws_region())
+                ecs = aws_clients.client("ecs", _aws_region())
                 ecs.update_service(
                     cluster=ecs_cluster,
                     service=ecs_service,
@@ -693,8 +695,8 @@ async def update_config(gateway_id: str, req: ConfigUpdate, _=Depends(require_ro
 # ---------------------------------------------------------------------------
 
 @router.get("/{gateway_id}/models")
-async def list_models(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> List[Dict[str, Any]]:
-    inst = await _get_instance_by_id(gateway_id)
+def list_models(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> List[Dict[str, Any]]:
+    inst = _get_instance_by_id(gateway_id)
     if not inst.endpoint:
         return []
 
@@ -752,8 +754,8 @@ def _filter_display_models(models: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 # ---------------------------------------------------------------------------
 
 @router.post("/{gateway_id}/virtual-keys")
-async def create_virtual_key(gateway_id: str, req: VirtualKeyCreate, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
-    inst = await _get_instance_by_id(gateway_id)
+def create_virtual_key(gateway_id: str, req: VirtualKeyCreate, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
+    inst = _get_instance_by_id(gateway_id)
     if not inst.endpoint:
         raise HTTPException(status_code=503, detail="Gateway endpoint unavailable")
 
@@ -785,8 +787,8 @@ async def create_virtual_key(gateway_id: str, req: VirtualKeyCreate, _=Depends(r
 
 
 @router.get("/{gateway_id}/virtual-keys")
-async def list_virtual_keys(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> List[Dict[str, Any]]:
-    inst = await _get_instance_by_id(gateway_id)
+def list_virtual_keys(gateway_id: str, _=Depends(require_role(Role.VIEWER))) -> List[Dict[str, Any]]:
+    inst = _get_instance_by_id(gateway_id)
     if not inst.endpoint:
         return []
 
@@ -883,10 +885,9 @@ def _resolve_master_key(inst: GatewayInstance) -> str:
         )
 
     try:
-        import boto3
         import json as _json
 
-        sm = boto3.client("secretsmanager", region_name=_aws_region())
+        sm = aws_clients.client("secretsmanager", _aws_region())
         secret_str = sm.get_secret_value(SecretId=secret_arn)["SecretString"]
         try:
             data = _json.loads(secret_str)
@@ -904,12 +905,12 @@ def _resolve_master_key(inst: GatewayInstance) -> str:
 # ---------------------------------------------------------------------------
 
 @router.get("/{gateway_id}/spend")
-async def get_spend(
+def get_spend(
     gateway_id: str,
     days: int = Query(default=30, ge=1, le=90),
     _=Depends(require_role(Role.VIEWER)),
 ) -> Dict[str, Any]:
-    inst = await _get_instance_by_id(gateway_id)
+    inst = _get_instance_by_id(gateway_id)
     if not inst.endpoint:
         return {"days": days, "total_usd": 0.0, "by_key": [], "by_model": []}
 
@@ -1022,7 +1023,7 @@ async def get_spend(
 # ---------------------------------------------------------------------------
 
 @router.get("/{gateway_id}/audit")
-async def get_audit(
+def get_audit(
     gateway_id: str,
     hours: int = Query(default=24, ge=1, le=168),
     limit: int = Query(default=100, ge=1, le=500),
@@ -1039,14 +1040,12 @@ async def get_audit(
 
     Returns a structured response with source indicator so the UI can adapt.
     """
-    inst = await _get_instance_by_id(gateway_id)
+    inst = _get_instance_by_id(gateway_id)
 
     # ---- Mode 1: CloudWatch Logs Insights (AWS deployments) ----
     if inst.audit_log_group:
         try:
-            import boto3
-
-            logs = boto3.client("logs", region_name=_aws_region())
+            logs = aws_clients.client("logs", _aws_region())
             now = datetime.now(timezone.utc)
             start = now - timedelta(hours=hours)
 
@@ -1178,13 +1177,31 @@ class PlaygroundRequest(BaseModel):
 
 
 @router.post("/{gateway_id}/playground")
-async def playground(gateway_id: str, req: PlaygroundRequest, _=Depends(require_role(Role.OPERATOR))) -> Dict[str, Any]:
+def playground(
+    gateway_id: str,
+    req: PlaygroundRequest,
+    request: Request,
+    _=Depends(require_role(Role.OPERATOR)),
+) -> Dict[str, Any]:
     """Proxy a chat completion request to the LiteLLM gateway.
 
     The browser can't reach the internal ALB directly, so this endpoint
     relays the request using the master key (or a user-supplied virtual key)
-    for authentication."""
-    inst = await _get_instance_by_id(gateway_id)
+    for authentication.
+
+    ATTRIBUTES THE SPEND TO THE PERSON WHO ASKED FOR IT. Every request through this
+    proxy reaches Bedrock as the gateway's own ECS task role, so the invocation log
+    sees one shared workload identity no matter who was typing -- measured on the
+    reference account 2026-11-23, that single role accounted for 58 of ~90 logged
+    Bedrock calls. No amount of caller-attribution work on the Bedrock side can split
+    that back out, because the information is gone before the call is made.
+
+    LiteLLM already records per-end-user spend and `GET /{gateway_id}/audit` already
+    reads it (`entry.get("end_user") or entry.get("user")`). The field was simply never
+    populated on the way in, so that column read empty. Sending `user` is the
+    OpenAI-compatible spelling, which LiteLLM maps to `end_user` in its spend log.
+    """
+    inst = _get_instance_by_id(gateway_id)
     endpoint = inst.endpoint or os.getenv("LITELLM_GATEWAY_URL", "")
     if not endpoint:
         raise HTTPException(status_code=503, detail="Gateway endpoint unavailable")
@@ -1202,11 +1219,21 @@ async def playground(gateway_id: str, req: PlaygroundRequest, _=Depends(require_
     try:
         import json
 
-        payload = json.dumps({
+        # The VERIFIED token's identity, never the x-user-email header: in production
+        # that header is ignored for authorization, so trusting it for attribution would
+        # let a caller charge their spend to someone else by setting a string.
+        # None when unauthenticated, and the key is OMITTED rather than sent empty -- an
+        # empty `user` would create a nameless end-user bucket in LiteLLM's spend log that
+        # looks like a real one.
+        actor = authenticated_principal(request)
+        body: Dict[str, Any] = {
             "model": req.model,
             "messages": req.messages,
             "max_tokens": req.max_tokens,
-        })
+        }
+        if actor:
+            body["user"] = actor
+        payload = json.dumps(body)
 
         # require_ok=False: a non-2xx body is the useful part here. LiteLLM explains
         # a bad model id or an exhausted budget in it, and the UI shows that text.

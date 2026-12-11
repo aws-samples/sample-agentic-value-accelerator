@@ -85,15 +85,28 @@ export default function DataQuality() {
             </div>
             <div className="bg-white rounded-xl border border-slate-200 p-4">
               <div className="text-[10px] text-slate-500 uppercase font-medium">Coverage Pass Rate</div>
-              <div className={`text-2xl font-bold ${
-                quality.passRate >= 90 ? 'text-emerald-600' :
-                quality.passRate >= 70 ? 'text-amber-600' :
-                'text-rose-600'
-              }`}>
-                {quality.passRate}%
-              </div>
+              {/* `null` means no checks were pooled — rendered as an em dash, never 0%.
+                  A "0%" here would claim every check failed, not that none ran. */}
+              {quality.passRate == null ? (
+                <div
+                  className="text-2xl font-bold text-slate-400"
+                  title="Not measured — no quality checks were available to pool. This is not a 0% pass rate."
+                >
+                  —
+                </div>
+              ) : (
+                <div className={`text-2xl font-bold ${
+                  quality.passRate >= 90 ? 'text-emerald-600' :
+                  quality.passRate >= 70 ? 'text-amber-600' :
+                  'text-rose-600'
+                }`}>
+                  {quality.passRate}%
+                </div>
+              )}
               <div className="text-[10px] text-slate-400">
-                {quality.passedChecks} of {quality.totalChecks} checks
+                {quality.passRate == null
+                  ? 'no checks evaluated'
+                  : `${quality.passedChecks} of ${quality.totalChecks} checks`}
                 {quality.hasGlueQuality ? ' · incl. Glue DQ results' : ' · guardrail / config proxy'}
               </div>
             </div>
@@ -108,10 +121,13 @@ export default function DataQuality() {
           {quality.metrics.length > 0 && (
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
               {quality.metrics.map(m => (
-                <div key={m.label} className="bg-white rounded-lg border border-slate-200 p-3">
+                <div key={m.label} className="bg-white rounded-lg border border-slate-200 p-3" title={m.note}>
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-[10px] text-slate-500">{m.label}</span>
-                    <span className={`w-2 h-2 rounded-full ${m.live ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+                    <span
+                      className={`w-2 h-2 rounded-full ${m.live ? 'bg-emerald-500' : 'bg-slate-300'}`}
+                      title={m.live ? 'Live signal' : 'Signal unavailable'}
+                    />
                   </div>
                   <div className="flex items-baseline gap-1">
                     <span className={`text-lg font-bold ${
@@ -121,7 +137,13 @@ export default function DataQuality() {
                     }`}>
                       {m.value}
                     </span>
-                    <span className="text-xs text-slate-400">/ {m.total} {m.unit}</span>
+                    {/* No denominator when `total` is null. A metric with no measured
+                        population is rendered as a bare count — substituting a constant
+                        target here is what turned "24 PII types" into "24 / 20 types"
+                        under a Live badge. */}
+                    <span className="text-xs text-slate-400">
+                      {m.total == null ? m.unit : `/ ${m.total} ${m.unit}`}
+                    </span>
                   </div>
                   <div className="text-[9px] text-slate-400 mt-0.5">{m.source}</div>
                 </div>

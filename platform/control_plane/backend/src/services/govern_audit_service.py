@@ -10,6 +10,16 @@ examiner-facing system-of-record.
 
 Mirrors the DDB shape/serialization used by OperatingModelService for
 consistency across the control plane.
+
+Two provenance facts a caller of this service needs and cannot infer:
+
+  * `list()` returns a bare list and CANNOT say whether it came from the table or
+    from `_mem`. `list_feed()` returns the same events wrapped in an AuditEventFeed
+    carrying `live` / `source` / `note` + the three bucket counts. Anything that
+    badges liveness must use the feed.
+  * A seeded event is not a measurement. `is_seeded_event()` reads the AI Ops demo
+    seeder's own marker vocabulary (see the block above AuditEventFeed) so the feed
+    can report how many of the returned events were planted.
 """
 
 from __future__ import annotations
@@ -24,11 +34,42 @@ from typing import Dict, List, Optional
 import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
+from pydantic import BaseModel, Field
 
-from core.ttl_cache import get_or_load, invalidate
+from core.security_utils import mask_aws_error
+from core.ttl_cache import get_or_load, invalidate_prefix
+from core import aws_clients
+from core import region_config
 from models.govern_audit import AuditCategory, AuditEvent, AuditEventCreate, AuditSeverity
+from models.govern_control_audit import ControlActionRecord
 
 logger = logging.getLogger(__name__)
+
+
+class AuditEventReadUnavailable(Exception):
+    """The audit store could not be read, so whether the event exists is UNKNOWN.
+
+    A SEPARATE EXCEPTION RATHER THAN A NONE, because the two states it separates had been
+    collapsed and the collapse was published as a fact. `GovernAuditService.get` returned
+    None on a failed read, and the route turns None into `404 "Audit event not found"` - so
+    an unreadable table asserted the non-existence of an audit record to a caller who was
+    asking because they needed to know whether it existed.
+
+    404 is the wrong code for this and 503 is the right one: the first is a statement about
+    the resource, the second about the server. That distinction is the entire fix, and it is
+    the direction document's §6 obligation 1 applied to a single-item read - *"a failure to
+    EVALUATE must never render as 'nothing to do'"*.
+
+    Carries the id and the underlying error so the route can name both without re-reading.
+    """
+
+    def __init__(self, event_id: str, cause: BaseException):
+        self.event_id = event_id
+        self.cause = cause
+        super().__init__(
+            f"the audit store could not be read, so whether event {event_id!r} exists is "
+            f"UNKNOWN (not absent): {type(cause).__name__}"
+        )
 
 # How long a failed DynamoDB call keeps this service on its in-memory buffer before
 # the next call is allowed to re-probe the table. Same tradeoff, and the same value,
@@ -84,6 +125,197 @@ def _from_ddb(value):
     return value
 
 
+# ---------------------------------------------------------------------------
+# Seeded-event provenance — ONE marker vocabulary, shared with the AI Ops seeder
+#
+# scripts/demo/seed_ai_ops_demo.py marks every row it writes TWICE: the human-visible
+# field carries the "[DEMO] " prefix, and the literal token "AVA-DEMO-SEED:<slug>" lands
+# in a free-text field of the record — incidents put it in a `tags` entry, changes in
+# `notes`, SLA targets in `description`. The frontend reads those same two markers in
+# components/govern/operations/incidentProvenance.ts.
+#
+# An AuditEvent has no `tags` list, so a seeded audit event takes the FREE-TEXT arm of
+# that same scheme, exactly as changes and SLA targets do: the marker goes in
+# `decision_context` and `summary` is the human-visible field that carries the prefix.
+# Deliberately not a second vocabulary — the token, the prefix and the slug shape are
+# the seeder's, so one teardown grep finds all of it.
+#
+# BOTH markers are required, because `decision_context` is a field this repo also QUOTES
+# INTO. The attestation route copies an attestation's `notes` there verbatim, so a
+# seeded note makes a GENUINE audit record carry the token. See `is_seeded_event` for the
+# 16 rows this misclassified and the measurement that caught it.
+#
+# WHY THIS EXISTS. `live: true` is the backend's honest answer about the TRANSPORT: the
+# table was reachable and it answered. It is not an answer to "is this row a measurement
+# of my estate". POST /govern/graduation/seed writes thousands of dated APPROVAL events
+# that came back from this API indistinguishable from recorded ones, so every surface
+# computing off the audit log was presenting seeded decisions under a Live badge.
+# ---------------------------------------------------------------------------
+
+DEMO_SEED_MARKER = "AVA-DEMO-SEED"
+DEMO_TITLE_PREFIX = "[DEMO] "
+
+# The `created_by` literal the demo seeders write. Recognised as the WEAKEST of the three
+# signals and only as a fallback: rows already sitting in a live table were written before
+# the marker above existed, and they are seeded whether or not this code can see a marker.
+# `core.rbac.audit_actor` resolves a token claim, then the x-user-email header, then
+# "unknown" — it never produces this literal — so the false-positive surface is a dev
+# caller who sets the header to exactly "seed", which is the safe direction to be wrong in.
+SEED_ATTRIBUTION = "seed"
+
+# Free-text fields a marker may legitimately be carried in, mirroring `marked_slug`'s
+# haystack in seed_ai_ops_demo.py. `decision_context` is where this repo WRITES it; the
+# others are read so a marker is still found if a future seeder picks a different field.
+_MARKER_FIELDS = ("decision_context", "evidence", "summary", "action")
+
+
+def seed_marker(slug: str) -> str:
+    """The token a seeder embeds in an audit event's free text, e.g. `[AVA-DEMO-SEED:x]`.
+
+    Bracketed because this is the free-text arm of the scheme (changes -> `notes`, SLA
+    targets -> `description` are bracketed for the same reason); the incident arm is an
+    unbracketed `tags` entry. `slug` must be alnum/`-`/`_` so the seeder's slug parser
+    can read it back out.
+    """
+    return f"[{DEMO_SEED_MARKER}:{slug}]"
+
+
+def is_seeded_event(e) -> bool:
+    """Is this audit event seeded demo data rather than something that happened?
+
+    REQUIRES BOTH MARKERS, and the ANY-one-signal rule that used to be here was wrong in
+    a way that was measured on this table. The reasoning for ANY was that withholding a
+    Live badge is the conservative direction, so a row that looks seeded by any measure
+    should not count as a measurement. That is sound for a row a seeder wrote. It is not
+    sound for a row that merely QUOTES one.
+
+    THE 16 ROWS. `PUT /govern/compliance/.../attestation` composes
+    `decision_context` by quoting the attestation's own `notes` and `owner` (see
+    `_emit_compliance_audit`'s caller in api/routes/govern_compliance.py), and the demo
+    seeder writes the token INTO those notes. So 16 genuine `attestation-update`
+    records - real evidence of writes that really happened - carried the token in
+    `decision_context` while carrying no `[DEMO] ` prefix, because the route composes
+    that summary itself. Measured live on 2026-10-26: the feed reported
+    `seeded=20, measured=1` over 21 rows when the truth is `seeded=4, measured=17`. A
+    token-only rule marked 16 real audit records as plants, and the Demo badge then
+    attributed all 20 to the graduation backfill.
+
+    So the rule is the seeder's own: the human-visible field carries the prefix AND a
+    free-text field carries the token. This is the same rule
+    `components/govern/operations/alertRuleProvenance.ts` already applies, for the same
+    reason and against the same 16 rows, and the same rule the TEARDOWN uses
+    (`marked_slug` in scripts/demo/seed_ai_ops_demo.py) - which matters more than the
+    badge: a token-only teardown would have DELETED those 16 real records. Teardown and
+    this classifier now agree about every row, which they did not before.
+
+    Neither marker alone is sufficient, and each fails in its own direction: the token
+    alone is quotable (the 16 rows), and the prefix alone is user-editable free text that
+    any caller can type into a summary.
+
+    `created_by == "seed"` survives as an independent third signal, NOT as a third
+    marker-equivalent. It is the literal the demo seeders pass, `core.rbac.audit_actor`
+    can never produce it, and rows written before the marker scheme existed are seeded
+    whether or not a marker is visible. Genuine attestation rows carry the actor's email
+    here, so it does not readmit them.
+    """
+    if (getattr(e, "created_by", None) or "") == SEED_ATTRIBUTION:
+        return True
+    # The human-visible half. Checked first because it is the cheap half and the one a
+    # quoted note cannot forge.
+    if not (getattr(e, "summary", None) or "").startswith(DEMO_TITLE_PREFIX):
+        return False
+    return any(
+        value and f"{DEMO_SEED_MARKER}:" in str(value)
+        for value in (getattr(e, field, None) for field in _MARKER_FIELDS)
+    )
+
+
+class AuditEventFeed(BaseModel):
+    """The audit events PLUS the provenance of the read that produced them.
+
+    `GET /govern/audit/events` returns a BARE LIST, so a caller's only available test for
+    liveness was "did the call return" — and `_list_feed_impl` serves the in-memory buffer
+    at HTTP 200 when DynamoDB throws. Measured symptom: three reloads of /govern/audit over
+    an unchanged data state badged Demo, then Live, then Live. The service already knew
+    which arm it had taken and threw that away at the return statement.
+
+    THREE BUCKETS, NEVER TWO: `seeded + measured == total`, and every count here describes
+    THIS RESPONSE rather than the store — `total` is how many events are in `events`, not a
+    claim about how many the log holds. `truncated` is what turns that into a floor.
+
+    The split that matters, and the half that gets forgotten:
+      * read failed      -> live=False, source="memory", note names it. A count of 0 here
+                            is "nothing buffered", NOT "the log is empty".
+      * read succeeded,
+        zero rows        -> live=True, source="dynamodb", total=0, and the note says the
+                            zero is measured. An empty live read is a real 0 and must
+                            render as one, never as a degrade.
+    """
+
+    events: List[AuditEvent] = Field(default_factory=list)
+    total: int = Field(
+        0,
+        description=(
+            "Events in THIS response. A floor rather than a total when `truncated` is "
+            "true; never a claim about the store's size."
+        ),
+    )
+    seeded: int = Field(
+        0,
+        description=(
+            "How many of `events` carry the demo seed marker (see is_seeded_event). "
+            "A surface badging liveness wants `live && seeded == 0`."
+        ),
+    )
+    measured: int = Field(
+        0, description="total - seeded: events with no seed marker on them.",
+    )
+    truncated: bool = Field(
+        False,
+        description=(
+            "True when the store held more than this page, so `total` is a floor. "
+            "Category filtering is applied AFTER the page cap, so a filtered count is a "
+            "floor too whenever this is true."
+        ),
+    )
+    live: bool = Field(
+        False,
+        description=(
+            "True only when the DynamoDB read SUCCEEDED. It is a statement about the "
+            "read, not about the row count and not about the rows' provenance."
+        ),
+    )
+    source: str = Field(
+        "dynamodb", description="What was actually read: dynamodb | memory | not-configured",
+    )
+    note: Optional[str] = Field(
+        None, description="Plain-language caveat: why live is False, or why a zero is measured.",
+    )
+
+    @classmethod
+    def build(
+        cls,
+        events: List[AuditEvent],
+        *,
+        live: bool,
+        source: str,
+        note: Optional[str] = None,
+        truncated: bool = False,
+    ) -> "AuditEventFeed":
+        """Count the three buckets off one list so they cannot disagree."""
+        seeded = sum(1 for e in events if is_seeded_event(e))
+        return cls(
+            events=events,
+            total=len(events),
+            seeded=seeded,
+            measured=len(events) - seeded,
+            truncated=truncated,
+            live=live,
+            source=source,
+            note=note,
+        )
+
+
 class GovernAuditService:
     PK = "AUDIT"
 
@@ -114,10 +346,11 @@ class GovernAuditService:
     _table_ok: Optional[bool] = None
     _table_failed_at: Optional[float] = None
 
-    def __init__(self, table_name: str, region: str = "us-east-1"):
+    def __init__(self, table_name: str, region: str | None = None):
+        region = region or region_config.control_region()
         self.table_name = table_name
         self.region = region
-        self._dynamodb = boto3.resource("dynamodb", region_name=region)
+        self._dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self._dynamodb.Table(table_name)
 
     # --- Table availability (temporary degrade, not a latch) ----------------
@@ -175,13 +408,22 @@ class GovernAuditService:
         req: AuditEventCreate,
         created_by: Optional[str] = None,
         ts: Optional[datetime] = None,
+        control_action: Optional[ControlActionRecord] = None,
     ) -> AuditEvent:
+        """Append one event. Returns the event; never raises on a storage failure.
+
+        `control_action` is the structured fleet-control record, and it is a KEYWORD here
+        rather than a field on `req` for a privilege reason spelled out on the field itself
+        in models/govern_audit.py: `AuditEventCreate` is the body of an OPERATOR-gated POST
+        route, and a record of an ADMIN-only containment action must not be client
+        -suppliable. Routing it through this parameter means only server code can set it.
+        """
         # `ts` lets callers backdate an event (e.g. seeding a historical roster);
         # when omitted the model's default_factory stamps it at "now".
         fields = req.model_dump(exclude_none=False)
         if ts is not None:
             fields["ts"] = ts
-        e = AuditEvent(**fields, created_by=created_by)
+        e = AuditEvent(**fields, created_by=created_by, control_action=control_action)
         # Skip the (slow, failing) boto3 call while a recent failure is still cooling
         # off; _table_available() lets the next append after the cool-off try again.
         if not self._table_available():
@@ -200,25 +442,39 @@ class GovernAuditService:
             logger.warning(
                 "Audit event %s buffered in memory: put_item on '%s' (%s) failed (%s); "
                 "retrying the table in ~%ss.",
-                e.id, self.table_name, self.region, ex, _TABLE_RETRY_COOLDOWN_SECONDS,
+                e.id, self.table_name, self.region, mask_aws_error(str(ex)),
+                _TABLE_RETRY_COOLDOWN_SECONDS,
             )
             self._buffer(e)
         self._invalidate_caches()
         return e
 
     def _invalidate_caches(self) -> None:
-        """Invalidate audit-related caches after a write operation."""
-        # Invalidate list cache
-        invalidate(f"audit:list:{self.table_name}")
-        # Note: query/count caches are keyed by parameters, so we use prefix invalidation
-        # by clearing any cached keys that start with our table. In practice, the short
-        # TTL (60s) means stale data is bounded.
+        """Invalidate audit-related caches after a write operation.
+
+        PREFIX, not exact. The list cache is keyed `audit:list:<table>:<category>:<limit>`,
+        so `invalidate("audit:list:<table>")` matched none of those keys and popped nothing
+        - invalidate() matches the key EXACTLY and fails silently (core/ttl_cache.py). This
+        was a no-op pretending to be cache maintenance: a just-appended event stayed absent
+        from the feed, and from the seeded/measured counts computed off it, until the 60s
+        TTL expired on its own.
+
+        Query/count caches are deliberately left to their own 60s TTL: their keys embed
+        agent/severity/window combinations whose staleness is bounded and which the
+        graduation seed appends to thousands of times in a row.
+        """
+        invalidate_prefix(f"audit:list:{self.table_name}")
 
     # --- Cache provenance -----------------------------------------------------
 
     @staticmethod
     def _degrade_flag() -> Dict[str, bool]:
         """A fresh flag the read impls stamp when they fall back to the buffer.
+
+        For the query/count paths, whose return values (an int, a dict, a bare list) cannot
+        carry their own provenance. The list path no longer needs it: `_list_feed_impl`
+        returns an AuditEventFeed that states `live` itself, so `should_cache=lambda r:
+        r.live` reads the same fact off the payload.
 
         Every cached read here has to answer one question before it is stored: did this
         value come from the table, or from the in-memory buffer? A buffer-served value
@@ -269,10 +525,46 @@ class GovernAuditService:
         """Look an event up in the in-memory buffer."""
         return next((e for e in type(self)._mem if e.id == event_id), None)
 
+    def was_buffered(self, event_id: str) -> bool:
+        """Did this event FAIL to reach DynamoDB and land in the in-memory buffer?
+
+        The public, non-racy answer to "is my just-appended event durable". `append()`
+        either puts OR buffers and never both - which is the same invariant
+        `_buffered_shadow` relies on - so the event's presence in `_mem` is exactly
+        equivalent to its absence from the table.
+
+        WHY NOT JUST READ `_table_ok`. Because it is wrong for this question, for the
+        reason `_degrade_flag` already documents at length: `_table_ok` is CLASS-level and
+        shared by every instance and every call path, so any other request's append or
+        read between the caller's append and its check will flip it. A caller would then be
+        told its own durable write was buffered, or - far worse on an audit path - that its
+        buffered write was durable. Event ids are uuid4-derived and unique, so this
+        predicate is about one specific event and nothing else can perturb it.
+        """
+        return self._from_buffer(event_id) is not None
+
     def get(self, event_id: str, ts: Optional[str] = None) -> Optional[AuditEvent]:
+        """One event, or None when the store ANSWERED and does not hold it.
+
+        RAISES `AuditEventReadUnavailable` WHEN THE READ ITSELF FAILED, and that is the
+        whole point of this signature. It used to return None in that case, and the route
+        turns None into `404 "Audit event not found"` - so a failed DynamoDB read became a
+        POSITIVE CLAIM THAT THE EVENT DOES NOT EXIST, on the audit log, to whoever was
+        asking precisely because they needed to know whether it did.
+
+        That is the defect the direction document's §6 obligation 1 names: *"no
+        `except: return []` on a path whose emptiness is read as a verdict."* Here it was
+        worse than an empty list, because 404 is not an empty answer - it is an assertion.
+        `list_feed()` twenty lines below has carried the honest contract all along (`live`
+        is about the READ, never the row count); this method simply never got it.
+
+        The buffer fallback is KEPT and is not the problem: during a table outage an event
+        may legitimately live only in memory, so a buffer HIT after a failed read is a real
+        event and is returned. Only a buffer MISS after a failed read is unanswerable, and
+        that is what now raises.
+        """
         # When ts is known, do a direct GetItem; otherwise fall back to a
         # bounded query filtering by id (id is embedded in the sk).
-        # Graceful when the table isn't provisioned (local / no DynamoDB backend): treat as not-found.
         try:
             if ts:
                 resp = self.table.get_item(Key={"pk": self.PK, "sk": f"{ts}#{event_id}"})
@@ -280,6 +572,8 @@ class GovernAuditService:
                 item = resp.get("Item")
                 if item:
                     return self._from_item(item)
+                # The table ANSWERED and holds no such key, so a buffer miss here is a
+                # MEASURED absence and None is the honest answer.
                 return self._from_buffer(event_id)
             resp = self.table.query(
                 KeyConditionExpression=Key("pk").eq(self.PK),
@@ -288,10 +582,19 @@ class GovernAuditService:
             # A successful read clears the cool-off, so the next append writes to the
             # table instead of waiting out its own timer.
             self._mark_table_ok()
-        except Exception:
-            # Table absent (local / no DynamoDB backend): search the in-memory buffer.
+        except Exception as exc:  # noqa: BLE001 - any read failure is the same unknown
             self._mark_table_failed()
-            return self._from_buffer(event_id)
+            buffered = self._from_buffer(event_id)
+            if buffered is not None:
+                # Real event, held only in memory because the table is down. Returning it
+                # is correct; the caller gets the record it asked for.
+                return buffered
+            logger.warning(
+                "audit event read failed and the buffer does not hold it id=%s",
+                event_id,
+                exc_info=True,
+            )
+            raise AuditEventReadUnavailable(event_id, exc) from exc
         for item in resp.get("Items", []):
             if item.get("id") == event_id:
                 return self._from_item(item)
@@ -305,54 +608,131 @@ class GovernAuditService:
         category: Optional[AuditCategory] = None,
         limit: int = 200,
     ) -> List[AuditEvent]:
+        """The events only, as a bare list.
+
+        Kept at this shape on purpose: `GET /govern/audit/events` publishes a bare list and
+        callers on the wire already parse it. Everything that needs to know WHERE the list
+        came from calls list_feed() instead — a caller of this method cannot tell a read
+        from a fallback, which is the whole defect AuditEventFeed exists to close.
+        """
+        return self.list_feed(category=category, limit=limit).events
+
+    def list_feed(
+        self,
+        category: Optional[AuditCategory] = None,
+        limit: int = 200,
+    ) -> AuditEventFeed:
+        """The events plus the honest-degrade triple for the read that produced them."""
         cat_key = category.value if category else "all"
         cache_key = f"audit:list:{self.table_name}:{cat_key}:{limit}"
-        # See _degrade_flag: without should_cache, get_or_load stores whatever the loader
-        # returned (core/ttl_cache.py:83), so a buffer-served list would be pinned for the
-        # whole TTL even after DynamoDB recovered.
-        degraded = self._degrade_flag()
+        # `r.live` is the same provenance predicate _degrade_flag() describes, read off the
+        # payload instead of a closure: this loader STAMPS its provenance, so there is no
+        # second place for the two to disagree. (The query/count paths below still need the
+        # closure dict — an int or a plain list cannot carry its own provenance.) Without
+        # should_cache, get_or_load stores whatever the loader returned
+        # (core/ttl_cache.py:83), so a buffer-served list would be pinned for the whole TTL
+        # even after DynamoDB recovered. Note what is NOT tested: `bool(r.events)`. A
+        # measured-empty log is live data and must cache.
         result, _ = get_or_load(
             cache_key, self._TTL_LIST,
-            lambda: self._list_impl(category, limit, degraded),
-            should_cache=lambda _r: not degraded["table_read_failed"],
+            lambda: self._list_feed_impl(category, limit),
+            should_cache=lambda r: r.live,
         )
         return result
 
-    def _list_impl(
+    def _list_feed_impl(
         self,
         category: Optional[AuditCategory],
         limit: int,
-        degraded: Optional[Dict[str, bool]] = None,
-    ) -> List[AuditEvent]:
+    ) -> AuditEventFeed:
+        cap = max(1, min(limit, 1000))
+        for_cat = f" in category '{category.value}'" if category else ""
+        # Only when there IS something buffered: "0 event(s) are held in memory" invites the
+        # reader to believe an empty buffer is the same as an empty log, which is the exact
+        # conflation the rest of this note exists to prevent.
+        buffered = (
+            f" {len(type(self)._mem)} event(s) are held in memory and lost on restart."
+            if type(self)._mem else ""
+        )
+
+        # Before the read, because an unset table name is also why no call can be made, and
+        # a DynamoDB failure note would name the wrong cause. Mirrors
+        # GovernOperationsService._store_provenance's ordering.
+        if not self.table_name:
+            events = sorted(type(self)._mem, key=_event_dt, reverse=True)[:cap]
+            if category:
+                events = [e for e in events if e.category == category]
+            return AuditEventFeed.build(
+                events, live=False, source="not-configured",
+                note=(
+                    "Audit store not configured - set GOVERN_AUDIT_TABLE_NAME. These "
+                    f"events were never written to any table.{buffered}"
+                ),
+            )
+
         query_kwargs = {
             "KeyConditionExpression": Key("pk").eq(self.PK),
             "ScanIndexForward": False,  # newest-first
-            "Limit": max(1, min(limit, 1000)),
+            "Limit": cap,
         }
         try:
             resp = self.table.query(**query_kwargs)
             self._mark_table_ok()
         except Exception as e:
-            # Table not provisioned (local / no DynamoDB backend): serve the in-memory buffer
-            # (newest-first) rather than 500-ing.
+            # Table not provisioned (local / no DynamoDB backend), denied or throttled:
+            # serve the in-memory buffer (newest-first) rather than 500-ing - but say so.
+            # live=False is what stops the caller reading HTTP 200 as "the log answered".
             self._mark_table_failed()
-            if degraded is not None:
-                degraded["table_read_failed"] = True
-            logger.info(f"Audit list served from in-memory buffer ({e})")
-            events = sorted(type(self)._mem, key=_event_dt, reverse=True)[: query_kwargs["Limit"]]
+            logger.info("Audit list served from in-memory buffer (%s)", mask_aws_error(str(e)))
+            events = sorted(type(self)._mem, key=_event_dt, reverse=True)[:cap]
             if category:
                 events = [e for e in events if e.category == category]
-            return events
+            return AuditEventFeed.build(
+                events, live=False, source="memory",
+                note=(
+                    f"Audit store unreachable - the most recent DynamoDB query against "
+                    f"'{self.table_name}' in {self.region} failed (commonly: not "
+                    "provisioned in that region, access denied, or throttling; the error is "
+                    "not distinguished here). These counts describe the in-memory buffer, "
+                    "NOT the audit log, so a zero here is not a measured zero. The table is "
+                    f"re-probed on the next read.{buffered}"
+                ),
+            )
         events = [self._from_item(i) for i in resp.get("Items", [])]
+        # A page cut short by the server-side Limit (or by DynamoDB's own 1 MB page) leaves
+        # LastEvaluatedKey set, which is the only honest way to say the count below is a
+        # floor. The category filter is applied AFTER the cap - by design at control-plane
+        # volume - so the floor caveat covers the filtered count too.
+        truncated = bool(resp.get("LastEvaluatedKey"))
         # Union in anything still only in the buffer. The read itself succeeded, so this
         # result is NOT degraded and is safe to cache - the merge exists so recovery does
         # not hide unpersisted events, not because the table failed.
         shadow = self._buffered_shadow(events)
         if shadow:
-            events = sorted(events + shadow, key=_event_dt, reverse=True)[: query_kwargs["Limit"]]
+            events = sorted(events + shadow, key=_event_dt, reverse=True)[:cap]
         if category:
             events = [e for e in events if e.category == category]
-        return events
+
+        notes: List[str] = []
+        if truncated:
+            notes.append(
+                f"Read the newest {cap} rows of the audit log and the store holds more, so "
+                "this count is a floor rather than a total."
+            )
+        elif not events:
+            notes.append(
+                f"No audit events{for_cat} in the log - a measured zero from a table that "
+                "answered, not a failed lookup."
+            )
+        if shadow:
+            notes.append(
+                f"{len(shadow)} of these events were never written to '{self.table_name}' "
+                "and will be lost on restart."
+            )
+        return AuditEventFeed.build(
+            events, live=True, source="dynamodb", truncated=truncated,
+            note=" ".join(notes) if notes else None,
+        )
 
     # --- Query primitives (for earned-autonomy signals + SR 26-2 evidence) --
 

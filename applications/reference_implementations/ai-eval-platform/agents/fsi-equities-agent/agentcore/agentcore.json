@@ -1,0 +1,44 @@
+{
+  "name": "fsiequities",
+  "version": 1,
+  "managedBy": "CDK",
+  "tags": {
+    "agentcore:created-by": "agentcore-cli",
+    "agentcore:project-name": "fsiequities",
+    "use-case": "fsi-equities-specialist"
+  },
+  "runtimes": [
+    {
+      "name": "fsiequities",
+      "build": "Container",
+      "entrypoint": "main.py",
+      "codeLocation": "app/equities/",
+      "runtimeVersion": "PYTHON_3_14",
+      "networkMode": "PUBLIC",
+      "protocol": "HTTP",
+      "envVars": [
+        {
+          "name": "LANGFUSE_SECRET_ARN",
+          "value": "arn:aws:secretsmanager:us-west-2:123456789012:secret:ai-eval-fsi/langfuse/init-keys"
+        },
+        {
+          "name": "LANGFUSE_HOST",
+          "value": "https://langfuse.example.cloudfront.net"
+        },
+        {
+          "name": "DEFAULT_MODEL",
+          "value": "us.amazon.nova-lite-v1:0"
+        }
+      ]
+    }
+  ],
+  "memories": [],
+  "credentials": [],
+  "evaluators": [],
+  "onlineEvalConfigs": [],
+  "agentCoreGateways": [],
+  "policyEngines": [],
+  "configBundles": [],
+  "abTests": [],
+  "httpGateways": []
+}

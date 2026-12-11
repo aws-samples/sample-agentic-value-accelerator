@@ -10,6 +10,7 @@ attributes, and relationship descriptors. Every write appends an immutable row t
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -29,6 +30,71 @@ from models.transformation_value_model import (
     VersionDiff,
     VersionRecord,
 )
+
+
+logger = logging.getLogger(__name__)
+
+
+def pick_primary_domain(domains: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Pick the business domain a solution's score should be derived from.
+
+    HONOURS ``is_primary`` as of 2026-12-07. The junction
+    ``catalog_solution_domain`` has carried an ``is_primary`` column since it was
+    written, it is populated on all 93 edges in the committed seed (30 True /
+    63 False), it round-trips through export and re-import - and until today it was
+    read by **nothing**. ``_resolve_relationships`` selected the remote id and
+    dropped the column before any caller could see it, so the pick fell to
+    ``domains[0]``: lowest id, and (see that method's note) a fresh random draw per
+    seed.
+
+    LIVES HERE RATHER THAN IN THE ROUTE THAT USES IT, for two reasons. It is pure
+    logic over a list of dicts with no request, session or FastAPI dependency, so a
+    route module is the wrong home; and importing a route module to unit-test it
+    pulls in the whole application graph, which made a test file error during
+    collection with ``RecursionError`` once the selection was large enough - 264
+    passed plus one collection error, from a file that passed 13 of 13 alone.
+
+    THE THREE ARMS ARE EXPLICIT BECAUSE THE EMPTY ONE IS A TRAP. Writing this as
+    ``[d for d in domains if d.get("is_primary")][0]`` raises on no primary; letting
+    a filter fall through to an empty list sets ``business_domain`` to **None**,
+    which silently neutralises the seven score sub-criteria ``score_preseed``
+    derives from the domain and stores an empty string. A None degrade is WORSE than
+    the arbitrary pick it replaces, because an arbitrary domain still produces a
+    scored row while None produces one that looks unscorable. So the no-primary arm
+    falls back to the existing behaviour, deliberately and loudly.
+
+    Measured over the committed seed 2026-12-07: every solution has exactly one
+    primary domain (``{1: 79}`` over all 79 solution/use-case pairs), so the first
+    arm is the whole live population. Nothing enforces that - the column is
+    ``nullable=True`` with no default and no uniqueness constraint - which is why
+    the other arms exist rather than an assertion.
+
+    WHAT THIS DOES NOT FIX, stated so the next reader does not over-read it: a use
+    case reaches its solutions through ``catalog_solution_use_case``, which has
+    **no** ``is_primary`` column, so ``solutions[0]`` is still a draw. For the 58
+    single-solution use cases this makes the answer stable and authored; for the 10
+    multi-solution ones it narrows the reachable answers from 2-5 domains to 2-3.
+    """
+    primaries = [d for d in domains if d.get("is_primary") is True]
+    if len(primaries) == 1:
+        return primaries[0]
+    if len(primaries) > 1:
+        # Ordered by id upstream, so this is deterministic within a given catalog -
+        # but it is an authoring defect, not a tie to resolve quietly.
+        logger.warning(
+            "catalog: %d domains are flagged is_primary for one solution; taking the "
+            "first by id. A primary domain is meant to be unique per solution and the "
+            "schema does not enforce it, so this is seed data to fix at source.",
+            len(primaries),
+        )
+        return primaries[0]
+    logger.warning(
+        "catalog: no domain is flagged is_primary for this solution; falling back to the "
+        "first of %d by id. The resolved domain is therefore arbitrary and will move if "
+        "the catalog is reseeded - it is NOT an authored choice.",
+        len(domains),
+    )
+    return domains[0]
 
 
 class CatalogError(Exception):
@@ -495,6 +561,11 @@ class CatalogService:
         for rel in spec.relationships:
             target = self._spec(rel.target_type)
             related_ids: List[str] = []
+            # Only populated for a junction relationship whose table carries `is_primary`.
+            # Empty for every other relationship kind, and the key is then absent from the
+            # emitted items rather than present-and-null - so a consumer can distinguish
+            # "this relationship has no notion of primary" from "primary was not set".
+            primary_by_id: Dict[str, Optional[bool]] = {}
             if rel.kind == "fk_out":
                 row = db.query(spec.orm).filter(spec.orm.id == entity_id).first()
                 val = getattr(row, rel.local_col, None) if row else None
@@ -506,17 +577,84 @@ class CatalogService:
                 ).all()
                 related_ids = [r[0] for r in rows]
             elif rel.kind == "junction":
-                rows = db.query(getattr(rel.junction, rel.junction_remote)).filter(
+                # `is_primary` IS CARRIED THROUGH NOW, and its absence here was the whole
+                # reason the pick below could not be correct. This query selected the remote
+                # id and nothing else, so the junction's own `is_primary` column was dropped
+                # before any caller could see it - which is what the comment further down
+                # means by "this payload still does not carry" it. A flag that is authored,
+                # stored, exported and re-imported, and then discarded one layer below the
+                # code that needs it, is indistinguishable from a flag nobody set.
+                #
+                # CONDITIONAL, because only two of the catalog's junctions have the column:
+                # `catalog_solution_domain` and `catalog_value_lever_kpi`. Notably
+                # `catalog_solution_use_case` does NOT, which is why carrying this flag
+                # narrows the ambiguity without closing it - see `_resolve_catalog_context`.
+                carries_primary = hasattr(rel.junction, "is_primary")
+                cols = [getattr(rel.junction, rel.junction_remote)]
+                if carries_primary:
+                    cols.append(rel.junction.is_primary)
+                rows = db.query(*cols).filter(
                     getattr(rel.junction, rel.junction_local) == entity_id
                 ).all()
                 related_ids = [r[0] for r in rows]
+                if carries_primary:
+                    # `is_primary` is `nullable=True` with no default, so NULL is the common
+                    # case and must read as NOT primary rather than as unknown-so-maybe. Kept
+                    # as a tri-state (`True` / `False` / `None`) rather than coerced to bool
+                    # here, so a consumer can tell "explicitly not primary" from "never set".
+                    primary_by_id = {r[0]: r[1] for r in rows}
 
             items = []
             if related_ids:
+                # ORDERED BY ID, AND THE ABSENCE OF THIS WAS A REAL DEFECT WITH LIVE
+                # CONSEQUENCES. None of the three queries above carries an ORDER BY, and
+                # neither did this one - so `related_ids` and `items` came back in whatever
+                # order SQLite happened to produce.
+                #
+                # WHAT THAT COST. `_resolve_catalog_context` in the prioritization route takes
+                # `solutions[0]` and then `domains[0]` from these lists. One catalog use case
+                # ("AI use-case inventory, intake, and risk tiering") links to 2 solutions
+                # reaching 5 business domains, so the pick decided which domain was recorded
+                # - and the preseed scorer derives `data_infrastructure` and
+                # `process_maturity` from that domain's readiness bands. Measured 2026-12-01:
+                # the SAME seed entity resolved to THREE different domain picks across three
+                # catalog databases, and the registry ended up holding the same use case
+                # TWICE with different domains and different scores, 32 days apart.
+                #
+                # A nondeterministic read feeding a `[0]` pick is a lottery wearing the shape
+                # of a measurement. Sorting by id does not make the pick CORRECT - see the
+                # note in `_resolve_catalog_context` about `is_primary`, which this payload
+                # DOES carry as of 2026-12-07.
+                #
+                # CORRECTION 2026-12-07: THIS COMMENT CLAIMED THE SORT "MAKES IT REPRODUCIBLE,
+                # WHICH IS WHAT STOPS A THIRD VARIANT BEING MINTED ON THE NEXT PROMOTION", AND
+                # THAT IS FALSE OUTSIDE ONE DATABASE FILE. Catalog ids are minted from
+                # `uuid.uuid4()` at import (`create` above, and the matching line in
+                # `seed_importer.import_document`), so ordering by id is ordering by a fresh
+                # random draw - a shuffle with an ORDER BY in front of it. The
+                # sort is reproducible for as long as a given SQLite file lives and no longer:
+                # reseed, and `[0]` is a new lottery.
+                #
+                # MEASURED: six independent fresh seed imports moved the `domains[0]` pick for
+                # 67 of 68 catalog use cases, changing 39-50 of them per trial against an
+                # exact expectation of 45.3 - and the three on-disk catalog copies reproduce
+                # the same spread (42 / 46 / 41 changed). So the "three different domain picks
+                # across three catalog databases" above is not three databases disagreeing; it
+                # is one generator drawing three times. The sort fixed the ordering, which was
+                # worth doing, and left the pick as arbitrary as it found it.
+                #
+                # Sorted by ID rather than name: an id is stable, a name is editable, and a
+                # rename must not silently change which domain a score was derived from. That
+                # reasoning still holds - it is the claim about reproducibility that did not.
                 trows = db.query(target.orm.id, target.orm.name).filter(
                     target.orm.id.in_(related_ids)
-                ).all()
+                ).order_by(target.orm.id).all()
                 items = [{"id": r[0], "name": r[1], "type": target.slug} for r in trows]
+                # The key is added ONLY where the junction has the column, so its absence
+                # means "no notion of primary here" and `None` means "primary never set".
+                if primary_by_id:
+                    for item in items:
+                        item["is_primary"] = primary_by_id.get(item["id"])
             out[rel.key] = items
         return out
 

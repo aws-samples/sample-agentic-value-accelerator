@@ -60,12 +60,22 @@ Parameters:
   EnableTracing:
     Type: String
     Default: 'false'
-    Description: Enable Langfuse OTEL tracing
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Master tracing switch. Drives both ENABLE_TRACING (read by
+      foundations/src/utils/telemetry.py) and AGENT_OBSERVABILITY_ENABLED (read by
+      the ADOT distro). 'false' means no spans are exported anywhere.
+      This is NOT a Langfuse-only flag despite its historical description.
 
   LangfuseHost:
     Type: String
     Default: ''
-    Description: Langfuse server URL
+    Description: >-
+      Langfuse server URL. Selects the TRACING MODE together with
+      LangfuseSecretName: both empty (the default) = AgentCore/CloudWatch ADOT only,
+      which is the standards-conformant primary path. Both set = ADOT stays primary
+      and Langfuse is added as a SECOND span destination (fan-out), not a
+      replacement. See the mode table in foundations/src/utils/telemetry.py.
 
   LangfuseSecretName:
     Type: String
@@ -91,6 +101,118 @@ Parameters:
     Type: String
     Default: ''
     Description: Secrets Manager ARN holding the LLM Gateway virtual key for this deployment.
+
+  # ---------------------------------------------------------------------------
+  # ADOT / AgentCore Observability parameters
+  # ---------------------------------------------------------------------------
+
+  UnifiedTracesDestination:
+    Type: String
+    Default: ''
+    AllowedValues: ['', 'true', 'false']
+    Description: >-
+      Override for where AgentCore delivers this agent's spans.
+      '' (default) = DO NOT SET the variable; inherit AgentCore's own default.
+      'true' = this agent's own log group
+      (/aws/bedrock-agentcore/runtimes/<agent_id>-<endpoint_name>, `spans` stream).
+      'false' = the shared `aws/spans` log group.
+      DEFAULT CHANGED FROM 'false' TO UNSET ON 2026-10-01, BECAUSE THE PREMISE FOR
+      THE 'false' PIN WAS MEASURED TO BE WRONG. The pin existed to keep spans in
+      `aws/spans` because AVA's trace reader queried only that group. Two things
+      changed: (a) a live container deploy in us-east-1 confirmed that with this
+      variable UNSET, AgentCore delivers spans to the PER-AGENT group
+      (the injected OTEL_EXPORTER_OTLP_TRACES_HEADERS carried
+      x-aws-log-group=/aws/bedrock-agentcore/runtimes/<id>-DEFAULT,x-aws-log-stream=spans)
+      and a 5-span trace arrived intact -- so the unset default is the configuration
+      that is actually proven to work here; and (b) the reader is being taught to read
+      the per-agent groups, so "the reader only reads aws/spans" is no longer a reason
+      to pin anything. Pinning 'false' would now mean deliberately steering spans AWAY
+      from the measured-good path and away from the per-agent access-control and
+      encryption scoping that the unified destination exists to provide.
+      KNOWN CAVEAT OF THE UNSET DEFAULT, stated honestly: per the AgentCore doc, the
+      service default is not globally uniform -- "In supported AWS Regions, newly
+      created agents use the agent's log group as the default span destination. Agents
+      created before a Region supports the unified span destination keep the shared
+      aws/spans log group as their default." So in an unsupported Region, or for an
+      agent created before its Region gained support, spans may still land in
+      `aws/spans`. A reader that handles both groups is the correct answer to that;
+      pinning a value here is not, because either pin is wrong somewhere.
+      Set 'true' only with the prerequisites in place: CloudWatch Transaction Search
+      enabled in the account/Region, aws-opentelemetry-distro>=0.18.0 (earlier
+      versions ignore this variable entirely), and logs:PutResourcePolicy on the
+      agent's log group granted to the AgentCore execution role. Missing any of those
+      means spans are silently not delivered.
+      Changing this does not move spans already delivered.
+
+  GenAiContentExtractionOptOut:
+    Type: String
+    Default: ''
+    AllowedValues: ['', 'true', 'false']
+    Description: >-
+      AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT. DEFAULT '' MEANS THE VARIABLE IS NOT SET
+      AT ALL, WHICH IS DELIBERATE -- DO NOT CHANGE WITHOUT READING THIS.
+      MEASURED, from a live hosted container runtime in us-east-1 on 2026-10-01 whose
+      process environment was echoed back: AgentCore injects
+      AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true ITSELF. Nothing set it; the service
+      supplies it. Under that injected `true`, the ADOT auto-instrumented model span
+      (`chat us.amazon.nova-pro-v1:0`) carried ONLY gen_ai.* metadata -- operation,
+      provider, model, max_tokens, temperature, finish_reasons and token counts -- and
+      a substring search of the span for the prompt text returned False. Content was
+      NOT captured.
+      THE AWS DOC'S INLINE COMMENT IS WRONG ABOUT THE DIRECTION. Two AWS pages annotate
+      this variable, verbatim: "AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true # Keeps model
+      payloads and tool request/response data on spans." That points the opposite way
+      from both the variable's name (OPT OUT) and the measurement above. The
+      measurement wins: at `true`, payloads were absent.
+      WHAT IS STILL NOT PROVEN, stated plainly: the measurement establishes
+      true-implies-no-content for this ADOT build, and is fully explained by `true`
+      meaning do-not-capture, but it does not by itself rule out content capture having
+      been suppressed by some other cause. The operational conclusion is the same under
+      either reading, and it is the safe one -- leave this UNSET and inherit
+      AgentCore's own `true`, which is both the service default and the
+      non-capturing state we actually observed.
+      THE DANGEROUS VALUE IS 'false'. Under the plain reading of the name, 'false'
+      means "do not opt out", i.e. it turns payload capture ON. Do not set it. Bedrock
+      records in this application contain applicant-shaped PII (names, credit scores,
+      income).
+      MASKING IS ASYMMETRIC -- measured 2026-10-23. An earlier version of this comment
+      asserted that NO masking is configured at any scope on either logging
+      destination; that is now STALE. What IS true: a CloudWatch Logs data protection
+      policy is attached to the Bedrock INVOCATION log group, carrying 13 managed data
+      identifiers over TWO statements, one 'Audit' and one 'Deidentify'. The
+      'Deidentify' statement is the one that masks. An 'Audit'-only policy detects
+      personal data and emits findings while leaving every byte in place, which is a
+      materially weaker control and is why this repo names 'audit_only' as its own
+      state; this policy carries both, so the CloudWatch copy of the invocation logs
+      IS masked (GET /govern/pii/posture, logged_content_redaction).
+      What is NOT true, and is why 'false' is still dangerous. (1) S3: a data
+      protection policy is a CloudWatch Logs feature only, so the S3 delivery of the
+      same invocation logs is masked by nothing -- Macie reports 25 High-severity PII
+      findings on that bucket with USA_SOCIAL_SECURITY_NUMBER among the detected types
+      (GET /govern/macie/data-sensitivity, source macie2). (2) THIS destination: the
+      measured policy covers the invocation log group, while spans from this template
+      go to the PER-AGENT AgentCore log group -- a different group, not measured, and
+      not covered by another group's per-group policy. Only an ACCOUNT-level
+      DATA_PROTECTION_POLICY would mask a new span group by default, and that is
+      tracked separately as posture finding NR-03 rather than assumed here.
+      Do not enable capture until masking is confirmed FOR THE SPAN DESTINATION and
+      the semantics are confirmed against the installed ADOT version.
+
+Conditions:
+  # Both observability overrides below are THREE-state, not boolean: an empty
+  # parameter means "do not set this environment variable at all and inherit
+  # AgentCore's own default", which is NOT the same as setting it to 'false'.
+  # These conditions are what makes the unset state expressible, via
+  # !Ref 'AWS::NoValue' in the EnvironmentVariables map.
+  SetContentExtractionOptOut: !Not [!Equals [!Ref GenAiContentExtractionOptOut, '']]
+  SetUnifiedTracesDestination: !Not [!Equals [!Ref UnifiedTracesDestination, '']]
+  # A TracingEnabled condition used to live here to gate OTEL_TRACES_EXPORTER and
+  # OTEL_EXPORTER_OTLP_PROTOCOL off on untraced deployments (an otlp exporter with
+  # no reachable collector retries http://localhost:4318 and floods the logs).
+  # It was removed with those two variables: AgentCore now owns the exporter
+  # defaults and derives them from AGENT_OBSERVABILITY_ENABLED, which this template
+  # still drives from EnableTracing -- so the off switch survived and the condition
+  # had no remaining referent.
 
 Resources:
   AgentCoreRuntime:
@@ -125,22 +247,111 @@ Resources:
         # from Secrets Manager at runtime by foundations/src/utils/llm_gateway.py.
         LLM_GATEWAY_BASE_URL: !Ref LlmGatewayBaseUrl
         LLM_GATEWAY_API_KEY_SECRET_ARN: !Ref LlmGatewayApiKeySecretArn
-        # OTel resource attributes — applied to every span this runtime
-        # emits, picked up by both Langfuse (as trace metadata) and
-        # CloudWatch GenAI Observability (as span resource attrs).
-        # Includes both flat keys (usecase, agent_name, framework) for easy
-        # filtering in either UI and dotted OTel-semantic keys
-        # (service.name, agent.name) for OTel-conformant tooling.
+        # ===================================================================
+        # Observability / ADOT
+        #
+        # SCOPE RULE FOR THIS BLOCK, established by measurement on 2026-10-01:
+        # a real container runtime was deployed to AgentCore in us-east-1 with
+        # ONLY AGENT_OBSERVABILITY_ENABLED, OTEL_PYTHON_DISTRO and
+        # OTEL_PYTHON_CONFIGURATOR set, and its process environment was echoed
+        # back. AgentCore had injected, unprompted:
+        #   OTEL_TRACES_EXPORTER=otlp
+        #   OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+        #   OTEL_EXPORTER_OTLP_TRACES_HEADERS=x-aws-log-group=...,x-aws-log-stream=spans
+        #   OTEL_RESOURCE_ATTRIBUTES=service.name=...,aws.log.group.names=...,
+        #     aws.log.stream.names=...,deployment.environment.name=...,
+        #     cloud.resource_id=...,cloud.platform=aws_bedrock_agentcore,
+        #     cloud.provider=aws,cloud.region=us-east-1
+        #   AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT=true
+        # and tracing worked end to end: a 5-span trace, every span parented,
+        # including an ADOT auto-instrumented `chat us.amazon.nova-pro-v1:0` span.
+        # AWS documents the same division of labour for the IaC path, verbatim:
+        # "AgentCore Runtime injects AGENT_OBSERVABILITY_ENABLED=true. When the AWS
+        # Distro for OpenTelemetry starts, that flag configures the trace-export
+        # defaults, including OTEL_TRACES_EXPORTER=otlp,
+        # OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf, and the regional X-Ray OTLP
+        # endpoint. Do not duplicate those managed defaults in the runtime resource."
+        #
+        # So the exporter, protocol and OTLP header variables that an earlier
+        # revision set here were REMOVED. They were copied from the doc section
+        # headed "Enabling observability for agents hosted OUTSIDE of AgentCore",
+        # which does not apply to this template. Worse than redundant, they were
+        # hazardous: an x-aws-log-group pointed at a log group that lacks the X-Ray
+        # resource policy SILENTLY LOSES EVERY SPAN, so a wrong value was strictly
+        # worse than no value. Do not re-add them here. (The documented way to turn
+        # the managed ADOT pipeline off wholesale, e.g. to drive a third-party
+        # backend instead, is DISABLE_ADOT_OBSERVABILITY=true -- not hand-setting
+        # exporter variables.)
+        # ===================================================================
+        #
+        # OTel resource attributes — our OWN custom attributes only, applied to
+        # every span this runtime emits and picked up by both Langfuse (as trace
+        # metadata) and CloudWatch GenAI Observability (as span resource attrs).
+        # Flat keys (usecase, agent_name, framework, environment) for easy filtering
+        # in either UI, plus dotted OTel-semantic keys (service.name, agent.name)
+        # for OTel-conformant tooling. AgentCore's injected value contains none of
+        # these, so they are genuinely ours to add.
+        #
+        # The doc-derived `aws.log.group.names` and `cloud.resource_id` fragments
+        # were removed: AgentCore injects a strictly richer version of that set
+        # (adding aws.log.stream.names, deployment.environment.name, cloud.platform,
+        # cloud.provider and cloud.region), and both fragments needed a runtime id
+        # that does not exist until after the runtime is created -- a circular
+        # dependency that no longer needs solving.
+        #
+        # UNRESOLVED, AND DELIBERATELY NOT ASSERTED EITHER WAY: whether a user-set
+        # OTEL_RESOURCE_ATTRIBUTES is MERGED WITH or OVERWRITES AgentCore's injected
+        # value. The AgentCore and CloudWatch docs do not state a precedence rule,
+        # and the measured deploy above did not set this variable, so it could not
+        # observe the interaction. The risk if it turns out to be overwrite is
+        # concrete: AgentCore's `aws.log.group.names` is what indexes telemetry into
+        # the GenAI Observability dashboard ("Without this, traces go to generic
+        # Amazon CloudWatch Logs"), so clobbering it could de-index this agent's
+        # traces. To settle it, deploy with this set and compare the span's resource
+        # attributes against the injected list above; until someone does, treat the
+        # behaviour as unknown rather than assuming the benign case.
         OTEL_RESOURCE_ATTRIBUTES: !Sub "usecase=${UseCaseId},agent_name=${AgentName},framework=${Framework},environment=${Environment},service.name=ava-${UseCaseName},agent.name=${AgentName}"
-        # ADOT (AWS Distro for OpenTelemetry) auto-instrumentation. The
-        # container is launched via `opentelemetry-instrument`; these env
-        # vars route the auto-collected spans to the AgentCore-managed
-        # CloudWatch destination when no third-party OTLP endpoint is set.
-        # Required for in-agent (LangGraph node / Bedrock / tool) spans to
-        # show up in CloudWatch GenAI Observability.
+        # ADOT (AWS Distro for OpenTelemetry) auto-instrumentation. The container is
+        # launched via `opentelemetry-instrument` (see the CMD in
+        # foundations/docker/Dockerfile.agentcore), which installs the ADOT SDK and
+        # configures the global TracerProvider at interpreter startup — BEFORE any
+        # application code runs. That ordering is why this configuration has to live
+        # here in the environment and cannot be set from Python: by the time main.py
+        # imports, the provider and its exporter already exist and no longer consult
+        # these variables.
+        #
+        # KEPT ON CONSERVATIVE GROUNDS, NOT PROVEN NECESSARY: the measured deploy
+        # SET these two explicitly, so it cannot tell us whether AgentCore would
+        # have supplied them on its own. They are the documented activators for the
+        # AWS-specific ADOT configuration (SigV4 signing of the CloudWatch OTLP
+        # endpoint, GenAI semantic handling), they are cheap, and they are inert if
+        # redundant. Setting them is the safe side of an open question — do not
+        # describe them as required.
         OTEL_PYTHON_DISTRO: aws_distro
         OTEL_PYTHON_CONFIGURATOR: aws_configurator
+        # The master switch, and the one exporter-adjacent variable worth setting.
+        # AgentCore injects AGENT_OBSERVABILITY_ENABLED=true for hosted agents, so at
+        # EnableTracing=true this merely restates the service default. Its value is
+        # the OTHER direction: at EnableTracing=false this is the lever that turns
+        # the managed ADOT pipeline OFF for an untraced deployment, which is not
+        # reachable by omitting the variable.
         AGENT_OBSERVABILITY_ENABLED: !Ref EnableTracing
+        # Span destination override. Drops out entirely by default so AgentCore's
+        # own default applies — which the measured deploy showed is the per-agent
+        # log group in us-east-1. See the UnifiedTracesDestination parameter for why
+        # the previous 'false' pin was removed and what 'true' additionally requires.
+        UNIFIED_TRACES_DESTINATION_ENABLED: !If
+          - SetUnifiedTracesDestination
+          - !Ref UnifiedTracesDestination
+          - !Ref 'AWS::NoValue'
+        # Model/tool payload capture on spans. Left unset so AgentCore's own
+        # default (`true`, measured NOT to capture content) applies. Setting 'false'
+        # would turn capture on and create an unmasked PII surface in CloudWatch.
+        # Read the GenAiContentExtractionOptOut parameter description before setting.
+        AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT: !If
+          - SetContentExtractionOptOut
+          - !Ref GenAiContentExtractionOptOut
+          - !Ref 'AWS::NoValue'
       Tags:
         Name: !Sub '${AgentName}-agentcore_runtime'
         Environment: !Ref Environment

@@ -115,7 +115,7 @@ function OverviewTab({ h, onSaved }: { h: Record<string, unknown>; onSaved: () =
     setSaving(true);
     setErr('');
     try {
-      const path = `${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/v1/harness/${harnessId}`;
+      const path = `${import.meta.env.VITE_API_URL || ''}/api/v1/harness/${harnessId}`;
       const resp = await fetch(path, {
         method: 'PATCH',
         headers: harnessAuthHeaders(),

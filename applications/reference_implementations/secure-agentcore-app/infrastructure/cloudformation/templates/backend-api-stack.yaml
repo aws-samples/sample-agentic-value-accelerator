@@ -1,0 +1,1012 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Backend API Stack - Orders API with Lambda functions, DynamoDB, API Gateway, and JWT Authorization'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment name for resource naming
+
+  TableName:
+    Type: String
+    Default: orders-table
+    Description: Name of the DynamoDB table
+    MinLength: 3
+    MaxLength: 255
+
+  LambdaCodeBucket:
+    Type: String
+    Description: S3 bucket containing Lambda function code
+    MinLength: 3
+
+  LambdaCodeKey:
+    Type: String
+    Description: S3 key prefix for Lambda function code (e.g., lambda-code/)
+    Default: lambda-code/
+
+  # --------------------------------------------------------------------------
+  # Amazon Cognito Configuration Parameters
+  # The authorizer's JWKS_URL / TOKEN_ISSUER / TOKEN_AUDIENCE are now DERIVED
+  # in-stack from the Cognito resources created below — no manual IdP params.
+  # --------------------------------------------------------------------------
+  CognitoDomainPrefix:
+    Type: String
+    Description: >-
+      Globally-unique prefix for the Cognito Hosted UI domain
+      (https://<prefix>.auth.<region>.amazoncognito.com). Lowercase letters,
+      numbers and hyphens only.
+    MinLength: 3
+    MaxLength: 63
+    AllowedPattern: '^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$'
+    ConstraintDescription: Must be a valid Cognito domain prefix (lowercase, numbers, hyphens)
+
+  AdminEmail:
+    Type: String
+    Description: Email address of the initial admin user to seed in the Cognito User Pool
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: Must be a valid email address
+
+  CloudFrontUrl:
+    Type: String
+    Description: >-
+      CloudFront HTTPS URL used as the SPA OIDC callback / logout URL
+      (e.g. https://dxxxx.cloudfront.net). Leave empty to register only
+      http://localhost:3000 for local development.
+    Default: ''
+
+  ResourceServerIdentifier:
+    Type: String
+    Description: Cognito resource-server identifier that namespaces the custom gateway scope
+    Default: orders-api
+
+  AuthorizedUsers:
+    Type: String
+    Description: JSON configuration of authorized users and their permissions
+    Default: '{}'
+
+  DeploymentSuffix:
+    Type: String
+    Default: ''
+    Description: Timestamp suffix (yyyymmddHHMM) to make resource names unique across deployments
+
+Conditions:
+  # Register the CloudFront callback/logout URLs only when a CloudFront URL is supplied.
+  HasCloudFrontUrl: !Not [!Equals [!Ref CloudFrontUrl, '']]
+
+Resources:
+  # ==========================================================================
+  # AMAZON COGNITO — OIDC identity provider (replaces Azure Entra ID)
+  # Hosted UI (auth-code + PKCE) for the SPA, resource server for the M2M
+  # gateway scope, and a confidential client-credentials client for the agent.
+  # ==========================================================================
+
+  # User Pool — the OIDC authorization server. Its issuer is
+  # https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolId}
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${Environment}-orders-user-pool-${DeploymentSuffix}'
+      # Users sign in with their email address
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      AdminCreateUserConfig:
+        # Demo app: admins seed users; no open self-sign-up
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      MfaConfiguration: 'OFF'
+      UserPoolTags:
+        Environment: !Ref Environment
+        ManagedBy: CloudFormation
+        Project: OrdersAPI
+
+  # Initial admin user, seeded from the AdminEmail parameter.
+  AdminUser:
+    Type: AWS::Cognito::UserPoolUser
+    Properties:
+      UserPoolId: !Ref UserPool
+      Username: !Ref AdminEmail
+      DesiredDeliveryMediums:
+        - EMAIL
+      UserAttributes:
+        - Name: email
+          Value: !Ref AdminEmail
+        - Name: email_verified
+          Value: 'true'
+
+  # Customer / Admin groups — the live, admin-editable replacement for the
+  # static AuthorizedUsers allowlist. Membership is checked live by the
+  # authorizer (AdminListGroupsForUser) rather than baked into a CFN param,
+  # so access can change without a redeploy. See authorization_policy.py.
+  CustomerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: Customer
+      Description: Can place and view their own orders.
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: Admin
+      Description: Full access to the Orders API, including the admin principals page.
+
+  # The seeded admin user is put into the Admin group for real — previously
+  # AdminEmail only created a Cognito account with no actual privilege.
+  # Username, not !Ref AdminUser: Ref on a UserPoolUser returns
+  # "<poolId>/<username>", not a bare username — AdminEmail is the actual
+  # Username value (UsernameAttributes: email), same as AdminUser sets below.
+  AdminUserGroupAttachment:
+    Type: AWS::Cognito::UserPoolUserToGroupAttachment
+    DependsOn: AdminUser
+    Properties:
+      UserPoolId: !Ref UserPool
+      Username: !Ref AdminEmail
+      GroupName: !Ref AdminGroup
+
+  # Hosted UI domain — https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+
+  # Resource server exposing the custom scope used for the machine-to-machine
+  # (client-credentials) gateway token. Full scope string = "orders-api/gateway.invoke".
+  GatewayResourceServer:
+    Type: AWS::Cognito::UserPoolResourceServer
+    Properties:
+      UserPoolId: !Ref UserPool
+      Identifier: !Ref ResourceServerIdentifier
+      Name: !Sub '${Environment}-orders-gateway-rs-${DeploymentSuffix}'
+      Scopes:
+        - ScopeName: gateway.invoke
+          ScopeDescription: Permission to invoke the AgentCore Orders Gateway
+
+  # Public SPA app client — Authorization Code + PKCE for the frontend.
+  # No client secret (public client). Callback = CloudFront URL.
+  SpaUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${Environment}-orders-spa-client-${DeploymentSuffix}'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      SupportedIdentityProviders:
+        - COGNITO
+      CallbackURLs: !If
+        - HasCloudFrontUrl
+        - - !Ref CloudFrontUrl
+          - http://localhost:3000
+        - - http://localhost:3000
+      LogoutURLs: !If
+        - HasCloudFrontUrl
+        - - !Ref CloudFrontUrl
+          - http://localhost:3000
+        - - http://localhost:3000
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+
+  # Machine-to-machine app client — client-credentials grant for the agent's
+  # gateway token. Confidential client (GenerateSecret) requesting the custom
+  # resource-server scope "orders-api/gateway.invoke".
+  M2MUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    # Scope must exist on the resource server before a client can request it.
+    DependsOn: GatewayResourceServer
+    Properties:
+      ClientName: !Sub '${Environment}-orders-m2m-client-${DeploymentSuffix}'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: true
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - client_credentials
+      AllowedOAuthScopes:
+        - !Sub '${ResourceServerIdentifier}/gateway.invoke'
+      SupportedIdentityProviders:
+        - COGNITO
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+
+  # DynamoDB Table with GSIs for order management
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${Environment}-${TableName}-${DeploymentSuffix}'
+      BillingMode: PAY_PER_REQUEST  # On-demand billing - no capacity planning needed
+      AttributeDefinitions:
+        - AttributeName: order_id
+          AttributeType: S
+        - AttributeName: order_date
+          AttributeType: S
+        - AttributeName: item_name
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+      KeySchema:
+        - AttributeName: order_id
+          KeyType: HASH
+      # Global Secondary Indexes for efficient querying by date, item, and status
+      GlobalSecondaryIndexes:
+        - IndexName: OrderDateIndex
+          KeySchema:
+            - AttributeName: order_date
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL  # Include all attributes for flexibility
+        - IndexName: ItemNameIndex
+          KeySchema:
+            - AttributeName: item_name
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: StatusIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true  # Enable backup for data protection
+      DeletionProtectionEnabled: false  # Allow deletion in non-prod environments
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: OrderManagement
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # IAM Role for Lambda Functions
+  # Required Permissions: DynamoDB read/write, CloudWatch Logs
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-orders-lambda-role-${DeploymentSuffix}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Scan
+                  - dynamodb:Query
+                Resource:
+                  - !GetAtt OrdersTable.Arn
+                  - !Sub '${OrdersTable.Arn}/index/*'  # Include GSI access
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: OrderManagement
+
+  # Lambda Function - Get Orders
+  # Retrieves orders from DynamoDB with optional filtering
+  GetOrdersFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-get-orders-${DeploymentSuffix}'
+      Runtime: python3.12
+      Handler: get_orders.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref OrdersTable
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodeKey}get_orders.zip'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: OrderManagement
+
+  # Lambda Function - Create Order
+  # Creates new orders in DynamoDB with validation
+  CreateOrderFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-create-order-${DeploymentSuffix}'
+      Runtime: python3.12
+      Handler: create_order.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref OrdersTable
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodeKey}create_order.zip'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: OrderManagement
+
+  # Lambda Function - Update Order
+  # Updates existing orders in DynamoDB
+  UpdateOrderFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-update-order-${DeploymentSuffix}'
+      Runtime: python3.12
+      Handler: update_order.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref OrdersTable
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodeKey}update_order.zip'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: OrderManagement
+
+  # IAM Role for the Admin Principals Lambda
+  # Needs to list users/groups and move a user between the Customer/Admin
+  # groups — scoped to this one User Pool only.
+  AdminPrincipalsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-admin-principals-role-${DeploymentSuffix}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: CognitoPrincipalsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cognito-idp:ListUsers
+                  - cognito-idp:ListUsersInGroup
+                  - cognito-idp:AdminListGroupsForUser
+                  - cognito-idp:AdminAddUserToGroup
+                  - cognito-idp:AdminRemoveUserFromGroup
+                  # DescribeUserPoolClient / UpdateUserPoolClient — for the
+                  # agent's gateway-scope toggle (admin_principals.py's
+                  # update_agent_scope). App clients have no ARN of their
+                  # own in IAM; scoped to the User Pool like the rest.
+                  - cognito-idp:DescribeUserPoolClient
+                  - cognito-idp:UpdateUserPoolClient
+                Resource: !GetAtt UserPool.Arn
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: AccessAdministration
+
+  # Lambda Function - Admin Principals
+  # Lists customers/admins/the agent and moves a user between the
+  # Customer/Admin Cognito groups. Gated to Admin-role callers by the
+  # existing authorizer (Customer's resource pattern never matches /admin/*).
+  AdminPrincipalsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-admin-principals-${DeploymentSuffix}'
+      Runtime: python3.12
+      Handler: admin_principals.lambda_handler
+      Role: !GetAtt AdminPrincipalsExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          COGNITO_USER_POOL_ID: !Ref UserPool
+          CUSTOMER_GROUP_NAME: !Ref CustomerGroup
+          ADMIN_GROUP_NAME: !Ref AdminGroup
+          AGENT_CLIENT_ID: !Ref M2MUserPoolClient
+          AGENT_GATEWAY_SCOPE: !Sub '${ResourceServerIdentifier}/gateway.invoke'
+          # Cognito's OAuth2 token endpoint — used to verify a scope change
+          # with a real client-credentials request (see update_agent_scope
+          # in admin_principals.py). Not a boto3-reachable API.
+          COGNITO_DOMAIN: !Sub 'https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodeKey}admin_principals.zip'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: AccessAdministration
+
+  # CloudWatch Log Group for Authorizer Audit Logs
+  # Retains authorization decisions for security auditing
+  AuthorizerAuditLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Environment}-orders-authorizer-${DeploymentSuffix}'
+      RetentionInDays: 30  # Balance between audit requirements and cost
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: AuthorizationAudit
+
+  # IAM Role for Lambda Authorizer
+  # Required Permissions: CloudWatch Logs write access
+  AuthorizerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-orders-authorizer-role-${DeploymentSuffix}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CloudWatchLogsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !GetAtt AuthorizerAuditLogGroup.Arn
+                  - !Sub '${AuthorizerAuditLogGroup.Arn}:*'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: Authorization
+
+  # Lambda Authorizer Function
+  # Validates JWT tokens from Amazon Cognito and enforces authorization policies
+  AuthorizerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: AuthorizerAuditLogGroup
+    Properties:
+      FunctionName: !Sub '${Environment}-orders-authorizer-${DeploymentSuffix}'
+      Runtime: python3.12
+      Handler: authorizer.lambda_handler
+      Role: !GetAtt AuthorizerExecutionRole.Arn
+      Timeout: 10  # Short timeout for authorization checks
+      MemorySize: 256
+      Environment:
+        Variables:
+          # Derived from the in-stack Cognito User Pool (no manual IdP params).
+          # Issuer: https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolId}
+          # JWKS:   {issuer}/.well-known/jwks.json
+          JWKS_URL: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}/.well-known/jwks.json'
+          TOKEN_ISSUER: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+          # Audience = the Cognito SPA app client id (end-user tokens hit this API).
+          TOKEN_AUDIENCE: !Ref SpaUserPoolClient
+          AUTHORIZED_USERS: !Ref AuthorizedUsers
+          LOG_LEVEL: INFO
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodeKey}authorizer.zip'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: Authorization
+
+  # API Gateway REST API
+  OrdersApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${Environment}-orders-api-${DeploymentSuffix}'
+      Description: REST API for order management with JWT authorization
+      EndpointConfiguration:
+        Types:
+          - REGIONAL  # Regional endpoint for lower latency
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: OrderManagement
+
+  # API Gateway Resource - /orders
+  OrdersResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ParentId: !GetAtt OrdersApi.RootResourceId
+      PathPart: orders
+
+  # API Gateway Resources - /admin/principals/{username}/role
+  # Same RestApi/authorizer as /orders — Admin-only is enforced by the
+  # authorizer's per-user policy (Customer's resource pattern never
+  # matches /admin/*), not by a separate check here.
+  AdminResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ParentId: !GetAtt OrdersApi.RootResourceId
+      PathPart: admin
+
+  AdminPrincipalsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ParentId: !Ref AdminResource
+      PathPart: principals
+
+  AdminPrincipalUsernameResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ParentId: !Ref AdminPrincipalsResource
+      PathPart: '{username}'
+
+  AdminPrincipalRoleResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ParentId: !Ref AdminPrincipalUsernameResource
+      PathPart: role
+
+  # /admin/principals/{username}/scope — the agent's gateway-scope toggle.
+  # A sibling of .../role rather than overloading it: role and scope are
+  # different mechanisms (group membership vs. an app client's OAuth
+  # scopes) and conflating them in one route would hide that difference
+  # instead of keeping it visible in the API shape.
+  AdminPrincipalScopeResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ParentId: !Ref AdminPrincipalUsernameResource
+      PathPart: scope
+
+  # CORS preflight — needed here specifically because this is the first
+  # endpoint on this API ever called cross-origin from a browser. /orders
+  # is only ever called server-side by the agent (no browser, no CORS).
+  # admin.html's fetch() sends a non-simple `Authorization` header, which
+  # forces the browser to send an OPTIONS preflight first; without a route
+  # for it, API Gateway 403s the preflight and the real GET/POST never fires.
+  AdminPrincipalsOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref AdminPrincipalsResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+
+  AdminPrincipalRoleOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref AdminPrincipalRoleResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+
+  AdminPrincipalScopeOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref AdminPrincipalScopeResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+
+  # API Gateway Authorizer
+  # Custom TOKEN authorizer using Lambda function for JWT validation
+  ApiAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: !Sub '${Environment}-orders-authorizer-${DeploymentSuffix}'
+      Type: TOKEN
+      AuthorizerUri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthorizerFunction.Arn}/invocations'
+      AuthorizerCredentials: !GetAtt ApiGatewayAuthorizerRole.Arn
+      AuthorizerResultTtlInSeconds: 300  # Cache authorization decisions for 5 minutes
+      IdentitySource: method.request.header.Authorization
+      RestApiId: !Ref OrdersApi
+
+  # IAM Role for API Gateway to invoke Authorizer
+  ApiGatewayAuthorizerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-api-gw-authorizer-role-${DeploymentSuffix}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeAuthorizerFunction
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt AuthorizerFunction.Arn
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: Authorization
+
+  # GET Method - Get All Orders
+  GetOrdersMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref OrdersResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration:
+        Type: AWS_PROXY  # Lambda proxy integration passes request/response directly
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetOrdersFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+
+  # POST Method - Create Order
+  CreateOrderMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref OrdersResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${CreateOrderFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 201
+          ResponseModels:
+            application/json: Empty
+
+  # PUT Method - Update Order
+  UpdateOrderMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref OrdersResource
+      HttpMethod: PUT
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UpdateOrderFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+
+  # GET Method - List Principals (customers, admins, the agent)
+  ListPrincipalsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref AdminPrincipalsResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AdminPrincipalsFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+
+  # POST Method - Move a user between the Customer/Admin groups
+  UpdatePrincipalRoleMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref AdminPrincipalRoleResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AdminPrincipalsFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+
+  # POST Method - Grant/revoke the agent's gateway OAuth scope
+  UpdatePrincipalScopeMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref OrdersApi
+      ResourceId: !Ref AdminPrincipalScopeResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AdminPrincipalsFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+
+  # API Gateway Deployment
+  # Deploys the API to the specified stage (environment)
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - GetOrdersMethod
+      - CreateOrderMethod
+      - UpdateOrderMethod
+      - ListPrincipalsMethod
+      - UpdatePrincipalRoleMethod
+      - UpdatePrincipalScopeMethod
+      - AdminPrincipalsOptionsMethod
+      - AdminPrincipalRoleOptionsMethod
+      - AdminPrincipalScopeOptionsMethod
+    Properties:
+      RestApiId: !Ref OrdersApi
+      StageName: !Ref Environment
+
+  # Lambda Permissions for API Gateway
+  # Allow API Gateway to invoke Lambda functions
+  GetOrdersLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GetOrdersFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${OrdersApi}/*/*/*'
+
+  CreateOrderLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CreateOrderFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${OrdersApi}/*/*/*'
+
+  UpdateOrderLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref UpdateOrderFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${OrdersApi}/*/*/*'
+
+  AdminPrincipalsLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AdminPrincipalsFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${OrdersApi}/*/*/*'
+
+Outputs:
+  # ==========================================================================
+  # COGNITO OUTPUTS — consumed by the parent stack (and the AgentCore stack via
+  # cross-stack references) to wire the Gateway authorizer, OAuth2 provider,
+  # gateway target scope and the frontend SPA config.
+  # ==========================================================================
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref UserPool
+    Export:
+      Name: !Sub '${AWS::StackName}-CognitoUserPoolId'
+
+  CognitoIssuer:
+    Description: Cognito OIDC issuer URL
+    Value: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+    Export:
+      Name: !Sub '${AWS::StackName}-CognitoIssuer'
+
+  CognitoJwksUrl:
+    Description: Cognito JWKS URL for JWT signature verification
+    Value: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}/.well-known/jwks.json'
+    Export:
+      Name: !Sub '${AWS::StackName}-CognitoJwksUrl'
+
+  CognitoDiscoveryUrl:
+    Description: Cognito OIDC discovery (OpenID configuration) URL
+    Value: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}/.well-known/openid-configuration'
+    Export:
+      Name: !Sub '${AWS::StackName}-CognitoDiscoveryUrl'
+
+  CognitoHostedUiDomain:
+    Description: Cognito Hosted UI base domain
+    Value: !Sub 'https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com'
+    Export:
+      Name: !Sub '${AWS::StackName}-CognitoHostedUiDomain'
+
+  CognitoTokenUrl:
+    Description: Cognito OAuth2 token endpoint
+    Value: !Sub 'https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/oauth2/token'
+    Export:
+      Name: !Sub '${AWS::StackName}-CognitoTokenUrl'
+
+  CognitoSpaClientId:
+    Description: Cognito SPA app client ID (public, auth-code + PKCE) — API audience and frontend client
+    Value: !Ref SpaUserPoolClient
+    Export:
+      Name: !Sub '${AWS::StackName}-CognitoSpaClientId'
+
+  CognitoM2MClientId:
+    Description: Cognito machine-to-machine app client ID (client-credentials) for the agent gateway token
+    Value: !Ref M2MUserPoolClient
+    Export:
+      Name: !Sub '${AWS::StackName}-CognitoM2MClientId'
+
+  CognitoGatewayScope:
+    Description: Full custom resource-server scope requested for the gateway client-credentials token
+    Value: !Sub '${ResourceServerIdentifier}/gateway.invoke'
+    Export:
+      Name: !Sub '${AWS::StackName}-CognitoGatewayScope'
+
+  # API Gateway URL - Primary endpoint for the Orders API
+  ApiUrl:
+    Description: URL of the API Gateway endpoint
+    Value: !Sub 'https://${OrdersApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/orders'
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiUrl'
+
+  # Admin Principals URL - the new access-visualization/edit page's API base
+  AdminPrincipalsUrl:
+    Description: URL of the admin principals API (list + edit Customer/Admin roles)
+    Value: !Sub 'https://${OrdersApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/admin/principals'
+    Export:
+      Name: !Sub '${AWS::StackName}-AdminPrincipalsUrl'
+
+  # API Gateway ID - Used by Monitoring Stack for CloudWatch metrics
+  ApiGatewayId:
+    Description: ID of the API Gateway REST API
+    Value: !Ref OrdersApi
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiGatewayId'
+
+  # Authorizer Function Name - Used by Monitoring Stack for log metrics
+  AuthorizerFunctionName:
+    Description: Name of the Lambda Authorizer function
+    Value: !Ref AuthorizerFunction
+    Export:
+      Name: !Sub '${AWS::StackName}-AuthorizerFunctionName'
+
+  # DynamoDB Table Name - Used by Lambda functions and monitoring
+  DynamoDBTableName:
+    Description: Name of the DynamoDB orders table
+    Value: !Ref OrdersTable
+    Export:
+      Name: !Sub '${AWS::StackName}-DynamoDBTableName'
+
+  # DynamoDB Table ARN - Used for IAM policies and cross-stack references
+  DynamoDBTableArn:
+    Description: ARN of the DynamoDB orders table
+    Value: !GetAtt OrdersTable.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-DynamoDBTableArn'
+
+  # Additional outputs for reference
+  AuthorizerFunctionArn:
+    Description: ARN of the Lambda Authorizer function
+    Value: !GetAtt AuthorizerFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-AuthorizerFunctionArn'
+
+  AuthorizerLogGroupName:
+    Description: Name of the CloudWatch Log Group for authorizer audit logs
+    Value: !Ref AuthorizerAuditLogGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-AuthorizerLogGroup'
+
+  GetOrdersFunctionArn:
+    Description: ARN of the Get Orders Lambda function
+    Value: !GetAtt GetOrdersFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-GetOrdersFunctionArn'
+
+  CreateOrderFunctionArn:
+    Description: ARN of the Create Order Lambda function
+    Value: !GetAtt CreateOrderFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-CreateOrderFunctionArn'
+
+  UpdateOrderFunctionArn:
+    Description: ARN of the Update Order Lambda function
+    Value: !GetAtt UpdateOrderFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-UpdateOrderFunctionArn'

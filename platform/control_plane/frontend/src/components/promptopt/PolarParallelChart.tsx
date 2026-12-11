@@ -167,9 +167,14 @@ export default function PolarParallelChart({ axes, series, size = 360, ticks = 4
                         `${axes[i].label}`,
                         ...series
                           .filter((ss) => !hidden.has(ss.id))
-                          .map(
-                            (ss) => `${ss.label}: ${axes[i].format(ss.values[axes[i].key] ?? 0)}`,
-                          ),
+                          .map((ss) => {
+                            // An absent key means the series has no reading on this axis.
+                            // `?? 0` ran it through `format`, so an unknown price read back
+                            // as "$0.00" — a measurement invented for the tooltip. A real 0
+                            // is a number and still formats.
+                            const v = ss.values[axes[i].key];
+                            return `${ss.label}: ${v === undefined || v === null ? '—' : axes[i].format(v)}`;
+                          }),
                       ],
                     })
                   }

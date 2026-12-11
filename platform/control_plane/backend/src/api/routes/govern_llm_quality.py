@@ -6,11 +6,11 @@ Includes dashboard and alarm management for governance visibility.
 """
 
 import logging
-from typing import List, Optional
+from typing import List
 
 from fastapi import APIRouter, Depends, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from models.govern_llm_quality import (
@@ -31,18 +31,20 @@ router = APIRouter(prefix="/govern/llm-quality", tags=["govern-llm-quality"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_llm_quality", region_scope.SINGLE_REGION, prefix="/govern/llm-quality")
 
-_svc: Optional[GovernLlmQualityService] = None
-
 
 def get_service() -> GovernLlmQualityService:
-    global _svc
-    if _svc is None:
-        _svc = GovernLlmQualityService(region=settings.GOVERN_AWS_REGION)
-    return _svc
+    def _build() -> GovernLlmQualityService:
+        return GovernLlmQualityService(region=settings.GOVERN_AWS_REGION)
+
+    return aws_clients.process_cached("govern_llm_quality:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/status", response_model=LlmMonitoringStatus)
-async def get_monitoring_status(_=Depends(require_role(Role.VIEWER))):
+def get_monitoring_status(_=Depends(require_role(Role.VIEWER))):
     """Get current LLM monitoring status (what infrastructure is active).
 
     Checks:
@@ -55,7 +57,7 @@ async def get_monitoring_status(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/metrics", response_model=LlmQualitySnapshot)
-async def get_current_metrics(
+def get_current_metrics(
     period_minutes: int = Query(default=5, ge=1, le=60, description="Aggregation period"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -70,7 +72,7 @@ async def get_current_metrics(
 
 
 @router.get("/metrics/{dimension}/trend", response_model=LlmQualityTrend)
-async def get_metric_trend(
+def get_metric_trend(
     dimension: LlmQualityDimension,
     hours: int = Query(default=24, ge=1, le=168, description="Trend window in hours"),
     _=Depends(require_role(Role.VIEWER)),

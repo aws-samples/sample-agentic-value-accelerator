@@ -9,8 +9,15 @@ Endpoints:
 - PUT /govern/path-jail/rules/{id} - update rule
 - DELETE /govern/path-jail/rules/{id} - delete rule
 - POST /govern/path-jail/test - test a path against rules
-- GET /govern/path-jail/violations - recent violations
+- GET /govern/path-jail/violations - recent violations (no recorder is wired: returns an
+  empty list with live=False and a note, never a worked example)
 - GET /govern/path-jail/default-patterns - built-in blocked patterns
+
+STORAGE: none. The rule store is a module-level Python list, so a rule created or edited
+here lives only as long as this process and is invisible to other replicas. Every response
+carrying a rule declares `persisted: false` plus `RULES_NOT_PERSISTED_NOTE`; see the
+comment on `_custom_rules`. The rules ARE enforced while the process lives - this is an
+ephemeral configuration, not a fictional one.
 """
 
 import logging
@@ -53,6 +60,19 @@ class RuleScope(str, Enum):
     HARNESS = "harness"
 
 
+# Why no rule state here is durable, stated in the response rather than left to the reader
+# to discover by restarting. See the `_custom_rules` declaration for the full account.
+RULES_NOT_PERSISTED_NOTE = (
+    "Path jail rules are held in PROCESS MEMORY only (a module-level list), not in a "
+    "database. A rule created or edited through this API does NOT survive a restart - the "
+    "set reverts to the built-in defaults plus three hardcoded examples - and with multiple "
+    "worker processes each worker holds a different list, so a rule created through one "
+    "worker is invisible to requests served by another. Disabling a default rule is just as "
+    "temporary. The rules are enforced for the life of this process; they are not a stored "
+    "configuration."
+)
+
+
 class PathJailRule(BaseModel):
     """A path jailing rule."""
     id: str = Field(description="Unique rule identifier")
@@ -65,6 +85,27 @@ class PathJailRule(BaseModel):
     is_default: bool = Field(default=False, description="Whether this is a built-in rule")
     created_at: str = Field(description="Creation timestamp (ISO 8601)")
     updated_at: Optional[str] = Field(default=None, description="Last update timestamp")
+    # Carried on the RULE and not only on the list response, because POST /rules and
+    # PUT /rules/{id} return a bare rule: those are the two calls where an operator
+    # believes they have changed a security control's configuration, and without a field
+    # here their 200 says nothing about durability. False for defaults as well as custom
+    # rules - a default rule's `enabled` toggle is in-process state too.
+    persisted: bool = Field(
+        default=False,
+        description=(
+            "Whether this rule and its enabled state are stored durably. Always False "
+            "today: the rule store is a module-level list in process memory, so a custom "
+            "rule is lost on restart and a toggled default reverts. See `note`."
+        ),
+    )
+    note: Optional[str] = Field(
+        default=None,
+        description=(
+            "Set on write responses (create/update) to RULES_NOT_PERSISTED_NOTE. Left None "
+            "on list entries, where the same note is carried once at the response level "
+            "instead of repeated on every rule."
+        ),
+    )
 
 
 class PathJailRuleCreate(BaseModel):
@@ -88,11 +129,29 @@ class PathJailRuleUpdate(BaseModel):
 
 
 class PathJailRulesResponse(BaseModel):
-    """Response containing all path jail rules."""
+    """Response containing all path jail rules.
+
+    Declares `persisted` + `note` for the same reason `ViolationsResponse` below declares
+    `live` + `source` + `note`: without them a caller holding this payload has no way to
+    tell a stored configuration from one that exists only while this process does, and
+    `custom_count` in particular reads as a count of operator-created rules that are
+    still there.
+    """
     rules: List[PathJailRule]
     total: int
     default_count: int
     custom_count: int
+    persisted: bool = Field(
+        default=False,
+        description=(
+            "Whether these rules are stored durably. Always False today: the rule store is "
+            "a module-level list in process memory."
+        ),
+    )
+    note: Optional[str] = Field(
+        default=RULES_NOT_PERSISTED_NOTE,
+        description="Honest note on how these rules are stored.",
+    )
 
 
 class PathTestRequest(BaseModel):
@@ -154,9 +213,28 @@ class PathJailViolation(BaseModel):
 
 
 class ViolationsResponse(BaseModel):
-    """Response containing recent violations."""
+    """Response containing recent violations.
+
+    Carries the live/source/note triple the rest of the govern slice uses (cf.
+    `models/govern_cost.py`, `models/govern_controls.py`) because this store has no
+    writer. The model previously had only `violations` + `total`, which left a caller
+    no way to tell "nothing was attempted" from "nothing is being recorded" - and the
+    endpoint shipped five hand-written literals into that ambiguity.
+    """
     violations: List[PathJailViolation]
     total: int
+    live: bool = Field(
+        default=False,
+        description="True only when the violations were read from a recorder that enforcement writes to",
+    )
+    source: str = Field(
+        default="no-recorder",
+        description="'no-recorder' when nothing populates the store; a recorder identifier once one exists",
+    )
+    note: Optional[str] = Field(
+        default=None,
+        description="Honest explanation of why the list is empty or not live",
+    )
 
 
 class DefaultPatternsResponse(BaseModel):
@@ -207,7 +285,33 @@ _default_rules: List[PathJailRule] = [
     for i, p in enumerate(DEFAULT_BLOCKED_PATTERNS)
 ]
 
-# Custom rules (in-memory for demo, would be persisted in production)
+# Custom rules. A MODULE-LEVEL LIST IN PROCESS MEMORY - nothing is written anywhere.
+#
+# Every response that carries a rule declares `persisted: False` plus
+# RULES_NOT_PERSISTED_NOTE for this reason, following the disclosure
+# `services/govern_compliance_evidence_service.py` makes for its evidence store. Three
+# consequences a caller cannot see from a 200 on POST /rules:
+#
+#   1. A rule an operator creates does not survive a restart. The list reverts to the
+#      three literals below, which is strictly worse than reverting to empty: the UI then
+#      shows rules nobody in this deployment created, and the operator's own rule is gone.
+#   2. With more than one worker process each worker holds a DIFFERENT list, so a rule
+#      created through one worker is invisible to the next request if it lands elsewhere -
+#      and GET /rules legitimately returns different answers to identical requests.
+#   3. `_default_rules` is no better off for state: PUT on a default rule mutates
+#      `rule.enabled` on the in-process object, so disabling a built-in protection pattern
+#      silently re-enables itself on restart. That is the direction of failure that
+#      matters least, but it is the same store.
+#
+# This is a security control's configuration, which is what makes the silence costly: an
+# operator who adds a pattern to block a path has every reason to believe they changed the
+# jail, and POST /rules returning the rule they just wrote is exactly the confirmation that
+# belief needs. The rules ARE consulted while the process lives - `_test_path_against_rules`
+# reads this list - so the control is not fictional, only ephemeral.
+#
+# `persisted` is hardcoded False rather than computed: a computed value would read as True
+# the day someone adds a cache, which is not durability. Flip it when these rules live in a
+# table, and not before.
 _custom_rules: List[PathJailRule] = [
     PathJailRule(
         id="custom-001",
@@ -244,64 +348,34 @@ _custom_rules: List[PathJailRule] = [
     ),
 ]
 
-# Sample violations for demo
-_violations: List[PathJailViolation] = [
-    PathJailViolation(
-        id="v-001",
-        timestamp="2026-08-03T14:32:15Z",
-        path="../../../etc/passwd",
-        harness_type="claude-code",
-        user_identity="developer@example.com",
-        violation_type=ViolationType.TRAVERSAL_ATTACK,
-        matched_rule_id=None,
-        matched_pattern=None,
-        details="Directory traversal attempt detected: '..' component in path",
-    ),
-    PathJailViolation(
-        id="v-002",
-        timestamp="2026-08-03T14:28:42Z",
-        path="/home/user/.aws/credentials",
-        harness_type="mcp-server",
-        user_identity="analyst@example.com",
-        violation_type=ViolationType.BLOCKED_PATTERN,
-        matched_rule_id="default-013",
-        matched_pattern="**/.aws/**",
-        details="Path matches blocked pattern for AWS credentials directory",
-    ),
-    PathJailViolation(
-        id="v-003",
-        timestamp="2026-08-03T13:45:00Z",
-        path="config/.env.production",
-        harness_type="claude-code",
-        user_identity="ops@example.com",
-        violation_type=ViolationType.BLOCKED_PATTERN,
-        matched_rule_id="default-002",
-        matched_pattern="**/.env.*",
-        details="Path matches blocked pattern for environment file variants",
-    ),
-    PathJailViolation(
-        id="v-004",
-        timestamp="2026-08-03T12:15:33Z",
-        path="terraform/prod/terraform.tfstate",
-        harness_type="kiro-ide",
-        user_identity="infra@example.com",
-        violation_type=ViolationType.BLOCKED_PATTERN,
-        matched_rule_id="custom-001",
-        matched_pattern="**/terraform.tfstate*",
-        details="Path matches custom blocked pattern for Terraform state",
-    ),
-    PathJailViolation(
-        id="v-005",
-        timestamp="2026-08-03T11:50:22Z",
-        path="/opt/secrets/api-keys.json",
-        harness_type="bedrock-agent",
-        user_identity="service-account",
-        violation_type=ViolationType.BLOCKED_PATTERN,
-        matched_rule_id="default-000",
-        matched_pattern="**/secrets/**",
-        details="Path matches blocked pattern for secrets directory",
-    ),
-]
+# Recorded violations. Empty, and it stays empty until something writes to it.
+#
+# This list used to hold five hand-written `PathJailViolation` literals under the comment
+# "# Sample violations for demo" - fake operator identities (`developer@example.com`,
+# `analyst@example.com`), fixed 2026-08-03 timestamps, and `matched_rule_id`s pointing at
+# real default rules to make the cross-reference check out. GET /violations served them
+# with no provenance marking at all, so the UI rendered five specific accusations ("this
+# person's claude-code session read ../../../etc/passwd") in exactly the panel a reader
+# would use as an audit log. The frontend's own honesty gate could not catch it: the
+# response carried no `live` field to gate on.
+#
+# Nothing populates this. The real enforcer, `core.path_jail.PathJail`, raises
+# `PathJailViolation` / returns a `JailViolationEvent` at its call site and does not
+# publish anywhere; the two services that DO buffer those events keep their own in-process
+# lists (`services/govern_harness_policy_service.py::_violations`, keyed by policy id, and
+# `services/govern_aidlc_service.py::_jail_violations`), neither of which is this module
+# and neither of which survives a restart. Until a harness is actually wired to report
+# here, an empty list plus the note below is the only true answer. Do not reseed this with
+# examples; a worked example belongs behind an `illustrative` provenance marker, not in the
+# same field an auditor reads as evidence.
+_violations: List[PathJailViolation] = []
+
+# Why the list is empty, stated in the response rather than left to the reader to infer.
+_NO_RECORDER_NOTE = (
+    "No violation recorder is wired to this endpoint. core.path_jail enforces at its call "
+    "site but does not publish events here, so this list is empty by construction - it is "
+    "not evidence that no access was attempted. Treat the count as unmeasured, not zero."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +596,12 @@ async def create_rule(
     """Create a new custom path jail rule.
 
     Default rules cannot be created via API; they are built-in.
+
+    The rule is appended to a MODULE-LEVEL LIST, not written to a store, so the response
+    carries `persisted: False` and the not-persisted note. A 200 here means "this process
+    will enforce this pattern until it restarts", not "this rule is now configured" - and
+    an operator adding a pattern to block a sensitive path has every reason to read it as
+    the latter unless the payload says otherwise.
     """
     now = datetime.now(timezone.utc).isoformat()
     rule = PathJailRule(
@@ -536,8 +616,14 @@ async def create_rule(
         created_at=now,
     )
     _custom_rules.append(rule)
-    logger.info(f"Created path jail rule: {rule.id} pattern={rule.pattern}")
-    return rule
+    logger.info(
+        "Created path jail rule %s pattern=%s (IN-PROCESS ONLY, not persisted)",
+        rule.id, rule.pattern,
+    )
+    # model_copy rather than setting `rule.note`: the stored object stays clean, so the
+    # note does not then appear on this one rule in every later GET /rules response while
+    # its siblings carry None.
+    return rule.model_copy(update={"note": RULES_NOT_PERSISTED_NOTE})
 
 
 @router.get("/rules/{rule_id}", response_model=PathJailRule)
@@ -562,6 +648,11 @@ async def update_rule(
 
     Default rules can only have their 'enabled' status changed.
     Custom rules can be fully modified.
+
+    Both arms mutate an in-process object and write nothing, so both responses carry the
+    not-persisted note. The default-rule arm is the one worth spelling out: disabling a
+    built-in protection pattern reverts on restart, so a deployment can believe a pattern
+    is permanently off when it is off only for this process.
     """
     now = datetime.now(timezone.utc).isoformat()
 
@@ -572,8 +663,11 @@ async def update_rule(
             if update.enabled is not None:
                 rule.enabled = update.enabled
                 rule.updated_at = now
-                logger.info(f"Toggled default rule {rule_id} enabled={rule.enabled}")
-                return rule
+                logger.info(
+                    "Toggled default rule %s enabled=%s (IN-PROCESS ONLY, reverts on restart)",
+                    rule_id, rule.enabled,
+                )
+                return rule.model_copy(update={"note": RULES_NOT_PERSISTED_NOTE})
             else:
                 raise HTTPException(
                     status_code=400,
@@ -596,8 +690,8 @@ async def update_rule(
             if update.enabled is not None:
                 rule.enabled = update.enabled
             rule.updated_at = now
-            logger.info(f"Updated custom rule {rule_id}")
-            return rule
+            logger.info("Updated custom rule %s (IN-PROCESS ONLY, not persisted)", rule_id)
+            return rule.model_copy(update={"note": RULES_NOT_PERSISTED_NOTE})
 
     raise HTTPException(status_code=404, detail=f"Rule not found: {rule_id}")
 
@@ -610,6 +704,10 @@ async def delete_rule(
     """Delete a custom path jail rule.
 
     Default rules cannot be deleted; they can only be disabled.
+
+    A delete is no more durable than a create: it removes an element from a module-level
+    list, so the three hardcoded example rules reappear on restart even after being
+    deleted. The response says so rather than implying a persisted deletion.
     """
     # Check if it's a default rule
     for rule in _default_rules:
@@ -623,8 +721,15 @@ async def delete_rule(
     for i, rule in enumerate(_custom_rules):
         if rule.id == rule_id:
             del _custom_rules[i]
-            logger.info(f"Deleted custom rule: {rule_id}")
-            return {"status": "deleted", "rule_id": rule_id}
+            logger.info(
+                "Deleted custom rule %s (IN-PROCESS ONLY, not persisted)", rule_id
+            )
+            return {
+                "status": "deleted",
+                "rule_id": rule_id,
+                "persisted": False,
+                "note": RULES_NOT_PERSISTED_NOTE,
+            }
 
     raise HTTPException(status_code=404, detail=f"Rule not found: {rule_id}")
 
@@ -682,6 +787,16 @@ async def get_violations(
     """Get recent path jail violations.
 
     Returns the most recent violations, optionally filtered by harness type.
+
+    Always `live=False` today, because `_violations` has no writer - see the comment on
+    that list. The filter/sort/slice below is kept rather than short-circuited so that
+    wiring a recorder is a one-line change here and not a rewrite of the route; the only
+    thing that has to change with it is `live` / `source`.
+
+    `live=False` here means UNMEASURED, not zero. The previous version of this endpoint
+    returned five fabricated violations with no liveness flag, so a reader could not
+    distinguish "measured and clean" from "nothing is watching" - which is the one
+    distinction that matters for a control whose whole claim is that it blocks access.
     """
     violations = _violations
 
@@ -694,6 +809,9 @@ async def get_violations(
     return ViolationsResponse(
         violations=violations[:limit],
         total=len(violations),
+        live=False,
+        source="no-recorder",
+        note=_NO_RECORDER_NOTE,
     )
 
 

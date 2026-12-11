@@ -1,0 +1,89 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Frontend Application Configuration",
+  "description": "Configuration schema for the frontend application including authentication, API endpoints, and runtime settings",
+  "type": "object",
+  "required": ["auth", "api", "runtime"],
+  "properties": {
+    "auth": {
+      "type": "object",
+      "description": "Authentication configuration for Amazon Cognito Hosted UI (OIDC auth-code + PKCE)",
+      "required": ["domain", "clientId", "redirectUri", "scopes", "region", "userPoolId"],
+      "properties": {
+        "domain": {
+          "type": "string",
+          "pattern": "^https://",
+          "description": "Cognito Hosted UI domain, e.g. https://{prefix}.auth.{region}.amazoncognito.com"
+        },
+        "clientId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Cognito app client ID (public SPA client, no secret). Alphanumeric, not necessarily a UUID."
+        },
+        "redirectUri": {
+          "type": "string",
+          "pattern": "^https?://",
+          "description": "OAuth redirect URI - must be registered as a callback URL on the Cognito app client"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "OIDC scopes to request during authentication (e.g. openid, email, profile)"
+        },
+        "region": {
+          "type": "string",
+          "minLength": 1,
+          "description": "AWS region of the Cognito user pool (e.g. us-west-2)"
+        },
+        "userPoolId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Cognito user pool ID, e.g. us-west-2_abcd1234 (used to derive the OIDC issuer)"
+        }
+      }
+    },
+    "api": {
+      "type": "object",
+      "description": "Backend API endpoint configuration",
+      "required": ["agentcoreEndpoint"],
+      "properties": {
+        "agentcoreEndpoint": {
+          "type": "string",
+          "pattern": "^https://",
+          "description": "AgentCore REST API endpoint URL"
+        },
+        "wsSignEndpoint": {
+          "type": "string",
+          "description": "WebSocket signing endpoint URL (optional, can be empty string)"
+        },
+        "adminEndpoint": {
+          "type": "string",
+          "description": "Admin principals API URL (list + edit Customer/Admin roles), e.g. https://{api-id}.execute-api.{region}.amazonaws.com/{stage}/admin/principals"
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "description": "Application runtime behavior settings",
+      "properties": {
+        "maxAuthRetries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10,
+          "default": 2,
+          "description": "Maximum number of authentication retry attempts"
+        },
+        "cookieExpirationMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440,
+          "default": 15,
+          "description": "Cookie expiration time in minutes (1-1440, where 1440 = 24 hours)"
+        }
+      }
+    }
+  }
+}

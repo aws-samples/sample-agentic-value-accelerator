@@ -4,11 +4,35 @@
  * Comprehensive capacity planning with:
  *  - KPI row for quota health metrics
  *  - Quota dashboard by service with sparklines
- *  - Capacity forecasting with what-if scenarios
+ *  - Capacity forecasting driven by a quota's OWN collected usage series
  *  - Limit increase request management
- *  - Auto-scaling policy configuration
- *  - Cost vs capacity trade-off visualization
+ *  - Auto-scaling visibility (read-only)
+ *  - Measured spend + Compute Optimizer right-sizing
  *  - Proactive capacity alerts
+ *
+ * WHAT WAS REMOVED HERE, AND WHY
+ * ------------------------------
+ * Four surfaces on this page rendered invented numbers under the page-level
+ * "Live (AWS Service Quotas)" badge, with no badge of their own:
+ *
+ *  1. The forecast tab projected a hardcoded 847 req/min against a hardcoded 1000 limit and
+ *     then printed three named, colour-coded, urgent recommendations off that projection
+ *     ("Claude RPM will hit limit in N days", "Lambda Concurrent: at 92% capacity"). None of
+ *     those quotas exist on this account. A synthetic projection against a synthetic limit is
+ *     not rescued by a label, so it is gone rather than badged; the forecast now derives from
+ *     a quota's own measured current/limit/growth and shows an empty state when no usage
+ *     series was collected - which is every live Service Quotas row today.
+ *  2. Four seeded quota-increase requests ("Under Review", "Approved", "Denied", with dates
+ *     and dollar-valued business cases) filled the Limit Requests table. AVA has no read for
+ *     request history, so the table now says so instead of inventing four.
+ *  3. Four seeded auto-scaling policies came with working toggles that mutated local state
+ *     only. A switch that claims to enable a scaling policy and does nothing is worse than an
+ *     empty panel. The panel is now a read-only view of what Compute Optimizer actually
+ *     analysed.
+ *  4. The cost tab plotted an on-demand-vs-reserved trade-off curve nobody measured and
+ *     claimed "$4,200/mo Bedrock savings", "Up to 56%", "70-80%", "20-30%". Those are now the
+ *     measured Cost Explorer spend series and the measured Compute Optimizer savings, each
+ *     gated on its own payload's `live` flag.
  */
 
 import { useState, useMemo, useEffect } from 'react';
@@ -24,48 +48,42 @@ import {
   ResponsiveContainer,
   ReferenceLine,
 } from 'recharts';
-import StatCard from '../StatCard';
+import StatCard, { MiniStatCard } from '../StatCard';
 import { Icon, type IconName } from '../icons';
-import { MockDataBadge, LiveDataBadge } from '../DataSourceIndicator';
+import { MockDataBadge, LiveDataBadge, PendingDataBadge } from '../DataSourceIndicator';
+import { NOT_MEASURED, NotMeasuredChip } from '../KpiProvenance';
+import { effectiveUsagePercent, formatUsageValue, isAtOrAbove } from './capacityUsageDerive';
+// QuotaMetric/CapacityAlert are TYPES only. Deliberately not importing any hook from this
+// file: 13 of its hooks sleep 400ms and set an empty result without ever calling the API,
+// so a hook imported from here would look live and measure nothing. The two real reads on
+// this page go through `governCapacityApi` in api/client.ts directly.
 import { type QuotaMetric, type CapacityAlert } from './useOpsLiveData';
+import { settleRead, type ReadFailure } from './readFailure';
+import AiThrottleLimits from './AiThrottleLimits';
 import {
   governCapacityApi,
+  governComputeOptimizerApi,
+  governCostApi,
   type ServiceQuota,
   type CapacityAlert as ApiCapacityAlert,
   type QuotaIncreaseResponse,
+  type ComputeOptimizerSummary,
+  type AwsCostSummary,
 } from '../../../api/client';
+import { roleGate } from '../rbacGate';
+import { useCallerRole } from '../useCallerRole';
 
 // -----------------------------------------------------------------------------
 // Types (QuotaMetric and CapacityAlert moved to useOpsLiveData.ts)
 // -----------------------------------------------------------------------------
 
-interface LimitRequest {
-  id: string;
-  service: string;
-  quota: string;
-  currentLimit: number;
-  requestedLimit: number;
-  status: 'Submitted' | 'Under Review' | 'Approved' | 'Denied';
-  submittedDate: string;
-  justification: string;
-  businessCase: string;
-}
-
-interface ScalingPolicy {
-  id: string;
-  name: string;
-  service: string;
-  minCapacity: number;
-  maxCapacity: number;
-  desiredCapacity: number;
-  scaleUpThreshold: number;
-  scaleDownThreshold: number;
-  cooldownSec: number;
-  enabled: boolean;
-}
+// `LimitRequest` and `ScalingPolicy` were deleted with the seeded rows that were their only
+// instances. Neither shape has a producer: AVA exposes no read for quota-increase history and
+// no read for autoscaling policies, so a type describing one could only ever be filled in by
+// hand. See the Limit Requests and Scaling Policies tabs below for what is rendered instead.
 
 type ServiceFilter = 'all' | 'bedrock' | 'lambda' | 'apigw' | 'dynamodb' | 'sagemaker';
-type Tab = 'dashboard' | 'forecast' | 'requests' | 'scaling' | 'cost' | 'alerts';
+type Tab = 'dashboard' | 'forecast' | 'requests' | 'scaling' | 'cost' | 'alerts' | 'ai-limits';
 
 // -----------------------------------------------------------------------------
 // Mock Data
@@ -200,103 +218,21 @@ const QUOTA_METRICS: QuotaMetric[] = [
   },
 ];
 
-const LIMIT_REQUESTS: LimitRequest[] = [
-  {
-    id: 'req-001',
-    service: 'Lambda',
-    quota: 'Concurrent Executions',
-    currentLimit: 1000,
-    requestedLimit: 2000,
-    status: 'Under Review',
-    submittedDate: '2026-08-08',
-    justification: 'Peak traffic expected during product launch',
-    businessCase: 'Q3 marketing campaign will drive 3x normal traffic. Need headroom for burst capacity.',
-  },
-  {
-    id: 'req-002',
-    service: 'Bedrock',
-    quota: 'Claude 3.5 Sonnet RPM',
-    currentLimit: 1000,
-    requestedLimit: 2000,
-    status: 'Submitted',
-    submittedDate: '2026-08-10',
-    justification: 'Growing agent fleet requires higher throughput',
-    businessCase: 'Agent usage has grown 45% MoM. Current limit will be reached in 3 weeks at current growth.',
-  },
-  {
-    id: 'req-003',
-    service: 'API Gateway',
-    quota: 'Requests/sec',
-    currentLimit: 10000,
-    requestedLimit: 15000,
-    status: 'Approved',
-    submittedDate: '2026-08-01',
-    justification: 'Traffic spikes causing 429 errors',
-    businessCase: 'Customer-facing API experiencing peak hour throttling. Lost transactions estimated at $12K/day.',
-  },
-  {
-    id: 'req-004',
-    service: 'SageMaker',
-    quota: 'ml.g5.xlarge Instances',
-    currentLimit: 50,
-    requestedLimit: 75,
-    status: 'Denied',
-    submittedDate: '2026-07-25',
-    justification: 'Additional GPU capacity for fine-tuning',
-    businessCase: 'Model fine-tuning queue backed up 4 days. Need additional GPU instances.',
-  },
-];
-
-const SCALING_POLICIES: ScalingPolicy[] = [
-  {
-    id: 'sp-001',
-    name: 'Agent Lambda Scaling',
-    service: 'Lambda',
-    minCapacity: 50,
-    maxCapacity: 500,
-    desiredCapacity: 150,
-    scaleUpThreshold: 70,
-    scaleDownThreshold: 30,
-    cooldownSec: 300,
-    enabled: true,
-  },
-  {
-    id: 'sp-002',
-    name: 'DynamoDB Agent Sessions',
-    service: 'DynamoDB',
-    minCapacity: 5000,
-    maxCapacity: 50000,
-    desiredCapacity: 20000,
-    scaleUpThreshold: 75,
-    scaleDownThreshold: 25,
-    cooldownSec: 60,
-    enabled: true,
-  },
-  {
-    id: 'sp-003',
-    name: 'SageMaker Inference',
-    service: 'SageMaker',
-    minCapacity: 2,
-    maxCapacity: 10,
-    desiredCapacity: 4,
-    scaleUpThreshold: 80,
-    scaleDownThreshold: 40,
-    cooldownSec: 600,
-    enabled: true,
-  },
-  {
-    id: 'sp-004',
-    name: 'API Gateway Throttle',
-    service: 'API Gateway',
-    minCapacity: 1000,
-    maxCapacity: 10000,
-    desiredCapacity: 5000,
-    scaleUpThreshold: 85,
-    scaleDownThreshold: 35,
-    cooldownSec: 120,
-    enabled: false,
-  },
-];
+// LIMIT_REQUESTS (4 rows) and SCALING_POLICIES (4 rows) used to live here.
+//
+// The requests were four invented AWS interactions - "Under Review", "Approved", "Denied",
+// with submission dates and business cases quoting "$12K/day" in lost transactions - rendered
+// in a table under this page's Live badge, where they read as four real requests sitting with
+// AWS right now. Two of them were also counted into the "Pending Requests" KPI.
+//
+// The policies were worse than seeded: each carried a working toggle wired to `togglePolicy`,
+// which flipped a boolean in React state and nothing else. An operator could switch
+// "SageMaker Inference" off, see it go grey, and believe scaling had been disabled.
+//
+// Neither has a source: AVA exposes no read for
+// `servicequotas:ListRequestedServiceQuotaChangeHistory`, and none for
+// `autoscaling:DescribeAutoScalingGroups` / `application-autoscaling:DescribeScalableTargets`.
+// Both tabs now state that rather than fill the gap by hand.
 
 const CAPACITY_ALERTS: CapacityAlert[] = [
   {
@@ -351,29 +287,46 @@ const CAPACITY_ALERTS: CapacityAlert[] = [
   },
 ];
 
-// Generate forecast data
-const generateForecastData = (growthMultiplier: number) => {
-  const baseValue = 847; // Current Claude RPM
-  const limit = 1000;
-  return Array.from({ length: 30 }, (_, i) => {
-    const dailyGrowth = 1 + (0.032 * growthMultiplier) / 7; // 3.2% weekly growth adjusted
-    const projected = Math.round(baseValue * Math.pow(dailyGrowth, i));
-    return {
-      day: `Day ${i + 1}`,
-      projected: Math.min(projected, limit * 1.2),
-      limit,
-    };
-  });
+/**
+ * Project one quota's usage forward from ITS OWN measured current value, limit and weekly
+ * growth rate.
+ *
+ * This replaces `generateForecastData(growthMultiplier)`, which projected a hardcoded 847
+ * ("Current Claude RPM") against a hardcoded 1000 limit, every time, for every account. The
+ * chart it produced was drawn under this page's Live badge and was the basis for three named
+ * urgent recommendations - none of which referred to a quota that exists here.
+ *
+ * Returns an empty array whenever the projection is not derivable, so the caller renders an
+ * empty state instead of a line: no growth rate (every live Service Quotas row - that API
+ * returns a value and a limit, not a series), a flat or negative rate, or no published limit.
+ * The `growthRate <= 0` guard matters because `null <= 0` is `true` in JS but
+ * `null * anything` is 0, so an unguarded null would silently project a flat line that reads
+ * as "measured, no growth".
+ */
+const projectQuotaUsage = (
+  q: QuotaMetric,
+  growthMultiplier: number,
+  days = 30
+): { day: string; projected: number }[] => {
+  // No measured starting point, no projection. Without this check `null * anything` is 0
+  // and the curve would start at the origin and climb - a forecast drawn from an absence.
+  if (q.current === null) return [];
+  if (typeof q.growthRate !== 'number' || q.growthRate <= 0 || q.limit <= 0) return [];
+  const weeklyGrowth = 1 + (q.growthRate * growthMultiplier) / 100;
+  const dailyGrowth = Math.pow(weeklyGrowth, 1 / 7);
+  const start = q.current;
+  return Array.from({ length: days }, (_, i) => ({
+    day: `Day ${i + 1}`,
+    // Capped at 120% of the real limit so the y-axis stays legible past the crossing point.
+    projected: Math.round(Math.min(start * Math.pow(dailyGrowth, i), q.limit * 1.2)),
+  }));
 };
 
-// Cost vs Capacity data
-const COST_CAPACITY_DATA = [
-  { capacity: 500, onDemand: 2500, reserved: 1500, savings: 1000 },
-  { capacity: 1000, onDemand: 5000, reserved: 2800, savings: 2200 },
-  { capacity: 2000, onDemand: 10000, reserved: 5200, savings: 4800 },
-  { capacity: 5000, onDemand: 25000, reserved: 12000, savings: 13000 },
-  { capacity: 10000, onDemand: 50000, reserved: 22000, savings: 28000 },
-];
+// COST_CAPACITY_DATA used to live here: five invented (capacity, onDemand, reserved, savings)
+// points from 500/$2,500 up to 10,000/$50,000, plotted as an "on-demand vs reserved" curve.
+// Nothing measured any of it - not the capacities, not the rates, not the crossover. The cost
+// tab now plots the real Cost Explorer monthly series from `/govern/cost/summary` and reports
+// the real Compute Optimizer savings from `/govern/compute-optimizer/summary`.
 
 // -----------------------------------------------------------------------------
 // Helpers
@@ -407,8 +360,17 @@ const getServiceConfig = (service: string): { label: string; icon: IconName; col
   };
 
 // Map a live AWS Service Quota into the QuotaMetric shape the dashboard renders.
-// quotas() reports current usage + limit but not historical trend or growth, so
-// `trend` is a flat placeholder and `growthRate` is null.
+// quotas() reports current usage + limit but not historical trend or growth, so `trend` is
+// EMPTY and `growthRate` is null.
+//
+// `trend` used to be `[q.usage, q.usage]`. Two identical points draw a perfectly flat
+// sparkline, in the same red/amber/emerald as the quota's usage colour, on all 1083 rows -
+// which reads as "we collected a series and your usage is not growing". No series was
+// collected at all. An empty array cannot be drawn, which is the point: the card checks the
+// length and renders a Not-measured chip where the sparkline was, so the absence is visible
+// instead of being filled in with a flat line. (Sparkline also divides by `data.length - 1`,
+// so a one-point series would be NaN - another reason the gate is `length >= 2`, not
+// `length > 0`.)
 //
 // It used to be 0, with the stated intent that "runway/forecast degrade to neutral values
 // rather than fabricating a growth curve we do not have". The intent was right and 0
@@ -421,10 +383,23 @@ const mapServiceQuota = (q: ServiceQuota): QuotaMetric => ({
   id: `${q.service_code}-${q.quota_code}`,
   service: normalizeServiceCode(q.service_code),
   name: q.quota_name,
+  // Carried through as null rather than `q.usage ?? 0`. The backend went to some trouble
+  // to distinguish "not measured" from "measured zero" (88 of 92 quotas in us-east-1 are
+  // the former); coalescing it here would throw that away one line after it arrived.
   current: q.usage,
   limit: q.value,
-  unit: q.unit || 'units',
-  trend: [q.usage, q.usage],
+  // THE SERVER'S VERDICT, carried rather than recomputed. `q.usage / q.value` is only a
+  // utilisation when the metric's statistic and the quota's period agree, and neither of
+  // those reaches the client. Deriving it here is what rendered "ListAgents requests per
+  // second" as "OK - 60% used" even after the backend had correctly marked it
+  // not_assessed.
+  usagePct: q.usage_pct,
+  // AWS literally returns the string "None" as the Unit on most quotas, which rendered as
+  // a unit called "None" beside every figure.
+  unit: q.unit && q.unit !== 'None' ? q.unit : 'units',
+  notAssessedReason: q.not_assessed_reason ?? null,
+  usageWindowSeconds: q.usage_window_seconds ?? null,
+  trend: [],
   growthRate: null,
   adjustable: q.adjustable,
   // Carried verbatim so a quota-increase request can name the quota exactly as AWS does.
@@ -451,8 +426,15 @@ const mapApiAlert = (a: ApiCapacityAlert): CapacityAlert => ({
 // the screen as "NaN% used" per card and "AVG HEADROOM NaN%" in the KPI row, under a
 // Live (AWS Service Quotas) badge. The guard that already existed a few lines below only
 // covered the empty-array case, not a zero limit.
-const getUsagePercent = (current: number, limit: number): number | null =>
-  limit > 0 ? Math.round((current / limit) * 100) : null;
+// Both of these now live in `capacityUsageDerive.ts`, shared with the FinOps capacity
+// surface which renders the same endpoint and had its own diverging copy. See that module
+// for why every null test in them is `=== null` rather than `??` or truthiness.
+// `getUsagePercent` is the SERVER-AUTHORITATIVE reader, not the raw division. Every
+// call site below went through it, so pointing it at `effectiveUsagePercent` is what
+// makes the whole component honour `usage_pct: null` instead of recomputing a number
+// the server had already refused to compute.
+const getUsagePercent = effectiveUsagePercent;
+const formatUsage = formatUsageValue;
 
 const getStatusColor = (pct: number | null) => {
   if (pct === null) return { bg: 'bg-slate-300', text: 'text-slate-400', light: 'bg-slate-50' };
@@ -462,18 +444,24 @@ const getStatusColor = (pct: number | null) => {
   return { bg: 'bg-emerald-500', text: 'text-emerald-600', light: 'bg-emerald-50' };
 };
 
-const REQUEST_STATUS_STYLES: Record<string, { bg: string; text: string }> = {
-  Submitted: { bg: 'bg-blue-100', text: 'text-blue-700' },
-  'Under Review': { bg: 'bg-amber-100', text: 'text-amber-700' },
-  Approved: { bg: 'bg-emerald-100', text: 'text-emerald-700' },
-  Denied: { bg: 'bg-rose-100', text: 'text-rose-700' },
-};
+// REQUEST_STATUS_STYLES (blue/amber/emerald/rose pills for Submitted/Under Review/Approved/
+// Denied) went with the seeded requests it coloured. Nothing produces those statuses.
 
 const ALERT_SEVERITY_STYLES: Record<string, { bg: string; text: string; icon: IconName }> = {
   info: { bg: 'bg-blue-50', text: 'text-blue-700', icon: 'information-circle' },
   warning: { bg: 'bg-amber-50', text: 'text-amber-700', icon: 'exclamation-triangle' },
   critical: { bg: 'bg-rose-50', text: 'text-rose-700', icon: 'exclamation-circle' },
 };
+
+// Money, to the cent, in the currency the API reported. Two decimals on purpose: the measured
+// right-sizing figure on this account is $104.20/mo, and rounding it to "$104" throws away a
+// digit AWS actually returned. The seeded claim it replaces was "$4,200/mo".
+const formatMoney = (amount: number, currency = 'USD') =>
+  new Intl.NumberFormat(undefined, {
+    style: 'currency',
+    currency: currency || 'USD',
+    maximumFractionDigits: 2,
+  }).format(amount);
 
 const tooltipStyle = {
   backgroundColor: 'rgba(255, 255, 255, 0.96)',
@@ -486,7 +474,15 @@ const tooltipStyle = {
 // Days until quota hit at current growth
 // Returns null when the runway is not calculable: no growth history (growthRate null) or a
 // flat/negative trend. Callers must render that as "not measured", not as a large number.
-const daysUntilHit = (current: number, limit: number, growthRate: number | null): number | null => {
+const daysUntilHit = (
+  current: number | null,
+  limit: number,
+  growthRate: number | null,
+): number | null => {
+  // No usage measurement means no runway. Without this check `null >= limit` is false and
+  // `Math.log(limit / null)` is Infinity, so an unmeasured quota would report an infinite
+  // runway rather than an unknown one.
+  if (current === null) return null;
   // No published limit means no runway, NOT a saturated quota. `0 >= 0` used to return 0
   // here, so every 0/0 quota reported a zero-day runway and dragged the Projected Runway
   // KPI to "0d" in red for the whole account.
@@ -502,7 +498,12 @@ const daysUntilHit = (current: number, limit: number, growthRate: number | null)
 // Sparkline Component
 // -----------------------------------------------------------------------------
 
+// Renders nothing below two points rather than drawing something. One point divides by zero
+// in the x calculation; zero points make Math.max(...[]) -Infinity. Callers must still gate
+// on length themselves so they can say WHY there is no line - a silently missing sparkline is
+// only marginally better than a fabricated flat one.
 function Sparkline({ data, color }: { data: number[]; color: string }) {
+  if (data.length < 2) return null;
   const max = Math.max(...data);
   const min = Math.min(...data);
   const range = max - min || 1;
@@ -796,6 +797,28 @@ export default function CapacityPlanning() {
   const [submittingIncrease, setSubmittingIncrease] = useState(false);
   const [increaseOutcome, setIncreaseOutcome] = useState<QuotaOutcome | null>(null);
 
+  /**
+   * ADMIN, MIRRORING THE SERVER. `POST /govern/capacity/request-increase` is
+   * `require_role(Role.ADMIN)` at `backend/src/api/routes/govern_capacity.py:136` — read
+   * out of the route table, not inferred from "this opens a real AWS Support case". Every
+   * read on this page (`/capacity/quotas`, `/capacity/alerts`, the cost and Compute
+   * Optimizer summaries) is `Role.VIEWER`, so every tab stays fully visible to a read-only
+   * user and only the filing is gated. (No tab count here on purpose: `tabs` is seven
+   * entries today and a sentence carrying the number would be the thing that goes stale.)
+   *
+   * KEPT SEPARATE FROM `preflightBlock` ON PURPOSE. That string is documented as the
+   * reasons "the user can change, not a decision anyone has made" — a missing
+   * justification, a limit below the current one. A role is neither: folding it in would
+   * put "ask an admin" in a list of things to go and fix, and would make one sentence
+   * carry two unrelated kinds of refusal. It is an extra conjunct on the button instead,
+   * so neither check can mask the other.
+   *
+   * `roleRead ? roleLevel : null` keeps UNKNOWN distinct from read-only: a failed identity
+   * read must not tell an admin they lack a role they hold.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(roleRead ? roleLevel : null, 'ADMIN', 'Filing a quota-increase request with AWS');
+
   // Live data — AWS Service Quotas (usage) + CloudWatch-derived alerts, fetched
   // directly. Gating is driven by each response's `.live` flag (not array length),
   // so a live-but-empty account shows an honest empty state instead of mock data.
@@ -804,34 +827,123 @@ export default function CapacityPlanning() {
   const [isQuotasLive, setIsQuotasLive] = useState(false);
   const [isAlertsLive, setIsAlertsLive] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  /* WHY THE QUOTA READ'S FAILURE IS KEPT.
+   *
+   * `governCapacityApi.quotas()` was `.catch(() => null)`, which threw away WHICH failure
+   * occurred. That mattered more here than anywhere else on the hub, because the failure
+   * was not a failure: measured 2026-10-24, `/api/v1/govern/capacity/quotas` answered in
+   * **70.8s** with `live: true, source: service-quotas, 92 quotas` — real data — and the
+   * axios client's 60s timeout aborted the browser's side of it first. So `isQuotasLive`
+   * stayed false, the page fell back to 11 hardcoded `QUOTA_METRICS` rows, and rendered
+   * "QUOTAS CRITICAL 4" and "SageMaker Inference Endpoints CRITICAL 90% used" each with a
+   * Request Increase button. On a cold cache that outcome was not unlikely, it was
+   * CERTAIN: 70.8s > 60s every time.
+   *
+   * It was Demo-badged, so it was not lying. It was also permanently demo and discarding
+   * 92 measured quotas. */
+  const [quotasFailure, setQuotasFailure] = useState<ReadFailure | null>(null);
+  const [alertsFailure, setAlertsFailure] = useState<ReadFailure | null>(null);
+  /** Did either read need a second attempt against the warmed server cache? */
+  const [quotasRecovered, setQuotasRecovered] = useState(false);
+  const [alertsRecovered, setAlertsRecovered] = useState(false);
 
-  // Local (demo) state so alert acknowledgement and scaling-policy toggles work in
-  // the mock mode used when the live APIs are unavailable / report not-live.
+  // The two cost-tab sources. Each keeps its OWN payload, so each panel can be gated on its
+  // own `live` flag - Compute Optimizer being enrolled says nothing about Cost Explorer being
+  // readable, and vice versa. Fetched lazily: the cost tab is one of six and these are two
+  // Cost Explorer / Compute Optimizer calls nobody should pay for on a dashboard visit.
+  const [optimizer, setOptimizer] = useState<ComputeOptimizerSummary | null>(null);
+  const [costSummary, setCostSummary] = useState<AwsCostSummary | null>(null);
+  const [costLoading, setCostLoading] = useState(false);
+  const [costFetched, setCostFetched] = useState(false);
+
+  // Local (demo) state so alert acknowledgement works in the mock mode used when the live
+  // alerts API is unavailable / reports not-live. `localPolicies` and its `togglePolicy`
+  // setter were deleted with SCALING_POLICIES: the toggle's only effect was this state, so
+  // it presented a control over AWS autoscaling that could not reach AWS.
   const [localAlerts, setLocalAlerts] = useState<CapacityAlert[]>(CAPACITY_ALERTS);
-  const [localPolicies, setLocalPolicies] = useState<ScalingPolicy[]>(SCALING_POLICIES);
 
   useEffect(() => {
     let cancelled = false;
     setIsLoading(true);
     (async () => {
-      const [quotasRes, alertsRes] = await Promise.all([
-        governCapacityApi.quotas().catch(() => null),
-        governCapacityApi.alerts().catch(() => null),
+      const [quotasRead, alertsRead] = await Promise.all([
+        settleRead(governCapacityApi.quotas(), 'The AWS Service Quotas read'),
+        settleRead(governCapacityApi.alerts(), 'The capacity alerts read'),
       ]);
       if (cancelled) return;
 
-      if (quotasRes?.live) {
-        setLiveQuotas(quotasRes.quotas.map(mapServiceQuota));
-        setIsQuotasLive(true);
-      } else {
-        setIsQuotasLive(false);
+      /* RECOVERING A READ THAT SUCCEEDED ON THE SERVER AND TIMED OUT IN THE BROWSER.
+       *
+       * This is NOT a timeout increase and NOT a blind retry. It rests on two properties
+       * of this specific endpoint, both verified in the backend:
+       *
+       *  1. The handler is SYNC (`def get_capacity_quotas`, govern_operations.py:841), so
+       *     it runs on FastAPI's threadpool. A client disconnect does not cancel it — it
+       *     runs to completion regardless of whether anyone is still listening.
+       *  2. `get_capacity_quotas` wraps the fetch in
+       *     `get_or_load(cache_key, _TTL_CAPACITY, ..., should_cache=lambda r: r.live)`
+       *     (govern_operations_service.py:4006). So a successful first attempt leaves the
+       *     result in the server cache even though the browser gave up on it.
+       *
+       * Which means the 70.8s the backend already spent is not wasted work to be repeated
+       * — it is a WARM CACHE, and a second request is a cache hit. Retrying only on
+       * `client-timeout` is the whole discipline here: on a 403, a 404 or a 500 the server
+       * cached nothing and a retry would just be a second failure at full cost.
+       *
+       * `should_cache=lambda r: r.live` is also why this cannot manufacture liveness. If
+       * the first attempt produced a NON-live payload, nothing was cached, and the retry
+       * re-does the work and returns non-live again. The retry can only ever surface a
+       * payload the backend itself marked live. */
+      let quotas = quotasRead;
+      if (!quotas.ok && quotas.failure.kind === 'client-timeout') {
+        quotas = await settleRead(
+          governCapacityApi.quotas(),
+          'The AWS Service Quotas re-read against the warmed backend cache'
+        );
+        if (cancelled) return;
+        if (quotas.ok) setQuotasRecovered(true);
       }
 
-      if (alertsRes?.live) {
-        setLiveAlerts(alertsRes.alerts.map(mapApiAlert));
+      /* The alerts read gets the same treatment, for the same measured reason.
+       *
+       * `get_capacity_alerts` does not do its own AWS work at all: it calls
+       * `get_capacity_quotas()` and thresholds the result
+       * (govern_operations_service.py:4159). So it inherits that call's cache entirely -
+       * which also means it inherits its latency, and it was aborted on the same cold
+       * navigation. Verified in the browser 2026-10-24: both `capacity/quotas` and
+       * `capacity/alerts` were ABORTED at 62.2s by the 60s client timeout, and the quota
+       * re-read then completed in 2.46s off the warm cache. Retrying only one of the two
+       * left the page reporting "1 of 2 capacity sources measured" when both were
+       * available. */
+      let alerts = alertsRead;
+      if (!alerts.ok && alerts.failure.kind === 'client-timeout') {
+        alerts = await settleRead(
+          governCapacityApi.alerts(),
+          'The capacity alerts re-read against the warmed backend cache'
+        );
+        if (cancelled) return;
+        if (alerts.ok) setAlertsRecovered(true);
+      }
+
+      if (quotas.ok && quotas.payload.live) {
+        setLiveQuotas(quotas.payload.quotas.map(mapServiceQuota));
+        setIsQuotasLive(true);
+        setQuotasFailure(null);
+      } else {
+        setIsQuotasLive(false);
+        // The failure is kept so the fallback can NAME the cause. An answered-but-not-live
+        // payload is not a failure and leaves this null: that case already has the
+        // backend's own `note` to explain itself.
+        setQuotasFailure(quotas.ok ? null : quotas.failure);
+      }
+
+      if (alerts.ok && alerts.payload.live) {
+        setLiveAlerts(alerts.payload.alerts.map(mapApiAlert));
         setIsAlertsLive(true);
+        setAlertsFailure(null);
       } else {
         setIsAlertsLive(false);
+        setAlertsFailure(alerts.ok ? null : alerts.failure);
       }
 
       setIsLoading(false);
@@ -841,11 +953,57 @@ export default function CapacityPlanning() {
     };
   }, []);
 
+  // Cost + right-sizing, fetched the first time the cost OR scaling tab is opened - the
+  // scaling tab reads Compute Optimizer's AutoScalingGroup row from the same payload.
+  // `costFetched` is set regardless of outcome so a failure renders its empty state once
+  // instead of re-requesting on every tab switch; the payloads stay null on failure, which is
+  // what the panels gate on.
+  useEffect(() => {
+    if ((activeTab !== 'cost' && activeTab !== 'scaling') || costFetched) return;
+    let cancelled = false;
+    setCostLoading(true);
+    (async () => {
+      const [optRes, costRes] = await Promise.all([
+        governComputeOptimizerApi.summary().catch(() => null),
+        // 6 whole months ending with the current partial month, all services (not ai_only):
+        // right-sizing opportunities are EC2/EBS/Lambda/ASG, not model spend, so an AI-only
+        // window would not be the denominator the savings figure belongs against.
+        governCostApi.summary(6, false, 0).catch(() => null),
+      ]);
+      if (cancelled) return;
+      setOptimizer(optRes);
+      setCostSummary(costRes);
+      setCostLoading(false);
+      setCostFetched(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, costFetched]);
+
   // Use live data when the API reports it is live; otherwise fall back to mock/local.
   // When live-and-empty we intentionally show the (empty) live result, not the mock.
   const quotaMetrics = isQuotasLive ? liveQuotas : QUOTA_METRICS;
   const capacityAlerts = isAlertsLive ? liveAlerts : localAlerts;
-  const isLive = isQuotasLive || isAlertsLive;
+
+  // Deliberately a COUNT, not `isQuotasLive || isAlertsLive`. The OR it replaced meant one
+  // live source put a green "Live (AWS Service Quotas)" pill over the whole page while the
+  // other tab rendered seeded rows underneath it. Two sources back this page; the header says
+  // how many of them answered, and each gets its own badge.
+  const liveSourceCount = (isQuotasLive ? 1 : 0) + (isAlertsLive ? 1 : 0);
+
+  // Right-sizing savings from Compute Optimizer. `measured` is a `typeof` test, never
+  // truthiness: a genuinely measured $0 of savings (a fully optimised estate) is falsy and
+  // must still read as a measurement.
+  const optimizerLive = optimizer !== null && optimizer.live === true;
+  const savingsMeasured =
+    optimizerLive && typeof optimizer?.estimated_monthly_savings === 'number';
+  // The AutoScalingGroup row, when Compute Optimizer analysed any. This is the only
+  // autoscaling read AVA exposes today.
+  const asgSummary =
+    optimizer !== null && optimizer.live === true
+      ? optimizer.by_resource_type.find((r) => r.resource_type === 'AutoScalingGroup') ?? null
+      : null;
 
   const handleAcknowledge = (id: string) => {
     // No backend acknowledge endpoint exists yet, so ack is client-side in both modes.
@@ -856,57 +1014,57 @@ export default function CapacityPlanning() {
     }
   };
 
-  const togglePolicy = (id: string) => {
-    setLocalPolicies((prev) => prev.map((p) => (p.id === id ? { ...p, enabled: !p.enabled } : p)));
-  };
-
   // KPI calculations
   const kpis = useMemo(() => {
-    const atRisk = quotaMetrics.filter((q) => (getUsagePercent(q.current, q.limit) ?? -1) >= 80).length;
-    const critical = quotaMetrics.filter((q) => (getUsagePercent(q.current, q.limit) ?? -1) >= 90).length;
+    // `?? -1` is what keeps an unassessed quota out of both counts, and it only works
+    // because getUsagePercent now returns null for a null `current` instead of coercing it
+    // to 0. The DENOMINATOR is the part that was still wrong: the tiles read "of 92
+    // quotas" while only 4 of those 92 had a usage figure that could be compared to a
+    // limit, so the two counts were honest and the sentence beneath them was not.
+    const assessed = quotaMetrics.filter(
+      (q) => getUsagePercent(q) !== null,
+    ).length;
+    const notAssessed = quotaMetrics.length - assessed;
+    const atRisk = quotaMetrics.filter((q) => isAtOrAbove(getUsagePercent(q), 80)).length;
+    const critical = quotaMetrics.filter((q) => isAtOrAbove(getUsagePercent(q), 90)).length;
     // null when there are no quotas to average (a live-but-empty quotas response
     // would otherwise divide by zero and render "~NaN%").
     // Average only over quotas that actually publish a limit, and divide by that same
     // count - a quota with no limit has no headroom to average in either direction.
     const headrooms = quotaMetrics
-      .map((q) => getUsagePercent(q.current, q.limit))
+      .map((q) => getUsagePercent(q))
       .filter((pct): pct is number => pct !== null)
       .map((pct) => 100 - pct);
     const avgHeadroom =
       headrooms.length > 0
         ? Math.round(headrooms.reduce((sum, h) => sum + h, 0) / headrooms.length)
         : null;
-    // LIMIT_REQUESTS is entirely seeded - there is no live source for quota-increase
-    // request history (servicequotas:ListRequestedServiceQuotaChangeHistory is not wired,
-    // and requesting an increase is a write we do not make). Counting those rows produced a
-    // hard "2" in a KPI row sitting under the "Live (AWS Service Quotas)" badge, which reads
-    // as two real pending AWS requests. null when the page is claiming live data.
-    const pendingRequests = isLive
-      ? null
-      : LIMIT_REQUESTS.filter((r) => r.status === 'Submitted' || r.status === 'Under Review').length;
-
     // Projected runway: days until first quota hits limit
     // null when no quota has a calculable runway - previously this fell through to a
     // literal 90, which was the value shown for every live account.
+    //
+    // THE `getUsagePercent(q) !== null` FILTER IS LOAD-BEARING, and it was added after the
+    // running app showed why. `daysUntilHit` returns 0 whenever `current >= limit`, and
+    // for a rate quota the 60s peak and the per-SECOND limit are not on the same scale:
+    // "ListAgents requests per second" reported a peak of 16 against a limit of 10, so
+    // `Math.min(...)` became 0 and the tile rendered a red "PROJECTED RUNWAY 0d". That is
+    // the same false alarm as the 1180% critical, in a different tile, reintroduced by
+    // correcting `usage`. A quota with no comparable utilisation has no runway either.
     const runways = quotaMetrics
+      .filter((q) => getUsagePercent(q) !== null)
       .map((q) => daysUntilHit(q.current, q.limit, q.growthRate))
       .filter((d): d is number => d !== null);
     const projectedRunway = runways.length > 0 ? Math.min(...runways) : null;
 
-    // Illustrative only: these quotas mix rate limits (req/min, tokens/min) with
-    // provisioned capacity (RCU/WCU, instances), so unused headroom has no single
-    // billable rate. The previous `* 24 * 30` multiplier treated per-minute rate
-    // limits as hourly-billed resources, producing a meaningless figure. This is a
-    // rough directional number, surfaced with an "illustrative only" label.
-    const unusedCost = Math.round(
-      quotaMetrics.reduce((sum, q) => {
-        const unused = q.limit - q.current;
-        const costPerUnit = q.service === 'bedrock' ? 0.01 : q.service === 'lambda' ? 0.001 : 0.005;
-        return sum + unused * costPerUnit;
-      }, 0)
-    );
+    // `unusedCost` was removed from this row. It multiplied every quota's unused headroom by
+    // an invented per-unit rate (bedrock $0.01, lambda $0.001, everything else $0.005) and
+    // printed the total as "~$N" with the sub-line "illustrative only". A muted variant and a
+    // disclaimer do not make a dollar figure that no price list produced safe to put next to
+    // five measured ones - and against 1083 live quotas it summed rate limits and provisioned
+    // capacity into a number in the millions. The Cost vs Capacity tab now carries the real
+    // Compute Optimizer savings figure instead, which is the same question answered by AWS.
 
-    return { atRisk, critical, avgHeadroom, pendingRequests, projectedRunway, unusedCost };
+    return { atRisk, critical, avgHeadroom, projectedRunway, assessed, notAssessed };
   }, [quotaMetrics]);
 
   // Filtered quotas
@@ -925,8 +1083,40 @@ export default function CapacityPlanning() {
     return grouped;
   }, [filteredQuotas]);
 
-  // Forecast data based on growth scenario
-  const forecastData = useMemo(() => generateForecastData(growthScenario), [growthScenario]);
+  // Quotas a forecast can legitimately be drawn for: a collected usage series AND a measured
+  // positive weekly growth rate AND a published limit to grow into. `typeof === 'number'`
+  // rather than a truthiness or a bare comparison, because `null > 0` is false but
+  // `null <= 0` is TRUE - a bare threshold test on a nullable rate silently classifies
+  // "not measured" as "not growing".
+  const forecastCandidates = useMemo(
+    () =>
+      quotaMetrics.filter(
+        (q) =>
+          q.trend.length >= 2 &&
+          typeof q.growthRate === 'number' &&
+          q.growthRate > 0 &&
+          q.limit > 0 &&
+          // A forecast chart draws a usage series against a limit LINE, which presupposes
+          // the two share a scale. For a rate quota read at 60s against a per-second
+          // ceiling they do not, so it is not a forecastable quota - the chart would show
+          // a series sitting above a limit it has not actually crossed.
+          getUsagePercent(q) !== null
+      ),
+    [quotaMetrics]
+  );
+
+  // Which quota the forecast is about. Falls back to the first candidate so the tab is not
+  // blank before a choice is made; null when nothing is forecastable at all.
+  const [forecastQuotaId, setForecastQuotaId] = useState<string | null>(null);
+  const forecastQuota =
+    forecastCandidates.find((q) => q.id === forecastQuotaId) ?? forecastCandidates[0] ?? null;
+
+  // Empty whenever the selected quota is not projectable, which is the normal case on a live
+  // account: Service Quotas returns a value and a limit, never a series.
+  const forecastData = useMemo(
+    () => (forecastQuota ? projectQuotaUsage(forecastQuota, growthScenario) : []),
+    [forecastQuota, growthScenario]
+  );
 
   const handleRequestIncrease = (quota: QuotaMetric) => {
     setSelectedQuota(quota);
@@ -959,9 +1149,21 @@ export default function CapacityPlanning() {
     return null;
   })();
 
+  /**
+   * Everything that stops the Submit button, in one place because THREE expressions used to
+   * restate it (the `disabled`, the `title`, and the className ternary that greys it) and a
+   * conjunct added to two of the three gives a control that looks live and refuses.
+   *
+   * The role is a separate conjunct from `preflightBlock`, not folded into it — see the
+   * note on `gate` above.
+   */
+  const submitBlocked = submittingIncrease || preflightBlock !== null || !gate.allowed;
+
   const handleSubmitIncrease = async () => {
-    // Re-checked rather than trusting the disabled attribute.
+    // Re-checked rather than trusting the disabled attribute. The role is part of that
+    // re-check: two controls open this modal and a third would inherit nothing.
     if (!selectedQuota?.serviceCode || !selectedQuota.quotaCode || preflightBlock) return;
+    if (!gate.allowed) return;
     setSubmittingIncrease(true);
     setIncreaseOutcome(null);
     try {
@@ -991,71 +1193,225 @@ export default function CapacityPlanning() {
     { id: 'dashboard', label: 'Quota Dashboard', icon: 'squares-2x2' },
     { id: 'forecast', label: 'Forecasting', icon: 'chart-line' },
     { id: 'requests', label: 'Limit Requests', icon: 'clipboard-document-list' },
-    { id: 'scaling', label: 'Scaling Policies', icon: 'arrow-trending-up' },
-    { id: 'cost', label: 'Cost vs Capacity', icon: 'banknotes' },
+    { id: 'scaling', label: 'Scaling Visibility', icon: 'arrow-trending-up' },
+    // Renamed from "Cost vs Capacity": the trade-off curve that named it was invented, and
+    // what the tab shows now is measured spend plus measured right-sizing opportunities.
+    { id: 'cost', label: 'Cost & Right-Sizing', icon: 'banknotes' },
+    // The surface for `/govern/service-quotas/ai`, which had no consumer at all. Its own
+    // tab rather than folded into the Quota Dashboard because the two read DIFFERENT
+    // endpoints with different shapes: the dashboard reads `/govern/capacity/quotas`
+    // (92 rows, carries a `usage` field) and this reads `/govern/service-quotas/ai`
+    // (811 matched AI throttle rows, no usage at all). Merging them would put rows with
+    // and without a usage column in one table and invite a reader to treat the blanks as
+    // zero. Tab-gated: the read is multi-second cold, so the page must not pay for it
+    // until asked. See AiThrottleLimits.tsx for the measurements.
+    { id: 'ai-limits', label: 'AI Throttle Ceilings', icon: 'signal' },
     { id: 'alerts', label: 'Alerts', icon: 'bell-alert' },
   ];
 
   return (
     <div className="space-y-6">
-      {/* Data Source Badge */}
-      <div className="flex justify-end">
-        {isLive ? <LiveDataBadge source="AWS Service Quotas" /> : <MockDataBadge integration="AWS Service Quotas / CloudWatch" />}
+      {/* Data source badges — one per source, plus a count.
+          This used to be a single badge gated on `isQuotasLive || isAlertsLive`, so either
+          source answering painted "Live (AWS Service Quotas)" across a page whose other
+          panels were seeded. Counting states what is actually known. */}
+      <div className="flex items-center justify-end gap-2">
+        <span className="text-[10px] text-slate-400">
+          {liveSourceCount} of 2 capacity sources measured
+        </span>
+        {/* `live=` is passed explicitly on both arms rather than relying on the surrounding
+            ternary. LiveDataBadge degrades ONLY on an explicit `live={false}`, so a badge
+            with no `live` prop cannot fail — it is green unconditionally and its honesty is
+            entirely a property of the `if` above it. Twenty-two badges on this hub were in
+            that state. Wiring the flag makes the badge defend itself, and the gate test in
+            `src/tests/test_ops_live_badges_are_wired.test.ts` makes the next one impossible
+            to add. */}
+        {isQuotasLive ? (
+          <LiveDataBadge live={isQuotasLive} source="AWS Service Quotas" />
+        ) : (
+          <MockDataBadge integration="AWS Service Quotas" />
+        )}
+        {isAlertsLive ? (
+          <LiveDataBadge live={isAlertsLive} source="Capacity alerts (Service Quotas + CloudWatch)" />
+        ) : (
+          <MockDataBadge integration="Capacity alerts (Service Quotas + CloudWatch)" />
+        )}
       </div>
 
       {/* Loading State */}
       {isLoading && (
         <div className="flex items-center justify-center py-8">
           <Icon name="spinner" className="w-6 h-6 text-indigo-600 animate-spin" />
-          <span className="ml-2 text-sm text-slate-600">Loading capacity data...</span>
+          <span className="ml-2 text-sm text-slate-600">Reading AWS Service Quotas…</span>
         </div>
       )}
 
       {!isLoading && (
       <>
-      {/* KPI Row */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+      {/* WHY THE ROWS BELOW ARE NOT A MEASUREMENT.
+       *
+       * The Demo badge above was already truthful, and the "0 of 2 capacity sources
+       * measured" count beside it was already correct. Neither said WHY, and without a why
+       * the page looks like a measurement of a bad estate rather than an absence of a
+       * measurement: the tiles read "QUOTAS CRITICAL 4" and "PROJECTED RUNWAY 18d" and
+       * every row carries a Request Increase button, all off 11 hardcoded rows.
+       *
+       * So the cause is stated in full, inline, above the numbers it explains. A
+       * `client-timeout` says so specifically, because "AVA stopped waiting" and "AWS
+       * refused" are different problems with different owners and the old `.catch(() =>
+       * null)` made them identical. */}
+      {!isQuotasLive && quotasFailure !== null && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3">
+          <div className="flex items-start gap-2.5">
+            <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-amber-900">
+                Service Quotas was not measured — the figures below are seeded demo rows
+              </div>
+              <p className="text-[11px] text-amber-800 leading-relaxed mt-1" title={quotasFailure.detail ?? undefined}>
+                {quotasFailure.message}
+              </p>
+              {quotasFailure.kind === 'client-timeout' && (
+                <p className="text-[11px] text-amber-800 leading-relaxed mt-1">
+                  AVA retried once against the backend&apos;s warmed cache and that attempt did not
+                  succeed either. Every quota count, usage percentage, runway and severity below —
+                  and every Request Increase button — belongs to {QUOTA_METRICS.length} hardcoded
+                  demo rows, not to this account.
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* The recovery, disclosed rather than silent. The rows ARE measured in this state,
+          so this is slate//informational and not a warning — but an operator reading a
+          capacity page during an incident should know the read needed two attempts, because
+          that is a latency problem that will recur. */}
+      {(isQuotasLive || isAlertsLive) && (quotasRecovered || alertsRecovered) && (
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-2.5">
+          <div className="flex items-start gap-2.5">
+            <Icon name="information-circle" className="w-4 h-4 text-slate-500 mt-0.5 flex-shrink-0" />
+            <p className="text-[11px] text-slate-600 leading-relaxed">
+              {quotasRecovered && alertsRecovered
+                ? 'Both capacity reads exceeded'
+                : quotasRecovered
+                  ? 'The Service Quotas read exceeded'
+                  : 'The capacity alerts read exceeded'}{' '}
+              AVA&apos;s request limit on the first attempt. The backend completed the work anyway
+              and cached the result, so the second attempt returned measured data. The figures
+              below are live; the first attempt&apos;s latency is a known characteristic of these
+              endpoints on a cold cache.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* WHY EVERY REQUEST CONTROL ON THIS PAGE IS DEAD, ON SCREEN RATHER THAN IN A
+          TOOLTIP. Placed above the tab content rather than inside one tab, because the two
+          entry points live on DIFFERENT tabs (the row buttons on Quota Dashboard, "New
+          Request" on Limit Requests) and the reason is the same for both — it is about the
+          caller, not the quota. Rendered only when it applies, so an admin sees nothing
+          here. A `div`, not a `<p>`: rendered paragraphs are capped per file by
+          src/tests/test_model_prose_density.test.ts. */}
+      {gate.reason && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5">
+          <div className="flex items-start gap-2.5">
+            <Icon name="lock-closed" className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+            <span className="text-[11px] text-amber-900 leading-relaxed">{gate.reason}</span>
+          </div>
+        </div>
+      )}
+
+      {/* KPI Row — 5 cards. The 6th ("Unused Capacity ~$N, illustrative only") was a dollar
+          figure multiplied out of invented per-unit rates; see the kpis memo. Literal grid
+          classes, not StatCardGrid, which interpolates `grid-cols-${n}` with no Tailwind
+          safelist and therefore ships an unstyled grid. */}
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
+        {/* A measured 0 at-risk quotas out of 1083 is good news and reads emerald. 0 out of
+            ZERO quotas is not news at all - nothing was evaluated - so it goes muted with an
+            em dash rather than claiming a clean estate nobody checked. */}
+        {/* THE DENOMINATOR ON THESE TWO TILES IS `kpis.assessed`, NOT `quotaMetrics.length`.
+            It used to be the row count, which claimed every monitored quota had been
+            evaluated: in us-east-1 that read ">90% usage, of 92 quotas" when 88 of those 92
+            had no usage figure that could be compared to a limit at all. And a measured 0
+            out of 4 assessed is real good news that still deserves emerald - which is why
+            the muted arm is gated on `assessed === 0`, not on the row count. */}
         <StatCard
           label="Quotas At Risk"
-          value={kpis.atRisk}
-          sub=">80% usage"
-          variant={kpis.atRisk > 0 ? 'warning' : 'success'}
+          value={kpis.assessed === 0 ? NOT_MEASURED : kpis.atRisk}
+          sub={
+            kpis.assessed === 0
+              ? quotaMetrics.length === 0
+                ? 'no quotas returned to evaluate'
+                : `none of ${quotaMetrics.length.toLocaleString()} quotas could be assessed`
+              : `>80% usage, of ${kpis.assessed.toLocaleString()} assessed` +
+                (kpis.notAssessed > 0 ? ` (${kpis.notAssessed.toLocaleString()} not assessed)` : '')
+          }
+          variant={kpis.assessed === 0 ? 'muted' : kpis.atRisk > 0 ? 'warning' : 'success'}
           icon={<Icon name="exclamation-triangle" className="w-5 h-5 text-amber-500" />}
         />
         <StatCard
           label="Quotas Critical"
-          value={kpis.critical}
-          sub=">90% usage"
-          variant={kpis.critical > 0 ? 'danger' : 'success'}
+          value={kpis.assessed === 0 ? NOT_MEASURED : kpis.critical}
+          sub={
+            kpis.assessed === 0
+              ? quotaMetrics.length === 0
+                ? 'no quotas returned to evaluate'
+                : `none of ${quotaMetrics.length.toLocaleString()} quotas could be assessed`
+              : `>90% usage, of ${kpis.assessed.toLocaleString()} assessed` +
+                (kpis.notAssessed > 0 ? ` (${kpis.notAssessed.toLocaleString()} not assessed)` : '')
+          }
+          variant={kpis.assessed === 0 ? 'muted' : kpis.critical > 0 ? 'danger' : 'success'}
           icon={<Icon name="exclamation-circle" className="w-5 h-5 text-rose-500" />}
         />
         <StatCard
           label="Avg Headroom"
-          value={kpis.avgHeadroom === null ? '—' : `${kpis.avgHeadroom}%`}
-          sub={kpis.avgHeadroom === null ? 'no quotas reported' : 'across key quotas'}
-          variant={kpis.avgHeadroom !== null && kpis.avgHeadroom < 20 ? 'warning' : 'default'}
+          value={kpis.avgHeadroom === null ? NOT_MEASURED : `${kpis.avgHeadroom}%`}
+          sub={
+            kpis.avgHeadroom === null
+              ? 'no quota has a comparable usage measurement'
+              : `across the ${kpis.assessed.toLocaleString()} assessed quota(s)`
+          }
+          variant={
+            kpis.avgHeadroom === null ? 'muted' : kpis.avgHeadroom < 20 ? 'warning' : 'default'
+          }
           icon={<Icon name="chart-bar" className="w-5 h-5 text-blue-500" />}
         />
+        {/* Always an em dash today. There is no read for quota-increase request history, so
+            this card cannot be measured in either direction - not "0 pending" either. The
+            Pending badge names the API that would populate it. The seeded count that used to
+            sit here ("2") read as two real requests in flight with AWS. */}
         <StatCard
           label="Pending Requests"
-          value={kpis.pendingRequests === null ? '—' : kpis.pendingRequests}
-          sub={kpis.pendingRequests === null ? 'request tracking not connected' : 'limit increases'}
-          variant={kpis.pendingRequests === null ? 'default' : 'info'}
-          icon={<Icon name="clock" className="w-5 h-5 text-indigo-500" />}
+          value={NOT_MEASURED}
+          sub={
+            <span className="flex flex-col gap-0.5">
+              <span>limit increases in flight</span>
+              <span className="inline-flex">
+                <PendingDataBadge api="servicequotas:ListRequestedServiceQuotaChangeHistory" />
+              </span>
+            </span>
+          }
+          variant="muted"
+          icon={<Icon name="clock" className="w-5 h-5 text-slate-400" />}
         />
         <StatCard
           label="Projected Runway"
-          value={kpis.projectedRunway === null ? '—' : `${kpis.projectedRunway}d`}
-          sub={kpis.projectedRunway === null ? 'growth history not available' : 'until first quota hit'}
-          variant={kpis.projectedRunway === null ? 'default' : kpis.projectedRunway < 14 ? 'danger' : kpis.projectedRunway < 30 ? 'warning' : 'default'}
+          value={kpis.projectedRunway === null ? NOT_MEASURED : `${kpis.projectedRunway}d`}
+          sub={kpis.projectedRunway === null ? 'no usage history collected' : 'until first quota hit'}
+          // `null` must never reach the thresholds: `null < 14` is true, which would paint an
+          // unmeasured runway red.
+          variant={
+            kpis.projectedRunway === null
+              ? 'muted'
+              : kpis.projectedRunway < 14
+                ? 'danger'
+                : kpis.projectedRunway < 30
+                  ? 'warning'
+                  : 'default'
+          }
           icon={<Icon name="calendar" className="w-5 h-5 text-slate-500" />}
-        />
-        <StatCard
-          label="Unused Capacity"
-          value={`~$${kpis.unusedCost.toLocaleString()}`}
-          sub="illustrative only"
-          variant="muted"
-          icon={<Icon name="currency-dollar" className="w-5 h-5 text-slate-400" />}
         />
       </div>
 
@@ -1130,8 +1486,10 @@ export default function CapacityPlanning() {
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-8 shadow-sm text-center">
               <Icon name="squares-2x2" className="w-10 h-10 text-slate-300 mx-auto mb-3" />
               <h3 className="text-sm font-semibold text-slate-700 mb-1">No quotas to display</h3>
+              {/* Gated on the QUOTAS source's own flag, not on a page-wide OR: the alerts
+                  source being live says nothing about whether Service Quotas answered. */}
               <p className="text-[11px] text-slate-500">
-                {isLive
+                {isQuotasLive
                   ? 'AWS Service Quotas returned no AI-relevant quotas for this account and region.'
                   : 'No quotas match the current filter.'}
               </p>
@@ -1150,9 +1508,13 @@ export default function CapacityPlanning() {
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                   {quotas.map((q) => {
-                    const pct = getUsagePercent(q.current, q.limit);
+                    const pct = getUsagePercent(q);
                     const status = getStatusColor(pct);
-                    const runway = daysUntilHit(q.current, q.limit, q.growthRate);
+                    // No comparable utilisation, no runway. A runway is "how long until
+                    // this usage reaches this limit", which presupposes the two are on the
+                    // same scale - and for a rate quota read at 60s against a per-second
+                    // ceiling they are not.
+                    const runway = pct === null ? null : daysUntilHit(q.current, q.limit, q.growthRate);
                     return (
                       <div
                         key={q.id}
@@ -1169,26 +1531,68 @@ export default function CapacityPlanning() {
                           <span
                             className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${status.light} ${status.text}`}
                           >
-                            {/* 'OK' would be a claim about a quota whose limit AWS never published. */}
-                            {pct === null ? 'NO LIMIT' : pct >= 90 ? 'CRITICAL' : pct >= 80 ? 'AT RISK' : pct >= 70 ? 'WATCH' : 'OK'}
+                            {/* 'OK' would be a claim about a quota whose limit AWS never
+                                published - and, since usage became nullable, about one
+                                whose USAGE was never measured either. `pct === null` now
+                                covers both, so they are split: an absent limit and an
+                                absent measurement are different facts with different
+                                owners, and collapsing them to one chip was how 88 of 92
+                                quotas came to be labelled "NO LIMIT" when most of them
+                                publish a perfectly good limit and no usage metric. */}
+                            {q.current === null
+                              ? 'NOT ASSESSED'
+                              : q.limit <= 0
+                                ? 'NO LIMIT'
+                                : pct === null
+                                  ? 'NOT ASSESSED'
+                                  : pct >= 90 ? 'CRITICAL' : pct >= 80 ? 'AT RISK' : pct >= 70 ? 'WATCH' : 'OK'}
                           </span>
                         </div>
 
                         {/* Usage stats */}
                         <div className="flex items-end justify-between mb-2">
                           <div>
-                            <div className="text-lg font-bold text-slate-900 tabular-nums">
-                              {q.current.toLocaleString()}
-                              <span className="text-sm font-normal text-slate-400">
-                                {' '}/ {q.limit.toLocaleString()}
-                              </span>
+                            {/* THE SLASH IS A CLAIM. "6 / 10" invites the reader to do the
+                                division the server just refused to do, so the fraction
+                                form is used ONLY when the two numbers share a scale, i.e.
+                                when `pct` is a real number. An unassessed row shows the
+                                measured figure and names the limit separately. */}
+                            {pct !== null ? (
+                              <div className="text-lg font-bold text-slate-900 tabular-nums">
+                                {formatUsage(q.current)}
+                                <span className="text-sm font-normal text-slate-400">
+                                  {' '}/ {q.limit.toLocaleString()}
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="text-lg font-bold text-slate-900 tabular-nums">
+                                {formatUsage(q.current)}
+                                <span className="block text-[10px] font-normal text-slate-400">
+                                  limit {q.limit.toLocaleString()} (not comparable)
+                                </span>
+                              </div>
+                            )}
+                            <div className="text-[10px] text-slate-500">
+                              {q.unit}
+                              {/* The window is part of the number for a rate quota: "18"
+                                  is meaningless without "in any 60s window". */}
+                              {q.current !== null && q.usageWindowSeconds
+                                ? ` · peak in any ${q.usageWindowSeconds}s window`
+                                : ''}
                             </div>
-                            <div className="text-[10px] text-slate-500">{q.unit}</div>
                           </div>
-                          <Sparkline
-                            data={q.trend}
-                            color={pct === null ? '#cbd5e1' : pct >= 90 ? '#ef4444' : pct >= 80 ? '#f59e0b' : '#10b981'}
-                          />
+                          {/* A sparkline is a claim that a series was collected. Service
+                              Quotas returns a point-in-time value, so live rows have an empty
+                              trend and get the Not-measured chip instead of the flat line
+                              `[usage, usage]` used to draw in the quota's own status colour. */}
+                          {q.trend.length >= 2 ? (
+                            <Sparkline
+                              data={q.trend}
+                              color={pct === null ? '#cbd5e1' : pct >= 90 ? '#ef4444' : pct >= 80 ? '#f59e0b' : '#10b981'}
+                            />
+                          ) : (
+                            <NotMeasuredChip title="No usage history was collected for this quota, so no runway can be projected." />
+                          )}
                         </div>
 
                         {/* Progress bar */}
@@ -1201,8 +1605,20 @@ export default function CapacityPlanning() {
 
                         {/* Stats row */}
                         <div className="flex items-center justify-between text-[10px]">
-                          <span className={`font-semibold tabular-nums ${status.text}`} title={pct === null ? 'AWS publishes no limit for this quota, so usage cannot be expressed as a percentage.' : undefined}>
-                            {pct === null ? 'no limit published' : `${pct}% used`}
+                          {/* The REASON comes from the backend, which knows which of the
+                              four causes applies to this row. The old hardcoded "AWS
+                              publishes no limit for this quota" was one cause asserted for
+                              all of them, and it was the wrong one for most. */}
+                          <span
+                            className={`font-semibold tabular-nums ${status.text}`}
+                            title={
+                              pct === null
+                                ? q.notAssessedReason ??
+                                  'This quota’s usage could not be compared to its limit, so no percentage is shown.'
+                                : undefined
+                            }
+                          >
+                            {pct === null ? 'not assessed' : `${pct}% used`}
                           </span>
                           <span className="text-slate-400" title={q.growthRate === null ? 'No usage history is available for this quota, so no growth rate can be calculated.' : undefined}>
                             {q.growthRate === null ? 'growth n/a' : `+${q.growthRate}%/wk`}
@@ -1218,7 +1634,9 @@ export default function CapacityPlanning() {
                         {q.adjustable && (pct ?? -1) >= 70 && (
                           <button
                             onClick={() => handleRequestIncrease(q)}
-                            className="mt-3 w-full py-1.5 text-[10px] font-medium text-blue-600 border border-blue-200 rounded-lg hover:bg-blue-50 transition-colors"
+                            disabled={!gate.allowed}
+                            title={gate.reason ?? undefined}
+                            className="mt-3 w-full py-1.5 text-[10px] font-medium text-blue-600 border border-blue-200 rounded-lg hover:bg-blue-50 transition-colors disabled:opacity-50 disabled:hover:bg-transparent disabled:cursor-not-allowed"
                           >
                             Request Increase
                           </button>
@@ -1237,80 +1655,128 @@ export default function CapacityPlanning() {
       {activeTab === 'forecast' && (
         <div className="space-y-4">
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center justify-between mb-4 gap-4">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">Capacity Forecasting</h3>
                 <p className="text-[11px] text-slate-500">
-                  Projection shows when quotas will be hit at current growth rate
+                  Projects one quota forward from its own collected usage series
                 </p>
               </div>
-              <div className="flex items-center gap-3">
-                <span className="text-[10px] text-slate-500">Growth Scenario:</span>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="range"
-                    min="0.5"
-                    max="2"
-                    step="0.1"
-                    value={growthScenario}
-                    onChange={(e) => setGrowthScenario(parseFloat(e.target.value))}
-                    className="w-24 accent-indigo-600"
-                  />
-                  <span className="text-xs font-medium text-slate-700 w-10">{growthScenario}x</span>
+              {/* The quota picker and the what-if slider only exist when something is actually
+                  projectable. A growth multiplier over a series nobody collected is a control
+                  with nothing behind it. */}
+              {forecastQuota && forecastData.length > 0 && (
+                <div className="flex flex-wrap items-center justify-end gap-3">
+                  {forecastCandidates.length > 1 && (
+                    <select
+                      value={forecastQuota.id}
+                      onChange={(e) => setForecastQuotaId(e.target.value)}
+                      className="border border-slate-200 rounded-lg px-2 py-1 text-[11px] focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      aria-label="Quota to forecast"
+                    >
+                      {forecastCandidates.map((q) => (
+                        <option key={q.id} value={q.id}>
+                          {q.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] text-slate-500">Growth Scenario:</span>
+                    <input
+                      type="range"
+                      min="0.5"
+                      max="2"
+                      step="0.1"
+                      value={growthScenario}
+                      onChange={(e) => setGrowthScenario(parseFloat(e.target.value))}
+                      className="w-24 accent-indigo-600"
+                      aria-label="Growth scenario multiplier"
+                    />
+                    <span className="text-xs font-medium text-slate-700 w-10">{growthScenario}x</span>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
 
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={forecastData} margin={{ left: 0, right: 0, top: 10, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="projectedGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#6366f1" stopOpacity={0.3} />
-                      <stop offset="100%" stopColor="#6366f1" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                  <XAxis dataKey="day" tick={{ fill: '#94a3b8', fontSize: 10 }} interval={4} />
-                  <YAxis tick={{ fill: '#94a3b8', fontSize: 10 }} width={50} />
-                  <Tooltip contentStyle={tooltipStyle} />
-                  <ReferenceLine y={1000} stroke="#ef4444" strokeDasharray="5 5" label={{ value: 'Limit', fill: '#ef4444', fontSize: 10 }} />
-                  <Area
-                    type="monotone"
-                    dataKey="projected"
-                    stroke="#6366f1"
-                    strokeWidth={2}
-                    fill="url(#projectedGrad)"
-                    name="Projected Usage"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-
-            {/* Recommendations */}
-            <div className="mt-4 p-4 bg-slate-50 rounded-lg">
-              <div className="text-xs font-semibold text-slate-700 mb-2">Recommended Actions</div>
-              <div className="space-y-2 text-[11px]">
-                <div className="flex items-start gap-2">
-                  <Icon name="exclamation-circle" className="w-4 h-4 text-rose-500 flex-shrink-0 mt-0.5" />
-                  <span className="text-slate-600">
-                    <strong className="text-slate-700">Claude RPM:</strong> Request 50% increase now - will hit limit in {Math.round(18 / growthScenario)} days
+            {forecastQuota && forecastData.length > 0 ? (
+              <>
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 mb-2">
+                  <span className="text-xs font-medium text-slate-700">{forecastQuota.name}</span>
+                  <span className="text-[10px] text-slate-500 tabular-nums">
+                    {formatUsage(forecastQuota.current)} / {forecastQuota.limit.toLocaleString()}{' '}
+                    {forecastQuota.unit}
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    +{forecastQuota.growthRate}%/wk measured, {growthScenario}x applied
                   </span>
                 </div>
-                <div className="flex items-start gap-2">
-                  <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-500 flex-shrink-0 mt-0.5" />
-                  <span className="text-slate-600">
-                    <strong className="text-slate-700">Lambda Concurrent:</strong> Consider scaling policy adjustment - at 92% capacity
-                  </span>
+                <div className="h-64">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={forecastData} margin={{ left: 0, right: 0, top: 10, bottom: 0 }}>
+                      <defs>
+                        <linearGradient id="projectedGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor="#6366f1" stopOpacity={0.3} />
+                          <stop offset="100%" stopColor="#6366f1" stopOpacity={0} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                      <XAxis dataKey="day" tick={{ fill: '#94a3b8', fontSize: 10 }} interval={4} />
+                      <YAxis tick={{ fill: '#94a3b8', fontSize: 10 }} width={50} />
+                      <Tooltip contentStyle={tooltipStyle} />
+                      {/* THIS quota's limit, named. It used to be a hardcoded `y={1000}`
+                          labelled "Limit", which drew a red ceiling at 1000 whatever the
+                          quota's real limit was. */}
+                      <ReferenceLine
+                        y={forecastQuota.limit}
+                        stroke="#ef4444"
+                        strokeDasharray="5 5"
+                        label={{
+                          value: `AWS limit ${forecastQuota.limit.toLocaleString()}`,
+                          fill: '#ef4444',
+                          fontSize: 10,
+                        }}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="projected"
+                        stroke="#6366f1"
+                        strokeWidth={2}
+                        fill="url(#projectedGrad)"
+                        name="Projected Usage"
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
                 </div>
-                <div className="flex items-start gap-2">
-                  <Icon name="information-circle" className="w-4 h-4 text-blue-500 flex-shrink-0 mt-0.5" />
-                  <span className="text-slate-600">
-                    <strong className="text-slate-700">SageMaker Endpoints:</strong> Plan capacity review - approaching 90% utilization
-                  </span>
+                <p className="mt-3 text-[10px] text-slate-400">
+                  A projection, not a measurement: it extrapolates the measured weekly growth
+                  rate at the chosen multiplier and assumes nothing else changes.
+                </p>
+              </>
+            ) : (
+              /* The normal state on a live account. AWS Service Quotas returns a value and a
+                 limit, never a usage series, so there is no growth rate to extrapolate for any
+                 of the 1083 quotas it reports. The three colour-coded "Recommended Actions"
+                 that used to sit under this chart named quotas that do not exist here and
+                 counted down days from a projection of a hardcoded 847 against a hardcoded
+                 1000 - deleted rather than badged, because labelling a fabricated countdown
+                 does not make it informative. */
+              <div className="py-8 text-center">
+                <Icon name="chart-line" className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+                <h4 className="text-sm font-semibold text-slate-700 mb-1">No runway can be projected</h4>
+                <p className="text-[11px] text-slate-500 max-w-md mx-auto">
+                  No usage history was collected for this quota, so no runway can be projected.
+                </p>
+                <p className="text-[11px] text-slate-500 max-w-md mx-auto mt-2">
+                  {isQuotasLive
+                    ? `AWS Service Quotas reports a current value and a limit for each of the ${quotaMetrics.length.toLocaleString()} quotas on this account, but not a series over time. A forecast needs CloudWatch usage metrics sampled over at least two periods per quota.`
+                    : 'Connect AWS Service Quotas and CloudWatch usage metrics to forecast against real limits.'}
+                </p>
+                <div className="mt-3 flex justify-center">
+                  <PendingDataBadge api="CloudWatch AWS/Usage per-quota series" />
                 </div>
               </div>
-            </div>
+            )}
           </div>
         </div>
       )}
@@ -1337,56 +1803,35 @@ export default function CapacityPlanning() {
                   setIncreaseOutcome(null);
                   setShowRequestModal(true);
                 }}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition-colors"
+                disabled={!gate.allowed}
+                title={gate.reason ?? undefined}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition-colors disabled:opacity-50 disabled:hover:bg-indigo-600 disabled:cursor-not-allowed"
               >
                 <Icon name="plus" className="w-3.5 h-3.5" />
                 New Request
               </button>
             </div>
 
-            {/* Requests Table */}
-            <div className="overflow-x-auto">
-              <table className="w-full text-[12px]">
-                <thead>
-                  <tr className="text-slate-400 text-[10px] uppercase tracking-wide text-left border-b border-slate-100">
-                    <th className="font-medium pb-2">Service</th>
-                    <th className="font-medium pb-2">Quota</th>
-                    <th className="font-medium pb-2 text-right">Current</th>
-                    <th className="font-medium pb-2 text-right">Requested</th>
-                    <th className="font-medium pb-2">Status</th>
-                    <th className="font-medium pb-2">Submitted</th>
-                    <th className="font-medium pb-2">Justification</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {LIMIT_REQUESTS.map((req) => {
-                    const statusStyle = REQUEST_STATUS_STYLES[req.status];
-                    return (
-                      <tr key={req.id} className="border-b border-slate-50 hover:bg-slate-50/50">
-                        <td className="py-2.5 font-medium text-slate-700">{req.service}</td>
-                        <td className="py-2.5 text-slate-600">{req.quota}</td>
-                        <td className="py-2.5 text-right tabular-nums text-slate-700">
-                          {req.currentLimit.toLocaleString()}
-                        </td>
-                        <td className="py-2.5 text-right tabular-nums text-indigo-600 font-medium">
-                          {req.requestedLimit.toLocaleString()}
-                        </td>
-                        <td className="py-2.5">
-                          <span
-                            className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${statusStyle.bg} ${statusStyle.text}`}
-                          >
-                            {req.status}
-                          </span>
-                        </td>
-                        <td className="py-2.5 text-slate-500">{req.submittedDate}</td>
-                        <td className="py-2.5 text-slate-600 max-w-[200px] truncate" title={req.justification}>
-                          {req.justification}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+            {/* The table is gone with its four seeded rows. Filing a request below is a real
+                write that works today (POST /capacity/request-increase, and the outcome panel
+                reports exactly what AWS said), but AVA has no READ of request history, so this
+                page cannot list what is in flight - including cannot say "none".
+                `ListRequestedServiceQuotaChangeHistory` is what would populate it. */}
+            <div className="py-8 text-center">
+              <Icon name="clipboard-document-list" className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+              <h4 className="text-sm font-semibold text-slate-700 mb-1">
+                Request history is not read from AWS yet
+              </h4>
+              <p className="text-[11px] text-slate-500 max-w-lg mx-auto">
+                AVA can file a quota increase from here, but it does not yet read back what is
+                open. Until it does, this page cannot tell you whether a request is pending —
+                the AWS Service Quotas console is the authority. Four example requests used to
+                fill this table; they were seeded, and under this page's Live badge they read as
+                four real cases sitting with AWS.
+              </p>
+              <div className="mt-3 flex justify-center">
+                <PendingDataBadge api="servicequotas:ListRequestedServiceQuotaChangeHistory" />
+              </div>
             </div>
           </div>
         </div>
@@ -1395,199 +1840,355 @@ export default function CapacityPlanning() {
       {activeTab === 'scaling' && (
         <div className="space-y-4">
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex items-start justify-between mb-4 gap-4">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">Auto-Scaling Policies</h3>
+                <h3 className="text-sm font-semibold text-slate-900">Scaling Visibility</h3>
                 <p className="text-[11px] text-slate-500">
-                  Configure scaling behavior for agents and services
+                  Read-only. AVA does not change scaling configuration.
                 </p>
               </div>
-              <button
-                type="button"
-                disabled
-                title="Policy authoring is not available yet"
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-400 bg-slate-100 rounded-lg cursor-not-allowed"
-              >
-                <Icon name="plus" className="w-3.5 h-3.5" />
-                Add Policy
-              </button>
+              {/* Gated on Compute Optimizer's OWN live flag. The "Add Policy" button that used
+                  to sit here is gone along with the toggles: an authoring control on a surface
+                  with no write path is a promise the page cannot keep. */}
+              {optimizerLive ? (
+                <LiveDataBadge live={optimizerLive} source="AWS Compute Optimizer" />
+              ) : (
+                <PendingDataBadge api="autoscaling:DescribeAutoScalingGroups + application-autoscaling:DescribeScalableTargets" />
+              )}
             </div>
 
-            <div className="space-y-3">
-              {localPolicies.map((policy) => (
-                <div
-                  key={policy.id}
-                  className={`border rounded-lg p-4 ${
-                    policy.enabled ? 'border-slate-200' : 'border-slate-100 bg-slate-50/50'
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-3">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-medium text-slate-800">{policy.name}</span>
-                      <span className="text-[10px] text-slate-500">{policy.service}</span>
-                    </div>
-                    <label className="relative inline-flex items-center cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={policy.enabled}
-                        onChange={() => togglePolicy(policy.id)}
-                        aria-label={`Toggle ${policy.name}`}
-                        className="sr-only peer"
-                      />
-                      <div className="w-9 h-5 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500" />
-                    </label>
-                  </div>
+            {/* WHY THIS PANEL IS READ-ONLY, AND WHY IT IS NOT A POLICY LIST
+                The four policies that used to fill this tab were seeded, and each carried a
+                working switch. `togglePolicy` set a boolean in React state; no request left the
+                browser. Switching "SageMaker Inference" off greyed the card out and changed
+                nothing in AWS, which is strictly worse than an empty panel - it invites an
+                operator to believe they have disabled scaling.
 
-                  <div className="grid grid-cols-2 md:grid-cols-6 gap-4 text-[11px]">
-                    <div>
-                      <div className="text-slate-400 uppercase tracking-wide text-[9px]">Min</div>
-                      <div className="text-slate-700 font-medium tabular-nums">{policy.minCapacity.toLocaleString()}</div>
-                    </div>
-                    <div>
-                      <div className="text-slate-400 uppercase tracking-wide text-[9px]">Max</div>
-                      <div className="text-slate-700 font-medium tabular-nums">{policy.maxCapacity.toLocaleString()}</div>
-                    </div>
-                    <div>
-                      <div className="text-slate-400 uppercase tracking-wide text-[9px]">Desired</div>
-                      <div className="text-indigo-600 font-semibold tabular-nums">{policy.desiredCapacity.toLocaleString()}</div>
-                    </div>
-                    <div>
-                      <div className="text-slate-400 uppercase tracking-wide text-[9px]">Scale Up</div>
-                      <div className="text-slate-700 font-medium">{policy.scaleUpThreshold}% util</div>
-                    </div>
-                    <div>
-                      <div className="text-slate-400 uppercase tracking-wide text-[9px]">Scale Down</div>
-                      <div className="text-slate-700 font-medium">{policy.scaleDownThreshold}% util</div>
-                    </div>
-                    <div>
-                      <div className="text-slate-400 uppercase tracking-wide text-[9px]">Cooldown</div>
-                      <div className="text-slate-700 font-medium">{policy.cooldownSec}s</div>
-                    </div>
-                  </div>
-
-                  {/* Visual capacity indicator */}
-                  <div className="mt-3">
-                    <div className="relative h-2 rounded-full bg-slate-100 overflow-hidden">
-                      <div
-                        className="absolute h-full bg-indigo-500"
-                        style={{
-                          left: `${(policy.minCapacity / policy.maxCapacity) * 100}%`,
-                          width: `${((policy.desiredCapacity - policy.minCapacity) / policy.maxCapacity) * 100}%`,
-                        }}
-                      />
-                    </div>
-                    <div className="flex justify-between mt-1 text-[9px] text-slate-400">
-                      <span>0</span>
-                      <span>{policy.maxCapacity.toLocaleString()}</span>
-                    </div>
-                  </div>
+                What AVA can actually read today is Compute Optimizer's view of Auto Scaling
+                groups. That is a count of groups ANALYSED and their right-sizing verdicts, not
+                min/max/desired and not the scaling policies attached to them - so this panel
+                reports exactly that and names what is missing rather than dressing it up as a
+                policy list. */}
+            {costLoading && !costFetched ? (
+              <div className="flex items-center justify-center py-8">
+                <Icon name="spinner" className="w-5 h-5 text-indigo-600 animate-spin" />
+                <span className="ml-2 text-[11px] text-slate-500">Reading Compute Optimizer...</span>
+              </div>
+            ) : asgSummary ? (
+              <>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <MiniStatCard
+                    label="ASGs analysed"
+                    value={asgSummary.total_analyzed}
+                    sub="by Compute Optimizer"
+                    title="Auto Scaling groups Compute Optimizer has enough history to evaluate. Groups it has not yet analysed are not counted."
+                  />
+                  <MiniStatCard
+                    label="Optimized"
+                    value={asgSummary.optimized}
+                    sub="right-sized already"
+                    variant={asgSummary.optimized > 0 ? 'success' : 'default'}
+                  />
+                  <MiniStatCard
+                    label="Over-provisioned"
+                    value={asgSummary.over_provisioned}
+                    sub="paying for unused capacity"
+                    variant={asgSummary.over_provisioned > 0 ? 'warning' : 'default'}
+                  />
+                  <MiniStatCard
+                    label="Under-provisioned"
+                    value={asgSummary.under_provisioned}
+                    sub="at risk under load"
+                    variant={asgSummary.under_provisioned > 0 ? 'danger' : 'default'}
+                  />
                 </div>
-              ))}
-            </div>
+                <p className="mt-3 text-[11px] text-slate-500">
+                  Compute Optimizer reports right-sizing verdicts per Auto Scaling group. It does
+                  not report the group's min/max/desired capacity or the scaling policies
+                  attached to it, and AVA has no read for those — so this tab cannot show you
+                  what a group will do under load, only whether AWS thinks it is the wrong size.
+                  Nothing here is editable from AVA.
+                </p>
+                <div className="mt-2 flex">
+                  <PendingDataBadge api="autoscaling:DescribeAutoScalingGroups + DescribePolicies" />
+                </div>
+              </>
+            ) : (
+              <div className="py-8 text-center">
+                <Icon name="arrow-trending-up" className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+                <h4 className="text-sm font-semibold text-slate-700 mb-1">
+                  No scaling configuration is read from AWS
+                </h4>
+                <p className="text-[11px] text-slate-500 max-w-lg mx-auto">
+                  {optimizerLive
+                    ? 'Compute Optimizer answered but has analysed no Auto Scaling groups in this account and region, so there is nothing to report.'
+                    : 'Compute Optimizer did not answer, and AVA has no direct read for Auto Scaling groups or Application Auto Scaling targets.'}{' '}
+                  Four example policies with working on/off switches used to fill this tab; the
+                  switches only changed local state, so they claimed control AVA does not have.
+                </p>
+              </div>
+            )}
           </div>
         </div>
       )}
 
+      {/* WHAT THIS TAB USED TO BE
+          A LineChart of five invented (capacity, on-demand, reserved) points; three coloured
+          cards asserting "Up to 56%", "70-80%", "20-30%"; and a recommendation list claiming
+          "$4,200/mo" from converting Bedrock throughput and "$1,800/mo" from Lambda Savings
+          Plans. Nothing on the tab was measured, and the only badge was on the list.
+
+          It now shows two measured things, each gated on its OWN payload's `live` flag:
+          actual monthly spend from Cost Explorer, and actual right-sizing savings from Compute
+          Optimizer. On this account that savings figure is about $104/mo rather than $6,000 -
+          a much smaller number, and a true one. */}
       {activeTab === 'cost' && (
         <div className="space-y-4">
+          {/* Measured spend */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex items-start justify-between mb-4 gap-4">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">Cost vs Capacity Trade-offs</h3>
+                <h3 className="text-sm font-semibold text-slate-900">Actual AWS Spend</h3>
                 <p className="text-[11px] text-slate-500">
-                  Compare on-demand vs reserved capacity costs
+                  Monthly cost from Cost Explorer, all services
                 </p>
               </div>
+              {costSummary !== null && costSummary.live ? (
+                <LiveDataBadge live={costSummary.live} source="AWS Cost Explorer" />
+              ) : (
+                <MockDataBadge integration="AWS Cost Explorer (ce:GetCostAndUsage)" />
+              )}
             </div>
 
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={COST_CAPACITY_DATA} margin={{ left: 0, right: 0, top: 10, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                  <XAxis
-                    dataKey="capacity"
-                    tick={{ fill: '#94a3b8', fontSize: 10 }}
-                    tickFormatter={(v) => `${v / 1000}K`}
-                    label={{ value: 'Capacity', position: 'insideBottom', offset: -5, fill: '#94a3b8', fontSize: 10 }}
-                  />
-                  <YAxis
-                    tick={{ fill: '#94a3b8', fontSize: 10 }}
-                    tickFormatter={(v) => `$${v / 1000}K`}
-                    width={50}
-                  />
-                  <Tooltip contentStyle={tooltipStyle} formatter={(v) => `$${(v ?? 0).toLocaleString()}`} />
-                  <Line
-                    type="monotone"
-                    dataKey="onDemand"
-                    stroke="#ef4444"
-                    strokeWidth={2}
-                    name="On-Demand"
-                    dot={{ r: 4, fill: '#ef4444' }}
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="reserved"
-                    stroke="#10b981"
-                    strokeWidth={2}
-                    name="Reserved"
-                    dot={{ r: 4, fill: '#10b981' }}
-                  />
-                </LineChart>
-              </ResponsiveContainer>
+            {costLoading && !costFetched ? (
+              <div className="flex items-center justify-center py-8">
+                <Icon name="spinner" className="w-5 h-5 text-indigo-600 animate-spin" />
+                <span className="ml-2 text-[11px] text-slate-500">Reading Cost Explorer...</span>
+              </div>
+            ) : costSummary !== null && costSummary.live && costSummary.by_month.length > 0 ? (
+              <>
+                <div className="flex flex-wrap items-baseline gap-x-3 mb-2">
+                  <span className="text-xl font-bold text-slate-900 tabular-nums">
+                    {formatMoney(costSummary.total, costSummary.currency)}
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    total, {costSummary.period_start} to {costSummary.period_end}
+                  </span>
+                </div>
+                <div className="h-64">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={costSummary.by_month} margin={{ left: 0, right: 0, top: 10, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                      <XAxis dataKey="month" tick={{ fill: '#94a3b8', fontSize: 10 }} />
+                      <YAxis
+                        tick={{ fill: '#94a3b8', fontSize: 10 }}
+                        tickFormatter={(v) => `$${Number(v).toLocaleString()}`}
+                        width={64}
+                      />
+                      <Tooltip
+                        contentStyle={tooltipStyle}
+                        formatter={(v) => formatMoney(Number(v ?? 0), costSummary.currency)}
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="amount"
+                        stroke="#6366f1"
+                        strokeWidth={2}
+                        name="Monthly cost"
+                        dot={{ r: 3, fill: '#6366f1' }}
+                      />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+                {/* Top services by spend, from the same payload. */}
+                {costSummary.by_service.length > 0 && (
+                  <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-3">
+                    {costSummary.by_service.slice(0, 4).map((s) => (
+                      <MiniStatCard
+                        key={s.service}
+                        label={s.service}
+                        value={formatMoney(s.amount, costSummary.currency)}
+                        sub="over the window"
+                      />
+                    ))}
+                  </div>
+                )}
+                {costSummary.note && (
+                  <p className="mt-3 text-[10px] text-slate-400 italic">{costSummary.note}</p>
+                )}
+              </>
+            ) : (
+              <div className="py-8 text-center">
+                <Icon name="banknotes" className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+                <h4 className="text-sm font-semibold text-slate-700 mb-1">No spend was returned</h4>
+                <p className="text-[11px] text-slate-500 max-w-lg mx-auto">
+                  {costSummary?.note ??
+                    'Cost Explorer did not answer. It has to be enabled once per payer account, and reading it needs ce:GetCostAndUsage — which is denied by default on a member account.'}
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* Measured right-sizing */}
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
+            <div className="flex items-start justify-between mb-4 gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Right-Sizing Opportunities</h3>
+                <p className="text-[11px] text-slate-500">
+                  What AWS Compute Optimizer found, and what it says that is worth
+                </p>
+              </div>
+              {optimizerLive ? (
+                <LiveDataBadge live={optimizerLive} source="AWS Compute Optimizer" />
+              ) : (
+                <MockDataBadge integration="AWS Compute Optimizer (opt-in per account)" />
+              )}
             </div>
 
-            {/* Recommendations */}
-            <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="p-4 bg-emerald-50 rounded-lg border border-emerald-200">
-                <div className="text-[11px] font-semibold text-emerald-700 mb-1">Reserved Capacity</div>
-                <div className="text-lg font-bold text-emerald-800">Up to 56%</div>
-                <div className="text-[10px] text-emerald-600">savings vs on-demand</div>
+            {costLoading && !costFetched ? (
+              <div className="flex items-center justify-center py-8">
+                <Icon name="spinner" className="w-5 h-5 text-indigo-600 animate-spin" />
+                <span className="ml-2 text-[11px] text-slate-500">Reading Compute Optimizer...</span>
               </div>
-              <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
-                <div className="text-[11px] font-semibold text-blue-700 mb-1">Optimal Commitment</div>
-                <div className="text-lg font-bold text-blue-800">70-80%</div>
-                <div className="text-[10px] text-blue-600">of baseline capacity</div>
-              </div>
-              <div className="p-4 bg-amber-50 rounded-lg border border-amber-200">
-                <div className="text-[11px] font-semibold text-amber-700 mb-1">Burst Buffer</div>
-                <div className="text-lg font-bold text-amber-800">20-30%</div>
-                <div className="text-[10px] text-amber-600">keep on-demand for spikes</div>
-              </div>
-            </div>
+            ) : optimizerLive && optimizer ? (
+              <>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  {/* `savingsMeasured` is a typeof test, so a measured $0 still reads as a
+                      measurement rather than falling through to the em dash. */}
+                  <MiniStatCard
+                    label="Monthly savings"
+                    value={
+                      savingsMeasured
+                        ? formatMoney(optimizer.estimated_monthly_savings, optimizer.savings_currency)
+                        : NOT_MEASURED
+                    }
+                    sub={savingsMeasured ? 'if every recommendation is applied' : 'no estimate returned'}
+                    variant={savingsMeasured && optimizer.estimated_monthly_savings > 0 ? 'success' : 'muted'}
+                    title="AWS Compute Optimizer's own estimate of the monthly saving from applying every recommendation it made. Not a projection by AVA."
+                  />
+                  <MiniStatCard
+                    label="Annual savings"
+                    value={
+                      typeof optimizer.estimated_annual_savings === 'number'
+                        ? formatMoney(optimizer.estimated_annual_savings, optimizer.savings_currency)
+                        : NOT_MEASURED
+                    }
+                    sub="same recommendations, 12 months"
+                    variant="muted"
+                  />
+                  <MiniStatCard
+                    label="Opportunities"
+                    value={optimizer.rightsizing_opportunities}
+                    sub="resources AWS would resize"
+                    variant={optimizer.rightsizing_opportunities > 0 ? 'warning' : 'success'}
+                  />
+                  <MiniStatCard
+                    label="Resources analysed"
+                    value={optimizer.total_resources_analyzed}
+                    sub="the denominator"
+                    title="Compute Optimizer only evaluates resources with enough CloudWatch history. Anything newer is neither optimized nor flagged - it is simply not counted."
+                  />
+                </div>
 
-            {/* Recommendations list */}
-            <div className="mt-4 p-4 bg-slate-50 rounded-lg">
-              <div className="flex items-center gap-2 mb-2">
-                <div className="text-xs font-semibold text-slate-700">Cost Optimization Recommendations</div>
-                <MockDataBadge integration="Cost Explorer + Compute Optimizer" />
+                {/* Per-resource-type detail from the same payload, so the headline figure can be
+                    attributed rather than taken on trust. */}
+                {optimizer.by_resource_type.length > 0 && (
+                  <div className="mt-4 overflow-x-auto">
+                    <table className="w-full text-[12px]">
+                      <thead>
+                        <tr className="text-slate-400 text-[10px] uppercase tracking-wide text-left border-b border-slate-100">
+                          <th className="font-medium pb-2">Resource type</th>
+                          <th className="font-medium pb-2 text-right">Analysed</th>
+                          <th className="font-medium pb-2 text-right">Optimized</th>
+                          <th className="font-medium pb-2 text-right">Over</th>
+                          <th className="font-medium pb-2 text-right">Under</th>
+                          <th className="font-medium pb-2 text-right">Idle</th>
+                          <th className="font-medium pb-2 text-right">Monthly saving</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {optimizer.by_resource_type.map((r) => (
+                          <tr key={r.resource_type} className="border-b border-slate-50 hover:bg-slate-50/50">
+                            <td className="py-2 font-medium text-slate-700">{r.resource_type}</td>
+                            <td className="py-2 text-right tabular-nums text-slate-700">{r.total_analyzed}</td>
+                            <td className="py-2 text-right tabular-nums text-slate-600">{r.optimized}</td>
+                            <td className="py-2 text-right tabular-nums text-slate-600">{r.over_provisioned}</td>
+                            <td className="py-2 text-right tabular-nums text-slate-600">{r.under_provisioned}</td>
+                            <td className="py-2 text-right tabular-nums text-slate-600">{r.idle}</td>
+                            <td className="py-2 text-right tabular-nums text-slate-700">
+                              {typeof r.estimated_monthly_savings === 'number'
+                                ? formatMoney(r.estimated_monthly_savings, r.savings_currency)
+                                : NOT_MEASURED}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <p className="mt-3 text-[10px] text-slate-400">
+                  These are AWS's figures for compute right-sizing. Reserved-capacity and Savings
+                  Plans commitments are a different question with a different API
+                  (ce:GetSavingsPlansPurchaseRecommendation), and AVA does not read it — so
+                  nothing here should be taken as a commitment recommendation.
+                  {optimizer.enrollment_status ? ` Enrollment: ${optimizer.enrollment_status}.` : ''}
+                </p>
+                {optimizer.note && (
+                  <p className="mt-2 text-[10px] text-slate-400 italic">{optimizer.note}</p>
+                )}
+              </>
+            ) : (
+              <div className="py-8 text-center">
+                <Icon name="cpu-chip" className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+                <h4 className="text-sm font-semibold text-slate-700 mb-1">
+                  No right-sizing analysis is available
+                </h4>
+                <p className="text-[11px] text-slate-500 max-w-lg mx-auto">
+                  {optimizer?.note ??
+                    'Compute Optimizer did not answer. It is opt-in per account and needs roughly 30 hours of CloudWatch history before it produces a recommendation for anything.'}
+                </p>
+                {optimizer?.setup_guidance && (
+                  <p className="mt-2 text-[11px] text-slate-500 max-w-lg mx-auto">
+                    {optimizer.setup_guidance.title}
+                    {optimizer.setup_guidance.description ? ` — ${optimizer.setup_guidance.description}` : ''}
+                  </p>
+                )}
               </div>
-              <div className="space-y-2 text-[11px]">
-                <div className="flex items-start gap-2">
-                  <Icon name="check-circle" className="w-4 h-4 text-emerald-500 flex-shrink-0 mt-0.5" />
-                  <span className="text-slate-600">
-                    Convert 70% of Bedrock throughput to Provisioned - projected savings: $4,200/mo
-                  </span>
-                </div>
-                <div className="flex items-start gap-2">
-                  <Icon name="check-circle" className="w-4 h-4 text-emerald-500 flex-shrink-0 mt-0.5" />
-                  <span className="text-slate-600">
-                    Use Savings Plans for Lambda - projected savings: $1,800/mo
-                  </span>
-                </div>
-                <div className="flex items-start gap-2">
-                  <Icon name="information-circle" className="w-4 h-4 text-blue-500 flex-shrink-0 mt-0.5" />
-                  <span className="text-slate-600">
-                    DynamoDB on-demand mode optimal for current variable workload
-                  </span>
-                </div>
-              </div>
-            </div>
+            )}
           </div>
         </div>
       )}
+
+      {/* Mounted only while its tab is active, which IS the lazy-read gate: the component's
+          own useEffect fires on mount, so the multi-second Service Quotas read happens on
+          navigation and never on page load. Unmounting on tab change drops the payload and
+          re-reads on return — acceptable because the backend caches for 300s, so the
+          repeat is the 38ms warm path, not the cold one. */}
+      {activeTab === 'ai-limits' && <AiThrottleLimits />}
 
       {activeTab === 'alerts' && (
         <div className="space-y-4">
+          {/* Same treatment as the quota banner: the alert rows below fall back to
+              CAPACITY_ALERTS when the read is not live, and the operator is told WHY
+              rather than being left to infer it from a Demo pill. Kept on this tab rather
+              than hoisted to the page header because it explains these rows specifically. */}
+          {!isAlertsLive && alertsFailure !== null && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3">
+              <div className="flex items-start gap-2.5">
+                <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-amber-900">
+                    Capacity alerts were not measured — the rows below are seeded demo alerts
+                  </div>
+                  <p className="text-[11px] text-amber-800 leading-relaxed mt-1" title={alertsFailure.detail ?? undefined}>
+                    {alertsFailure.message}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Alert Rules */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
             <div className="flex items-center justify-between mb-4">
@@ -1649,6 +2250,19 @@ export default function CapacityPlanning() {
                 </p>
               </div>
             </div>
+
+            {/* A live-and-empty alerts response used to render an empty div, which reads as a
+                panel that failed to load. It is a measured zero and says so. */}
+            {capacityAlerts.length === 0 && (
+              <div className="py-6 text-center">
+                <Icon name="check-circle" className="w-8 h-8 text-emerald-400 mx-auto mb-2" />
+                <p className="text-[11px] text-slate-500">
+                  {isAlertsLive
+                    ? 'No quota on this account is above the 70% alert threshold, so there is nothing to acknowledge.'
+                    : 'No capacity alerts to show.'}
+                </p>
+              </div>
+            )}
 
             <div className="space-y-2">
               {capacityAlerts.map((alert) => {
@@ -1746,7 +2360,18 @@ export default function CapacityPlanning() {
                   <div className="text-xs text-slate-500 mb-1">Selected Quota</div>
                   <div className="text-sm font-medium text-slate-900">{selectedQuota.name}</div>
                   <div className="text-[11px] text-slate-500 mt-1">
-                    Current: {selectedQuota.current.toLocaleString()} / {selectedQuota.limit.toLocaleString()} ({getUsagePercent(selectedQuota.current, selectedQuota.limit) ?? '—'}%)
+                    {/* D12. Was `({getUsagePercent(...) ?? '—'}%)`, which put the unit
+                        OUTSIDE the null-guard and rendered a literal `—%` — a dash with a
+                        percent sign reads as a formatting bug, and worse, it reads as a
+                        number that failed to format rather than as a quota with no
+                        published limit. The whole parenthetical is now inside the guard, so
+                        an unmeasurable usage renders nothing at all. A measured 0 still
+                        renders `(0%)`: the test is `=== null`, not truthiness. */}
+                    Current: {formatUsage(selectedQuota.current)} / {selectedQuota.limit.toLocaleString()}
+                    {(() => {
+                      const pct = getUsagePercent(selectedQuota);
+                      return pct === null ? '' : ` (${pct}%)`;
+                    })()}
                   </div>
                   {hasQuotaCodes ? (
                     <div className="text-[10px] text-slate-400 font-mono mt-1">
@@ -1859,10 +2484,13 @@ export default function CapacityPlanning() {
                 <button
                   type="button"
                   onClick={handleSubmitIncrease}
-                  disabled={submittingIncrease || preflightBlock !== null}
-                  title={preflightBlock ?? 'Send this request to AWS Service Quotas'}
+                  disabled={submitBlocked}
+                  /* The ROLE reason comes first. A caller who may not file at all does not
+                     need to be told their justification is too short, and `preflightBlock`
+                     is the thing they could otherwise go and fix. */
+                  title={gate.reason ?? preflightBlock ?? 'Send this request to AWS Service Quotas'}
                   className={`flex-1 py-2 rounded-lg text-sm font-medium ${
-                    submittingIncrease || preflightBlock !== null
+                    submitBlocked
                       ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
                       : 'bg-indigo-600 text-white hover:bg-indigo-700'
                   }`}

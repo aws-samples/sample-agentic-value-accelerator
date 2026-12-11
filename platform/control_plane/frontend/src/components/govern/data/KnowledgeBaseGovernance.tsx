@@ -16,6 +16,7 @@
  */
 
 import { useState, useEffect } from 'react';
+import { bareModelId } from '../modelKey';
 import {
   governKnowledgeBasesApi,
   type AwsKnowledgeBasesResponse,
@@ -50,10 +51,14 @@ function statusStyle(status?: string | null) {
  */
 function shortenModelArn(arn?: string | null): string {
   if (!arn) return 'Not specified';
-  const trimmed = arn.trim();
-  if (trimmed.includes('/')) return trimmed.substring(trimmed.lastIndexOf('/') + 1);
-  if (trimmed.includes(':')) return trimmed.substring(trimmed.lastIndexOf(':') + 1);
-  return trimmed;
+  // Delegates to the shared helper rather than keeping a fourth local copy. The previous
+  // implementation fell back to the segment after the final ':' when there was no '/',
+  // and ListKnowledgeBases returns BARE model ids - so
+  // `amazon.titan-embed-text-v2:0` rendered as the string "0" for 5 of the 6 knowledge
+  // bases on this account. Identical root cause to the backend `_ARN_TAIL` copies that
+  // returned "0" for every versioned model ARN; `bareModelId`'s own docstring calls it
+  // out. A model id is not splittable on ':' because the version suffix IS a ':' segment.
+  return bareModelId(arn.trim());
 }
 
 function fmtStorageType(storageType?: string | null): string {

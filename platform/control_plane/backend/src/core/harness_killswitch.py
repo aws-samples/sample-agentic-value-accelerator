@@ -39,6 +39,7 @@ from botocore.exceptions import ClientError
 from fastapi import HTTPException
 
 from core.config import settings
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +104,7 @@ def _check_sentinel_file() -> Optional[KillswitchStatus]:
     if sentinel_path.exists():
         try:
             # Read reason from file if present
-            content = sentinel_path.read_text().strip()
+            content = sentinel_path.read_text(encoding="utf-8").strip()
             mtime = datetime.fromtimestamp(sentinel_path.stat().st_mtime, tz=timezone.utc)
             return KillswitchStatus(
                 disabled=True,
@@ -127,7 +128,7 @@ def _check_dynamodb() -> Optional[KillswitchStatus]:
     Gracefully returns None if the table doesn't exist or is inaccessible.
     """
     try:
-        ddb = boto3.resource("dynamodb", region_name=settings.AWS_REGION)
+        ddb = aws_clients.resource("dynamodb", settings.AWS_REGION)
         table = ddb.Table(KILLSWITCH_TABLE_NAME)
 
         response = table.get_item(Key={"pk": "killswitch", "sk": "harness"})
@@ -189,7 +190,7 @@ def probe_killswitch_table() -> tuple[bool, str]:
     must not be presented as "it is not there".
     """
     try:
-        ddb = boto3.resource("dynamodb", region_name=settings.AWS_REGION)
+        ddb = aws_clients.resource("dynamodb", settings.AWS_REGION)
         ddb.Table(KILLSWITCH_TABLE_NAME).get_item(Key={"pk": "killswitch", "sk": "harness"})
         return True, (
             f"DynamoDB kill-switch table '{KILLSWITCH_TABLE_NAME}' is readable in "
@@ -278,7 +279,7 @@ def set_killswitch_dynamodb(
         RuntimeError: If DynamoDB operation fails.
     """
     try:
-        ddb = boto3.resource("dynamodb", region_name=settings.AWS_REGION)
+        ddb = aws_clients.resource("dynamodb", settings.AWS_REGION)
         table = ddb.Table(KILLSWITCH_TABLE_NAME)
 
         now = datetime.now(timezone.utc)
@@ -326,15 +327,26 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 
 def require_harness_enabled(func: F) -> F:
-    """Decorator that raises 503 if harness kill-switch is active.
+    """Decorator that raises 503 if the harness kill-switch is active.
 
-    Use this on route handlers that perform harness operations.
+    ** NOT CURRENTLY APPLIED TO ANY ROUTE. **
 
-    Example:
-        @router.get("/harnesses")
-        @require_harness_enabled
-        async def discover_harnesses():
-            ...
+    This is a working primitive with zero callers. The previous docstring read "Use this
+    on route handlers that perform harness operations" and the module docstring claimed
+    that tripping the switch makes "all harness operations return 503 Service
+    Unavailable" - neither was true, because no route is decorated with it. The only
+    place the flag is consulted in production is
+    `govern_aidlc_service.discover_harnesses`, which checks `is_harness_disabled()`
+    directly and returns an EMPTY harness list rather than a 503.
+
+    So the effective behaviour of the kill switch is: one read-only inventory endpoint
+    answers "no harnesses". Not a 503, and not a stop.
+
+    Before wiring this up, decide whether 503-ing the harness GOVERNANCE endpoints is
+    even desirable. Those endpoints are the detection surface - harness discovery is how
+    unapproved tool use is found - so disabling them removes visibility rather than
+    removing risk. That is a deliberate design question, which is why this is left
+    unapplied and labelled instead of being silently attached to the routes.
 
     Raises:
         HTTPException: 503 Service Unavailable if kill-switch is active.

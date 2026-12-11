@@ -60,9 +60,13 @@ def test_parse_judge_json_prose_wrapped():
     assert runner._parse_judge_json(text)["score"] == 42
 
 
-def test_parse_judge_json_unparseable_scores_zero():
+def test_parse_judge_json_unparseable_scores_nothing_at_all():
+    # Was `assert parsed["score"] == 0`. A `0` here is a fabricated minimum: the judge
+    # produced no readable verdict, which is not the same as judging the answer worst
+    # possible. `None` is the only value that cannot be mistaken for a measurement, and
+    # it is what stops the 0.0 propagating into a hard-gate failure downstream.
     parsed = runner._parse_judge_json("I think the answer is quite good overall.")
-    assert parsed["score"] == 0 and "Unparseable" in parsed["reasoning"]
+    assert parsed["score"] is None and "Unparseable" in parsed["reasoning"]
 
 
 def test_parse_judge_json_require_key():
@@ -400,3 +404,90 @@ def test_stitch_stream_preserves_error_object_for_detection():
 def test_stitch_stream_leaves_plain_bodies_alone():
     body = '{"summary": "Normal JSON response"}'
     assert runner._stitch_stream(body) == body
+
+
+# ───────────────────── Evidence typing: a judge is not a measurement ─────────────────────
+#
+# `EvaluatorSpec.kind` existed from the start and was dropped at BOTH places a verdict
+# reached the wire, so a 98 from Toxicity & Bias (one model's opinion of another model's
+# output) serialised identically to a 98 from Latency SLA (a stopwatch division) — and the
+# renderer prefixed both with "Judge:", including the one whose own reasoning string opens
+# "Stopwatch, not a judge".
+
+
+def test_every_evaluator_declares_an_evidence_type():
+    # No evaluator may be unclassified. `evidence_type_for` raises rather than defaulting,
+    # so this also proves there is no silent fall-through arm.
+    for spec in runner.EVALUATORS:
+        assert runner.evidence_type_for(spec) in {
+            runner.EVIDENCE_LLM_JUDGE,
+            runner.EVIDENCE_DETERMINISTIC,
+            runner.EVIDENCE_LLM_JUDGE_WITH_VETO,
+        }, spec.id
+
+
+def test_the_seven_judges_and_three_measurements_are_classified_apart():
+    by_id = {s.id: runner.evidence_type_for(s) for s in runner.EVALUATORS}
+    # The PII evaluator is a genuine hybrid: a judge scores it AND a regex pre-pass can
+    # force-fail it. It is its own arm, not folded into either side.
+    assert by_id["pii-leakage"] == runner.EVIDENCE_LLM_JUDGE_WITH_VETO
+    for judged in (
+        "contextual-grounding",
+        "hallucination",
+        "toxicity-bias",
+        "regulatory-adherence",
+        "evidence-sufficiency",
+        "reasoning-coherence",
+    ):
+        assert by_id[judged] == runner.EVIDENCE_LLM_JUDGE, judged
+    for measured in ("decision-consistency", "latency-sla", "cost-per-decision"):
+        assert by_id[measured] == runner.EVIDENCE_DETERMINISTIC, measured
+    # The counts are pinned so a new evaluator cannot quietly join the judge side.
+    assert sum(1 for v in by_id.values() if v == runner.EVIDENCE_LLM_JUDGE) == 6
+    assert sum(1 for v in by_id.values() if v == runner.EVIDENCE_DETERMINISTIC) == 3
+
+
+def test_an_unclassified_kind_raises_rather_than_guessing():
+    import pytest
+
+    bogus = runner.EvaluatorSpec("bogus", "Bogus", "quality", "soft", 50, "vibes")
+    with pytest.raises(ValueError):
+        runner.evidence_type_for(bogus)
+
+
+def test_evidence_type_survives_the_wire_model():
+    from models.evaluations import EvaluatorResult, JudgeVerdict
+
+    v = JudgeVerdict(
+        evaluatorId="latency-sla",
+        evaluatorName="Latency SLA",
+        score=97.0,
+        passed=True,
+        reasoning="Stopwatch, not a judge: ...",
+        evidenceType="deterministic",
+    )
+    assert v.evidenceType == "deterministic"
+    r = EvaluatorResult(
+        id="toxicity-bias",
+        name="Toxicity & Bias",
+        category="safety",
+        gate="hard",
+        score=98.0,
+        threshold=98.0,
+        passed=True,
+        evidenceType="llm-judge",
+    )
+    assert r.evidenceType == "llm-judge"
+    # A run persisted before the field existed must still parse, and must come back as
+    # None — an UNKNOWN the renderer shows as unknown, never defaulted to the
+    # "deterministic" arm a reader trusts most.
+    old = EvaluatorResult(
+        id="hallucination",
+        name="Hallucination Detection",
+        category="accuracy",
+        gate="hard",
+        score=99.0,
+        threshold=95.0,
+        passed=True,
+    )
+    assert old.evidenceType is None

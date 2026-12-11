@@ -1,9 +1,9 @@
 """Govern SR 26-2 — agent-aware model-risk-management control mapping.
 
 Represents the CURRENT US model-risk guidance of record — Federal Reserve/OCC/
-FDIC SR 26-2 (Apr 2026), which supersedes SR 11-7 — reframed for AUTONOMOUS
-AGENTS, not just static models. This is FSI whitespace: MRM-credible vendors are
-model-centric, and agent-forward vendors lack MRM.
+FDIC SR 26-2, "Revised Guidance on Model Risk Management", issued 17 April 2026 —
+reframed for AUTONOMOUS AGENTS, not just static models. This is FSI whitespace:
+MRM-credible vendors are model-centric, and agent-forward vendors lack MRM.
 
 The differentiator over a static compliance checklist: each control carries a
 BINDING that resolves against a live signal (a real audit-log query, a handoff
@@ -12,10 +12,33 @@ evaluate() walks the bindings and flips controls to pass/warning/fail backed by
 real evidence, computing an evidence_backed_pct — "here is how AVA satisfies
 SR 26-2 for agents, proven against the real log," not a self-attestation.
 
-CAVEAT: SR 26-2's exact clause text should be confirmed against the Fed letter;
-the control catalog reflects the guidance's structure (inventory, validation /
-effective challenge, ongoing monitoring, governance, risk-tiering by materiality)
-reframed for agents, and is labeled as such.
+PROVENANCE — verified 2026-10-23 against
+https://www.federalreserve.gov/supervisionreg/srletters/sr2602.htm
+(the full record, including what is still unverified, is in
+frontend/src/components/govern/sr26Provenance.ts, which is what the UI renders):
+
+  CONFIRMED: the letter exists, is titled "Revised Guidance on Model Risk
+  Management", was issued 17 April 2026 by the Federal Reserve, OCC and FDIC, and
+  supersedes/replaces BOTH SR 11-7 (2011) and SR 21-8 (2021). The supersession
+  claim this module previously made was right, and incomplete — SR 21-8 was
+  missing from it.
+
+  REFUTED: the letter does NOT mention AI, artificial intelligence, machine
+  learning or ML anywhere; it cites "significant advancements in modeling
+  practices". Treating it as AI guidance — which several surfaces did, one of
+  them titling it "Interagency Guidance on AI" — is not supported. Applying it to
+  autonomous agents is AVA's reading of the guidance's definition of a MODEL. That
+  reading is defensible and it is OURS, so it is labelled as ours rather than
+  attributed to the letter.
+
+  NOT TRANSCRIBED: the control catalog below reflects the guidance's STRUCTURE
+  (inventory, validation / effective challenge, ongoing monitoring, governance,
+  risk-tiering by materiality) reframed for agents. No clause text is quoted and
+  none of these control ids appears in the letter.
+
+  Also on the letter and stated NOWHERE in the product: it is addressed to the
+  officer in charge of supervision at each Reserve Bank and is described as most
+  relevant to banking organizations with over $30 billion in total assets.
 """
 
 from __future__ import annotations
@@ -91,7 +114,25 @@ class SR26Computed(BaseModel):
 
 class SR26MappingBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
-    standard: str = Field(default="SR 26-2 (Apr 2026, supersedes SR 11-7)", max_length=160)
+    # This default is the string a user actually reads: `Sr26MappingView` renders
+    # `mapping.standard` verbatim. It previously said "Apr 2026" (the letter is dated
+    # 17 April 2026) and named only one of the two superseded letters. Corrected
+    # against the primary source — see the module docstring.
+    standard: str = Field(
+        default="SR 26-2 — Revised Guidance on Model Risk Management (17 Apr 2026; supersedes SR 11-7 and SR 21-8)",
+        max_length=160,
+    )
+    # The claim the letter does NOT support, carried on the payload so the backend's own
+    # response says whose interpretation the agent reframing is. A renderer that drops
+    # it is making AVA's reading look like the regulator's.
+    agent_scope_basis: str = Field(
+        default=(
+            "The letter does not mention AI or machine learning. Applying it to autonomous "
+            "agents is AVA's reading of its definition of a model, not the letter's stated scope."
+        ),
+        max_length=400,
+        description="Whose interpretation the agent reframing is — never attribute it to the letter",
+    )
     agent_id: Optional[str] = Field(default=None, description="agent this mapping applies to")
     materiality_tier: str = Field(default="Tier 1 (Material)", max_length=80)
 
@@ -116,9 +157,13 @@ class SR26Mapping(SR26MappingBase):
 
 
 def default_catalog() -> List[SR26Pillar]:
-    """The agent-reframed SR 26-2 control catalog (structure per the guidance;
-    exact clause text to be confirmed against the Fed letter). Bindings point at
-    the real signals AVA already produces."""
+    """The agent-reframed SR 26-2 control catalog.
+
+    Structure per the guidance; NO clause text is transcribed and none of these
+    control ids appears in the letter — they are AVA's. Bindings point at the real
+    signals AVA already produces. See the module docstring for what was verified
+    against the Federal Reserve letter and what was not.
+    """
     return [
         SR26Pillar(key="inventory", name="Model & Agent Inventory", controls=[
             SR26Control(id="SR26-INV-1", label="Comprehensive model inventory maintained",

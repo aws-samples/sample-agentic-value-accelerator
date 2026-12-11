@@ -23,12 +23,12 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-import boto3
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, HTTPException, Depends as RBACDepends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from core import aws_clients
 from core.config import settings
 from core.rbac import Role, require_role
 
@@ -38,30 +38,31 @@ router = APIRouter(prefix="/harness", tags=["harness"])
 
 # ─── Boto3 clients (lazy) ───────────────────────────────────────────────────
 
-_control_client = None
-_data_client = None
-_bedrock_client = None
+# process_cached, not module-level globals: these clients are built through
+# core.aws_clients, so under a scoped role they hold assumed credentials STATICALLY and a
+# process-lifetime memo starts raising ExpiredToken ~50 minutes in, on a deployment that
+# worked all along. See core.aws_clients.process_cached.
 
 
 def _control():
-    global _control_client
-    if _control_client is None:
-        _control_client = boto3.client("bedrock-agentcore-control", region_name=settings.AWS_REGION)
-    return _control_client
+    return aws_clients.process_cached(
+        "harness:agentcore-control",
+        lambda: aws_clients.client("bedrock-agentcore-control", settings.AWS_REGION),
+    )
 
 
 def _data():
-    global _data_client
-    if _data_client is None:
-        _data_client = boto3.client("bedrock-agentcore", region_name=settings.AWS_REGION)
-    return _data_client
+    return aws_clients.process_cached(
+        "harness:agentcore",
+        lambda: aws_clients.client("bedrock-agentcore", settings.AWS_REGION),
+    )
 
 
 def _bedrock():
-    global _bedrock_client
-    if _bedrock_client is None:
-        _bedrock_client = boto3.client("bedrock", region_name=settings.AWS_REGION)
-    return _bedrock_client
+    return aws_clients.process_cached(
+        "harness:bedrock",
+        lambda: aws_clients.client("bedrock", settings.AWS_REGION),
+    )
 
 
 # ─── Request / response shapes ──────────────────────────────────────────────
@@ -271,8 +272,12 @@ async def get_defaults(_=RBACDepends(require_role(Role.VIEWER))):
     }
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/foundation-models")
-async def list_foundation_models(_=RBACDepends(require_role(Role.VIEWER))):
+def list_foundation_models(_=RBACDepends(require_role(Role.VIEWER))):
     """Dynamic model dropdown source. Filters to text-output, on-demand models."""
     try:
         resp = _bedrock().list_foundation_models(
@@ -297,7 +302,7 @@ async def list_foundation_models(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/list")
-async def list_harnesses(_=RBACDepends(require_role(Role.VIEWER))):
+def list_harnesses(_=RBACDepends(require_role(Role.VIEWER))):
     """List every harness in this account/region.
 
     NOTE: The real API response uses the key `harnesses` (verified against
@@ -316,7 +321,7 @@ async def list_harnesses(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/{harness_id}")
-async def get_harness(harness_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_harness(harness_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     try:
         resp = _control().get_harness(harnessId=harness_id)
         # GetHarness returns { "harness": { ... } } — unwrap so the frontend
@@ -332,7 +337,7 @@ async def get_harness(harness_id: str, _=RBACDepends(require_role(Role.VIEWER)))
 
 
 @router.post("", status_code=201)
-async def create_harness(req: HarnessCreateRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def create_harness(req: HarnessCreateRequest, _=RBACDepends(require_role(Role.OPERATOR))):
     """Create a new harness. Execution role must exist (auto-provisioned by TF)."""
     role_arn = (req.execution_role_arn or settings.HARNESS_EXECUTION_ROLE_ARN or "").strip()
     if not role_arn:
@@ -374,7 +379,7 @@ async def create_harness(req: HarnessCreateRequest, _=RBACDepends(require_role(R
 
 
 @router.patch("/{harness_id}")
-async def update_harness(harness_id: str, req: HarnessUpdateRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def update_harness(harness_id: str, req: HarnessUpdateRequest, _=RBACDepends(require_role(Role.OPERATOR))):
     kwargs: Dict[str, Any] = {"harnessId": harness_id}
     if req.system_prompt is not None:
         kwargs["systemPrompt"] = [{"text": req.system_prompt}]
@@ -416,7 +421,7 @@ async def update_harness(harness_id: str, req: HarnessUpdateRequest, _=RBACDepen
 
 
 @router.delete("/{harness_id}", status_code=204)
-async def delete_harness(harness_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def delete_harness(harness_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
     try:
         _control().delete_harness(harnessId=harness_id)
     except ClientError as e:
@@ -431,7 +436,7 @@ async def delete_harness(harness_id: str, _=RBACDepends(require_role(Role.OPERAT
 
 
 @router.get("/{harness_id}/versions")
-async def list_versions(harness_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def list_versions(harness_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     try:
         resp = _control().list_harness_versions(harnessId=harness_id)
         return {"versions": resp.get("harnessVersions", [])}
@@ -440,7 +445,7 @@ async def list_versions(harness_id: str, _=RBACDepends(require_role(Role.VIEWER)
 
 
 @router.get("/{harness_id}/endpoints")
-async def list_endpoints(harness_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def list_endpoints(harness_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     try:
         resp = _control().list_harness_endpoints(harnessId=harness_id)
         return {"endpoints": resp.get("endpoints", [])}
@@ -449,7 +454,7 @@ async def list_endpoints(harness_id: str, _=RBACDepends(require_role(Role.VIEWER
 
 
 @router.patch("/{harness_id}/endpoints/{endpoint_name}")
-async def update_endpoint(
+def update_endpoint(
     harness_id: str,
     endpoint_name: str,
     req: HarnessEndpointUpdateRequest,
@@ -589,7 +594,7 @@ def _normalize_stream_payload(payload: Any) -> Any:
 
 
 @router.post("/invoke")
-async def invoke_harness(req: HarnessInvokeRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def invoke_harness(req: HarnessInvokeRequest, _=RBACDepends(require_role(Role.OPERATOR))):
     """SSE-streamed InvokeHarness proxy.
 
     Frontend consumes with `new EventSource('/api/v1/harness/invoke', ...)` — the

@@ -25,6 +25,8 @@ from models.govern_validation_panel import (
     PersonaFinding,
     calculate_verdict,
 )
+from core import aws_clients
+from core import region_config
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +79,11 @@ class GovernValidationService:
     # Ephemeral in-memory store for local dev without DynamoDB
     _mem: Dict[str, ValidationPanel] = {}
 
-    def __init__(self, table_name: str, region: str = "us-east-1"):
+    def __init__(self, table_name: str, region: str | None = None):
+        region = region or region_config.control_region()
         self.table_name = table_name
         self.region = region
-        self._dynamodb = boto3.resource("dynamodb", region_name=region)
+        self._dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self._dynamodb.Table(table_name)
 
     # --- DDB shape ---------------------------------------------------------

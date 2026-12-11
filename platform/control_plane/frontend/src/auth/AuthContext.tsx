@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect } from 'react';
 import type { ReactNode } from 'react';
+import { isCognitoConfigured } from './cognitoConfigured';
 import {
   CognitoUserPool,
   CognitoUser,
@@ -13,7 +14,11 @@ const poolData = {
   ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID || '',
 };
 
-const isValidPoolId = poolData.UserPoolId && poolData.UserPoolId.includes('_');
+// The underscore rule now lives in ONE place. It was correct here and wrong in
+// `contexts/UserContext.tsx`, and the disagreement meant `/users/me` was never called on a
+// dev or demo build — which disabled every act control in Govern for every role, admin
+// included. See the note in `auth/cognitoConfigured.ts`.
+const isValidPoolId = isCognitoConfigured();
 const userPool = isValidPoolId ? new CognitoUserPool(poolData) : null;
 
 interface AuthState {

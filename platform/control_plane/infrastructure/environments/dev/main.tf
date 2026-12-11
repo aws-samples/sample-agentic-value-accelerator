@@ -4,6 +4,54 @@
 # Self-contained deployment: VPC + ECS Cluster + LiteLLM module
 # Single `terraform apply` from zero to a working gateway.
 # =============================================================================
+#
+# !! DO NOT RUN `terraform apply` FROM THIS ROOT WITHOUT READING THIS FIRST !!
+# Added 2026-12-07. Every claim below is measured, with its method.
+#
+# THIS ROOT MANAGES NOTHING. The backend is `backend "local"` (backend.tf) and there
+# is no state. Verified two independent ways on 2026-12-07:
+#   * `find . -iname "*tfstate*"` repo-wide (excluding node_modules) returns NOTHING.
+#   * Every one of the 123 `*.tfstate` objects in both of the account's state buckets
+#     was fetched and parsed: zero hits for `fsi-control-plane-*` or `ava-cp-dev-*`.
+#     All 123 belong to per-use-case CodeBuild deploys. The 40 `aws_dynamodb_table`
+#     instances under management are 37 `ava-*-ui-sessions-useast1`, 2
+#     market-surveillance tables and 1 sales-recommend table - none of them ours.
+#
+# SO AN APPLY FROM HERE WOULD NOT "JUST FAIL". It would fail PART WAY THROUGH:
+#   * 20 of the 22 `fsi-control-plane-*` names this root declares are already live,
+#     so `CreateTable` collides on each (ResourceInUseException by DynamoDB
+#     semantics - reasoned, not measured, because measuring it needs the write).
+#   * The other 2 (`fsi-control-plane-guardrails`, `fsi-control-plane-govern-caller-rules`)
+#     exist in NO region - `describe_table` across 12 regions returns
+#     ResourceNotFoundException for both - so an apply would CREATE them.
+#   * And it would touch every ECS, VPC, ALB, Cognito and CloudFront resource in this
+#     1,600-line root on the way, leaving a partial local state.
+#
+# IT WOULD ALSO TARGET THE WRONG REGION. `variables.tf` defaults `aws_region` to
+# us-east-2, while the deployed task definition reads us-east-1. All 23
+# `fsi-control-plane-*` tables exist in BOTH regions and the copies have DIVERGED:
+# `govern-operations` holds 51 items in us-east-1 and 31 in us-east-2;
+# `business-cases` 14 vs 8; `prioritization` 11 vs 10. Nothing reconciles them.
+#
+# THE DECLARED CONTROLS IN THIS FILE ARE NOT IN EFFECT, and that is the drift to be
+# aware of rather than to "fix" by deleting the declarations. All nine audit tables
+# declare `point_in_time_recovery { enabled = true }`; measured in us-east-1, ONE has
+# it (`govern-operations`, enabled by hand on 2026-12-04), so eight are declared and
+# not in effect. Deleting the declarations would make a future apply turn PITR OFF on
+# the one table that has it, which is the regression
+# `backend/tests/test_audit_tables_declare_pitr.py` exists to prevent.
+#
+# No CMK is declared in ANY root or module: `grep -rn kms_key_arn --include=*.tf` over
+# `infrastructure/` returns 0. The `modules/dynamodb` tables carry
+# `server_side_encryption { enabled = true }` with no key, which yields the
+# AWS-MANAGED key (`alias/aws/dynamodb`, `KeyManager=AWS`) - NOT a customer-managed
+# one. `SSEType` reads `KMS` either way and does not distinguish ownership; only
+# `KeyManager` does, which is what made three documents claim a CMK that is not there.
+#
+# The intended remedy is `infrastructure/scripts/import-existing.sh`, and it is
+# INCOMPLETE: it imports 4 of the 19 `module.dynamodb` tables plus the lock table, and
+# nothing at all for this root's 22.
+# =============================================================================
 
 # -----------------------------------------------------------------------------
 # Data Sources
@@ -413,15 +461,47 @@ resource "aws_iam_role_policy" "backend_task_dynamodb" {
         aws_dynamodb_table.policies.arn,
         "${aws_dynamodb_table.policies.arn}/index/*"
         ],
-        # The nine tables added with the aws_dynamodb_table.control_plane for_each below.
+        # The ten tables added with the aws_dynamodb_table.control_plane for_each below.
+        # (Said "nine" until 2026-12-07; corrected by counting `local.control_plane_tables`
+        # below, which holds ten since `govern_caller_rules` was added. Cited by ANCHOR, not
+        # by line number: a coordinate in this file is what rotted last time.)
         # Derived from that resource rather than restated, because this policy enumerates ARNs
         # instead of granting dynamodb:* on "*" - so a table missing from here is unreadable
         # even though it exists, and the comment above already records how quietly that fails.
-        # Restating nine names would give the omission a second place to happen; concat over
-        # the resource itself cannot drift from the set of tables actually created.
+        # Restating ten names would give the omission a second place to happen; concat over
+        # the resource itself cannot drift from the set of tables actually created - which is
+        # why the tenth table reached this grant with no edit here, and only the count rotted.
         flatten([
           for t in aws_dynamodb_table.control_plane : [t.arn, "${t.arn}/index/*"]
-      ]))
+        ]),
+        # ── THE DECISION STORE, which is NOT Terraform-managed ──────────────────────────
+        # `fsi-control-plane-approval-requests` and `-approval-policies` hold the approval,
+        # decommission and model-change decisions. They were created on 2026-11-02 by
+        # `platform/control_plane/scripts/create-approval-store.py`, NOT by this Terraform:
+        # verified live, they carry `ManagedBy = ava-govern` where every table declared here
+        # carries this stack's tags. There is therefore no `aws_dynamodb_table` resource to
+        # iterate, and referencing one would fail to plan.
+        #
+        # WHY THIS MATTERS, measured 2026-11-04. The decommission and model-change writes
+        # (`POST /govern/models/decommission`, `POST /govern/models/change`) target these
+        # two tables. Before this block the grant listed 13 tables and neither of these, so
+        # those writes would have returned AccessDenied in any deployment that actually uses
+        # this role. They succeeded locally ONLY because docker-compose mounts `~/.aws` and
+        # the container runs as an IAM USER carrying `AdministratorAccess` -- so the gap was
+        # invisible from the running stack.
+        #
+        # `test_govern_iam_action_inventory.py` did not catch it either, and that is a
+        # granularity limit worth knowing rather than a bug: it reconciles ACTION NAMES
+        # (`dynamodb:PutItem` is declared, justified as "AVA's own tables - Terraform role")
+        # and never compares RESOURCE ARNS. An action can be granted while the specific
+        # table is not.
+        #
+        # Written as literal ARNs built from the account and region rather than a wildcard:
+        # `dynamodb:*` on `*` is what the comment above this concat exists to refuse.
+        [
+          "arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/fsi-control-plane-approval-requests",
+          "arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/fsi-control-plane-approval-policies",
+      ])
     }]
   })
 }
@@ -717,8 +797,15 @@ resource "aws_ecs_task_definition" "backend" {
       # owns lives is the worst version of this bug, because the plan output looks correct.
       #
       # var.guardrails_table_region defaults to "" meaning "wherever this root created it".
-      # The demo account overrides it to us-east-1, where its guardrails table was
-      # provisioned before the control plane moved to us-east-2.
+      # CORRECTED 2026-12-08. This said "The demo account overrides it to us-east-1, where
+      # its guardrails table was provisioned before the control plane moved to us-east-2."
+      # The control plane never moved to us-east-2 - that is the LOCAL COMPOSE region, and
+      # the deployed control plane reads us-east-1 (task definition
+      # `ava-cp-dev-110193-task:28`, measured 2026-12-07). And the table it points at does
+      # not exist in ANY region: ResourceNotFoundException across all twelve probed,
+      # 2026-12-07, zero endpoint failures. So this override currently selects between
+      # regions that all lack the table. See `variables.tf` and the warning block at the
+      # top of this file.
       { name = "GUARDRAILS_TABLE_REGION", value = var.guardrails_table_region != "" ? var.guardrails_table_region : var.aws_region },
       { name = "FINOPS_SPEND_TABLE_NAME", value = "fsi-control-plane-finops-spend" },
       { name = "GOVERN_AUDIT_TABLE_NAME", value = "fsi-control-plane-govern-audit" },
@@ -733,10 +820,14 @@ resource "aws_ecs_task_definition" "backend" {
       # a safe way to address an attestation store.
       { name = "GOVERN_OPERATIONS_TABLE_NAME", value = "fsi-control-plane-govern-operations" },
       { name = "GOVERN_COMPLIANCE_TABLE_NAME", value = "fsi-control-plane-govern-compliance" },
-      # The nine tables this root now creates (aws_dynamodb_table.control_plane). Read from
+      # The ten tables this root now creates (aws_dynamodb_table.control_plane). Read from
       # the resource, not restated as literals, so the name the backend is told to use is by
       # construction the name Terraform created. Every other table above is a literal that
       # happens to match config.py's default; these cannot drift even in principle.
+      # (Said "nine" until 2026-12-07. Corrected by counting the ten
+      # `aws_dynamodb_table.control_plane["..."]` references immediately below, which match
+      # the ten entries in `local.control_plane_tables` - the comment was the only thing that
+      # did not keep up when `govern_caller_rules` was added.)
       { name = "APP_FACTORY_TABLE_NAME", value = aws_dynamodb_table.control_plane["app_factory"].name },
       { name = "BUSINESS_CASES_TABLE_NAME", value = aws_dynamodb_table.control_plane["business_cases"].name },
       { name = "GOVERN_MARKETPLACE_TABLE_NAME", value = aws_dynamodb_table.control_plane["govern_marketplace"].name },
@@ -746,6 +837,7 @@ resource "aws_ecs_task_definition" "backend" {
       { name = "OPERATING_MODEL_TABLE_NAME", value = aws_dynamodb_table.control_plane["operating_model"].name },
       { name = "ORGANIZATION_DESIGN_TABLE_NAME", value = aws_dynamodb_table.control_plane["organization_design"].name },
       { name = "PRIORITIZATION_TABLE_NAME", value = aws_dynamodb_table.control_plane["prioritization"].name },
+      { name = "GOVERN_CALLER_RULES_TABLE_NAME", value = aws_dynamodb_table.control_plane["govern_caller_rules"].name },
       # The policy metadata store. This env var was missing while the other twelve were
       # present, and the setting's default was the empty string, so PolicyService built
       # boto3.resource("dynamodb").Table("") - which constructs without complaint, because
@@ -902,6 +994,24 @@ resource "aws_dynamodb_table" "govern_audit" {
     name = "sk"
     type = "S"
   }
+  # PITR ON. Enabled live in us-east-2 on 2026-10-26 and declared here so it SURVIVES. This
+  # table is one of the nine the audit-evidence path resolves, and it had no
+  # point_in_time_recovery block - which does not mean "leave it alone", it means
+  # "manage it to the provider default", and that default is DISABLED. So a
+  # `terraform apply` would have silently turned PITR back OFF and read as Terraform
+  # correcting drift rather than as a regression, re-opening the tamper-evidence gap
+  # behind the AGENTSEC05 Level 2 rating. Measured: all 21 fsi-control-plane-* tables
+  # were PITR=DISABLED before that change, including the three that already declared
+  # enabled = true here - so live state had drifted from this file in BOTH directions.
+  #
+  # deletion_protection is deliberately NOT set, matching govern_compliance above, so
+  # `terraform destroy` still works for dev teardown. Note PITR protects CONTENTS within
+  # its window and does nothing against DeleteTable - a dropped table takes its
+  # continuous backups with it. 0 of the 21 tables have deletion protection today.
+  point_in_time_recovery {
+    enabled = true
+  }
+
 
   tags = {
     Name        = "fsi-control-plane-govern-audit"
@@ -928,6 +1038,24 @@ resource "aws_dynamodb_table" "govern_conformance" {
     name = "sk"
     type = "S"
   }
+  # PITR ON. Enabled live in us-east-2 on 2026-10-26 and declared here so it SURVIVES. This
+  # table is one of the nine the audit-evidence path resolves, and it had no
+  # point_in_time_recovery block - which does not mean "leave it alone", it means
+  # "manage it to the provider default", and that default is DISABLED. So a
+  # `terraform apply` would have silently turned PITR back OFF and read as Terraform
+  # correcting drift rather than as a regression, re-opening the tamper-evidence gap
+  # behind the AGENTSEC05 Level 2 rating. Measured: all 21 fsi-control-plane-* tables
+  # were PITR=DISABLED before that change, including the three that already declared
+  # enabled = true here - so live state had drifted from this file in BOTH directions.
+  #
+  # deletion_protection is deliberately NOT set, matching govern_compliance above, so
+  # `terraform destroy` still works for dev teardown. Note PITR protects CONTENTS within
+  # its window and does nothing against DeleteTable - a dropped table takes its
+  # continuous backups with it. 0 of the 21 tables have deletion protection today.
+  point_in_time_recovery {
+    enabled = true
+  }
+
 
   tags = {
     Name        = "fsi-control-plane-govern-conformance"
@@ -953,6 +1081,24 @@ resource "aws_dynamodb_table" "govern_graduation" {
     name = "sk"
     type = "S"
   }
+  # PITR ON. Enabled live in us-east-2 on 2026-10-26 and declared here so it SURVIVES. This
+  # table is one of the nine the audit-evidence path resolves, and it had no
+  # point_in_time_recovery block - which does not mean "leave it alone", it means
+  # "manage it to the provider default", and that default is DISABLED. So a
+  # `terraform apply` would have silently turned PITR back OFF and read as Terraform
+  # correcting drift rather than as a regression, re-opening the tamper-evidence gap
+  # behind the AGENTSEC05 Level 2 rating. Measured: all 21 fsi-control-plane-* tables
+  # were PITR=DISABLED before that change, including the three that already declared
+  # enabled = true here - so live state had drifted from this file in BOTH directions.
+  #
+  # deletion_protection is deliberately NOT set, matching govern_compliance above, so
+  # `terraform destroy` still works for dev teardown. Note PITR protects CONTENTS within
+  # its window and does nothing against DeleteTable - a dropped table takes its
+  # continuous backups with it. 0 of the 21 tables have deletion protection today.
+  point_in_time_recovery {
+    enabled = true
+  }
+
 
   tags = {
     Name        = "fsi-control-plane-govern-graduation"
@@ -977,6 +1123,24 @@ resource "aws_dynamodb_table" "govern_sr26" {
     name = "sk"
     type = "S"
   }
+  # PITR ON. Enabled live in us-east-2 on 2026-10-26 and declared here so it SURVIVES. This
+  # table is one of the nine the audit-evidence path resolves, and it had no
+  # point_in_time_recovery block - which does not mean "leave it alone", it means
+  # "manage it to the provider default", and that default is DISABLED. So a
+  # `terraform apply` would have silently turned PITR back OFF and read as Terraform
+  # correcting drift rather than as a regression, re-opening the tamper-evidence gap
+  # behind the AGENTSEC05 Level 2 rating. Measured: all 21 fsi-control-plane-* tables
+  # were PITR=DISABLED before that change, including the three that already declared
+  # enabled = true here - so live state had drifted from this file in BOTH directions.
+  #
+  # deletion_protection is deliberately NOT set, matching govern_compliance above, so
+  # `terraform destroy` still works for dev teardown. Note PITR protects CONTENTS within
+  # its window and does nothing against DeleteTable - a dropped table takes its
+  # continuous backups with it. 0 of the 21 tables have deletion protection today.
+  point_in_time_recovery {
+    enabled = true
+  }
+
 
   tags = {
     Name        = "fsi-control-plane-govern-sr26"
@@ -1001,6 +1165,24 @@ resource "aws_dynamodb_table" "govern_enforcement" {
     name = "sk"
     type = "S"
   }
+  # PITR ON. Enabled live in us-east-2 on 2026-10-26 and declared here so it SURVIVES. This
+  # table is one of the nine the audit-evidence path resolves, and it had no
+  # point_in_time_recovery block - which does not mean "leave it alone", it means
+  # "manage it to the provider default", and that default is DISABLED. So a
+  # `terraform apply` would have silently turned PITR back OFF and read as Terraform
+  # correcting drift rather than as a regression, re-opening the tamper-evidence gap
+  # behind the AGENTSEC05 Level 2 rating. Measured: all 21 fsi-control-plane-* tables
+  # were PITR=DISABLED before that change, including the three that already declared
+  # enabled = true here - so live state had drifted from this file in BOTH directions.
+  #
+  # deletion_protection is deliberately NOT set, matching govern_compliance above, so
+  # `terraform destroy` still works for dev teardown. Note PITR protects CONTENTS within
+  # its window and does nothing against DeleteTable - a dropped table takes its
+  # continuous backups with it. 0 of the 21 tables have deletion protection today.
+  point_in_time_recovery {
+    enabled = true
+  }
+
 
   tags = {
     Name        = "fsi-control-plane-govern-enforcement"
@@ -1025,6 +1207,24 @@ resource "aws_dynamodb_table" "govern_a2a_trust" {
     name = "sk"
     type = "S"
   }
+  # PITR ON. Enabled live in us-east-2 on 2026-10-26 and declared here so it SURVIVES. This
+  # table is one of the nine the audit-evidence path resolves, and it had no
+  # point_in_time_recovery block - which does not mean "leave it alone", it means
+  # "manage it to the provider default", and that default is DISABLED. So a
+  # `terraform apply` would have silently turned PITR back OFF and read as Terraform
+  # correcting drift rather than as a regression, re-opening the tamper-evidence gap
+  # behind the AGENTSEC05 Level 2 rating. Measured: all 21 fsi-control-plane-* tables
+  # were PITR=DISABLED before that change, including the three that already declared
+  # enabled = true here - so live state had drifted from this file in BOTH directions.
+  #
+  # deletion_protection is deliberately NOT set, matching govern_compliance above, so
+  # `terraform destroy` still works for dev teardown. Note PITR protects CONTENTS within
+  # its window and does nothing against DeleteTable - a dropped table takes its
+  # continuous backups with it. 0 of the 21 tables have deletion protection today.
+  point_in_time_recovery {
+    enabled = true
+  }
+
 
   tags = {
     Name        = "fsi-control-plane-govern-a2a-trust"
@@ -1164,8 +1364,24 @@ resource "aws_dynamodb_table" "policies" {
 }
 
 # -----------------------------------------------------------------------------
-# The nine control-plane tables the backend expected and no Terraform created
+# The TEN control-plane tables the backend expected and no Terraform created
 # -----------------------------------------------------------------------------
+# CORRECTED 2026-12-07: this header and the notes below said "nine" throughout, and the map
+# holds TEN. Counted directly in the `local.control_plane_tables` map below, and
+# cross-checked against the ten `aws_dynamodb_table.control_plane["..."]` env-var references
+# in the task definition above. `govern_caller_rules` was added as the tenth and no comment
+# was updated. Every reference here is an ANCHOR rather than a line number on purpose: the
+# citations this correction replaced were line numbers, and they had drifted.
+#
+# DO NOT "FIX" THE OTHER OCCURRENCES OF "nine" IN THIS FILE. The six that read
+# "one of the nine the audit-evidence path resolves" describe a DIFFERENT set - the
+# audit-evidence tables, which genuinely ARE nine, as returned by
+# `audit_evidence_table_names()` in
+# backend/src/services/govern_audit_posture_service.py (re-derived 2026-12-07 by executing
+# that function: nine names). The two sets overlap in exactly one member,
+# `govern_validation_panel`. A blind find-replace over this file breaks six correct comments
+# to fix four wrong ones. Grep for the phrase, not for the word.
+#
 # Every one of these is a `*_TABLE_NAME` default in backend/src/core/config.py with a
 # concrete `fsi-control-plane-*` name, so the backend addresses them on the assumption they
 # exist. Nothing in this repo created them. A deployer who ran this root got a control plane
@@ -1180,18 +1396,31 @@ resource "aws_dynamodb_table" "policies" {
 # says so in the log, but "correct degradation, permanently in memory" is not a provisioned
 # audit trail.
 #
-# Grouped under one for_each rather than nine copy-pasted resource blocks because they are
+# Grouped under one for_each rather than ten copy-pasted resource blocks because they are
 # genuinely identical - `pk` (S) hash + `sk` (S) range, no GSI, no TTL, verified against
-# every put_item/get_item/query call site in the nine services - and because the bug being
-# fixed here was an OMISSION. A single list is auditable at a glance against config.py; nine
-# near-identical blocks are exactly the shape in which a tenth goes missing. The IAM policy
-# above derives its ARNs from this same map for the same reason.
+# every put_item/get_item/query call site in the ten services - and because the bug being
+# fixed here was an OMISSION. A single list is auditable at a glance against config.py; ten
+# near-identical blocks are exactly the shape in which an eleventh goes missing. The IAM
+# policy above derives its ARNs from this same map for the same reason.
 #
-# PITR on all nine: unlike deployments/finops-spend, none of these is a cache of AWS state
+# AND THE PREDICTION CAME TRUE IN THE COMMENT RATHER THAN THE CODE. This paragraph said
+# "nine ... exactly the shape in which a tenth goes missing". The tenth did NOT go missing
+# from the map - `govern_caller_rules` was added correctly, and the for_each carried it into
+# the IAM policy and the env-var list without anyone touching either. What went missing was
+# the COUNT in this prose, which is the one thing the for_each cannot derive. Corrected
+# 2026-12-07 by counting the entries in the `control_plane_tables` map below.
+#
+# PITR on all ten: unlike deployments/finops-spend, none of these is a cache of AWS state
 # that a re-scan could rebuild. They hold hand-authored work product (assessments, business
 # cases, operating models) and audit records (validation verdicts, marketplace subscription
 # history). The twelve tables above predate this rule and are deliberately left as they are;
 # changing an existing table's backup posture is not this change set's business.
+#
+# DECLARED IS NOT IN EFFECT, AND HERE IT IS IN EFFECT ON ZERO. Measured 2026-12-07 by
+# `dynamodb describe_continuous_backups` (boto3, us-east-1 passed explicitly) over the ten
+# names in this map: nine of them are live and all nine return `DISABLED`; the tenth,
+# `fsi-control-plane-govern-caller-rules`, does not exist in any region. This root holds no
+# state, so the `enabled = true` below has never been applied to anything. Read it as intent.
 locals {
   # Keys are Terraform-local identifiers; values are the table names config.py defaults to.
   # Keep this map and the *_TABLE_NAME defaults in config.py in lockstep.
@@ -1205,6 +1434,17 @@ locals {
     operating_model         = "fsi-control-plane-operating-model"
     organization_design     = "fsi-control-plane-organization-design"
     prioritization          = "fsi-control-plane-prioritization"
+    # Customer-editable caller rules for Bedrock cost attribution. Maps a caller identity
+    # (role and/or STS session name) to a use case, so Tier 3 attribution can name a use
+    # case rather than only a principal. `pk`/`sk` matches every other table here.
+    #
+    # WORTH KNOWING BEFORE PROVISIONING THIS: measured 2026-11-18, only $1.65 of $2,273.82
+    # of this account's apportioned Bedrock spend sits in a principal KIND a use-case rule
+    # may legitimately claim -- 97.1% is one human developer, and the rest is evaluation
+    # jobs, AVA's own tooling and the Bedrock console. The table is right for a customer
+    # estate with real workloads; on this estate it will honestly stay near-empty, and the
+    # attribution surface says so rather than listing 677 callers as a mapping backlog.
+    govern_caller_rules     = "fsi-control-plane-govern-caller-rules"
   }
 }
 

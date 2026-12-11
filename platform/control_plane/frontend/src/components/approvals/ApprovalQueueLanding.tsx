@@ -3,11 +3,18 @@ import { Link } from 'react-router-dom';
 import {
   approvalPoliciesApi,
   approvalRequestsApi,
+  normalizeUcAnchor,
+  REQUEST_RESOURCE_KINDS,
+  ROW_PROVENANCE_META,
+  rowProvenance,
+  type ApprovalAttributionResult,
   type ApprovalPolicy,
   type ApprovalRequest,
   type ApprovalSummary,
   type ApprovalRequestCreate,
 } from './api';
+import { roleGate, type RoleGate } from '../govern/rbacGate';
+import { useCallerRole } from '../govern/useCallerRole';
 
 // Approval Queue lives under Operate — it's the live inbox operators watch,
 // with SLAs and pager semantics. Sibling of Deployments / Observability.
@@ -29,6 +36,22 @@ export default function ApprovalQueueLanding() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [batchBusy, setBatchBusy] = useState(false);
   useEffect(() => { setSelected(new Set()); }, [filter]);
+
+  // ROLE GATING FOR THE ATTRIBUTION WRITE ONLY, AND DELIBERATELY NOT FOR APPROVE/DENY.
+  //
+  // `POST /{id}/attribute` is `require_role(Role.OPERATOR)`, so offering it to a VIEWER buys
+  // them a 403 instead of an answer. This file carried no role gate at all before, and the
+  // pre-existing approve/deny buttons are left ungated on purpose: retrofitting them is a
+  // behaviour change to a shipped control and belongs in its own change, where the decision
+  // routes' own levels can be read rather than guessed.
+  //
+  // `gate` IS COMPUTED ONCE AND PASSED WHOLE. Passing `gate.allowed` would satisfy a census
+  // while the blocker sentence - the only thing that tells a read-only user WHY the control
+  // is dead - never reaches the component that renders it. And `roleLevel === null` is a
+  // THIRD state ('role-unknown'), not VIEWER: a failed identity read is not read-only
+  // permission, and collapsing it would tell an admin they lack a role they hold.
+  const { roleLevel } = useCallerRole();
+  const attributeGate = roleGate(roleLevel, 'OPERATOR', 'Attributing an approval to a use case');
 
   const load = () => {
     setLoading(true);
@@ -250,6 +273,8 @@ export default function ApprovalQueueLanding() {
                   onDecide={decide}
                   selected={selected.has(r.request_id)}
                   onToggleSelect={() => toggleRow(r.request_id)}
+                  attributeGate={attributeGate}
+                  onAttributed={load}
                 />
               ))}
             </tbody>
@@ -274,13 +299,17 @@ function StatChip({ label, n, tone }: { label: string; n: number; tone: 'amber' 
 }
 
 function RequestRow({
-  r, decidingId, onDecide, selected, onToggleSelect,
+  r, decidingId, onDecide, selected, onToggleSelect, attributeGate, onAttributed,
 }: {
   r: ApprovalRequest;
   decidingId: string | null;
   onDecide: (r: ApprovalRequest, outcome: 'approve' | 'deny') => void;
   selected: boolean;
   onToggleSelect: () => void;
+  /** ARRIVES WHOLE, so `gate.reason` can be rendered beside the disabled control. */
+  attributeGate: RoleGate;
+  /** The parent's `load()`. Attribution changes a stored field this row renders. */
+  onAttributed: () => void;
 }) {
   const busy = decidingId === r.request_id;
   // Only pending rows are selectable — approved/denied/expired rows
@@ -326,8 +355,43 @@ function RequestRow({
         <div className="font-medium text-slate-800">
           <span className="font-mono text-xs text-slate-500">{r.action}</span> · {r.resource_kind}:{r.resource_label}
         </div>
-        {r.policy_name && <div className="text-[11px] text-slate-500">via <span className="font-mono">{r.policy_name}</span></div>}
-        {r.justification && <div className="text-[11px] text-slate-500 italic truncate max-w-md mt-0.5">{r.justification}</div>}
+        {/* WHY THIS ROW EXISTS, rendered unconditionally.
+
+            This line was `{r.policy_name && <div>via {policy_name}</div>}` -- it showed the
+            policy when one matched and **rendered nothing at all** when none did. So a row
+            approved because no rule covered it was visually identical to one awaiting a
+            lookup: silence. `acd77a6c` added a `governed` field whose stated purpose was to
+            make that case "legible to an auditor reading a queue row"; `ee7e2fd9` finally
+            persisted it; this renders it.
+
+            UNCONDITIONAL on purpose. A conditional chip reproduces the original defect in
+            a new place -- the absence of a badge is exactly what an auditor cannot
+            interpret. `not_recorded` is a real state with its own slate styling, because a
+            row written before the fields existed is evidence of NOTHING and must not read
+            as a gap. */}
+        {(() => {
+          const prov = rowProvenance(r);
+          const meta = ROW_PROVENANCE_META[prov];
+          return (
+            <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+              <span
+                className={`text-[9px] font-semibold px-1.5 py-0.5 rounded border ${meta.cls}`}
+                title={meta.detail + (r.policy_reason ? ` — ${r.policy_reason}` : '')}
+              >
+                {meta.label}
+              </span>
+              {prov === 'governed' && r.policy_name && (
+                <span className="text-[11px] text-slate-500">
+                  via <span className="font-mono">{r.policy_name}</span>
+                </span>
+              )}
+            </div>
+          );
+        })()}
+        {/* WHICH USE CASE THIS APPROVAL IS ABOUT, AND THE ONLY CONTROL THAT SETS IT.
+            Extracted so the display and the form can each be rendered on their own in a
+            gate -- see `RequestAttribution` below for why that matters. */}
+        <RequestAttribution r={r} gate={attributeGate} onAttributed={onAttributed} />
       </td>
       <td className="px-4 py-2.5 text-xs text-slate-700 truncate max-w-[12rem]">{r.requested_by}</td>
       <td className="px-4 py-2.5">
@@ -357,6 +421,253 @@ function RequestRow({
   );
 }
 
+/**
+ * WHICH USE CASE AN APPROVAL IS ABOUT, rendered UNCONDITIONALLY, plus the control that sets
+ * it.
+ *
+ * ── WHY THE DISPLAY IS NOT CONDITIONAL ───────────────────────────────────────────────────
+ * The same argument as the provenance badge above, applied to a different field.
+ * `scope_use_case_id` is stored SPARSELY — the key is absent when the row is not attributed,
+ * never `""` and never NULL, because "a sentinel in a join key is a fabricated join". So a
+ * `{r.scope_use_case_id && …}` render shows the anchor when there is one and NOTHING when
+ * there is not, and silence is exactly the state an auditor cannot interpret. It is the
+ * defect `rowProvenance` was written to remove, one field over.
+ *
+ * AND AN ABSENT ANCHOR IS NOT A DEFECT. Most rows in this table are written by
+ * `enqueue_approval` on the registry and deploy paths, and a registry record is not a use
+ * case, so those callers have no anchor to supply. What it DOES mean is concrete and worth
+ * saying on screen: the row cannot be joined to a use case, so no use-case approval gate
+ * can count it — which is why `unattributed_decided` is published store-wide as a FLOOR
+ * beside every per-use-case count.
+ *
+ * ── WHY THIS IS ITS OWN COMPONENT ────────────────────────────────────────────────────────
+ * So the display can be graded by a RENDER rather than by a source match. An SSR render
+ * never runs `useEffect`, and the queue's rows arrive from a fetch, so a gate that could
+ * only reach this through `ApprovalQueueLanding` would grade the loading state. Rendering
+ * this directly with an unattributed row is the difference between "the component mentions
+ * the word unattributed" and "an unattributed row says so on screen".
+ */
+export function RequestAttribution({ r, gate, onAttributed }: {
+  r: ApprovalRequest;
+  /** ARRIVES WHOLE, so the form below can render `gate.reason`, not just go dead. */
+  gate: RoleGate;
+  onAttributed: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [truncationNote, setTruncationNote] = useState<string | null>(null);
+
+  return (
+    <>
+      <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+        {r.scope_use_case_id ? (
+          <>
+            <span
+              className="text-[9px] font-semibold px-1.5 py-0.5 rounded border bg-indigo-50 text-indigo-700 border-indigo-200"
+              title="This row carries a use-case anchor, so a decision on it can be counted by that use case's approval gate."
+            >
+              Use case <span className="font-mono">{r.scope_use_case_id}</span>
+            </span>
+            {r.review_body ? (
+              <span className="text-[11px] text-slate-500" title="The body recorded as reviewing or deciding this request.">
+                reviewed by <span className="font-medium text-slate-700">{r.review_body}</span>
+              </span>
+            ) : (
+              <span className="text-[11px] text-slate-400" title="No review body is stored on this row. Stored sparsely, so this is a measured absence rather than a blank value.">
+                no review body recorded
+              </span>
+            )}
+          </>
+        ) : (
+          <span
+            className="text-[9px] font-semibold px-1.5 py-0.5 rounded border bg-amber-100 text-amber-800 border-amber-200"
+            title={
+              'No scope_use_case_id is stored on this row, so it cannot be joined to a use '
+              + 'case and no use-case approval gate can count it. Not a defect in itself: the '
+              + 'registry and deploy paths that write most of these rows have no use case in '
+              + 'hand. Attribute it to make the decision countable.'
+            }
+          >
+            Unattributed — not joined to a use case
+          </span>
+        )}
+      </div>
+
+      {/* THE ONLY WAY AN ALREADY-CREATED ROW GAINS AN ATTRIBUTION, which is most of them:
+          the create field can only attribute rows opened through this module. */}
+      {!open ? (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="mt-1 text-[10px] text-indigo-700 hover:underline"
+        >
+          {r.scope_use_case_id ? 'Change attribution' : 'Attribute to use case'}
+        </button>
+      ) : (
+        <AttributionForm
+          requestId={r.request_id}
+          initialAnchor={r.scope_use_case_id ?? ''}
+          initialReviewBody={r.review_body ?? ''}
+          gate={gate}
+          onCancel={() => setOpen(false)}
+          onAttributed={(note) => { setTruncationNote(note); setOpen(false); onAttributed(); }}
+        />
+      )}
+
+      {/* OUTSIDE the form, so closing the form does not hide the disclosure. */}
+      {truncationNote && (
+        <div className="mt-1.5 text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1.5 max-w-md">
+          {truncationNote}
+        </div>
+      )}
+    </>
+  );
+}
+
+/**
+ * The disclosure sentence for a truncated attribution history, or `null` when there is none.
+ *
+ * EXTRACTED AND EXPORTED AFTER A SURVIVING MUTATION. The relay used to be an inline ternary
+ * inside `submit`, which only runs against a real response, so replacing the whole
+ * expression with `false` - turning a disclosed truncation into a silent one - killed no
+ * test. A pure function can be graded directly, and the server's own note is preferred over
+ * the fallback so a reworded backend message reaches the screen unchanged.
+ *
+ * The bound exists because a loop of re-attributions would otherwise grow one item past the
+ * store's limit. It is REPORTED rather than applied quietly, because "which use case was
+ * this approval counted under last quarter" is exactly the question the dropped hops answer.
+ */
+export function attributionTruncationNote(res: ApprovalAttributionResult): string | null {
+  if (!res.attribute_history_truncated) return null;
+  return res.attribute_history_note
+    ?? 'Older attribution hops were dropped from this row to keep it inside the store’s '
+      + 'item limit. The CURRENT attribution is unaffected.';
+}
+
+/**
+ * Set or correct the attribution on one existing queue row. OPERATOR.
+ *
+ * ASYMMETRIC, matching the endpoint: it can SET or CORRECT and never CLEAR, which is why a
+ * blank anchor is a refusal here while being perfectly legitimate on the create form below.
+ * The server makes a blank a 422 for the same reason — an omitted value would be ambiguous
+ * ("leave it" or "clear it") rather than permissive.
+ *
+ * Seeded from the row so a CORRECTION opens on the current value rather than making the
+ * operator retype the thing they are about to change.
+ */
+export function AttributionForm({
+  requestId, initialAnchor, initialReviewBody, gate, onCancel, onAttributed,
+}: {
+  requestId: string;
+  initialAnchor: string;
+  initialReviewBody: string;
+  gate: RoleGate;
+  onCancel: () => void;
+  /** Called with the server's truncation note when the history bound was hit, else null. */
+  onAttributed: (truncationNote: string | null) => void;
+}) {
+  const [anchorInput, setAnchorInput] = useState(initialAnchor);
+  const [bodyInput, setBodyInput] = useState(initialReviewBody);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  // ONE PREDICATE, IMPORTED. `normalizeUcAnchor` is the only spelling of the anchor on this
+  // side of the wire; re-typing the regex here is what this repo has paid for repeatedly.
+  const normalizedAnchor = normalizeUcAnchor(anchorInput);
+  // THREE STATES, NOT TWO, because blank and malformed need different sentences.
+  const anchorBlocker =
+    anchorInput.trim() === ''
+      ? 'An attribution needs a use case id. This control sets or corrects one and cannot '
+        + 'clear one, so leaving it blank is ambiguous rather than permissive.'
+      : normalizedAnchor === null
+        ? `"${anchorInput.trim()}" is not a use case id. The form is uc- followed by exactly `
+          + '10 lowercase hex characters, and the server refuses anything else with a 422 — '
+          + 'so it is blocked here rather than sent and rejected.'
+        : null;
+
+  const submit = async () => {
+    // Belt and braces: the button is already disabled, and a keyboard submit must not get
+    // past the same check.
+    if (!normalizedAnchor) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const res = await approvalRequestsApi.attribute(requestId, normalizedAnchor, bodyInput);
+      // RELAYED, NOT SWALLOWED — see `attributionTruncationNote`, which is where the rule
+      // lives so that it can be graded without a real response.
+      onAttributed(attributionTruncationNote(res));
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-1.5 border border-slate-200 rounded-lg bg-slate-50/70 p-2.5 space-y-2 max-w-md">
+      <div className="text-[10px] text-slate-500">
+        Sets or corrects which use case this approval is about. It cannot clear an
+        attribution, and every change is appended to the row’s attribution history so a
+        correction says what it corrected.
+      </div>
+      <label className="block text-[10px] text-slate-600">
+        Use case id
+        <input
+          value={anchorInput}
+          onChange={(e) => setAnchorInput(e.target.value)}
+          placeholder="uc-0123456789"
+          aria-label="Use case id for attribution"
+          className="mt-0.5 w-full border border-slate-300 rounded px-2 py-1 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-400/40"
+        />
+      </label>
+      <label className="block text-[10px] text-slate-600">
+        Review body <span className="text-slate-400">(optional, max 120 chars)</span>
+        <input
+          value={bodyInput}
+          onChange={(e) => setBodyInput(e.target.value)}
+          maxLength={120}
+          placeholder="MRM Committee"
+          aria-label="Review body for attribution"
+          className="mt-0.5 w-full border border-slate-300 rounded px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-400/40"
+        />
+      </label>
+      {anchorBlocker && (
+        <div className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1.5">
+          {anchorBlocker}
+        </div>
+      )}
+      {/* THE BLOCKER SENTENCE, not just a dead button. `role-unknown` is its own state with
+          its own wording and must not read as read-only. */}
+      {!gate.allowed && gate.reason && (
+        <div className="text-[10px] text-slate-600 bg-white border border-slate-200 rounded px-2 py-1.5">
+          {gate.reason}
+        </div>
+      )}
+      {err && (
+        <div className="text-[10px] text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1.5">
+          {err}
+        </div>
+      )}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={submit}
+          disabled={!gate.allowed || anchorBlocker !== null || busy}
+          className="text-[11px] bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white px-2.5 py-1 rounded font-medium"
+        >
+          {busy ? 'Attributing…' : 'Attribute'}
+        </button>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="text-[11px] text-slate-500 hover:text-slate-800"
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // ─── Simulate — creates a request end-to-end, showing what a gated caller
 // would produce. Prefills against an existing policy when possible.
 
@@ -373,7 +684,25 @@ function SimulateForm({
   const [resourceId, setResourceId] = useState('agent-safety');
   const [action, setAction] = useState('deploy');
   const [justification, setJustification] = useState('Simulated request from the Approval Queue landing.');
+  // ── scope attribution on the CREATE path ──────────────────────────────────
+  // BLANK IS THE DEFAULT AND IT IS A LEGITIMATE ANSWER. An unattributed request is a fact,
+  // not an error, so an empty field must never block the submit; a pre-filled anchor would
+  // attribute every simulated request to whatever id happened to be typed first, which is
+  // the fabricated join the sparse-storage rule exists to prevent.
+  const [scopeUseCaseId, setScopeUseCaseId] = useState('');
+  const [reviewBody, setReviewBody] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  // VALIDATED CLIENT-SIDE, BUT ONLY WHEN NON-EMPTY. The server 422s a malformed anchor and
+  // accepts an omitted one, so the only thing worth blocking here is the malformed case —
+  // blocking blank would make "not attributed" unreachable from this form.
+  const scopeTyped = scopeUseCaseId.trim() !== '';
+  const normalizedScope = normalizeUcAnchor(scopeUseCaseId);
+  const scopeBlocker = scopeTyped && normalizedScope === null
+    ? `"${scopeUseCaseId.trim()}" is not a use case id. The form is uc- followed by exactly `
+      + '10 lowercase hex characters. Leave the field EMPTY to open an unattributed '
+      + 'request — that is a legitimate state, and most rows in this queue are in it.'
+    : null;
 
   useEffect(() => {
     approvalPoliciesApi.list().then((r) => setPolicies((r.policies || []).filter((p) => p.status === 'active'))).catch(() => setPolicies([]));
@@ -395,6 +724,14 @@ function SimulateForm({
         required_role: policy?.required_role || 'ADMIN',
         quorum: policy?.quorum || 1,
         sla_hours: policy?.sla_hours || 24,
+        // CONDITIONAL SPREAD, following this file's "only send what you have" convention —
+        // and here it is not just convention. Both attributes are stored SPARSELY: the
+        // backend omits the key rather than writing a sentinel, because "a sentinel in a
+        // join key is a fabricated join". `''` or `null` on the wire is at best a no-op and
+        // at worst a value a later reader treats as an attribution to nothing in
+        // particular, so neither is ever sent.
+        ...(normalizedScope ? { scope_use_case_id: normalizedScope } : {}),
+        ...(reviewBody.trim() ? { review_body: reviewBody.trim() } : {}),
       };
       await approvalRequestsApi.create(payload);
       onCreated();
@@ -434,7 +771,12 @@ function SimulateForm({
           <label className="text-xs font-semibold text-slate-700 mb-1 block">Resource kind</label>
           <select value={resourceKind} onChange={(e) => setResourceKind(e.target.value)}
             className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400/40">
-            {['application','harness','memory','mcp','a2a','identity'].map((k) => <option key={k} value={k}>{k}</option>)}
+            {/* Shared with the authoring form rather than restated here. This was an
+                inline six-element literal that omitted `model` -- the kind this very app
+                creates requests for from the Govern model Approval Pipeline -- plus the
+                three kinds the backend seeds policies for, so the simulator could not
+                reproduce a request the product issues in production. */}
+            {REQUEST_RESOURCE_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}
           </select>
         </div>
         <div>
@@ -444,6 +786,46 @@ function SimulateForm({
         </div>
       </div>
 
+      {/* ── scope attribution ──
+          The join that makes an approval decision countable by a use case's gate. Both
+          fields are optional and BOTH ARE SEPARATE QUESTIONS: without the review body,
+          "MRM committee review completed" and "approval decision recorded" become the same
+          question, which the gate table itself names as a defect. */}
+      <div className="grid grid-cols-2 gap-4">
+        <div>
+          <label className="text-xs font-semibold text-slate-700 mb-1 block" htmlFor="sim-scope-use-case-id">
+            Use case id <span className="text-slate-400 font-normal">(optional)</span>
+          </label>
+          <input
+            id="sim-scope-use-case-id"
+            value={scopeUseCaseId}
+            onChange={(e) => setScopeUseCaseId(e.target.value)}
+            placeholder="uc-0123456789 — leave empty for unattributed"
+            className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-emerald-400/40"
+          />
+        </div>
+        <div>
+          <label className="text-xs font-semibold text-slate-700 mb-1 block" htmlFor="sim-review-body">
+            Review body <span className="text-slate-400 font-normal">(optional, max 120 chars)</span>
+          </label>
+          <input
+            id="sim-review-body"
+            value={reviewBody}
+            onChange={(e) => setReviewBody(e.target.value)}
+            maxLength={120}
+            placeholder="MRM Committee"
+            className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400/40"
+          />
+        </div>
+      </div>
+      {/* AN INLINE BLOCKER RATHER THAN A SERVER 422. The whole request would be refused
+          over this one field, and the operator would have to infer which. */}
+      {scopeBlocker && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          {scopeBlocker}
+        </div>
+      )}
+
       <div>
         <label className="text-xs font-semibold text-slate-700 mb-1 block">Justification</label>
         <textarea value={justification} onChange={(e) => setJustification(e.target.value)} rows={2}
@@ -451,7 +833,7 @@ function SimulateForm({
       </div>
 
       <div className="flex items-center justify-end border-t border-slate-100 pt-4">
-        <button onClick={submit} disabled={submitting}
+        <button onClick={submit} disabled={submitting || scopeBlocker !== null}
           className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-sm font-medium px-5 py-2 rounded-lg">
           {submitting ? 'Submitting…' : 'Open request'}
         </button>

@@ -4,8 +4,20 @@
  * The gap this fills: the platform was threat-AWARE (OWASP T1–T17 tagged in the
  * risk register) but not threat-FIRST. Here you pick an autonomous capability
  * (web-search sub-agent, tool use, multi-agent delegation, code exec, …) and see
- * its OWASP threat exposure, the platform controls that mitigate each threat, the
- * residual after those controls, and any coverage gaps — before deployment.
+ * its OWASP threat exposure, which platform controls are RELEVANT to each threat,
+ * and which of those AVA has no surface for at all — before deployment.
+ *
+ * WHAT THIS PAGE NO LONGER CLAIMS
+ * -------------------------------
+ * It used to render a "Peak Residual Risk" tile and a per-threat residual column,
+ * computed as `inherent x 0.65 ^ (mapped controls AVA has a surface for)`. Nothing in
+ * that expression came from the reader's AWS account, so the figures were byte
+ * identical on every load, and the verdict chip they drove printed "Mitigated" next
+ * to a threat's own "gap" marker. The measured fleet reading is 0 of 7 agents with
+ * readable guardrail attachment protected, and 31 whose attachment cannot be read.
+ *
+ * So: inherent risk only, control chips labelled "surface exists" / "roadmap", and an
+ * explicit statement of where per-agent coverage actually IS measured.
  *
  * Grounded in OWASP Agentic AI — Threats & Mitigations v1.1 (T1–T17) and mapped
  * to the platform's real controls (guardrails, autonomy gate, A2A ceiling, HITL,
@@ -22,10 +34,11 @@ import {
   CAPABILITIES,
   scoreCapability,
   capabilityExposure,
-  threatRag,
+  inherentBand,
   threatMeta,
   threatName,
   CONTROLS,
+  COVERAGE_NOT_MEASURED,
   MAESTRO_LAYERS,
   MAESTRO_CROSS_LAYER,
   type ControlId,
@@ -36,12 +49,26 @@ const tooltipStyle = {
   borderRadius: 8, fontSize: 12, color: '#0f172a', boxShadow: '0 4px 12px rgba(15,23,42,0.08)',
 };
 
-const ragBadge: Record<string, string> = {
-  green: 'bg-emerald-100 text-emerald-700',
-  amber: 'bg-amber-100 text-amber-700',
-  red: 'bg-rose-100 text-rose-700',
+/**
+ * Inherent-severity presentation.
+ *
+ * There is deliberately no emerald arm. The previous `ragBadge` graded a FABRICATED
+ * residual and its green arm was labelled "Mitigated", so T17 Supply Chain
+ * Compromise — whose only non-roadmap control is a content-safety filter — rendered
+ * an emerald "Mitigated" chip in the same cell as its own "gap" marker. These bands
+ * describe exposure BEFORE controls; nothing in this column asserts a control works.
+ */
+const bandBadge: Record<string, string> = {
+  moderate: 'bg-slate-100 text-slate-600',
+  elevated: 'bg-amber-100 text-amber-700',
+  severe: 'bg-rose-100 text-rose-700',
 };
-const ragDot: Record<string, string> = { green: '#10b981', amber: '#f59e0b', red: '#ef4444' };
+const bandLabel: Record<string, string> = {
+  moderate: 'Moderate',
+  elevated: 'Elevated',
+  severe: 'Severe',
+};
+const bandDot: Record<string, string> = { moderate: '#94a3b8', elevated: '#f59e0b', severe: '#ef4444' };
 
 export default function ThreatModeling() {
   const [view, setView] = useState<'capability' | 'maestro'>('capability');
@@ -53,16 +80,12 @@ export default function ThreatModeling() {
   // All distinct controls referenced by this capability's threats.
   const usedControlIds = Array.from(new Set(cap.threats.flatMap(t => t.controls))) as ControlId[];
 
-  const inherentVsResidual = scored.map(s => ({
-    name: s.threat,
-    inherent: s.inherent,
-    residual: s.residual,
-  }));
+  const inherentByThreat = scored.map(s => ({ name: s.threat, inherent: s.inherent }));
 
   return (
     <GovernPageLayout
       title="Threat Modeling"
-      description="See how agents can be attacked — decompose by MAESTRO layer or capability, map to OWASP Agentic threats, and track control coverage and gaps."
+      description="See how agents can be attacked — decompose by MAESTRO layer or capability, map to OWASP Agentic threats, and see which mitigating controls AVA ships a surface for. Inherent risk only; per-agent control coverage is measured in Trust Stack and Agentic Fleet, not here."
       badge={<MockDataBadge integration="MAESTRO (CSA) · OWASP Agentic AI Threats v1.1" />}
       backPath="/govern/safety"
       backLabel="AI Safety"
@@ -158,43 +181,72 @@ export default function ThreatModeling() {
 
       <p className="text-[12px] text-slate-600 max-w-3xl mb-4">{cap.description}</p>
 
-      {/* Exposure summary */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-        <StatCard label="Threats Modeled" value={scored.length} variant="info" sub="OWASP T-codes" />
-        <StatCard label="Peak Inherent Risk" value={exposure.inherentMax} variant="muted" sub="L×I, max 25" />
-        <StatCard label="Peak Residual Risk" value={exposure.residualMax} variant={threatRag(exposure.residualMax) === 'red' ? 'danger' : threatRag(exposure.residualMax) === 'amber' ? 'warning' : 'success'} sub="after controls" />
-        <StatCard label="Coverage Gaps" value={exposure.gaps} variant={exposure.gaps ? 'danger' : 'success'} sub="threats w/ unbuilt control" />
+      {/* Coverage-not-measured notice. This has to sit ABOVE the numbers: the whole
+          failure mode was a reader taking a control inventory for a fleet reading. */}
+      <div className="mb-5 rounded-xl border border-amber-300 bg-amber-50/70 px-4 py-3">
+        <div className="flex items-start gap-2.5">
+          <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-amber-900">Inherent risk only — control coverage is not measured here</div>
+            <p className="text-[11px] text-amber-800 mt-0.5 max-w-3xl">{COVERAGE_NOT_MEASURED.note}</p>
+            <div className="flex flex-wrap items-center gap-2 mt-2">
+              <span className="text-[10px] text-amber-700 font-medium">Measured coverage lives here:</span>
+              {COVERAGE_NOT_MEASURED.measuredAt.map(m => (
+                <Link
+                  key={m.to}
+                  to={m.to}
+                  className="text-[10px] font-medium px-2 py-0.5 rounded bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 transition-colors"
+                >
+                  {m.label} →
+                </Link>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
 
-      {/* Inherent vs residual chart */}
+      {/* Exposure summary. No residual tile — see the file header. */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+        <StatCard label="Threats Modeled" value={scored.length} variant="info" sub="OWASP T-codes" />
+        <StatCard label="Peak Inherent Risk" value={exposure.inherentMax} variant={inherentBand(exposure.inherentMax) === 'severe' ? 'danger' : 'warning'} sub="likelihood × impact, max 25" />
+        <StatCard label="Mean Inherent Risk" value={exposure.meanInherent} variant="muted" sub={`across ${scored.length} threats`} />
+        <StatCard label="Controls With No Surface" value={exposure.gaps} variant={exposure.gaps ? 'danger' : 'muted'} sub="threats mapping to a roadmap control" />
+      </div>
+
+      {/* Inherent risk chart */}
       <div className="grid grid-cols-1 lg:grid-cols-[2fr_1fr] gap-4 mb-6">
         <div className="bg-white rounded-xl border border-slate-200 p-5">
-          <h3 className="text-sm font-semibold text-slate-900 mb-3">Inherent vs Residual Risk by Threat</h3>
+          <h3 className="text-sm font-semibold text-slate-900">Inherent Risk by Threat</h3>
+          <p className="text-[11px] text-slate-500 mb-3">Likelihood × impact for this capability, before any control. No residual series — nothing on this page measures control effectiveness.</p>
           <ResponsiveContainer width="100%" height={240}>
-            <BarChart data={inherentVsResidual} margin={{ left: 4, right: 8 }}>
+            <BarChart data={inherentByThreat} margin={{ left: 4, right: 8 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
               <XAxis dataKey="name" tick={{ fill: '#475569', fontSize: 10 }} />
               <YAxis domain={[0, 25]} tick={{ fill: '#94a3b8', fontSize: 10 }} />
               <Tooltip contentStyle={tooltipStyle} />
-              <Bar dataKey="inherent" fill="#cbd5e1" radius={[4, 4, 0, 0]} name="Inherent" />
-              <Bar dataKey="residual" fill="#6366f1" radius={[4, 4, 0, 0]} name="Residual (after controls)" />
+              <Bar dataKey="inherent" fill="#6366f1" radius={[4, 4, 0, 0]} name="Inherent (L×I)" />
             </BarChart>
           </ResponsiveContainer>
           <div className="flex items-center gap-4 mt-1 text-[11px] text-slate-600">
-            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-slate-300" />Inherent</span>
-            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-indigo-500" />Residual (after controls)</span>
+            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-indigo-500" />Inherent (likelihood × impact)</span>
           </div>
         </div>
         <div className="bg-white rounded-xl border border-slate-200 p-5">
-          <h3 className="text-sm font-semibold text-slate-900 mb-3">Mitigating Controls</h3>
+          <h3 className="text-sm font-semibold text-slate-900">Relevant Controls</h3>
+          <p className="text-[11px] text-slate-500 mb-3">Whether AVA ships a surface for the control — not whether it is attached to your agents.</p>
           <div className="space-y-1.5">
             {usedControlIds.map(id => {
               const c = CONTROLS[id];
               return (
-                <Link key={id} to={c.to} className="flex items-center justify-between p-2 bg-slate-50 rounded-lg hover:bg-slate-100 transition-colors">
+                <Link key={id} to={c.to} className="flex items-center justify-between gap-2 p-2 bg-slate-50 rounded-lg hover:bg-slate-100 transition-colors">
                   <span className="text-xs font-medium text-slate-800">{c.name}</span>
-                  <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${c.built ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
-                    {c.built ? 'built' : 'roadmap'}
+                  <span
+                    className={`text-[9px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap ${c.built ? 'bg-slate-200 text-slate-700' : 'bg-amber-100 text-amber-700'}`}
+                    title={c.built
+                      ? 'AVA ships a surface for this control. This is NOT a statement that it is attached to, or enforced on, any agent in your fleet.'
+                      : 'AVA ships no surface for this control today.'}
+                  >
+                    {c.built ? 'surface exists' : 'roadmap'}
                   </span>
                 </Link>
               );
@@ -206,23 +258,22 @@ export default function ThreatModeling() {
       {/* Threat × control matrix */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         <div className="px-5 py-3 border-b border-slate-100">
-          <h3 className="text-sm font-semibold text-slate-900">Threat → Control Mapping</h3>
-          <p className="text-[11px] text-slate-500 mt-0.5">Each threat's residual is reduced by the built controls mapped to it. Amber controls are roadmap (don't yet reduce residual).</p>
+          <h3 className="text-sm font-semibold text-slate-900">Threat → Relevant Controls</h3>
+          <p className="text-[11px] text-slate-500 mt-0.5">The controls that would mitigate each threat, and whether AVA ships a surface for them. The severity column grades INHERENT exposure; it is withheld entirely for any threat whose control set has a roadmap gap, because a band there would read as a verdict on a control that does not exist.</p>
         </div>
         <table className="w-full text-sm">
           <thead>
             <tr className="bg-slate-50/80 text-[10px] text-slate-500 uppercase tracking-wide">
               <th scope="col" className="px-4 py-2.5 text-left font-medium">Threat</th>
-              <th scope="col" className="px-4 py-2.5 text-center font-medium">Inherent</th>
-              <th scope="col" className="px-4 py-2.5 text-center font-medium">Residual</th>
-              <th scope="col" className="px-4 py-2.5 text-left font-medium">Mitigating Controls</th>
-              <th scope="col" className="px-4 py-2.5 text-center font-medium">Status</th>
+              <th scope="col" className="px-4 py-2.5 text-center font-medium">Inherent (L×I)</th>
+              <th scope="col" className="px-4 py-2.5 text-left font-medium">Relevant Controls</th>
+              <th scope="col" className="px-4 py-2.5 text-center font-medium">Inherent Severity</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {scored.map(s => {
               const meta = threatMeta(s.threat);
-              const rag = threatRag(s.residual);
+              const band = inherentBand(s.inherent);
               return (
                 <tr key={s.threat} className="hover:bg-slate-50/40 align-top">
                   <td className="px-4 py-3">
@@ -232,11 +283,10 @@ export default function ThreatModeling() {
                     </div>
                     {meta && <div className="text-[10px] text-slate-500 max-w-md mt-0.5">{meta.description}</div>}
                   </td>
-                  <td className="px-4 py-3 text-center tabular-nums text-slate-400">{s.inherent}</td>
                   <td className="px-4 py-3 text-center">
                     <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full" style={{ background: ragDot[rag] }} />
-                      <span className="tabular-nums font-semibold text-slate-800">{s.residual}</span>
+                      <span className="w-2 h-2 rounded-full" style={{ background: bandDot[band] }} />
+                      <span className="tabular-nums font-semibold text-slate-800">{s.inherent}</span>
                     </span>
                   </td>
                   <td className="px-4 py-3">
@@ -249,10 +299,22 @@ export default function ThreatModeling() {
                     </div>
                   </td>
                   <td className="px-4 py-3 text-center">
-                    <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${ragBadge[rag]}`}>
-                      {rag === 'green' ? 'Mitigated' : rag === 'amber' ? 'Monitor' : 'Elevated'}
-                    </span>
-                    {s.coverageGap && <div className="text-[9px] text-amber-600 mt-1">gap</div>}
+                    {/* Verdict suppressed on a coverage gap. T17 Supply Chain Compromise
+                        used to print an emerald "Mitigated" here next to its own "gap"
+                        marker, with Bedrock Guardrails — a content-safety filter — as its
+                        only non-roadmap control. */}
+                    {s.coverageGap ? (
+                      <span
+                        className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 cursor-help"
+                        title={`No severity band is shown: ${s.controls.filter(c => !c.built).map(c => c.name).join(', ')} ${s.controls.filter(c => !c.built).length === 1 ? 'is' : 'are'} roadmap, so this threat's control set is incomplete in AVA today.`}
+                      >
+                        Coverage gap
+                      </span>
+                    ) : (
+                      <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${bandBadge[band]}`}>
+                        {bandLabel[band]}
+                      </span>
+                    )}
                   </td>
                 </tr>
               );

@@ -334,7 +334,7 @@ export const FLEET_GUIDE = {
     quickLinks: [
       { label: 'Agent Registry', path: '/govern/agents' },
       { label: 'Risk Dashboard', path: '/govern/risk' },
-      { label: 'Guardrails', path: '/govern/guardrails' },
+      { label: 'Guardrails', path: '/secure/guardrails' }, // not /govern/guardrails - no such route, it fell to the catch-all redirect
     ],
   },
   goLive: {
@@ -517,12 +517,66 @@ export const MODELS_GUIDE = {
   module: 'models',
   title: 'Model Management',
   summary: 'Populate the model registry and evaluations from Bedrock + a metadata store',
+  // REWRITTEN 2026-11-03, for two reasons beyond the tab rename.
+  //
+  // 1. IT NAMED FOUR TABS THAT NO LONGER EXIST. This guide renders on the Model
+  //    Management page ABOVE the tab bar, so it was instructing the reader to visit
+  //    "Registry", "Explainability & Fairness", "Monitoring", "Governance" and
+  //    "Lifecycle" on a screen whose tabs are now Overview / Inventory / Evaluate /
+  //    Approve / Operate / Enforce / Evidence. The steps now match the tab bar beneath
+  //    them and follow the control loop in order.
+  //
+  // 2. STEP 3 REPUBLISHED A DELETED FABRICATION: "a cleared / conditional / blocked
+  //    verdict mapped to SageMaker ModelApprovalStatus". There is no such mapping and
+  //    there cannot be -- a SageMaker model package carries no Bedrock model id, which is
+  //    why the join was removed and the approval decision moved to the approval store
+  //    (DynamoDB `fsi-control-plane-approval-requests`). The verdict is also not
+  //    three-state: it is FOUR-state (pass / fail / undecidable / not_evaluated), judged
+  //    against thresholds that are POLICY rather than measurement. Collapsing
+  //    not_evaluated into "blocked" would make an unexamined model and a failing model
+  //    render identically.
+  //
+  // Keep this in step with `CORE_MODULES` and the tab list in ModelManagement.tsx. A
+  // guide that names a tab which does not exist is worse than no guide.
   howToUse: {
     steps: [
-      { title: 'Register', desc: 'Browse the model catalog with risk tiers, compliance status, and ownership in the Registry.' },
-      { title: 'Evaluate', desc: 'Pick a model, then run the evaluation suite: Evaluations (LLM-as-judge), RAG Evaluation, and Explainability & Fairness — the selected model carries across all three.' },
-      { title: 'Gate', desc: 'The Deployment Gate aggregates eval, safety, RAG, and fairness into a cleared / conditional / blocked verdict mapped to SageMaker ModelApprovalStatus.' },
-      { title: 'Operate', desc: 'Track drift in Monitoring, attestations in Governance, and versions/sunset in Lifecycle. (Evaluating an agent? See Agentic Evals in Agent Registry.)' },
+      // RENAMED AND REWRITTEN 2026-11-10, and the rename was the smaller half.
+      //
+      // It was titled 'Overview' while the tab bar beneath it read 'Dashboard' — a wording
+      // defect pinned by `test_model_tab_ia` as a named exception, which is now closed.
+      //
+      // THE DESCRIPTION WAS ALSO ABOUT THE WRONG TAB. It described the five-stage drop-off
+      // and "click to drill into that list", which is the PIPELINE tab's content and has
+      // been since the split. So a reader following the guide's first step looked for a
+      // funnel on a page showing totals and spend. It also rendered two words this module
+      // bans from user-visible text, in a `title:`/`desc:` pair the jargon scan did not
+      // reach — the scan covers `label:` and `hint:` and now covers these two as well,
+      // which is how they were found.
+      { title: 'Dashboard', desc: 'The front door: how large the estate is, what it costs, and what needs attention. Spend is joined to governance state here, so the question it answers is how much money is going to models nobody has signed off. Cost comes from Cost Explorer over a six month window while a model counts as in production from the last 30 days of invocations, and both windows are named on screen.' },
+      { title: 'Pipeline', desc: 'The seven stages every model passes through, with the count at each and the drop between them. Each stage carries the findings that belong to it rather than listing them separately, and six of the seven offer an action. Click a stage to see its models, then a row for the full model dossier.' },
+      { title: 'Inventory', desc: 'What you have, with the provider lifecycle joined: AWS marks a model LEGACY on one date and ends its life on another, 181-185 days later. The sunset countdown reads the second.' },
+      { title: 'Evaluate', desc: 'Submit Bedrock evaluation jobs from here, then read the scores grouped by metric set — a 12-metric run and a 4-metric run are not comparable, so there is no global rank. The gate verdict is four-state and echoes the policy thresholds it was judged against.' },
+      // "published on the Overview tab" until 2026-11-10. That tab is an alias now, so the
+      // guide was pointing a reader at a label the bar does not show - the same defect as
+      // its own first step's title, one line down and in prose where no gate looked.
+      { title: 'Approve', desc: 'The recorded deploy decision, read from the approval store. This is a record, not a control: an approval does not gate invocation, and the gap between what is approved and what is running is published on the Dashboard.' },
+      { title: 'Operate', desc: 'What is actually being invoked, by which inference profile or prompt router, with drift and cost. Production use is decided by the modelId field of /aws/bedrock/model-invocations over 30 days, not by a metric dimension.' },
+      // CORRECTED 2026-11-14. This read "Built and refusing ... So nothing is attached and
+      // nothing today stops a model ... from being invoked." BOTH claims were false by the
+      // time anyone read them: "refusing" died on 2026-11-11 when two unsatisfiable guards
+      // were narrowed and the act ran on nine roles, and "nothing is attached" died on
+      // 2026-11-13 when a canary attach landed on `soc-agent-bedrock-role` — verifiable
+      // with `iam:GetRolePolicy`, and the plan route now measures it as `attached: true`.
+      //
+      // IT NO LONGER ASSERTS AN ATTACHMENT STATE AT ALL, which is the only honest option
+      // for a static guide string: this is rendered from a constant with no access to the
+      // plan, so any claim it makes about what is attached right now is a guess that goes
+      // stale the next time an operator acts. The capability is durable; the state is not.
+      { title: 'Enforce', desc: 'The only stage that prevents rather than observes. The control attaches an inline IAM Deny on model invocation to the roles that invoke, requires ADMIN, and defaults to a dry run; it is proven to prevent — the same statement allowed a call before it was attached and produced an explicit deny after. Whether it is attached right now, and to which roles, is measured on the Enforce tab rather than asserted here. Its reach is per-principal, so it is a floor rather than a total.' },
+      // "vanishing from the population" until 2026-11-10 — the THIRD banned word found in
+      // this one guide, and the first that the new block-level scan caught on its own
+      // rather than being found by hand while fixing something else.
+      { title: 'Evidence', desc: 'What you hand an auditor: attestations, explainability and fairness, and the decommission register — including models retired deliberately, which stay on the record rather than vanishing from the model list.' },
     ],
     quickLinks: [
       { label: 'Agent Registry', path: '/govern/agents' },
@@ -531,17 +585,29 @@ export const MODELS_GUIDE = {
     ],
   },
   goLive: {
+    // The services the module ACTUALLY reads, traced to the endpoints on 2026-11-03.
+    // Langfuse was listed here and is not on the model path at all -- drift and usage come
+    // from CloudWatch Logs Insights over /aws/bedrock/model-invocations. Listing a service
+    // the module does not call makes a go-live checklist ask for access nobody needs.
     services: [
       { name: 'Bedrock ListFoundationModels', required: true },
       { name: 'Bedrock Model Evaluation', required: true },
-      { name: 'Langfuse' },
-      { name: 'Metadata DB' },
+      { name: 'CloudWatch Logs Insights (/aws/bedrock/model-invocations)', required: true },
+      { name: 'S3 (evaluation job output)', required: true },
+      { name: 'DynamoDB (approval + decommission decision store)' },
+      { name: 'Bedrock inference profiles / prompt routers' },
     ],
     steps: [
-      'Sync available models via Bedrock ListFoundationModels and enrich with a metadata DB (tier, owner, attestation).',
-      'Run Bedrock Model Evaluation jobs for safety/quality/latency scores.',
-      'Stream production telemetry from Langfuse for drift and monitoring.',
-      'Replace mock MODELS / MODEL_DETAILS with the registry + evaluation results.',
+      'Sync the candidate pool from Bedrock ListFoundationModels across every governed region, plus the inference-profile list — 7 models on this account are reachable only through a profile and absent from the catalog.',
+      'Submit Bedrock Model Evaluation jobs and read their output from S3. Jobs not read before the leaderboard deadline leave the evaluated count a FLOOR, which the response says.',
+      'Grant CloudWatch Logs Insights on /aws/bedrock/model-invocations for production use and drift. A metric-dimension read is NOT equivalent: its ~14-day horizon reported 0 deprecated models in production where the 30-day log read finds 1.',
+      'Provision the decision store (DynamoDB) so approvals and decommissions are recorded. Until it exists, approval state is UNKNOWN rather than "nobody approved anything" — different findings, and only one is an indictment.',
+      // CORRECTED 2026-11-14 for the same two stale claims as the Enforce card above
+      // ("refusing", dead 2026-11-11; "nothing is attached", dead 2026-11-13). This one is
+      // a GO-LIVE prerequisite line, so the thing it has to get right is what an operator
+      // must still DO — and that is unchanged: decide the scope and attach deliberately.
+      // The previous wording made it sound like a capability gap rather than a decision.
+      'Enforcement is a DECISION, not a go-live blocker. The control is built and proven to prevent; a canary attach has been exercised and verified. What remains is choosing the scope and attaching deliberately — the Enforce tab measures what is attached right now rather than assuming it. Note the reach is per-principal, so a role created after the write is not covered.',
     ],
     docs: [
       { label: 'Bedrock Model Evaluation', url: 'https://docs.aws.amazon.com/bedrock/latest/userguide/model-evaluation.html' },
@@ -593,16 +659,46 @@ export const RISK_GUIDE = {
   },
 };
 
+/**
+ * AUDIT_GUIDE — rendered by AuditIncidents.tsx, and the `summary` is visible WHILE COLLAPSED,
+ * so every string here is on screen on /govern/audit at all times.
+ *
+ * FOUR OVERCLAIMS WERE REMOVED HERE, each one contradicted by the page that renders it:
+ *
+ *   1. summary: "Build the activity feed and evidence bundles from real audit events".
+ *      There are no evidence bundles. `exportEvidenceBundle` in AuditIncidents.tsx
+ *      deliberately makes NO integrity claim — its own format string is
+ *      "AVA Audit Event Export v2 (unattested)" — after a 32-byte crypto.getRandomValues()
+ *      value shipped labelled `algorithm: 'SHA-256'`.
+ *   2. "Track Risk Trends — Monitor 30-day risk trends across compliance, security, and
+ *      operational domains." That chart is GONE. `RISK_TREND_30D` was a pure sine formula
+ *      and was deleted; the replacement (`bucketEventsByDay`) plots two series an audit event
+ *      can actually support — events per day and critical-or-high per day. There are no
+ *      "compliance / security / operational" domain series and there never were measured ones.
+ *   3. "Export Evidence — Generate audit reports and incident timelines for regulatory
+ *      review." The export is ONE event, client-side, as JSON. It is not a report, not a
+ *      timeline, and not something to hand a regulator.
+ *   4. goLive step: "Generate signed evidence bundles (SHA-256) from CloudTrail records on
+ *      demand." This is the hardest one to spot because goLive is forward-looking and so a
+ *      capability AVA lacks is legitimate there. It still had to change: it named SHA-256
+ *      signing as a step you could reach by wiring up CloudTrail, when the actual blocker is
+ *      that a digest has to be computed SERVER-SIDE over the stored record AT WRITE TIME.
+ *      A browser-side hash over data the browser just assembled proves nothing, which is the
+ *      trap the random-number defect fell into. The step now says what the real work is.
+ *
+ * Rule of thumb for anything added below: this object is read by someone deciding whether to
+ * trust the page. It must not promise more than the page's own disclaimers allow.
+ */
 export const AUDIT_GUIDE = {
   module: 'audit',
   title: 'Audit & Incidents',
-  summary: 'Build the activity feed and evidence bundles from real audit events',
+  summary: 'Read the governance activity feed from the audit log — exports are unattested',
   howToUse: {
     steps: [
       { title: 'Review Audit Trail', desc: 'See all governance events: approvals, policy changes, model updates, access logs.' },
       { title: 'Investigate Incidents', desc: 'Drill into security incidents, policy violations, and anomalies.' },
-      { title: 'Track Risk Trends', desc: 'Monitor 30-day risk trends across compliance, security, and operational domains.' },
-      { title: 'Export Evidence', desc: 'Generate audit reports and incident timelines for regulatory review.' },
+      { title: 'Track Event Volume', desc: 'Events per day and critical-or-high per day over the 30 days ending at the newest event. Counts are a floor — the audit API caps the list it returns.' },
+      { title: 'Export One Event', desc: 'Download a single audit event as JSON. Client-side and unattested: no signature, no integrity digest, no chain of custody.' },
     ],
     quickLinks: [
       { label: 'Compliance Center', path: '/govern/compliance' },
@@ -621,7 +717,10 @@ export const AUDIT_GUIDE = {
     steps: [
       'Centralize CloudTrail across accounts into a logging account / S3 + Athena.',
       'Route governance-relevant events through EventBridge into the activity feed.',
-      'Generate signed evidence bundles (SHA-256) from CloudTrail records on demand.',
+      'Add a server-side digest computed over each audit record AT WRITE TIME, then sign it. '
+        + 'A hash computed in the browser only covers what the browser just assembled, so it '
+        + 'is not evidence of what the platform recorded — this is the prerequisite for any '
+        + 'integrity claim, and until it exists exports stay unattested.',
       'Replace mock AUDIT_EVENTS with the queried CloudTrail / EventBridge stream.',
     ],
     docs: [
@@ -676,7 +775,13 @@ export const SAFETY_GUIDE = {
       { title: 'Assess', desc: 'Read the RAI Coverage Rubric across AWS\'s 8 Responsible-AI dimensions, then decompose exposure with MAESTRO threat modeling.' },
       { title: 'Prevent', desc: 'Gate deployment on the Frontier Capability Thresholds register — per-model CBRN/cyber/autonomy attestation (FMSF, RSP, Preparedness).' },
       { title: 'Assure', desc: 'Evidence safety with GSN/CAE Safety Cases and continuous Red-Team & Safety Evals (HarmBench, WMDP, AILuminate, Cybench).' },
-      { title: 'Respond', desc: 'Manage incidents and near-misses with EU AI Act Article 73 reporting clocks (2/10/15-day).' },
+      /* "near-misses" removed: the merge into operations/IncidentManagement.tsx retired the
+         second incident domain model, and `near-miss` was one of its severity values with no
+         equivalent in the surviving Critical/High/Medium/Low store. A near miss is also, by
+         definition, NOT a serious incident under EU AI Act Art. 3(49), so advertising it in
+         the same breath as the Art. 73 clocks was doubly wrong. See App.tsx's
+         "RETIRED SURFACE, LIVE ROUTE" comment for the full migration record. */
+      { title: 'Respond', desc: 'Manage incidents with EU AI Act Article 73 reporting clocks (2/10/15-day).' },
     ],
     quickLinks: [
       { label: 'Risk Management', path: '/govern/risk' },
@@ -876,13 +981,13 @@ export const DATA_MATURITY_GUIDE = {
 export const DATA_METADATA_GUIDE = {
   module: 'data-metadata',
   title: 'Metadata Management',
-  summary: 'RAG metadata schemas for knowledge base ingestion with extraction statistics',
+  summary: 'Live Bedrock Knowledge Base inventory, plus RAG metadata schema templates authored here',
   howToUse: {
     steps: [
       { title: 'Browse Schemas', desc: 'Review cataloged metadata schemas with attributes, types, and filter configurations.' },
-      { title: 'Check Coverage', desc: 'Monitor extraction coverage and identify documents missing required metadata.' },
+      { title: 'Read the KB Inventory', desc: 'Knowledge bases, data sources, vector stores and embedding models are read live from Bedrock. Per-document extraction counts and confidence scores are NOT reported by Bedrock, so none are shown.' },
       { title: 'Use Filters', desc: 'Apply pre-built RAG filters in your Bedrock Knowledge Base queries for targeted retrieval.' },
-      { title: 'Track Extractions', desc: 'Review recent extractions with confidence scores and attribute counts.' },
+      { title: 'Check Scope', desc: 'The Knowledge Bases in Scope table lists each KB with its status, vector store, embedding model and data-source count.' },
     ],
     quickLinks: [
       { label: 'Data Governance Hub', path: '/govern/data' },
@@ -902,8 +1007,8 @@ export const DATA_METADATA_GUIDE = {
       'Define metadata schemas in the Knowledge Base data source configuration.',
       'Use Amazon Comprehend for automated entity and attribute extraction from documents.',
       'Store schema definitions in Glue Data Catalog for centralized governance.',
-      'Replace mock METADATA_SCHEMAS with Knowledge Base listDataSources and getDataSource APIs.',
-      'Pull METADATA_EXTRACTION_STATS from Knowledge Base ingestion job metrics.',
+      'Replace the authored METADATA_SCHEMAS templates with Knowledge Base listDataSources and getDataSource APIs. (The KB inventory itself is already live.)',
+      'Per-document extraction statistics would need Knowledge Base ingestion-job metrics. The fabricated METADATA_EXTRACTION_STATS constant that used to stand in for them has been deleted - do not reintroduce a stand-in.',
     ],
     docs: [
       { label: 'Bedrock Knowledge Bases', url: 'https://docs.aws.amazon.com/bedrock/latest/userguide/knowledge-base.html' },
@@ -1088,10 +1193,10 @@ export const AGENT_EVAL_GUIDE = {
   summary: 'Evaluate agent behavior with AgentCore evaluators across session, trace, and tool scopes',
   howToUse: {
     steps: [
-      { title: 'Choose Evaluators', desc: 'Select from session-level (goal success), trace-level (response quality), and tool-level (selection accuracy) evaluators.' },
+      { title: 'Choose Evaluators', desc: 'Pick from the account’s live evaluator catalog (bedrock-agentcore-control:ListEvaluators), scoped SESSION, TRACE or TOOL_CALL.' },
       { title: 'Run on Runtime', desc: 'Execute evaluations against deployed AgentCore runtimes using on-demand, online, or batch modes.' },
-      { title: 'Inspect Scenarios', desc: 'Drill into per-scenario results with trajectory visualization, assertions, and judge reasoning.' },
-      { title: 'Track Drift', desc: 'Compare against locked baselines to detect regressions and trigger quality-monitor alerts.' },
+      { title: 'Read the session count, not the status', desc: 'A run can report COMPLETED having evaluated zero sessions. The verdict here comes from whether a score exists, never from the status.' },
+      { title: 'Check the framework', desc: 'Built-in evaluators need a span scope from a supported agent framework (e.g. Strands). An agent calling bedrock-runtime directly via boto3 emits none, so it can never be scored.' },
     ],
     quickLinks: [
       { label: 'Agent Registry', path: '/govern/agents' },
@@ -1106,11 +1211,11 @@ export const AGENT_EVAL_GUIDE = {
       { name: 'OpenTelemetry' },
     ],
     steps: [
-      'Deploy agents to Bedrock AgentCore with OpenTelemetry/OpenInference tracing enabled.',
+      'Build the agent on a SUPPORTED AGENT FRAMEWORK (e.g. Strands). This is a hard prerequisite, not a recommendation: built-in evaluators read the framework span scope, and a boto3-only agent emits none, so its evaluations complete having scored nothing.',
+      'Deploy to Bedrock AgentCore with OpenTelemetry/OpenInference tracing enabled.',
       'Configure CloudWatch Logs as the trace destination for AgentCore evaluations.',
-      'Run AgentCore Evaluate API jobs with your evaluator set and test scenarios.',
-      'Store baseline evaluation results and configure drift thresholds for regression detection.',
-      'Replace mock AGENT_EVAL_JOBS with AgentCore evaluation job results and CloudWatch trace queries.',
+      'Run a batch evaluation with your evaluator set, then confirm totalNumberOfSessions is non-zero — a COMPLETED run with zero sessions produced no measurement.',
+      'Optionally add an online evaluation config to score continuously rather than per batch.',
     ],
     docs: [
       { label: 'AgentCore Evaluations', url: 'https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/evaluations.html' },

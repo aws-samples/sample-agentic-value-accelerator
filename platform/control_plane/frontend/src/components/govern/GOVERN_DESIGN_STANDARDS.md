@@ -1,4 +1,200 @@
+# Govern Design Standards
+
+> ## STATUS — 2026-10-26. Read this before anything below it.
+>
+> **This file is two different things, and only the first is normative.**
+>
+> - **Section 0** (immediately below) is the **current standard**. It is maintained to match
+>   present practice, and it is what you follow when writing Govern UI. It is the only part
+>   of this file you should cite as "the standard".
+> - **Everything after Section 0** is an **append-only log of dated design reviews**
+>   (2026-09-02, 2026-08-31 x2, 2026-07-22), newest first. Each is a point-in-time snapshot
+>   of a specific branch delta. They are kept as history because they record *why* a rule
+>   exists. **Do not read their findings as current state** — most have been remediated. The
+>   outcome of each review's MUST-FIX list is recorded in Section 0.4 with today's evidence.
+>
+> **What changed since the newest review section (2026-09-02):** the honesty doctrine — which
+> this file did not previously state at all — became the module's primary design standard, and
+> it is now Section 0.1. `ProvenanceBadge` was added as the preferred three-arm badge and
+> `LiveDataBadge` gained a `live` prop; the badge-prop line in the 2026-08-31 section
+> (`LiveDataBadge({ source?, detail? })`) is therefore **incomplete as of today** — see
+> Section 0.2 for the real signatures. AI Ops was restructured into three persona workspaces.
+>
+> **Known gap in this file:** it has never covered layout/composition for the three persona
+> workspaces (`/govern/operations/{operator,assurance,executive}`), nor chart/`dataviz`
+> conventions beyond "use Recharts". Both are unwritten standards.
+
+---
+
+# Section 0 — Current normative standards
+
+**Last verified:** 2026-10-26. Every count in this section was measured on that date by the
+command or predicate stated beside it. A figure without a predicate is not a standard, it is
+a rumour.
+
+## 0.1 Data honesty — the primary standard
+
+This outranks every visual rule in this file. A pixel-perfect card that renders a fabricated
+number is a worse defect than a blank-rendering icon.
+
+- **An unmeasured input is EXCLUDED, never defaulted and never zeroed.** Emit `null` /
+  `None`. Not `0`, not `'—'` in the data layer, not a last-known value.
+- **A failed read must never be indistinguishable from a measured zero — and a measured zero
+  must survive.** Both directions are defects. A successful call that returns no rows means
+  the integration works and the estate is clean; rendering that as "disconnected" is the same
+  class of lie as the reverse. See the `connected_empty` status in
+  `DataSourceIndicator.tsx:198` for the canonical treatment.
+- **Three buckets, never two.** `measured + unmeasured == total`. If a surface can only
+  express "good" and "bad", it is wrong by construction. Unprobeable items are excluded from
+  BOTH sides of a ratio and surfaced separately (`DataSourceIndicator.tsx:22-34` states the
+  counting rules; they must stay in sync with the backend's `summarize`).
+- **`live` is a FLOOR, not a verdict, and it should carry a measured/attempted COUNT.**
+  "Live" means "at least this much was measured". Never borrow one payload's liveness flag
+  for another payload's tiles.
+- **Existence is not coverage.** A resource existing is not a control working. A count of
+  configured things is not a statement about effectiveness, and must not be labelled as one.
+- **No fall-through may land on a reassuring verdict — or on an alarming one.** The default
+  arm of a `switch`, the `else` of a liveness check, and the `catch` of a fetch must all land
+  on "not measured", never on "pass" and never on "fail".
+- **Backend responses carry an honest-degrade triple** `live` / `source` / `note`, cached via
+  `get_or_load(key, TTL, loader, should_cache=lambda r: r.live)` so a degraded response cannot
+  pin an endpoint degraded for a whole TTL.
+
+## 0.2 Badge vocabulary — current signatures, and the three traps
+
+All four live in `DataSourceIndicator.tsx`. **Verified by reading that file on 2026-10-26.**
+
+| Component | Signature | Use for |
+|---|---|---|
+| `ProvenanceBadge` | `{ loading: boolean; live: boolean; source?; integration?; detail? }` (`:608`) | **Preferred.** Any badge driven by a hook. |
+| `LiveDataBadge` | `{ source?; detail?; live? }` (`:558`) | Measured data only, where liveness is already certain. |
+| `MockDataBadge` | `{ integration? }` (`:545`) | Seeded / illustrative data. |
+| `PendingDataBadge` | `{ api? }` (`:577`) | In-flight read, no verdict yet. |
+
+**Prefer `ProvenanceBadge` over hand-rolling the ternary.** A read has three states, not two.
+Pass `hook.loading && !hook.data`, **not** bare `hook.loading` — the two differ once a payload
+has landed and a background refresh is in flight, and bare `loading` makes an established Live
+verdict flicker back to Pending on every poll. The reasoning is written out at
+`DataSourceIndicator.tsx:589-635`; read it before changing a badge.
+
+Three traps, all real and all in the component source:
+
+1. **`LiveDataBadge live={false}` renders AS a `MockDataBadge`** (`:562-564`). Intended, but it
+   means a `LiveDataBadge` is not a reliable grep for "this surface claims Live".
+2. **`live` is OPTIONAL and omitting it renders Live** (`:561`, "Callers that omit `live` keep
+   the prior always-Live behavior"). So `live={maybeUndefined}` claims Live over unmeasured
+   data. If you pass `live`, pass a definite boolean.
+3. **The non-live arm DISCARDS `detail`** (`:563` forwards only `source`, as `integration`).
+   Any provenance you put in `detail` vanishes exactly when the user most needs it.
+
+Adoption, measured 2026-10-26: `ProvenanceBadge` — 39 occurrences across 14 files
+(`Grep "ProvenanceBadge"` over `frontend/src`). Not yet universal; migrate opportunistically.
+
+## 0.3 `or 0` / `?? 0` — wrong in BOTH directions
+
+`?? 0` fabricates a zero from an unmeasured null. `|| 0` additionally swallows a genuinely
+measured zero, because `0 || 0` is `0`. **Prefer an explicit `=== null` / `is None` check and
+render the unmeasured arm.**
+
+Measured 2026-10-26: **821 occurrences across 193 files** under `frontend/src`
+(`Grep '\?\? 0|\|\| 0'`, which includes test files and this directory's own `.md`). This is a
+standing baseline, not a clean slate — do not add to it. `src/tests/test_nullish_zero_sweep.test.ts`
+and `test_unmeasured_numerics.test.ts` are the gates.
+
+**JS traps measured live in this repo** — each of these has caused a shipped defect:
+
+- `null <= 2` and `null < 1` are **`true`** (null coerces to 0). A threshold check is not a
+  null check.
+- `[]` is **truthy**. `data || fallback` never reaches the fallback for an empty array.
+- `indexOf(null)` is `-1`, which once sorted unbanded findings as the MOST severe.
+- `0 || 'x'` hides a real zero; `0 ?? 'x'` keeps it. They are not interchangeable.
+
+## 0.4 Outcome of the 2026-08-31 MUST-FIX list (11 items)
+
+Re-verified 2026-10-26. The predicate for the emoji/dingbat rows is a codepoint-range `Grep`
+over `components/govern/**/*.{tsx,ts}`; for the SVG rows, `Grep '<svg'` over the same set.
+
+| # | 2026-08-31 finding | Verdict today | Evidence |
+|---|---|---|---|
+| 1 | `minus-circle` not in `IconName` union → blank render | **FIXED** | now in the union, `icons.tsx:139`; used `operations/FrameworkReportsModule.tsx:1607` |
+| 2 | `server` not in union (real name `server-stack`) | **FIXED** | `operations/AgentResourceInventory.tsx:1039` now `'server-stack'` |
+| 3 | Emoji as metric icons in `DataGovernance.tsx` | **FIXED** | zero pictographic-emoji hits in any `components/govern` `.tsx` |
+| 4 | `✓`/`✕` dingbats as status icons, `FinosAirView.tsx` | **FIXED** | zero hits in that file |
+| 5 | `↻` as refresh icon, `GovernanceCommandCenter.tsx` | **FIXED** | zero hits in that file |
+| 6 | Ad-hoc `● live` in `TrustStack3Layer.tsx` | **FIXED** | zero hits in that file |
+| 7 | Ad-hoc `LIVE`/`Demo` pill in `ComplianceCenter.tsx` | **UNVERIFIED** — file is under concurrent edit; re-check | — |
+| 8 | Raw `<svg>` iconography, `ModelRegistry.tsx` (7 sites) | **MOSTLY FIXED** — 1 `<svg>` remains | `Grep '<svg'` → `ModelRegistry.tsx:1` |
+| 9 | Raw `<svg>`, `ModelLifecycle.tsx` | **FIXED** | zero `<svg>` in that file |
+| 10 | Raw `<svg>`, `Iso42001View.tsx` | **FIXED as iconography** — the 1 remaining `<svg>` is the accepted radial-progress data-viz | `Iso42001View.tsx:1` hit |
+| 11 | Raw `<svg>` chevrons across 6 framework views + `data/DataTaxonomy.tsx` | **FIXED** | zero `<svg>` in `FinosAirView`, `CriAiRmfView`, `NaicAiView`, `OsfiE23View`, `OwaspLlmView`, `data/DataTaxonomy` |
+
+Also closed from the 2026-07-22 section: `EmergencyControls.tsx`, `Drawer.tsx` and
+`FleetRiskPosture.tsx` report **zero** `<svg>`, so the "25+ raw SVGs" row is stale.
+`RiskDrawer.tsx` still has 1. **`ControlPlanePillars.tsx` reports zero because the file was
+DELETED** — superseded by `FleetPostureSection.tsx` (see its header comment at `:7`) — which
+is a different outcome from being fixed, and the distinction matters: do not cite it as
+evidence of remediation. Note separately that `FleetRiskPosture.tsx` is still **unimported and
+unrendered**; its only two references in the tree are comments
+(`autonomyLadder.ts:16`, `FleetPostureSection.tsx:4`), both of which read as though it
+participates in a render path. It does not.
+
+**Standing baselines (not regressions, do not add to them):**
+
+- Dingbat glyphs (`✓ ✕ ✗ ↻ ● ○ ◐ ★ ▲ ▼`): **68 occurrences across 27 files**. The
+  `<option>` case remains genuinely unfixable with an SVG `Icon` and stays accepted
+  (`ComplianceCenter.tsx:4403-4405`).
+- Raw `<svg>` in `components/govern/**/*.tsx`: **129 occurrences across 53 files**. Most are
+  legitimate data-viz (radial rings, sparklines), which this standard permits. A raw `<svg>`
+  used as an *icon* is still a defect.
+- Navigational `→`/`←` and decorative `•` remain an accepted platform-wide typographic
+  convention, NOT iconography. This carve-out is deliberate; see the 2026-08-31 section.
+
+## 0.5 OPEN design defects as of 2026-10-26
+
+1. **`DataSourceIndicator.tsx` renders three blank group icons.** `AWS_SERVICE_GROUPS` sets
+   `icon: 'cpu'` (`:82`), `icon: 'chart'` (`:125`) and `icon: 'currency'` (`:153`). None is a
+   member of the `IconName` union — the real names are `cpu-chip` (`icons.tsx:19`),
+   `chart-bar`/`chart-line`/`chart-pie` (`:14`, `:43`, `:129`) and `currency-dollar` (`:27`).
+   They reach `<Icon name={group.icon as any}>` at `:487`, and `Icon` renders `PATHS[name]`
+   with no fallback (`icons.tsx:608-622`), so `undefined` yields an empty `<svg>`. The Bedrock
+   AgentCore, Observability and Cost Management group headers therefore render with no icon.
+   This is exactly the MUST-FIX #1/#2 failure mode, and it is in a component that appears on
+   the Govern landing page. *This file's owner may not edit `DataSourceIndicator.tsx`; handed
+   off 2026-10-26.*
+2. **The `as any` cast on `<Icon name=>` is still the module-wide pattern** and it is what
+   hides #1 from `tsc`. It accounts for the largest single bucket of the ESLint
+   `no-explicit-any` baseline. The rule: **a dynamic icon name must be typed `IconName`**, so
+   the compiler, not a reviewer, catches a blank render.
+3. **`DataSourceIndicator.tsx:399-406`** uses a raw `<svg>` chevron — the same defect class as
+   MUST-FIX #11, in the component the badge standard lives in.
+
+## 0.6 Unchanged visual conventions
+
+Still correct as written in the 2026-07-22 section below; restated here so they are findable.
+
+- **Heroicons via the `Icon` component only.** No emoji. No dingbat-as-icon. No raw `<svg>`
+  for iconography.
+- **Light theme.** Slate/white surfaces, `text-slate-900` headings. No `dark:` prefix exists
+  in the module and none should be added piecemeal.
+- **Recharts** for visualisation.
+- **Card:** `bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm`.
+- Typography scale, grid patterns, spacing, `max-w-7xl` containers, `rowButtonProps` from
+  `a11y.ts` for clickable non-buttons: see the 2026-07-22 appendix.
+- No em dashes in AWS resource names or descriptions; use hyphens.
+- No real AWS account ids anywhere. `123456789012` is the documentation placeholder and is
+  the only acceptable form.
+
+---
+
+---
+
 # Pre-release gate (policy round) — Seeded Trust-Policy Surfaces
+
+> **HISTORICAL — snapshot of 2026-09-02.** Point-in-time review of two surfaces on one branch
+> delta. Not current state. Its MUST-FIX count was 0; its four ACCEPTED-WARNINGs have not been
+> re-verified since, and `A2AGovernance.tsx` has grown substantially (it now carries a
+> "Registered Identities" tab at `:499` and a Cedar export button at `:1221`, neither of which
+> existed when this was written), so its line citations will not resolve.
 
 **Generated:** 2026-09-02
 **Reviewer scope:** DESIGN gate, read-only. Two surfaces the newly seeded demo policy data renders in — NOT a full-module re-review (prior gates cleared the rest):
@@ -32,6 +228,13 @@ No hard-standard violations on either surface. All `<Icon>` names resolve (no bl
 ---
 
 # Pre-Merge Design/Styling Review — Branch Delta vs `origin/gsorrels/feature/govern-audit-backend`
+
+> **HISTORICAL — snapshot of 2026-08-31.** This is the review that produced the 11-item
+> MUST-FIX list. **Every one of those items has been re-verified as of 2026-10-26 and the
+> outcome is tabulated in Section 0.4 above — 9 fixed, 1 mostly fixed, 1 unverifiable under
+> concurrent edit.** Read the section below for the *reasoning* behind each rule, not for the
+> status of any file. All line citations predate two months of churn and will not resolve.
+> The branch it reviewed (`origin/gsorrels/feature/govern-audit-backend`) is long merged.
 
 **Generated:** 2026-08-31
 **Reviewer scope:** Read-only design/styling review of the full branch delta
@@ -77,6 +280,14 @@ Findings most-severe first. Each cites `file:line` and a one-line fix.
 
 # Pre-Merge Design/Styling Review — Uncommitted Govern Branch Changes
 
+> **HISTORICAL — snapshot of 2026-08-31**, a different (earlier) pass than the branch-delta
+> review above: this one scoped only to *uncommitted* changes, which is why its MUST-FIX count
+> is 0 while the delta review's is 11. Its "Advisory" list of pre-existing emoji is now
+> **obsolete in AVA's favour**: re-measured 2026-10-26, the entire `components/govern` tree
+> carries **zero** pictographic emoji in rendered UI. The only remaining hits are two
+> `reactions: [{ emoji: … }]` values in `mockData.ts` comment/data (`:5202`, `:5221`) and one
+> `⚠` inside a code comment (`:5895`) — none is iconography.
+
 **Generated:** 2026-08-31
 **Reviewer scope:** Read-only pre-merge design/styling review of this branch's UNCOMMITTED changes
 (`git diff --name-only HEAD` — ~120 changed frontend files under `src/components/govern/`, `App.tsx`,
@@ -95,7 +306,14 @@ No design/styling defects were introduced by this branch's changes. All five foc
 |---|-----------|--------|----------|
 | 1 | No emoji in changed UI | PASS (no new emoji) | `git diff HEAD` added (`+`) lines across all changed `*.tsx`/`*.ts` contain **zero** pictographic/dingbat/flag emoji. Verified emoji regex works (5 hits in ComplianceCenter file body) but none fall on added/removed lines. |
 | 2 | icons.tsx union ↔ PATHS integrity | PASS | All 28 new union members (`cog-6-tooth` … `arrows-pointing-in`) have matching valid `<path>`/`<circle>`/fragment PATHS entries. No syntax issues, no blank-render names, no orphan paths. `PATHS: Record<IconName, React.ReactNode>` compiler-enforces completeness. |
-| 3 | Badge prop usage | PASS | `MockDataBadge({ integration?: string })` / `LiveDataBadge({ source?, detail? })` (DataSourceIndicator.tsx L346/L359). All usages across changed files use only the correct props (or none). No misuse. |
+| 3 | Badge prop usage | PASS *(signatures since superseded — see note)* | `MockDataBadge({ integration?: string })` / `LiveDataBadge({ source?, detail? })` (DataSourceIndicator.tsx L346/L359). All usages across changed files use only the correct props (or none). No misuse. |
+
+> **CORRECTION, 2026-10-26.** Row 3's signature for `LiveDataBadge` is **no longer complete**
+> and must not be copied from here. It now takes a third prop, `live?`, and the module has
+> gained a fourth badge, `ProvenanceBadge`, which is the preferred form. The current
+> signatures and their three traps are in **Section 0.2**. The row is left intact because the
+> PASS verdict was correct on 2026-08-31.
+
 | 4 | Command Center AI Quality zone matches other zones | PASS | AI Quality zone (GovernanceCommandCenter.tsx L479-489): `ZoneHeader` (violet) + `<div className="bg-white/80 rounded-xl border border-slate-200/60 p-4 shadow-sm">`. Exactly matches the Risk (L504) and Cost (L841) zone cards and the stated target pattern. |
 | 5 | Light-theme (slate/white) palette | PASS | No dark-theme classes (`bg-slate/gray/zinc/neutral-800/900`, `bg-black`, `dark:` prefix) on any added line. New `ErrorBoundary.tsx` uses the canonical card, Icon component, and slate/white/amber palette. |
 
@@ -120,8 +338,23 @@ Other non-blocking observations:
 
 # Govern Module Design Standards Compliance Report
 
+> **HISTORICAL — snapshot of 2026-07-22.** The oldest section, and the one most likely to
+> mislead, because it reads like a standards document rather than a review. Its *Appendix:
+> Established Patterns Reference* (card, section header, micro badge, interactive row, tab
+> nav) is still accurate and is the reason this section is kept. Its *findings* are not:
+>
+> - The module is **231 `.tsx` + 121 `.ts` files** as of 2026-10-26, not ~155.
+> - The "Icon Component Usage: NEEDS ATTENTION" table is **closed**. All six named files
+>   (`EmergencyControls`, `ControlPlanePillars`, `Drawer`, `EmptyState`, `RiskDrawer`,
+>   `FleetRiskPosture`) now report **zero** `<svg>` except `RiskDrawer.tsx` (1). The three
+>   "Priority Action Items / VIOLATIONS" are likewise closed.
+> - The **"Compliance Score: ~85%"** figure has no stated method and no way to reproduce it.
+>   Treat it as a mood, not a measurement, and do not quote it.
+> - It predates the honesty doctrine entirely, so its definition of a design defect is
+>   visual-only. Section 0.1 now outranks it.
+
 **Generated:** 2026-07-22  
-**Scope:** `src/components/govern/` (~155 files)  
+**Scope:** `src/components/govern/` (~155 files — **as of 2026-07-22**; now 231 `.tsx` + 121 `.ts`)  
 **Reference Patterns:** FinOps.tsx, CommandCenter.tsx, GovernPageLayout.tsx, StatCard.tsx
 
 ---
@@ -223,7 +456,11 @@ The module correctly uses Tailwind semantic classes:
 
 **Data Definition Files (Acceptable):**
 - `mockData.ts` - Provider and status colors
-- `agentEvalData.ts` - Trace type colors
+- `agentEvalData.ts` - Evaluator level colors (`LEVEL_COLOR`, keyed on the live
+  SESSION/TRACE/TOOL_CALL wire values). This replaced `STEP_META`, which coloured the
+  steps of a fabricated agent trajectory; that fixture and its 4-group
+  session/trace/safety/tool taxonomy are gone, because there is no SAFETY level on the
+  wire and the taxonomy did not map onto AgentCore's `level` axis.
 
 **Files with Potentially Unnecessary Hardcoded Colors:**
 
@@ -349,12 +586,46 @@ Standard transition patterns:
 
 ### CoreBadge
 
-**Status:** EXCELLENT
+**Status:** FIXED 2026-10-31. The previous entry here read "EXCELLENT — properly applied
+to all 9 Core modules with correct pillar assignment". That was true of the nine and
+missed the other eleven: the badge was ALSO rendered on 10 surfaces across 3 routes that
+the product's own navigation lists as non-core.
 
-Properly applied to all 9 Core modules with correct pillar assignment:
+The nine core modules and their pillars — authoritative list is `CORE_MODULES` in
+`CoreBadge.tsx`, not this prose:
 - See It: Command Center, Agent Registry, Fleet, Models, FinOps
 - Govern It: Compliance Center, Prompt Governance
 - Show It: Audit & Incidents, Data Governance
+
+**What was wrong.** `CoreBadge` took a free-text `pillar` prop, so the rendered claim
+"Core" was tied to nothing. `CORE_MODULES` existed but was imported by **no file**, and
+`isCoreMModule` (sic — a stray capital M) had never been called, which is why the typo
+survived. The pillar was hand-typed at all 20 render sites, and these three routes
+badged themselves Core while `GovernLanding` denied them the tier on the same screen:
+
+| Route | Components | Registry says |
+|---|---|---|
+| `/govern/reports` | `ReportsLanding` + 5 `operations/*` children | no `GOV_ITEMS` entry at all |
+| `/govern/euc` | `EucLanding` | present, `isCore` absent |
+| `/govern/operations` | `OperationsLanding` (twice) | present as `ai-ops`, `isCore` absent |
+
+That is the badge equivalent of a number under a Live badge that nothing measured.
+
+**The standard now.** `CoreBadge` takes `module: CoreModuleId` — a key union over
+`CORE_MODULES` — and derives the pillar itself. A non-core id **does not compile**, which
+makes `tsc` the gate rather than reviewer attention. `GovernLanding.GOV_ITEMS` no longer
+carries its own `isCore`/`pillar` copy; it derives both via `isCoreModule(item.id)`.
+
+Two things make this hold, and both were mutation-proven:
+- `CORE_MODULES` uses `as const satisfies Record<...>`, **not** a `Record<string, ...>`
+  annotation. The annotation widens the keys to `string`, which is what made
+  `CoreModuleId` mean "any string". Proven: widening it back makes `module="euc"` compile
+  again.
+- `tsc` goes RED on `module="euc"` (exit 2) and on `module="reports"` (exit 2), and GREEN
+  on `module="fleet"` — so the gate is not merely always-red.
+
+Do not add a `pillar` prop back. If a surface should be Core, add it to `CORE_MODULES`;
+that is the decision point, and it is one line.
 
 ### LiveDataBadge/MockDataBadge
 

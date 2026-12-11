@@ -1,0 +1,31 @@
+{
+  "name": "aievalriskmcp",
+  "version": 1,
+  "managedBy": "CDK",
+  "tags": {
+    "agentcore:created-by": "agentcore-cli",
+    "agentcore:project-name": "aievalriskmcp",
+    "use-case": "fsi-risk-mcp-tool-server"
+  },
+  "runtimes": [
+    {
+      "name": "aievalriskmcp",
+      "build": "Container",
+      "entrypoint": "main.py",
+      "codeLocation": "app/risk/",
+      "runtimeVersion": "PYTHON_3_14",
+      "networkMode": "PUBLIC",
+      "protocol": "MCP",
+      "envVars": []
+    }
+  ],
+  "memories": [],
+  "credentials": [],
+  "evaluators": [],
+  "onlineEvalConfigs": [],
+  "agentCoreGateways": [],
+  "policyEngines": [],
+  "configBundles": [],
+  "abTests": [],
+  "httpGateways": []
+}

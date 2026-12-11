@@ -39,7 +39,7 @@ class FoundryCatalog:
         if not self.offerings_path.exists():
             logger.warning(f"Offerings file not found: {self.offerings_path}")
             return
-        with open(self.offerings_path) as f:
+        with open(self.offerings_path, encoding="utf-8") as f:
             data = json.load(f)
         base_path = str(self.offerings_path.parent.parent.parent.parent.parent)
         for uc in data.get("use_cases", []):

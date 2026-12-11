@@ -10,6 +10,7 @@
 **/tfplan-*
 **/deployment_package/
 **/deployment_package.zip
+**/.lambda/
 iac/step_functions/health_check.py
 iac/step_functions/health_check.zip
 
@@ -66,6 +67,12 @@ terraform.tfstate.d/
 # Claude and development tool directories
 .claude/
 **/.claude/
+
+# Agent instruction files. These are local operator config, not project source, and
+# this repo is public. CLAUDE.md was committed here by mistake in c80ff0c6 and later
+# removed from tracking; keep it ignored so it cannot be re-added by a `git add -A`.
+CLAUDE.md
+**/CLAUDE.md
 .omc/
 **/.omc/
 .context/
@@ -113,8 +120,220 @@ platform/control_plane/gateway/*.zip
 # Session scratch / working notes (not product code)
 context.md
 plan/demo-script.md
+# Per-branch merge-request narrative. Written for a reviewer of one branch, not
+# for a reader of the product: it names the branch, the self-corrections made
+# along the way, and open operator actions. Belongs in the GitLab MR description
+# field, which is where reviewers look for it anyway. Not shippable.
+MR_DESCRIPTION.md
+**/MR_DESCRIPTION.md
+# Internal review output. These grade the product for its own team - open
+# findings, effort estimates, "this is fabricated" notes - and read as an
+# indictment to a customer who was never the audience. The fixes they drove are
+# summarized in the module README and the architecture docs, which ARE shippable.
+**/GOVERN_DEEP_AUDIT.md
+**/GOVERN_FRAMEWORK_CONSOLIDATION_DESIGN.md
+# Ad-hoc test written outside backend/tests/, so pytest's testpaths never ran it
+platform/control_plane/backend/test_*.py
 
 # ASH (Automated Security Helper) scan output — generated, not source.
 # Prefer running ASH with --output-dir outside the repo; this is a safety net for
 # the default in-repo output location.
 **/.ash/ash_output/
+
+# Multi-region governance runtime config (persisted governed-region set)
+platform/control_plane/backend/data/
+
+# ---------------------------------------------------------------------------
+# Session scratch: one-off artifacts from driving the UI or probing an API
+# during a review. None of it is product source, and this repo is intended to
+# be published, so `git add -A` sweeping it in is the failure mode being
+# prevented here - the working tree held 122 such files when this block was
+# written. Two of them are worth naming:
+#
+#   .audit_tmp/branch-backup-pre-purge.bundle  - a 347 MB git bundle of
+#     pre-purge history. Committing it would restore whatever a scrub removed,
+#     which defeats the point of scrubbing. Hence `*.bundle` below.
+#   platform/control_plane/frontend/verify_{provenance,spend_window}.mjs - the
+#     two drivers deliberately kept in 142ab277. Already tracked, so these
+#     patterns do not touch them; whether they should stay is a separate call.
+#
+# Product imagery lives under frontend/public/images/ and is NOT matched by
+# any of the .png patterns below.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# THE `.scratch_` PREFIX, AND WHY THIS IS A PREFIX RULE RATHER THAN MORE NAMES.
+#
+# The block below this one enumerates individual driver filenames, and its own
+# header records that the tree "held 122 such files" when it was written.
+# Measured 2026-11-30: `git ls-files --others --exclude-standard` (which expands
+# untracked DIRECTORIES into files, unlike `git status`, which collapses each to
+# one `??` line and reported only 405) returns **5,425 untracked, un-ignored
+# files**. Of those, **39 carry a real `arn:…:<12-digit account>:…`** across
+# **4 distinct account ids**. So the enumerate-each-name approach was outrun by
+# roughly 44x, and the repo was one `git add -A` from publishing live account
+# identifiers - which is the rule this file exists to enforce.
+#
+# `.scratch/` was already ignored on line 99, but as a DIRECTORY. The convention
+# that actually emerged in practice is a `.scratch_` PREFIX on both files and
+# directories (183 at the root alone), and `.scratch/` does not match any of it.
+# A prefix rule keeps working as new ones are created; a name list does not.
+#
+# NOTE ON DOTFILES, same trap the `**/_*.mjs` comment below records: a pattern
+# like `**/verify_*.mjs` does NOT match `.verify_shell.mjs`. The dot-prefixed
+# variants are therefore listed separately rather than assumed covered.
+#
+# DELIBERATELY NOT IGNORED: platform/control_plane/docs/ava-govern-control-plane-
+# direction.md. It is a 251-line design doc sitting among 9 TRACKED siblings in a
+# docs directory - i.e. exactly the file someone would `git add` on purpose. It
+# carried one real account id, which was MASKED rather than ignored, because
+# hiding a shippable doc behind an ignore rule is the wrong fix for a leak in it.
+# ---------------------------------------------------------------------------
+.scratch_*
+**/.scratch_*
+.verif_*
+**/.verif_*
+.verify_*
+**/.verify_*
+.mutprobe_*
+**/.mutprobe_*
+
+# Throwaway deploy/test/zip working dirs
+.acdeploy_scratch/
+.actest/
+.ziptest/
+**/.playwright-mcp/
+.playwright-mcp/
+
+# Local backups taken before a destructive step. Never source, and a restore of
+# one would silently undo whatever the step was for.
+.aws-backup/
+.db-backup/
+
+# Suite and typecheck logs written as dotfiles during a gate run
+.fe[0-9]*.txt
+**/.fe_suite*.txt
+.fs[0-9]*.txt
+.fullsuite.txt
+.finalsuite.txt
+.prefix.txt
+**/*.exit
+
+# Raw API/CLI response dumps. THIS IS THE SHAPE THAT LEAKS: a probe writes a live
+# response verbatim, so account ids and resource ARNs land in it unmasked - the
+# backend's mask_* helpers run on the wire, not on a CLI dump.
+.gt_*.json
+.lce*.json
+.lb[0-9]*.json
+.n[0-9]*.json
+.now.json
+.onb.json
+.drive_onb.json
+.ds.json
+.inc.json
+**/p_api_v1_*.json
+**/agents_list.json
+**/oapi.json
+openapi_tmp.json
+kb_probe.json
+
+# Per-branch MR narratives. `MR_DESCRIPTION.md` is already ignored below, but the
+# suffixed and numbered variants were not, and two are sitting in the tree now.
+#
+# THE NEGATION IS LOAD-BEARING AND WAS FOUND BY CHECKING, NOT BY READING.
+# `MR_DESCRIPTION_SHORT.md` is TRACKED at the repo root, so the `MR_DESCRIPTION_*`
+# pattern matches a real file. An ignore rule does not untrack anything, so this
+# would not have shown up as a diff - it would simply have made that file
+# un-re-addable later and quietly shadowed any future sibling of it. Verified with
+# `git ls-files | git check-ignore --stdin`, which is the only way to see this.
+MR_[0-9]*_DESCRIPTION.md
+MR_DESCRIPTION_*.md
+!MR_DESCRIPTION_SHORT.md
+
+# Dev server logs rotated aside
+**/backend-dev*.log*
+
+# Screenshots and probe output dropped at the REPO ROOT while driving the app.
+# ROOT-ANCHORED ON PURPOSE, and the anchor was verified rather than assumed:
+# `git ls-files "*.png"` puts all 47 tracked images under a subdirectory
+# (platform/docs/imgs/home has 19, frontend/public/images 11) and ZERO at the
+# root, so `/*.png` cannot reach product imagery. An unanchored `*.png` would -
+# that is the same mistake the `/govern-*.png` comment below already records.
+/*.png
+/govern-*.txt
+
+# One-off end-to-end drivers. `**/e2e_batch_*.mjs` below covers only the batch
+# naming; these are the ad-hoc ones.
+**/e2e_*.mjs
+
+# Audit/probe working dirs and their JSON dumps
+.audit_tmp/
+**/.audit_tmp/
+.audit_*.json
+**/.audit_*.json
+
+# Whole-history archives, never source
+*.bundle
+
+# One-off node/Playwright drivers written to verify a single change.
+# Both a leading `_` and a leading `.audit_tmp_` are used, so both are listed;
+# `**/_*.mjs` does not match a dotfile.
+**/_*.mjs
+**/.audit_tmp_*.mjs
+**/audit_probe*.mjs
+**/probe_*.mjs
+**/drive_*.mjs
+**/verify_*.mjs
+**/reverify_*.mjs
+**/demo_validate*.mjs
+**/e2e_batch_*.mjs
+**/test-*.mjs
+**/test-*.spec.ts
+**/sweep_api.mjs
+**/seed_marketplace.mjs
+**/check_mkt.mjs
+**/assessment_seed.js
+**/fc.mjs
+**/vc3.mjs
+# Root-level npm scratch from `npm i playwright` at the repo root. Only
+# /package.json - the root package-lock.json IS tracked, so it is not listed.
+/package.json
+
+# Driver output
+**/*.results.json
+**/*.result.json
+**/assessment_result.json
+**/*.out
+changed_*.txt
+**/hallucinator_out.txt
+**/out1.txt
+**/outfile.txt
+platform/control_plane/*.json
+platform/control_plane/AI_Governance_Assessment_Overview.html
+
+# Screenshots captured while driving the app
+**/e2e-screenshots/
+**/test-screenshots/
+**/test-results/
+**/screenshots/
+govern-model-screenshots/
+# Directory-scoped on purpose: platform/docs/imgs/home/govern-modules*.png are
+# real product images, and an unanchored `govern-*.png` matches at any depth.
+/govern-*.png
+platform/control_plane/frontend/govern-*.png
+**/demo-*.png
+**/demo_*.png
+**/verify_*.png
+**/audit_probe*.png
+**/screenshot-*.png
+**/assessment_results.png
+**/probe_wizard_step2.png
+**/guardrails-test-screenshot.png
+
+# Compose override: a LOCAL-ONLY region pin + demo restart policies. Its own header
+# says "Keep this file untracked", but it was not actually ignored, so a `git add -A`
+# would have committed one developer's us-east-2 pin as if it were the project default.
+# The tracked docker-compose.yaml keeps its ${AWS_REGION:-us-east-2} interpolation on
+# purpose so a deployer in another region can still override it.
+docker-compose.override.yaml
+**/docker-compose.override.yaml

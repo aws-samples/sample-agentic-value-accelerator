@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AreaChart, Area, BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   PieChart, Pie, Cell, Legend,
@@ -13,12 +13,12 @@ import {
 } from './mockData';
 import LiveHeader from './LiveHeader';
 import { Icon } from './icons';
-import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
+import { MockDataBadge, LiveDataBadge, PendingDataBadge, ProvenanceBadge } from './DataSourceIndicator';
 import UnifiedGuide, { FINOPS_GUIDE } from './UnifiedGuide';
 import StatCard, { type StatCardVariant } from './StatCard';
 import { useGovernanceAggregator } from './useGovernanceAggregator';
 import { useAwsCost, useAwsCostDetail, useAwsUseCaseSpend, useAwsCostEnhanced, useAwsForecast, useAgentCoreCosts, useAgentForecast, useDashboardSummary, useCostComparison, useServiceQuotasLite, useRightsizing, useTokenCosts, type UseDashboardSummaryResult } from './useAwsCost';
-import { governCostApi, multicloudApi, type AwsCostTagBreakdown, type AwsTagKeyOption, type AwsBudgetsResponse, type AwsProviderConnectorsResponse, type MultiCloudAllCosts, type MultiCloudAllAgents, type AwsResourceCost, type AwsResourceCostResponse } from '../../api/client';
+import { governCostApi, multicloudApi, type AwsCostTagBreakdown, type AwsTagKeyOption, type AwsBudgetsResponse, type AwsCostControlPlanResponse, type AwsProviderConnectorsResponse, type MultiCloudAllCosts, type MultiCloudAllAgents, type AwsResourceCost, type AwsResourceCostResponse, type AwsAgentCostResponse } from '../../api/client';
 import {
   SPEND_WINDOWS, DEFAULT_SPEND_WINDOW, spendWindowById, cappedDays, cappedLabel, SOURCE_DAY_CAPS,
   type SpendWindow, type SpendWindowId,
@@ -30,11 +30,20 @@ import BusinessMetrics from './finops/BusinessMetrics';
 import UnitEconomics from './finops/UnitEconomics';
 import TokenEconomics from './finops/TokenEconomics';
 import Chargeback from './finops/Chargeback';
+import CallerAttribution from './finops/CallerAttribution';
+import WindowUndeterminedNotice from './finops/WindowUndeterminedNotice';
 import Optimization from './finops/Optimization';
 import BudgetVariance from './finops/BudgetVariance';
 import CostAnomalies from './finops/CostAnomalies';
 import CapacityManagement from './finops/CapacityManagement';
 import FinopsMetricsPanel from './metrics/FinopsMetricsPanel';
+import { costReadState, costHeroCopy } from './finopsHonestyDerive';
+import { PRO_RATA_UNIT_COST_TOOLTIP } from './finopsAttributionCopy';
+import {
+  applyEnabled, costControlsKey, limitProblem, parsedLimit, subscriberProblem,
+} from './finopsCostControls';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 import CoreBadge from './CoreBadge';
 import { DataSourceInfo, getPageDataSources } from './DataSourceInfo';
 
@@ -48,12 +57,18 @@ const colorToVariant: Record<string, StatCardVariant> = {
   '#ef4444': 'danger',   // red
 };
 
-type Tab = 'dashboard' | 'planning' | 'agent-costs' | 'roi' | 'task-assessment' | 'business-metrics' | 'unit-economics' | 'token-economics' | 'chargeback' | 'optimization' | 'anomalies' | 'capacity' | 'multi-cloud';
+type Tab = 'dashboard' | 'planning' | 'agent-costs' | 'caller-attribution' | 'roi' | 'task-assessment' | 'business-metrics' | 'unit-economics' | 'token-economics' | 'chargeback' | 'optimization' | 'anomalies' | 'capacity' | 'multi-cloud';
+
+/** The default, and the one tab that carries NO `?tab=` param — so the canonical
+ *  `/govern/finops` url and `/govern/finops?tab=dashboard` are the same page rather than
+ *  two addresses for it. */
+const TAB_DEFAULT: Tab = 'dashboard';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'dashboard', label: 'Dashboard' },
   { id: 'planning', label: 'Planning' },
   { id: 'agent-costs', label: 'Agent Costs' },
+  { id: 'caller-attribution', label: 'Caller Attribution' },
   { id: 'anomalies', label: 'Cost Anomalies' },
   { id: 'capacity', label: 'Capacity' },
   { id: 'roi', label: 'ROI' },
@@ -65,6 +80,31 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'optimization', label: 'Optimization' },
   { id: 'multi-cloud', label: 'Multi-Cloud' },
 ];
+
+/**
+ * Resolve `?tab=` against the real tab list.
+ *
+ * THIS EXISTS BECAUSE THE TAB WAS `useState` ONLY, so no link could land a reader on a
+ * specific FinOps tab -- `/govern/finops?tab=caller-attribution` quietly rendered the
+ * Dashboard. A link that names a destination and does not go there is worse than no link:
+ * the reader concludes the named surface is empty rather than that they are on the wrong
+ * tab, and "FinOps shows no caller attribution" is exactly the false negative this repo
+ * keeps paying for.
+ *
+ * An unrecognised token falls back to the default rather than rendering nothing, and it
+ * validates against `TABS` -- the same list the nav is built from -- so a tab that is
+ * added or renamed cannot drift away from what the url accepts.
+ */
+function resolveTab(raw: string | null): Tab {
+  if (!raw) return TAB_DEFAULT;
+  const match = TABS.find((t) => t.id === raw);
+  return match ? match.id : TAB_DEFAULT;
+}
+
+/** The param value for a tab. The default carries `null`, i.e. no param at all. */
+function tabParam(id: Tab): string | null {
+  return id === TAB_DEFAULT ? null : id;
+}
 
 // Compute provider cost data from ALL_AGENTS
 const computeProviderCosts = () => {
@@ -180,12 +220,18 @@ function DashboardSummaryCard({ loading, data, live }: UseDashboardSummaryResult
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-2.5">
           <h2 className="text-sm font-semibold text-slate-900">FinOps Dashboard Summary</h2>
-          {live ? <LiveDataBadge /> : <MockDataBadge integration="Connect AWS Cost Explorer" />}
+          {<ProvenanceBadge loading={loading && !data} live={live} source="AWS Cost Explorer" integration="Connect AWS Cost Explorer" />}
           {data?.cached_at && <span className="text-[10px] text-slate-400">cached {new Date(data.cached_at).toLocaleTimeString()}</span>}
         </div>
       </div>
 
-      {loading ? (
+      {/* `loading && !data`, not bare `loading`. This hook re-enters `loading` on every
+          effect run and clears it only in its own promise's `.finally`; under StrictMode
+          two requests go out and the card stayed on this skeleton for as long as either
+          was outstanding — measured here as "still loading at 45s" with the answer
+          already in `data`. That is the "panels stuck on Loading…" symptom. Once the
+          payload has landed, render it. */}
+      {loading && !data ? (
         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-4 animate-pulse">
           {[...Array(6)].map((_, i) => (
             <div key={i} className="h-20 bg-slate-100 rounded-lg" />
@@ -372,7 +418,7 @@ function CostComparisonSection() {
       <div className="flex items-center justify-between mb-1 flex-wrap gap-2">
         <div className="flex items-center gap-2.5">
           <h2 className="text-sm font-semibold text-slate-900">Cost Change Drivers</h2>
-          {live ? <LiveDataBadge /> : <MockDataBadge integration="Connect AWS Cost Explorer" />}
+          {<ProvenanceBadge loading={loading && !data} live={live} source="AWS Cost Explorer" integration="Connect AWS Cost Explorer" />}
         </div>
         {hasData && (
           <div className="flex items-center gap-2 flex-wrap">
@@ -512,7 +558,7 @@ function EnhancedTokenEconomicsCard({ w }: { w: SpendWindow }) {
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-2.5">
           <h2 className="text-sm font-semibold text-slate-900">Token Economics</h2>
-          {live ? <LiveDataBadge /> : <MockDataBadge integration="Connect AWS Cost Explorer" />}
+          {<ProvenanceBadge loading={loading && !data} live={live} source="AWS Cost Explorer" integration="Connect AWS Cost Explorer" />}
           <span className="text-[11px] text-slate-400">input vs output token costs</span>
           <RefreshingPill show={refreshing} />
         </div>
@@ -629,7 +675,7 @@ function ServiceQuotasCard() {
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-2.5">
           <h2 className="text-sm font-semibold text-slate-900">Service Quotas</h2>
-          {live ? <LiveDataBadge /> : <MockDataBadge integration="Connect AWS Service Quotas" />}
+          {<ProvenanceBadge loading={loading && !data} live={live} source="AWS Service Quotas" integration="Connect AWS Service Quotas" />}
           <span className="text-[11px] text-slate-400">key Bedrock limits</span>
         </div>
         {data && (
@@ -684,7 +730,7 @@ function RightsizingCard() {
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-2.5">
           <h2 className="text-sm font-semibold text-slate-900">Rightsizing Recommendations</h2>
-          {live ? <LiveDataBadge /> : <MockDataBadge integration="Connect AWS Cost Explorer" />}
+          {<ProvenanceBadge loading={loading && !data} live={live} source="AWS Cost Explorer" integration="Connect AWS Cost Explorer" />}
           <span className="text-[11px] text-slate-400">potential savings from EC2 optimization</span>
         </div>
         {totalSavings > 0 && (
@@ -795,15 +841,30 @@ const MULTICLOUD_PROVIDER_KEYS = ['azure', 'gcp', 'servicenow', 'salesforce', 'c
 function MultiCloudProviderCostsCard() {
   const [costs, setCosts] = useState<MultiCloudAllCosts | null>(null);
   const [agents, setAgents] = useState<MultiCloudAllAgents | null>(null);
+  // This card had NO loading state at all — the same defect the Cost Explorer hero
+  // above had, in a different guise. `costs` starts null, so `anyLive` starts false, so
+  // the very first paint rendered the seeded ALL_AGENTS provider mix under a
+  // "connector not configured" MockDataBadge. For the whole in-flight window the card
+  // asserted a connectivity verdict about the customer's Azure/GCP/SaaS accounts that
+  // no request had answered.
+  //
+  // One flag for both reads, cleared only when BOTH have settled: `anyLive` is computed
+  // across them, so a verdict taken while either is outstanding is taken from a partial
+  // answer. Tracked as a settled COUNT rather than a boolean per read so the cleanup
+  // path cannot leave it stuck.
+  const [settled, setSettled] = useState(0);
+  const pending = settled < 2;
 
   useEffect(() => {
     let cancelled = false;
     multicloudApi.allCosts(30)
       .then(d => { if (!cancelled) setCosts(d); })
-      .catch(() => { if (!cancelled) setCosts(null); });
+      .catch(() => { if (!cancelled) setCosts(null); })
+      .finally(() => { if (!cancelled) setSettled(n => n + 1); });
     multicloudApi.allAgents()
       .then(d => { if (!cancelled) setAgents(d); })
-      .catch(() => { if (!cancelled) setAgents(null); });
+      .catch(() => { if (!cancelled) setAgents(null); })
+      .finally(() => { if (!cancelled) setSettled(n => n + 1); });
     return () => { cancelled = true; };
   }, []);
 
@@ -814,20 +875,46 @@ function MultiCloudProviderCostsCard() {
     return {
       provider: cfg.label,
       color: cfg.color,
-      monthlyCost: Math.round((summary?.total ?? 0) * 100) / 100,
-      agentCount: agents?.[key]?.total ?? 0,
+      // `number | null` on both, and the null is the point.
+      //
+      // `?? 0` here let ONE connector's liveness promote EVERY other connector's
+      // fabricated zero: `anyLive` below is true as soon as a single provider answers,
+      // and that flag switches the whole card over to "real spend" — so the four
+      // providers that never answered rendered a confident "$0 / 0 agents" inside it,
+      // and the Total silently summed those zeros. A reader sees four providers
+      // measured at zero spend; nothing measured them at all.
+      monthlyCost: summary?.live ? Math.round(summary.total * 100) / 100 : null,
+      // Gated on the AGENTS payload's own `live`, not the cost payload's. These are two
+      // separate endpoints (`/multicloud/costs` and `/multicloud/agents`) with
+      // independent liveness triples, and the row previously carried a single `live`
+      // taken from the COST summary while rendering this count beside it — borrowing
+      // one payload's liveness flag to vouch for another's number.
+      agentCount: agents?.[key]?.live ? (agents[key]?.total ?? null) : null,
       live: !!summary?.live,
     };
   });
   const anyLive = liveRows.some(r => r.live);
 
   // When at least one connector is live, drive the pie/list from real spend;
-  // otherwise show the illustrative ALL_AGENTS-derived provider mix.
+  // otherwise show the illustrative ALL_AGENTS-derived provider mix. While the reads are
+  // still in flight there is no third thing to show, so the card renders a skeleton and
+  // neither set of numbers appears — showing the seeded mix first and swapping it for
+  // measured spend a second later is how a reader comes to believe the seeded figures.
   const listRows = anyLive
     ? liveRows
     : providerCostChartData.map(p => ({ provider: p.provider, color: p.color, monthlyCost: p.monthlyCost, agentCount: p.agentCount, live: false }));
-  const pieData = listRows.filter(r => r.monthlyCost > 0);
-  const total = anyLive ? listRows.reduce((s, r) => s + r.monthlyCost, 0) : totalProviderCost;
+  // A pie cannot draw an unmeasured slice OR a zero one, so both are out — but they are
+  // excluded for different reasons and the difference is reported below, not swallowed.
+  const pieData = listRows.filter(r => r.monthlyCost !== null && r.monthlyCost > 0);
+  // Sum over the providers that actually reported, and carry the count so the figure
+  // reads as the FLOOR it is. `reduce` over the fabricated zeros produced a number that
+  // was arithmetically a sum of five providers and evidentially a sum of one.
+  const measuredRows = listRows.filter(r => r.monthlyCost !== null);
+  const total = anyLive
+    ? measuredRows.reduce((s, r) => s + (r.monthlyCost ?? 0), 0)
+    : totalProviderCost;
+  /** True when the Total omits at least one provider because it was never measured. */
+  const totalIsFloor = anyLive && measuredRows.length < listRows.length;
 
   return (
     <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm mb-4">
@@ -835,9 +922,13 @@ function MultiCloudProviderCostsCard() {
         <div>
           <div className="flex items-center gap-2">
             <div className="text-sm font-semibold text-slate-900">Provider Cost Comparison</div>
-            {anyLive
-              ? <LiveDataBadge source="Multi-Cloud connectors" detail="Live cost from configured Azure / GCP / SaaS connectors" />
-              : <MockDataBadge integration="Configure Azure, GCP or SaaS cost connectors in the Multi-Cloud module" />}
+            {/* Three arms. The Mock badge is a claim that these connectors are NOT
+                configured, which is only sayable once both reads have come back. */}
+            {pending
+              ? <PendingDataBadge api="GET /multicloud/costs + /multicloud/agents" />
+              : anyLive
+                ? <LiveDataBadge source="Multi-Cloud connectors" detail="Live cost from configured Azure / GCP / SaaS connectors" />
+                : <MockDataBadge integration="Configure Azure, GCP or SaaS cost connectors in the Multi-Cloud module" />}
           </div>
           <div className="text-[11px] text-slate-400">Monthly spend across all agent providers (AWS, Azure, GCP, SaaS)</div>
         </div>
@@ -854,9 +945,19 @@ function MultiCloudProviderCostsCard() {
         {/* Monthly Cost by Provider - Pie Chart */}
         <div>
           <div className="text-xs font-medium text-slate-600 mb-2">Monthly Cost by Provider</div>
-          {pieData.length === 0 ? (
+          {pending ? (
             <div className="h-[180px] flex items-center justify-center text-center px-4 text-[12px] text-slate-400">
-              Connectors are live but reported no spend for the last 30 days.
+              Reading multi-cloud connectors…
+            </div>
+          ) : pieData.length === 0 ? (
+            /* "Connectors are live but reported no spend" was unconditional, so it was
+               also the message when NOTHING was live — asserting that connectors had
+               answered when none had. Gated on `anyLive` now, and the not-live arm says
+               what is actually true. */
+            <div className="h-[180px] flex items-center justify-center text-center px-4 text-[12px] text-slate-400">
+              {anyLive
+                ? 'Connectors are live but reported no spend for the last 30 days.'
+                : 'No multi-cloud connector is configured, so no Azure / GCP / SaaS spend was measured. This is not a finding of zero spend.'}
             </div>
           ) : (
             <div className="flex items-center gap-4">
@@ -883,19 +984,73 @@ function MultiCloudProviderCostsCard() {
                 </PieChart>
               </ResponsiveContainer>
               <div className="flex-1 space-y-1.5">
+                {/* `!p.live`, not `anyLive && !p.live`. The badge was gated on some OTHER
+                    provider being live, so in the case where NOTHING is live — the case
+                    where every figure on the list is a seeded literal — not one row
+                    carried a marker. Borrowing a sibling row's liveness to decide whether
+                    to label this row is the defect; each row states its own provenance. */}
                 {listRows.map(p => (
                   <div key={p.provider} className="flex items-center gap-2 text-[11px]">
                     <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ background: p.color }} />
                     <span className="text-slate-700 truncate flex-1">{p.provider}</span>
-                    {anyLive && !p.live && <MockDataBadge integration={`${p.provider} connector not configured`} />}
-                    <span className="text-slate-500">{p.agentCount} agents</span>
-                    <span className="text-slate-900 font-medium tabular-nums">${p.monthlyCost.toLocaleString()}</span>
+                    {!p.live && (
+                      <MockDataBadge
+                        integration={anyLive
+                          ? `${p.provider} connector not configured`
+                          : `No multi-cloud cost connector is configured, so this is an illustrative planning figure for ${p.provider}, not measured spend`}
+                      />
+                    )}
+                    <span
+                      className={p.agentCount === null ? 'text-slate-400' : 'text-slate-500'}
+                      title={p.agentCount === null
+                        ? `The ${p.provider} agent inventory was not read, so no agent count was measured. This is not a count of zero.`
+                        : undefined}
+                    >
+                      {p.agentCount === null ? '—' : p.agentCount} agents
+                    </span>
+                    <span
+                      className={`font-medium tabular-nums ${
+                        p.monthlyCost === null ? 'text-slate-400' : p.live ? 'text-slate-900' : 'text-slate-500'
+                      }`}
+                      title={p.monthlyCost === null
+                        ? `No ${p.provider} connector reported spend, so nothing was measured. This is not a finding of $0.`
+                        : p.live
+                          ? `Measured 30-day spend from the ${p.provider} cost connector`
+                          : 'Illustrative — no connector reported this figure'}
+                    >
+                      {p.monthlyCost === null ? '—' : `$${p.monthlyCost.toLocaleString()}`}
+                    </span>
                   </div>
                 ))}
                 <div className="border-t border-slate-100 pt-1.5 mt-1.5 flex items-center justify-between text-[11px]">
                   <span className="text-slate-600 font-medium">Total</span>
-                  <span className="text-slate-900 font-semibold tabular-nums">${total.toLocaleString()}/mo</span>
+                  {/* The aggregate self-labels too. A header badge does not reach a number
+                      this far down the card, and a total is the figure most likely to be
+                      quoted out of context. */}
+                  {/* The old tooltip said unmeasured providers "contribute an
+                      illustrative figure". They contributed exactly 0 — so the total was
+                      a floor describing itself as a sum. It now carries the count. */}
+                  <span
+                    className={`font-semibold tabular-nums ${anyLive ? 'text-slate-900' : 'text-slate-500'}`}
+                    title={anyLive
+                      ? totalIsFloor
+                        ? `Sum over the ${measuredRows.length} of ${listRows.length} providers whose connector reported measured spend. `
+                          + `AT LEAST this much: the other ${listRows.length - measuredRows.length} were not measured and contribute nothing, `
+                          + `so the real multi-cloud total can only be higher.`
+                        : `Sum over all ${listRows.length} providers, every one of them measured by its cost connector.`
+                      : 'Illustrative total — no multi-cloud connector reported any spend'}
+                  >
+                    {totalIsFloor ? '≥' : ''}${total.toLocaleString()}/mo{anyLive ? '' : ' (illustrative)'}
+                  </span>
                 </div>
+                {/* Visible, not only in a tooltip: the count is what makes the number
+                    above readable as a floor, and a tooltip does not survive a
+                    screenshot into a board pack. */}
+                {totalIsFloor && (
+                  <div className="text-[10px] text-slate-400 text-right">
+                    across {measuredRows.length} of {listRows.length} providers measured
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1015,7 +1170,7 @@ function AwsSpendSection({
       <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
         <div className="flex items-center gap-2.5">
           <h2 className="text-sm font-semibold text-slate-900">AWS Spend</h2>
-          {live ? <LiveDataBadge /> : <MockDataBadge integration="Connect an AWS account with Cost Explorer" />}
+          {<ProvenanceBadge loading={loading && !data} live={live} source="AWS Cost Explorer" integration="Connect an AWS account with Cost Explorer" />}
           {/* Period comes from the selector below, never a literal. This read
               "last 6 months" no matter which window was selected. */}
           <span className="text-[11px] text-slate-400">{w.label.toLowerCase()} · unblended</span>
@@ -1507,6 +1662,15 @@ function BudgetsCard() {
         <span className="text-[11px] text-slate-400">AWS Budgets</span>
         {budgets.length > 0 && <span className="ml-auto text-[11px] font-semibold text-slate-700 tabular-nums">{usd(data!.total_actual)} / {usd(data!.total_limit)}</span>}
       </div>
+      {/* The note is rendered on the POPULATED arm too, not only on the empty one. The
+          backend withholds any budget that carries no spending limit (RI / Savings-Plans
+          utilisation and coverage budgets have a percentage target, not an amount) and
+          states the denominator those totals actually cover in the note. Rendering it only
+          when the list is empty is what let "$X / $Y" above read as the whole account
+          while a limitless budget's spend was excluded from Y. */}
+      {!loading && budgets.length > 0 && data?.note && (
+        <div className="mb-3 text-[11px] text-slate-500 bg-slate-50 rounded-lg px-3 py-2">{data.note}</div>
+      )}
       {loading ? (
         <div className="h-20 flex items-center justify-center text-xs text-slate-400">Loading…</div>
       ) : budgets.length > 0 ? (
@@ -1540,6 +1704,277 @@ function BudgetsCard() {
   );
 }
 
+// ─── Cost Controls — the ONE write on a surface of 30 reads ───
+//
+// `POST /govern/cost/controls` had no caller at all. The reads on this page are thorough
+// (budget-versus-actual is joined, budgets over 80%/100% are counted) and nothing could
+// act on what they showed; the route existed to close that, and it was unreachable from
+// any surface. So the write path was dead three ways at once — a handler calling two
+// names that do not exist, no client method, and a 25-test gate that asserted only the
+// pure spec builders and therefore reported green against a route that could not execute.
+//
+// DRY RUN IS THE DEFAULT AND THE ONLY ONE-CLICK PATH. Apply needs a limit, a recipient,
+// and a dry run over those exact values — `applyEnabled` in `finopsCostControls.ts`,
+// asserted by value because `tsc` cannot catch a wrong boolean on a gate that writes to
+// the account.
+//
+// A BUDGET ALERTS, IT DOES NOT CAP. Every spec's own `enforcement` string is rendered
+// VERBATIM rather than paraphrased, because paraphrasing is how "cap" reaches a UI for a
+// control that cannot cap anything. The only true cap is a budget ACTION attaching a deny
+// policy to an IAM principal, which this endpoint deliberately does not create and whose
+// IAM actions are deliberately not granted.
+function CostControlsPanel() {
+  const [limitRaw, setLimitRaw] = useState('');
+  const [subscriberRaw, setSubscriberRaw] = useState('');
+  const [plan, setPlan] = useState<AwsCostControlPlanResponse | null>(null);
+  const [previewedKey, setPreviewedKey] = useState<string | null>(null);
+  const [applyResult, setApplyResult] = useState<AwsCostControlPlanResponse | null>(null);
+  const [busy, setBusy] = useState<null | 'preview' | 'apply'>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  /**
+   * ADMIN, MIRRORING THE SERVER. `POST /govern/cost/controls` is `require_role(Role.ADMIN)`
+   * — read out of `backend/src/api/routes/govern_cost.py` (the `_=Depends(...)` default in
+   * the handler signature, not a comment near it), not assumed from blast radius.
+   *
+   * BOTH buttons are gated, including the dry-run preview. There is ONE endpoint here and
+   * the `apply` flag is a body field, so the server refuses a lower role on the preview too
+   * — the two `catch` arms below have always said so in prose ("This endpoint requires the
+   * ADMIN role"), which is the 403 arriving after the click. This is the same sentence,
+   * before it.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(
+    roleRead ? roleLevel : null, 'ADMIN', 'Planning or creating AWS cost controls',
+  );
+  const roleBlocked = !gate.allowed;
+
+  const limitIssue = limitProblem(limitRaw);
+  const subscriberIssue = subscriberProblem(subscriberRaw);
+  // The role is an EXTRA conjunct: `applyEnabled` still decides the input/preview
+  // conditions on its own, and is still asserted by value in `finopsCostControls`. Kept as
+  // its own name because the "inputs changed since the preview" hint below must stay about
+  // the INPUTS — a role-blocked admin-less user being told to preview again would be false.
+  const inputsReady = applyEnabled({ limitRaw, subscriberRaw, previewedKey });
+  const canApply = inputsReady && !roleBlocked;
+
+  const runPreview = async () => {
+    // Re-checked in the handler as well as on the button, the same way `runApply` already
+    // re-checks `canApply`: one `disabled` attribute is one place to lose the guard.
+    if (roleBlocked) return;
+    setBusy('preview');
+    setError(null);
+    setApplyResult(null);
+    try {
+      // The limit and the email are OPTIONAL on the dry run: omitting the limit is a legal
+      // request whose answer is the skip reason, and showing that reason is more useful
+      // than refusing to preview.
+      const resp = await governCostApi.planCostControls({
+        apply: false,
+        limitUsd: parsedLimit(limitRaw),
+        subscriberEmail: subscriberRaw.trim() || null,
+      });
+      setPlan(resp);
+      setPreviewedKey(costControlsKey(limitRaw, subscriberRaw));
+    } catch (err) {
+      setPlan(null);
+      setPreviewedKey(null);
+      setError(err instanceof Error ? err.message : 'Plan failed. This endpoint requires the ADMIN role.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const runApply = async () => {
+    // Re-checked in the handler as well as on the button: this is the only call on the
+    // page that writes to the account.
+    //
+    // The role is its OWN statement rather than being left to ride inside `canApply`,
+    // even though `canApply` contains it. A guard that reads as a derived boolean is a
+    // guard whose role content can be edited out of a definition thirty lines away with
+    // nothing at this line changing.
+    if (roleBlocked) return;
+    if (!canApply) return;
+    const limit = parsedLimit(limitRaw);
+    if (limit === null) return;
+    setBusy('apply');
+    setError(null);
+    try {
+      const resp = await governCostApi.planCostControls({
+        apply: true, limitUsd: limit, subscriberEmail: subscriberRaw.trim(),
+      });
+      setApplyResult(resp);
+      setPlan(resp);
+      setPreviewedKey(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Apply failed. This endpoint requires the ADMIN role.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const shown = applyResult ?? plan;
+  const section = (title: string, items: string[], tone: string) =>
+    items.length > 0 ? (
+      <div>
+        <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wide mb-1">{title} ({items.length})</div>
+        <ul className="space-y-1">
+          {items.map(s => (
+            <li key={s} className={`text-[11px] ${tone} leading-snug`}>{s}</li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
+
+  return (
+    <div className="mb-4 rounded-xl border border-slate-200/60 shadow-sm bg-white/80 backdrop-blur-sm p-5">
+      <div className="flex items-center gap-2.5 mb-1">
+        <Icon name="shield-check" className="w-4 h-4 text-violet-500" strokeWidth={2} />
+        <h3 className="text-sm font-semibold text-slate-900">Cost Controls</h3>
+        <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 uppercase tracking-wide">Action · ADMIN</span>
+        <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 uppercase tracking-wide">Dry run by default</span>
+      </div>
+      <p className="text-[11px] text-slate-500 mb-3 leading-relaxed">
+        Plans an AI-spend budget over Bedrock, Bedrock AgentCore and SageMaker, plus a cost
+        anomaly monitor. <strong>A budget alerts; it does not cap spend.</strong> Each
+        planned control states its own enforcement below. Nothing is created until you
+        supply a limit and a recipient, preview, and then apply.
+      </p>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
+        <div>
+          <label htmlFor="cc-limit" className="block text-[10px] font-semibold text-slate-700 mb-1">
+            Monthly limit (USD)
+          </label>
+          <input
+            id="cc-limit"
+            type="text"
+            inputMode="decimal"
+            value={limitRaw}
+            onChange={e => { setLimitRaw(e.target.value); setApplyResult(null); }}
+            placeholder="e.g. 8000"
+            className="w-full px-2.5 py-1.5 text-[12px] rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-violet-200"
+          />
+          <div className="text-[10px] text-slate-400 mt-1 leading-snug">
+            {limitIssue ?? 'Used as the budget limit. Thresholds notify at 80%, 95% and 100%.'}
+          </div>
+        </div>
+        <div>
+          <label htmlFor="cc-email" className="block text-[10px] font-semibold text-slate-700 mb-1">
+            Notification recipient
+          </label>
+          <input
+            id="cc-email"
+            type="email"
+            value={subscriberRaw}
+            onChange={e => { setSubscriberRaw(e.target.value); setApplyResult(null); }}
+            placeholder="finops@example.com"
+            className="w-full px-2.5 py-1.5 text-[12px] rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-violet-200"
+          />
+          <div className="text-[10px] text-slate-400 mt-1 leading-snug">
+            {subscriberIssue ?? 'Where the threshold notifications go.'}
+          </div>
+        </div>
+      </div>
+
+      {/* WHY THE CONTROLS ARE DEAD, ON SCREEN RATHER THAN IN A TOOLTIP. A `title=` is the
+          reason a user finds AFTER wondering; this is the sentence that stops them
+          wondering, and it renders only when it applies — an admin sees nothing here.
+          `role-unknown` and `role-insufficient` read differently on purpose: collapsing
+          them would tell an admin whose identity read failed that they lack the role. */}
+      {gate.reason && (
+        <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
+          <Icon name="lock-closed" className="w-3.5 h-3.5 mt-px shrink-0" strokeWidth={2} />
+          <span>{gate.reason}</span>
+        </div>
+      )}
+
+      <div className="flex items-center gap-2 flex-wrap">
+        <button
+          type="button"
+          onClick={() => void runPreview()}
+          disabled={busy !== null || roleBlocked}
+          title={gate.reason ?? undefined}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+        >
+          <Icon name={busy === 'preview' ? 'spinner' : 'beaker'} className={`w-3.5 h-3.5 ${busy === 'preview' ? 'animate-spin' : ''}`} strokeWidth={2} />
+          Preview plan (dry run)
+        </button>
+        <button
+          type="button"
+          onClick={() => void runApply()}
+          disabled={busy !== null || !canApply}
+          // The ROLE reason wins when there is one: "preview those exact values" is advice a
+          // read-only user cannot act on, and offering it as the explanation hides the real
+          // blocker behind a false one.
+          title={gate.reason ?? (canApply ? undefined : 'Supply a limit and a recipient, then preview those exact values.')}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-40 disabled:hover:bg-rose-600"
+        >
+          <Icon name={busy === 'apply' ? 'spinner' : 'check-circle'} className={`w-3.5 h-3.5 ${busy === 'apply' ? 'animate-spin' : ''}`} strokeWidth={2} />
+          Create controls
+        </button>
+        {previewedKey !== null && !inputsReady && (
+          <span className="text-[10px] text-amber-700">Inputs changed since the preview — preview again before applying.</span>
+        )}
+      </div>
+
+      {error && (
+        <div className="mt-3 text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">{error}</div>
+      )}
+
+      {shown && (
+        <div className="mt-4 pt-3 border-t border-slate-100 space-y-3">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded uppercase tracking-wide ${shown.dry_run ? 'bg-slate-100 text-slate-600' : 'bg-rose-50 text-rose-700'}`}>
+              {shown.dry_run ? 'Dry run — nothing written' : 'Applied'}
+            </span>
+            {/* `live` is false when the existing-control read failed, which means the plan
+                was diffed against an incomplete set and could duplicate a control. That
+                is a reason not to trust the diff, so it is stated, not badged green. */}
+            {!shown.live && (
+              <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 uppercase tracking-wide">
+                Existing-control read failed
+              </span>
+            )}
+            <span className="text-[10px] text-slate-400">{shown.source}</span>
+          </div>
+          {shown.note && <div className="text-[11px] text-slate-600 bg-slate-50 rounded-lg px-3 py-2 leading-snug">{shown.note}</div>}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {section('Would create', shown.to_create, 'text-emerald-700')}
+            {section('Applied', shown.applied, 'text-emerald-800 font-medium')}
+            {section('Already exists (AVA-owned)', shown.existing, 'text-slate-600')}
+            {section('Skipped, with reason', shown.skipped, 'text-amber-800')}
+            {section('Already on the account — never touched', shown.foreign, 'text-slate-500')}
+            {section('Apply errors', shown.apply_errors, 'text-rose-700')}
+          </div>
+          {shown.specs.length > 0 && (
+            <div>
+              <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wide mb-1">Enforcement, per control</div>
+              <ul className="space-y-1.5">
+                {shown.specs.map(s => (
+                  <li key={s.name} className="text-[11px] text-slate-600 leading-snug">
+                    <span className="font-mono text-[10px] text-slate-800">{s.name}</span>
+                    <span className="text-slate-400"> · {s.kind}</span>
+                    {typeof s.limit_usd === 'number' && <span className="text-slate-400"> · ${s.limit_usd.toLocaleString()}</span>}
+                    {/* VERBATIM. See the comment above this component. */}
+                    <div className="text-slate-500">{s.enforcement}</div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {!shown.per_agent_budget_possible && shown.per_agent_budget_reason && (
+            <div className="text-[11px] text-slate-500 bg-slate-50 rounded-lg px-3 py-2 leading-snug">
+              <span className="font-semibold text-slate-600">Per-agent budget: not possible. </span>
+              {shown.per_agent_budget_reason}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ─── Cost per deployed use case — the Build→FinOps loop (real LLM token spend) ───
 function UseCaseSpendCard() {
   const { loading, data } = useAwsUseCaseSpend(30);
@@ -1547,6 +1982,10 @@ function UseCaseSpendCard() {
   const compact = (n: number) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : `${n}`;
   const rows = (data?.by_use_case ?? []).slice(0, 8);
   const hasSpend = rows.length > 0;
+  // There is spend in the store, but every row of it has a date nobody can place. The
+  // "No per-use-case spend yet" empty state below would be a reassuring lie here, so the
+  // two cases are separated: an empty store and an unreadable one need different fixes.
+  const onlyUndetermined = !hasSpend && (data?.window_undetermined_row_count ?? 0) > 0;
 
   return (
     <div className="mb-6 rounded-xl border border-slate-200/60 shadow-sm bg-white/80 backdrop-blur-sm p-5">
@@ -1556,7 +1995,15 @@ function UseCaseSpendCard() {
           {data?.live && <LiveDataBadge />}
           <span className="text-[11px] text-slate-400">Build→FinOps · real LLM token spend, trailing {data?.window_days ?? 30}d</span>
         </div>
-        {hasSpend && <span className="text-[11px] font-semibold text-slate-700 tabular-nums">{usd(data!.total_cost_usd)} total</span>}
+        {hasSpend && (
+          <span className="text-[11px] font-semibold text-slate-700 tabular-nums">
+            {usd(data!.total_cost_usd)}{' '}
+            {/* The word changes with the fact. Calling a figure that excludes rows a
+                "total" is the defect this card was fixed for; `=== true` because
+                `undefined` from an older server must not read as "complete". */}
+            {data!.total_is_floor === true ? 'total (floor)' : 'total'}
+          </span>
+        )}
       </div>
       {loading ? (
         <div className="h-24 flex items-center justify-center text-xs text-slate-400">Loading…</div>
@@ -1575,14 +2022,37 @@ function UseCaseSpendCard() {
             <tbody>
               {rows.map((r, i) => (
                 <tr key={r.use_case_id} className={i > 0 ? 'border-t border-slate-100' : ''}>
+                  {/* ── Why this is no longer a link ──
+                      WRONG BEFORE: `<Link to={`/govern/agents?agent=${r.use_case_id}`}>` with
+                      the tooltip "Open this deployed agent in the Agent Registry".
+                      `r.use_case_id` is a FOUNDRY SLUG (the LiteLLM billing token), while
+                      AgentRegistry.tsx resolves `?agent=` against `allAgents.find(a => a.id
+                      === openAgent)` and those ids are prefixed (`live-<deployment_id>`,
+                      `frontier-<id>`, `agentcore-<platform>-<id>`, `build-<server_id>`). A
+                      slug matches none of them, so the link ALWAYS landed on AgentDrawer's
+                      "No agent in the registry matches ..." state — which then blamed a stale
+                      link or a deleted agent for a mismatch that is structural and permanent,
+                      while the tooltip asserted a per-row relationship that cannot hold.
+                      CHOICE: removed rather than repointed. There is no route that resolves
+                      either identifier on this row — the registry keys by agent id, and
+                      `scope_use_case_id` (`uc-<10hex>`) has no detail route either
+                      (`/use-cases?record=` only selects a tab; nothing consumes the value).
+                      Repointing at a page that resolves but cannot focus the row would be the
+                      same false promise with a different URL. The card-level Agent Registry
+                      link below is kept, because that one makes no per-row claim. */}
                   <td className="py-2 pr-2 font-medium">
-                    <Link
-                      to={`/govern/agents?agent=${encodeURIComponent(r.use_case_id)}`}
-                      className="text-blue-600 hover:text-blue-700 hover:underline"
-                      title="Open this deployed agent in the Agent Registry"
+                    <span
+                      className="font-mono text-[11px] text-slate-700"
+                      title={
+                        `Foundry slug — the gateway billing token this spend was recorded under. ` +
+                        `It is not an agent id, so it does not address a row in the Agent Registry.` +
+                        (r.scope_use_case_id
+                          ? ` Resolves to registered use case ${r.scope_use_case_id}.`
+                          : ` The server resolved no single registered use case for it${r.scope_note ? `: ${r.scope_note}` : '.'}`)
+                      }
                     >
                       {r.use_case_id}
-                    </Link>
+                    </span>
                   </td>
                   <td className="py-2 text-right tabular-nums font-semibold text-slate-900">{usd(r.total_cost_usd)}</td>
                   <td className="py-2 text-right tabular-nums text-slate-500">{r.request_count.toLocaleString()}</td>
@@ -1592,7 +2062,29 @@ function UseCaseSpendCard() {
               ))}
             </tbody>
           </table>
+          {/* Card-level navigation, replacing the per-row link removed above. This one
+              resolves and claims nothing about any individual row. The sentence also names
+              the identifier in the first column, so a reader is not left guessing why a
+              spend key does not appear in the registry. */}
+          <div className="mt-2 pt-2 border-t border-slate-100 text-[11px] text-slate-400">
+            Keyed by Foundry slug (the gateway billing token), not by agent id.{' '}
+            <Link to="/govern/agents" className="text-blue-600 hover:text-blue-700 font-medium">
+              View deployed agents in the Agent Registry →
+            </Link>
+          </div>
+          {/* The fourth bucket, rendered beside the total it qualifies. */}
+          <WindowUndeterminedNotice
+            data={data}
+            loading={loading}
+            total={data?.total_cost_usd}
+            className="mt-3"
+          />
         </div>
+      ) : onlyUndetermined ? (
+        /* NOT "no spend yet": the store holds rows, and not one of them has a date that can
+           be compared to the window cutoff. Sending the reader to go deploy something would
+           be the wrong fix, named confidently. */
+        <WindowUndeterminedNotice data={data} loading={loading} />
       ) : (
         <div className="flex items-start gap-2 text-[12px] text-slate-500 bg-slate-50 rounded-lg px-4 py-3">
           <span className="text-amber-500 mt-0.5">●</span>
@@ -1792,10 +2284,21 @@ function ResourceCostCard() {
         </div>
       ) : (
         <>
+          {/* `=== true`, not truthiness: `undefined` from a server that predates the field
+              must not read as "the enumeration was complete". When pagination stopped at
+              the backend's page cap with a token outstanding, both of these numbers are
+              floors and the words change with the fact — the defect was publishing a
+              truncated enumeration as a total, byte-identical to a complete one. */}
           <div className="flex items-center gap-4 mb-3 text-[11px] text-slate-500">
-            <span>Total <span className="font-semibold text-slate-900 tabular-nums">{usd(total)}</span></span>
+            <span>
+              {data?.truncated === true ? 'At least ' : 'Total '}
+              <span className="font-semibold text-slate-900 tabular-nums">{usd(total)}</span>
+            </span>
             <span className="text-slate-300">|</span>
-            <span><span className="font-semibold text-slate-700 tabular-nums">{data?.resource_count ?? rows.length}</span> resources</span>
+            <span>
+              {data?.truncated === true && 'at least '}
+              <span className="font-semibold text-slate-700 tabular-nums">{data?.resource_count ?? rows.length}</span> resources
+            </span>
             {data?.period_start && data?.period_end && (
               <>
                 <span className="text-slate-300">|</span>
@@ -1803,6 +2306,12 @@ function ResourceCostCard() {
               </>
             )}
           </div>
+          {data?.truncated === true && (
+            <div className="mb-3 flex items-start gap-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+              <Icon name="exclamation-triangle" className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" strokeWidth={2} />
+              <span>{data.note ?? 'Resource enumeration was truncated at the page cap — these figures are floors.'}</span>
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-[12px]">
               <thead>
@@ -1858,6 +2367,37 @@ function ResourceCostCard() {
   );
 }
 
+/**
+ * Bedrock spend that DID reach an agent, in dollars, from the two measured totals.
+ *
+ * EXPORTED SO A GATE CAN DRIVE IT. The attributability claim on the empty-table card used
+ * to be a hard-coded sentence; a source assertion on a sentence is satisfied by the
+ * comment describing it, so the arithmetic lives here instead.
+ *
+ * RETURNS NULL WHEN THE SPLIT WAS NOT MEASURED, and the previous version returned 0.
+ *
+ * The fields became `number | null` on 2026-11-30: `/agentcore-costs` never computed the
+ * Bedrock tagged/untagged split and published `0.0`, which is indistinguishable from "Cost
+ * Explorer returned no Bedrock spend". This function did
+ * `Math.max(0, null - null)` under the new contract - JavaScript coerces null to 0 in
+ * arithmetic, so an UNMEASURED split would have silently produced `$0 attributable`, which
+ * is the exact collapse the nullable contract exists to prevent, reintroduced one layer up.
+ *
+ * Null propagates instead. A caller that wants a number must decide what absence means
+ * rather than inherit a zero by accident.
+ *
+ * Clamped at 0 when it IS measured: `bedrock_untagged` can only exceed the measured total
+ * through a backend bug, and a negative "attributable" figure would render as a credit.
+ */
+export function attributableBedrockUsd(
+  data: Pick<AwsAgentCostResponse, 'bedrock_total_measured' | 'bedrock_untagged'>,
+): number | null {
+  const { bedrock_total_measured: measured, bedrock_untagged: untagged } = data;
+  if (measured === null || measured === undefined) return null;
+  if (untagged === null || untagged === undefined) return null;
+  return Math.max(0, measured - untagged);
+}
+
 // ─── Agent Costs Tab — per-agent cost attribution from CloudWatch + Cost Explorer ───
 function AgentCostsTab() {
   const { loading, data, live } = useAgentCoreCosts(30);
@@ -1879,11 +2419,94 @@ function AgentCostsTab() {
 
       {/* Summary cards */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-        <StatCard label="Total Bedrock Spend" value={usd(data?.total_bedrock ?? 0)} variant="info" sub={`${data?.period_start} to ${data?.period_end}`} />
-        <StatCard label="Total Agents" value={totalAgents.toString()} variant="default" sub="with invocations" />
-        <StatCard label="Total Invocations" value={totalInvocations.toLocaleString()} variant="default" sub="trailing 30 days" />
-        <StatCard label="Avg Cost/Invocation" value={totalInvocations > 0 ? usd((data?.total ?? 0) / totalInvocations) : '$0'} variant="default" sub="across all agents" />
-        <StatCard label="3-Month Forecast" value={usd(forecastData?.total_forecast_cost ?? 0)} variant="warning" sub="predicted spend" />
+        {/* Every tile on this row used to resolve an absent read to zero and render it
+            under the `live` badge above: "$0" Total Bedrock Spend, a literal '$0' Avg
+            Cost/Invocation, and a "$0" forecast — the last of those while `forecastLive`
+            was destructured and never consulted here at all. The em dash and the `muted`
+            variant are the vocabulary this file already uses for "not measured", and the
+            `sub` line additionally rendered the string "undefined to undefined" for the
+            period whenever `data` was null. A real $0 of measured spend still shows $0.
+
+            ─────────────────────────────────────────────────────────────────────────────
+            AND THE FIRST THREE WERE STILL GATED ON `data`, NOT ON `live`.
+            ─────────────────────────────────────────────────────────────────────────────
+            `data !== null` only means a response ARRIVED. The degrade arm of
+            `_fetch_agentcore_costs` (govern_cost_service.py:3668) returns a FULL,
+            well-typed response — `live: false`, `by_agent: []`, every total 0.00,
+            `source: "unavailable-fallback"` — so `data` is truthy and `usd(0)` rendered
+            **$0.0000** in the blue `info` variant for "Total Bedrock Spend", "0" for
+            Total Agents and "0" for Total Invocations.
+
+            Worse than a mislabelled number: there was NO BADGE AT ALL, because the only
+            badge on this tab is `{live && <LiveDataBadge />}` in the header above. An
+            unbadged $0.0000 reads as a measured fact.
+
+            The "3-Month Forecast" tile two positions along already got this right —
+            `forecastLive && forecastData`, with the sub-line "not measured — not a
+            forecast of zero". Same row, same payload shape, two different rules. They
+            agree now; `live` is the test on all four. */}
+        <StatCard
+          label="Total Bedrock Spend"
+          value={live && data ? usd(data.total_bedrock) : '—'}
+          variant={live && data ? 'info' : 'muted'}
+          /* `period_start`/`period_end` are OPTIONAL on this response and came back
+             absent on the `/govern/cost/agentcore-costs` path, so this template rendered
+             the literal string **"undefined to undefined"** beneath a real $2,199 figure.
+             Measured on screen 2026-11-17.
+
+             A template literal STRINGIFIES `undefined` rather than skipping it, which is
+             how a missing field becomes rendered text instead of a blank. And the window
+             matters here specifically: this repo's rule is that a figure without its
+             denominator is not quotable, so an unknown window has to say it is unknown
+             rather than print a broken one. */
+          sub={!live || !data
+            ? (data?.note ?? 'not measured — not a finding of zero spend')
+            : data.period_start && data.period_end
+              ? `${data.period_start} to ${data.period_end}`
+              : 'window not reported by this read'}
+        />
+        {/* `agents.length` and a sum over `agents` are both 0 on the degrade, and "0
+            agents with invocations" / "0 invocations trailing 30 days" are measurements
+            nobody took. Same `live` test as the tile beside them. */}
+        <StatCard
+          label="Total Agents"
+          value={live && data ? totalAgents.toString() : '—'}
+          variant={live && data ? 'default' : 'muted'}
+          sub={live && data ? 'with invocations' : 'not measured — not a count of zero agents'}
+        />
+        <StatCard
+          label="Total Invocations"
+          value={live && data ? totalInvocations.toLocaleString() : '—'}
+          variant={live && data ? 'default' : 'muted'}
+          sub={live && data ? 'trailing 30 days' : 'not measured — not a count of zero calls'}
+        />
+        {/* Needs BOTH a measured total and a non-zero denominator. `totalInvocations === 0`
+            is the "no denominator" case, not a cost of zero — and the tfoot of the table
+            below already renders an em dash for exactly this, so the same component held
+            two renderers that gave opposite answers to the same question. */}
+        {/* `live` added to the conjunction. This tile was already SAFE on the degrade by
+            accident — `totalInvocations === 0` there, so the denominator guard happened to
+            catch it — but the guard it relied on is about the DENOMINATOR, not about
+            whether anything was read. A partial read carrying rows would have divided a
+            zero total by a real invocation count. The test is `live`. */}
+        <StatCard
+          label="Avg Cost/Invocation"
+          value={live && data && totalInvocations > 0 ? usd(data.total / totalInvocations) : '—'}
+          variant={live && data && totalInvocations > 0 ? 'default' : 'muted'}
+          sub={live && data && totalInvocations > 0
+            ? 'across all agents'
+            : live && data
+              ? 'no measured invocations to divide by'
+              : 'not measured — the agent cost read did not answer'}
+        />
+        <StatCard
+          label="3-Month Forecast"
+          value={forecastLive && forecastData ? usd(forecastData.total_forecast_cost) : '—'}
+          variant={forecastLive && forecastData ? 'warning' : 'muted'}
+          sub={forecastLive && forecastData
+            ? 'predicted spend'
+            : 'not measured — not a forecast of zero'}
+        />
       </div>
 
       {/* Agent costs table */}
@@ -1899,11 +2522,100 @@ function AgentCostsTab() {
         {loading ? (
           <div className="h-40 flex items-center justify-center text-sm text-slate-400">Loading agent costs...</div>
         ) : agents.length === 0 ? (
+          /* ════════════════════════════════════════════════════════════════════════════
+             "No agent cost data available" WAS FALSE: THERE IS COST, IT IS UNATTRIBUTED
+             ════════════════════════════════════════════════════════════════════════════
+
+             This arm keyed off `agents.length === 0` alone. Measured on the wire
+             2026-11-17, `GET /govern/cost/agentcore-costs?days=30` returns `live: true`
+             with **`total_bedrock: 2199.36`** and an empty `by_agent` -- so the card
+             announced "no cost data" over $2,199.36 it had been handed.
+
+             AN EMPTY AGENT LIST IS NOT AN ABSENCE OF COST. It means none of the spend
+             could be attributed to an agent, which is a finding rather than a blank:
+             nothing on this estate carries the `agent` cost-allocation tag, and an
+             `InvokeModel` call is not a taggable resource, so that tag can never apply to
+             the Bedrock component at all.
+
+             The old copy also pointed the reader the wrong way. "Deploy agents through
+             AgentCore to see per-agent cost attribution here" implies more agents would
+             populate it; they would not. The real blockers are measured at
+             `GET /govern/agentcore/attribution-readiness` -- the tags exist but are not
+             ACTIVE, there is no CUR 2.0 export, and 16 application inference profiles
+             exist with ZERO CloudWatch series dimensioned by one.
+
+             ───────────────────────────────────────────────────────────────────────────
+             SECOND DEFECT, AND IT IS IN THE SENTENCE ITSELF: "none of it attributable to
+             an agent" WAS NOT MEASURED BY ANYTHING.
+             ───────────────────────────────────────────────────────────────────────────
+             The headline was derived from `total_bedrock` alone. `total_bedrock` is a sum
+             over `by_agent` on one service path and the raw Cost Explorer total on
+             another, and NEITHER of them is a statement about attributability — the empty
+             `by_agent` list was doing all the work, silently. The sub-line then asserted a
+             specific CAUSE ("no resource carries the agent cost-allocation tag") that this
+             read does not measure: an empty agent list also happens when there were no
+             AgentCore invocations in the window at all, which is a different finding with
+             a different remedy.
+
+             Two fields exist to measure it and were MISSING FROM THE TYPESCRIPT
+             INTERFACE, so this component could not read them:
+             `bedrock_total_measured` (all Bedrock spend CE returned, tagged or not) and
+             `bedrock_untagged` (the part with no `agent` tag). Declared now in
+             `api/client.ts`. Their difference IS the attributable amount, so the claim is
+             arithmetic rather than assertion — and it stops being true automatically the
+             moment any spend becomes attributable.
+
+             `bedrock_total_measured === 0` on the `/agentcore-costs` path, which does not
+             populate it. That is a THIRD state, not a zero: the split was not reported, so
+             the cause is left unstated rather than guessed.
+
+             AND THE WHOLE ARM IS NOW GATED ON `live`. "No agent cost data available" on a
+             FAILED read is a measured-sounding absence; the degrade arm returns
+             `live: false` with every total 0.00, which took exactly that branch. */
           <div className="flex items-start gap-2 text-[12px] text-slate-500 bg-slate-50 rounded-lg px-4 py-3">
             <span className="text-amber-500 mt-0.5">●</span>
             <div>
-              <div className="font-medium text-slate-600">No agent cost data available</div>
-              <div className="text-[11px] mt-0.5">{data?.note ?? 'Deploy agents through AgentCore to see per-agent cost attribution here.'}</div>
+              <div className="font-medium text-slate-600">
+                {/* NARROWED EXPLICITLY, because the fields became `number | null` on
+                    2026-11-30 and `null > 0` is quietly `false` in JavaScript. The runtime
+                    behaviour was already right - an unmeasured split fell through to "not
+                    reported" - but tsc flagged six sites that were only correct by accident
+                    of coercion, and a guard that works because of a coercion is one refactor
+                    away from reading `$0 attributable` for an unmeasured read.
+                    `attributableBedrockUsd` is also computed ONCE here rather than three
+                    times. */}
+                {!live || !data
+                  ? 'The agent cost read did not answer'
+                  : data.total_bedrock > 0
+                    ? `$${data.total_bedrock.toLocaleString(undefined, { maximumFractionDigits: 2 })} measured, ${
+                        (() => {
+                          const measured = data.bedrock_total_measured;
+                          if (measured === null || measured <= 0) {
+                            return 'attributability not reported by this read';
+                          }
+                          const attributable = attributableBedrockUsd(data);
+                          if (attributable === null) {
+                            return 'attributability not reported by this read';
+                          }
+                          return attributable > 0.005
+                            ? `$${attributable.toLocaleString(undefined, { maximumFractionDigits: 2 })} of it attributable to an agent`
+                            : 'none of it attributable to an agent';
+                        })()
+                      }`
+                    : 'No Bedrock spend measured in this window'}
+              </div>
+              <div className="text-[11px] mt-0.5">
+                {!live || !data
+                  ? (data?.note ?? 'No cost figure is shown. A failed read is not a finding of zero spend.')
+                  : data.total_bedrock > 0
+                    ? (data.bedrock_total_measured !== null
+                        && data.bedrock_total_measured > 0
+                        && data.bedrock_untagged !== null)
+                      ? `Cost Explorer measured $${data.bedrock_total_measured.toLocaleString(undefined, { maximumFractionDigits: 2 })} of Bedrock spend, of which $${data.bedrock_untagged.toLocaleString(undefined, { maximumFractionDigits: 2 })} carries no agent cost-allocation tag. An InvokeModel call is not a taggable resource, so per-agent Bedrock attribution needs application inference profiles rather than tags — deploying more agents will not populate this table.`
+                      : 'This read returned a Bedrock total but no tagged/untagged split, so WHY none of it reached an agent is not stated here. An InvokeModel call is not a taggable resource, so per-agent Bedrock attribution needs application inference profiles rather than tags — deploying more agents will not populate this table.'
+                    : (data.note ?? 'Cost Explorer returned no Bedrock spend for this window.')}
+              </div>
+              {data?.note && <div className="text-[10px] mt-1 text-slate-400">{data.note}</div>}
             </div>
           </div>
         ) : (
@@ -1933,7 +2645,34 @@ function AgentCostsTab() {
                     <td className="py-2 text-right tabular-nums font-medium text-blue-600">{usd(agent.bedrock_cost ?? 0)}</td>
                     <td className="py-2 text-right tabular-nums text-slate-500">{usd(agent.compute_cost ?? 0)}</td>
                     <td className="py-2 text-right tabular-nums font-semibold text-slate-900">{usd(agent.total_cost ?? 0)}</td>
-                    <td className="py-2 text-right tabular-nums text-slate-500">{usd(agent.cost_per_invocation ?? 0)}</td>
+                    {/* An em dash, not $0.00. The backend returns null here whenever the
+                        Bedrock component was allocated pro-rata rather than attributed by
+                        tag, because that component is the fleet blended rate and is
+                        identical for every row - so this column had no per-agent signal in
+                        it while reading exactly like it did. `?? 0` would restore the
+                        defect in its worst form: a confident $0.00 unit cost. */}
+                    {/* RETRACTED ADVICE REMOVED 2026-11-02. The `title` below used to end
+                        "Activating the 'agent' cost-allocation tag in Billing makes it
+                        measurable", which is false and was already retracted in the backend
+                        comment that explains the pro-rata arm: an InvokeModel call is not a
+                        tagged resource, the `agent` key is not even present in
+                        ListCostAllocationTags, and activating it would change nothing. The
+                        correction had landed in one place and not here. The text now lives
+                        in ONE module (`finopsAttributionCopy.ts`) shared with the backend's
+                        `_PRO_RATA_BLOCKER`, and carries no profile count — the hardcoded
+                        "(0 exist)" in the sibling note measured 16. */}
+                    <td
+                      className={`py-2 text-right tabular-nums ${
+                        agent.cost_per_invocation === null ? 'text-slate-400' : 'text-slate-500'
+                      }`}
+                      title={
+                        agent.cost_per_invocation === null
+                          ? PRO_RATA_UNIT_COST_TOOLTIP
+                          : undefined
+                      }
+                    >
+                      {agent.cost_per_invocation === null ? '—' : usd(agent.cost_per_invocation)}
+                    </td>
                     <td className="py-2 text-center">
                       {agent.cost_allocation_tag ? (
                         <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
@@ -1948,14 +2687,20 @@ function AgentCostsTab() {
                   </tr>
                 ))}
               </tbody>
+              {/* `?? 0` IS GONE FROM ALL FOUR TOTALS. These are only reachable with
+                  `agents.length > 0`, so `data` is necessarily non-null and the fallback
+                  never fired — but it encoded the wrong rule, and the rule is what gets
+                  copied. A total is withheld unless the read was LIVE: a response can
+                  legitimately carry rows while reporting that it did not complete, and a
+                  dollar total summed across a partial read is a floor, not a total. */}
               <tfoot>
                 <tr className="border-t border-slate-200 bg-slate-50/50">
                   <td className="py-2 pr-4 font-semibold text-slate-700">Total ({agents.length} agents)</td>
                   <td className="py-2 text-right tabular-nums font-medium text-slate-700">{totalInvocations.toLocaleString()}</td>
-                  <td className="py-2 text-right tabular-nums font-semibold text-blue-700">{usd(data?.total_bedrock ?? 0)}</td>
-                  <td className="py-2 text-right tabular-nums text-slate-600">{usd(data?.total_compute ?? 0)}</td>
-                  <td className="py-2 text-right tabular-nums font-bold text-slate-900">{usd(data?.total ?? 0)}</td>
-                  <td className="py-2 text-right tabular-nums text-slate-500">{totalInvocations > 0 ? usd((data?.total ?? 0) / totalInvocations) : '-'}</td>
+                  <td className="py-2 text-right tabular-nums font-semibold text-blue-700">{live && data ? usd(data.total_bedrock) : '—'}</td>
+                  <td className="py-2 text-right tabular-nums text-slate-600">{live && data ? usd(data.total_compute) : '—'}</td>
+                  <td className="py-2 text-right tabular-nums font-bold text-slate-900">{live && data ? usd(data.total) : '—'}</td>
+                  <td className="py-2 text-right tabular-nums text-slate-500">{live && data && totalInvocations > 0 ? usd(data.total / totalInvocations) : '—'}</td>
                   <td />
                 </tr>
               </tfoot>
@@ -2070,7 +2815,19 @@ function AgentCostsTab() {
 }
 
 export default function FinOps() {
-  const [activeTab, setActiveTab] = useState<Tab>('dashboard');
+  // THE URL IS THE ONLY COPY OF THE ACTIVE TAB, so a link can land a reader on a specific
+  // one and a reload keeps them there. It was `useState` until 2026-11-20, which made
+  // every FinOps tab unaddressable.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab = resolveTab(searchParams.get('tab'));
+  const setActiveTab = (id: Tab) => {
+    const next = new URLSearchParams(searchParams);
+    const param = tabParam(id);
+    if (param === null) next.delete('tab');
+    else next.set('tab', param);
+    // `replace` so the tab strip does not fill the back button with one entry per click.
+    setSearchParams(next, { replace: true });
+  };
   // The AWS-spend window, page-level. Defaults to 6 months, which is what every panel
   // was previously hardcoded to, so nothing shifts on first load.
   const [windowId, setWindowId] = useState<SpendWindowId>(DEFAULT_SPEND_WINDOW);
@@ -2081,7 +2838,22 @@ export default function FinOps() {
   // dashboard summary card and the honesty of the "Live · from your AWS account"
   // hero header below — so the hero never claims live when Cost Explorer is not.
   const dashboardSummary = useDashboardSummary();
-  const awsCostLive = dashboardSummary.live;
+  // FOUR arms, not two — and the state machine lives in `finopsHonestyDerive` so it can
+  // be tested without jsdom. `dashboardSummary.live` is `false` before the response
+  // exists, so reading it alone made every first paint announce "AWS ACCOUNT NOT
+  // CONNECTED" over a Cost Explorer payload that answers in under a second and is cached.
+  //
+  // The fourth arm is the one a three-arm version still got wrong: a read that REJECTED
+  // (timeout, network, 5xx) also leaves `live` false, and "AWS account not connected" is
+  // a statement about the customer's AWS account that a failed request licenses nobody to
+  // make. `costReadState` separates `seeded` (the payload answered and said not-live) from
+  // `unmeasured` (nothing answered), and `costHeroCopy` gives them different words.
+  //
+  // See the module header for why the pending test is `loading && !data` and never bare
+  // `loading` (StrictMode double-invoke + a `.finally`-shaped reset).
+  const awsCostState = costReadState(dashboardSummary);
+  const awsCostHero = costHeroCopy(awsCostState);
+  const awsCostLive = awsCostState === 'measured';
 
   return (
     <div className="min-h-[calc(100vh-4rem)] relative">
@@ -2094,8 +2866,28 @@ export default function FinOps() {
           <div>
             <div className="flex items-center gap-3">
               <h1 className="text-3xl font-semibold text-slate-900 tracking-tight">Cost & FinOps</h1>
-              <CoreBadge pillar="see" />
-              <MockDataBadge integration="AWS Spend is live (Cost Explorer); budgets, chargeback & forecast still illustrative" />
+              <CoreBadge module="finops" />
+              {/* No module-level data badge, deliberately — same treatment as the AI Ops
+                * hub header.
+                *
+                * This was an UNCONDITIONAL MockDataBadge, so the CFO's page carried a
+                * "Demo" pill forever, including while the hero directly beneath it said
+                * "LIVE · FROM YOUR AWS ACCOUNT" over a measured Cost Explorer total. Its
+                * own tooltip conceded the contradiction ("AWS Spend is live ... budgets
+                * still illustrative"), which is the tell that one badge was being asked
+                * to describe five tabs reading different sources.
+                *
+                * Flipping it to Live would be the same error pointed the other way. Each
+                * tab and each card already badges its own source — AwsSpendSection,
+                * BudgetsCard and the rest carry LiveDataBadge/MockDataBadge off their own
+                * payload's `live` flag — so provenance is stated where it can be stated
+                * accurately, and the header says so instead of inventing an aggregate. */}
+              <span
+                className="text-[10px] text-slate-500 px-2 py-1 rounded-full bg-slate-100 border border-slate-200"
+                title="Data provenance is reported per tab and per card, because these surfaces read different sources — Cost Explorer for spend, Budgets for budget health, the control plane for chargeback and unit economics — and are independently live or seeded. A single badge here would over-claim or under-claim most of them."
+              >
+                Source varies by tab
+              </span>
             </div>
             <p className="text-slate-500 mt-1 max-w-2xl">
               AI cost, governed — spend posture, forecast, unit economics, chargeback, and budgets for the CFO and platform FinOps lead.
@@ -2132,15 +2924,16 @@ export default function FinOps() {
 
 
         {/* ── Live · sourced from your AWS account (Cost Explorer) — grouped as the hero.
-             Only styled/labelled as live when Cost Explorer actually returned live data;
-             otherwise neutral, since the child cards fall back to demo data. ── */}
+             Only styled/labelled as live when Cost Explorer actually RETURNED live data.
+             Every other arm's copy comes from `costHeroCopy`, which keeps the four
+             outcomes in one tested place: a read in flight announces nothing, and a read
+             that FAILED does not get to say the account is disconnected. ── */}
         <div className={`mb-8 rounded-2xl border p-4 shadow-sm ${awsCostLive ? 'border-emerald-200/70 bg-gradient-to-br from-emerald-50/50 via-white to-white' : 'border-slate-200/60 bg-white/80 backdrop-blur-sm'}`}>
           <LiveHeader
-            live={awsCostLive}
-            label={awsCostLive ? 'Live · from your AWS account' : 'AWS account not connected'}
-            caption={awsCostLive
-              ? 'Cost Explorer — spend, trend, forecast & anomalies'
-              : 'Connect an AWS account with Cost Explorer to see live spend, trend, forecast & anomalies — sections below fall back to demo data'}
+            live={awsCostHero.live}
+            pending={awsCostHero.pending}
+            label={awsCostHero.label}
+            caption={awsCostHero.caption}
           />
           {/* The period control is rendered by AwsSpendSection as its footer, not here.
               As its own card above the graphic it still read as a page-wide filter. */}
@@ -2169,8 +2962,13 @@ export default function FinOps() {
             of the selector above, which is why it is not inside that group. */}
         <CostComparisonSection />
 
-        {/* Shared metric contract: FinOps operational-cost contribution to the scorecard */}
-        <FinopsMetricsPanel />
+        {/* Shared metric contract: FinOps operational-cost contribution to the scorecard.
+            `dashboardSummary` is passed down rather than re-fetched: the panel needs ONE
+            measured cost number to stand on and this page has already read it, so a second
+            request for the same payload would only add a second liveness answer to
+            reconcile. The hook result travels whole (`loading`/`data`/`live`) so the panel
+            badges that tile off its OWN payload's flag and nothing else's. */}
+        <FinopsMetricsPanel aiSpend={dashboardSummary} />
         </>
         )}
 
@@ -2182,6 +2980,11 @@ export default function FinOps() {
           <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Planning &amp; modeling</span>
           <span className="text-[10px] text-slate-400">forward-looking estimates &amp; posture — expected cost is computed from real Plan use cases; the rest are planning models</span>
         </div>
+
+        {/* The one ACT on this page, and it leads the tab deliberately: the reads above
+            and below it are good, and what was missing was the ability to do anything
+            about what they show. See the CostControlsPanel docblock. */}
+        <CostControlsPanel />
 
         {/* Expected use-case cost — COMPUTED from real Plan use cases (forward estimate) */}
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm mb-4">
@@ -2273,6 +3076,11 @@ export default function FinOps() {
 
         {/* Chargeback Tab */}
         {activeTab === 'chargeback' && <Chargeback />}
+
+        {/* TIER 3 (DERIVED) per-caller Bedrock attribution. Sits beside Chargeback (T2,
+            METERED) on purpose: the two answer the same question from different signals,
+            and on an unmodified estate only this one returns rows. */}
+        {activeTab === 'caller-attribution' && <CallerAttribution />}
 
         {/* Optimization Tab */}
         {activeTab === 'optimization' && <Optimization />}

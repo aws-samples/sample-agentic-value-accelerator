@@ -54,11 +54,41 @@ export default function ScorecardStrip({ compact = false }: ScorecardStripProps)
   const needAttention = boardMetrics.filter(m => m.rag === 'amber' || m.rag === 'red').length;
 
   // Go/No-Go verdict from the shared computation
-  const { verdict: goNoGo, reason: verdictReason } = computeGoNoGo(boardMetrics);
-  const verdict = goNoGo === 'go' ? 'GO' : goNoGo === 'review' ? 'CONDITIONAL' : 'NO GO';
+  const { verdict: goNoGo, reason: verdictReason, basis } = computeGoNoGo(boardMetrics);
+
+  /**
+   * The verdict's own denominator, rendered beside it in BOTH branches.
+   *
+   * Distinct from the `liveCount/total live` counter below, and both are needed: that one
+   * counts tiles whose SOURCE string carries [LIVE], this one counts terms the VERDICT
+   * actually scored. They diverge — a row can be excluded from the verdict for being
+   * unmeasured while a sibling row on the same strip is live — and the second is the one
+   * that says how much of the estate a word like CONDITIONAL is a judgement about.
+   */
+  const basisLabel = `${basis.termsMeasured}/${basis.termsTotal} scored`;
+  const basisTitle =
+    `Verdict computed over ${basis.termsMeasured} of ${basis.termsTotal} board terms. `
+    + (basis.terms.length > 0 ? `Scored: ${basis.terms.join(', ')}. ` : '')
+    + (basis.excluded.length > 0
+      ? `Excluded as unmeasured (not scored, not zeroed): ${basis.excluded.join(', ')}.`
+      : 'Nothing was excluded.');
+  // 'unknown' must map to NOT ASSESSED, not fall through to NO GO.
+  //
+  // computeGoNoGo gained an 'unknown' verdict for the case where no board metric is
+  // measured - it previously returned `go / "All metrics within tolerance"` there, so
+  // every module corrected to stop publishing fabricated actuals made the board MORE
+  // optimistic. But this ternary's else-branch is 'NO GO', so routing 'unknown' through
+  // it would swap one false assertion for its opposite: condemning an estate nobody
+  // looked at. Both are wrong; absence gets its own neutral verdict.
+  const verdict =
+    goNoGo === 'go' ? 'GO'
+    : goNoGo === 'review' ? 'CONDITIONAL'
+    : goNoGo === 'unknown' ? 'NOT ASSESSED'
+    : 'NO GO';
   const verdictStyle =
     verdict === 'GO' ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
     : verdict === 'CONDITIONAL' ? 'bg-amber-50 border-amber-200 text-amber-700'
+    : verdict === 'NOT ASSESSED' ? 'bg-slate-50 border-slate-200 text-slate-600'
     : 'bg-rose-50 border-rose-200 text-rose-700';
 
   // Count live vs illustrative metrics
@@ -100,7 +130,42 @@ export default function ScorecardStrip({ compact = false }: ScorecardStripProps)
             <span className="flex items-center gap-1 text-emerald-600"><span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />{onTrack} on track</span>
             <span className="flex items-center gap-1 text-amber-600"><span className="w-1.5 h-1.5 rounded-full bg-amber-500" />{needAttention} attention</span>
           </div>
-          <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${verdictStyle}`} title={verdictReason}>{verdict}</span>
+          {/* Provenance travels with the verdict, in BOTH branches.
+           *
+           * This branch used to render the GO / CONDITIONAL / NO-GO verdict and three
+           * board tiles with no badge and no live counter, while the full branch below
+           * rendered both off the SAME already-computed values. So the compact strip —
+           * the one embedded on the Command Center, where an executive actually reads it —
+           * presented a board-level go/no-go judgement with zero indication that its
+           * inputs were illustrative. The full card, seen by fewer people, was honest.
+           *
+           * Nothing new is fetched here: `awsLive`, `liveCount`, `boardMetrics.length`
+           * and `liveDataSources` are all computed above and were simply discarded on
+           * this path. The counter is rendered UNCONDITIONALLY rather than gated on
+           * `liveDataSources.length > 0`, because "0 of N live" is exactly the state a
+           * reader most needs to see before trusting a verdict. */}
+          <div className="flex items-center gap-1.5">
+            <LiveDataBadge
+              live={awsLive}
+              source={awsLive ? undefined : 'AWS telemetry (CloudWatch, Guardrails, Cost Explorer)'}
+              detail={awsLive ? `Live AWS telemetry: ${awsLiveDataSources.join(', ')}` : undefined}
+            />
+            <span
+              className="text-[9px] text-slate-400 tabular-nums"
+              title={
+                `Board tiles backed by real data: ${liveCount} of ${boardMetrics.length}. ` +
+                (liveDataSources.length > 0
+                  ? `Sources: ${liveDataSources.join(', ')}.`
+                  : 'No live source is contributing, so this verdict rests on illustrative baselines.')
+              }
+            >
+              {liveCount}/{boardMetrics.length} live
+            </span>
+            <span className="text-[9px] text-slate-400 tabular-nums" title={basisTitle}>
+              {basisLabel}
+            </span>
+            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${verdictStyle}`} title={`${verdictReason}. ${basisTitle}`}>{verdict}</span>
+          </div>
         </div>
         <div className="grid grid-cols-3 gap-2">
           {ordered.slice(0, 3).map(m => {
@@ -146,7 +211,12 @@ export default function ScorecardStrip({ compact = false }: ScorecardStripProps)
         <div className="flex items-center gap-3 text-[11px]">
           <span className="flex items-center gap-1 text-emerald-600"><span className="w-2 h-2 rounded-full bg-emerald-500" />{onTrack} on track</span>
           <span className="flex items-center gap-1 text-amber-600"><span className="w-2 h-2 rounded-full bg-amber-500" />{needAttention} need attention</span>
-          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-lg border ${verdictStyle}`} title={verdictReason}>Go/No-Go: {verdict}</span>
+          {/* Basis rendered UNCONDITIONALLY, unlike the live counter above, which is gated
+              on `liveDataSources.length > 0`. "0 of 11 scored" is exactly the state a
+              reader most needs before trusting a verdict, so it may not be the state that
+              hides the counter. */}
+          <span className="text-[10px] text-slate-400 tabular-nums" title={basisTitle}>{basisLabel}</span>
+          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-lg border ${verdictStyle}`} title={`${verdictReason}. ${basisTitle}`}>Go/No-Go: {verdict}</span>
         </div>
       </div>
 

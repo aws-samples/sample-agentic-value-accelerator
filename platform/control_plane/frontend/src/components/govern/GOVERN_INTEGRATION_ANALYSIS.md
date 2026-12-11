@@ -1,5 +1,69 @@
 # Govern Branch — Integration / Untracked-Import Safety Analysis
 
+> ## STATUS HEADER — added 2026-10-26
+>
+> **What this doc is a snapshot of, and when.** Two stacked point-in-time integration reviews,
+> newest first:
+>
+> - the **2026-09-02** "pre-release gate (policy round)" — a 3-file review of the
+>   Govern↔Secure region split (`policy_service.py`, `routes/policies.py`,
+>   `docker-compose.yaml`);
+> - an earlier pass against `origin/gsorrels/feature/govern-audit-backend` — untracked-import
+>   pipeline-breaker checks plus shared-file (`App.tsx`, `api/client.ts`, `a2a/api.ts`,
+>   `main.tsx`) blast-radius analysis.
+>
+> Last commit touching this file: `8f9d1689`, **2026-09-02**. The branch it compares against
+> is merged and gone, so its "ahead by 4 commits" section is purely historical.
+>
+> ### FIXED since
+>
+> - **AW-P1 — the latent wrong-region AgentCore client is CLOSED.**
+>   `backend/src/services/govern_operations_service.py:518-521` now builds
+>   `bedrock-agentcore-control` via `aws_clients.client(..., self.govern_region)` at `:520`,
+>   which is the one-line swap this document recommended. `_ssm()` (`:523-528`) still uses
+>   `self.govern_region` (`:527`), and the sibling clients migrated with it: cloudwatch `:505`,
+>   service-quotas `:510`, bedrock-agent `:515`. `self.govern_region` is set at `:440`.
+> - **`GOVERN_LIVE_DATA_OPPORTUNITIES.md` no longer exists.** The "only ONE file was ADDED on
+>   this branch" check names it; the file is gone from `components/govern/`, which now holds
+>   eight `.md` files. Not a defect, just a dead reference.
+> - **The `RoleProvider` / `ErrorBoundary` resolutions this document already recorded still
+>   hold.** `RoleProvider` has no occurrence in `App.tsx` and is still exported at
+>   `RoleBasedDashboard.tsx:114`; `ErrorBoundary.tsx` is tracked and still imported at
+>   `App.tsx:2`, wrapping `<Routes>` from `App.tsx:150` to `:396`. The catch-all appears
+>   exactly once, at `App.tsx:394`.
+>
+> ### Still OPEN
+>
+> - **AW-1 — the duplicate `PendingApprovalsResponse` in `client.ts` is STILL duplicated.**
+>   `api/client.ts:9221` and `:10888` both declare `export interface PendingApprovalsResponse`.
+>   The 2026-09-02 verdict (legal TypeScript, pre-existing, not a merge blocker) still applies;
+>   the recommended dedupe has not been done. Line numbers have moved from `:5896` / `:6425`.
+>
+> ### Corrected, and corrected in AVA's favour
+>
+> - **Verification #1's count and its one "legitimate" exception are both stale, and both have
+>   improved.** It states "all 7 `bedrock-agentcore-control` clients in `policies.py` use
+>   `GOVERN_AWS_REGION`" and "the ONLY remaining `settings.AWS_REGION` in `policies.py` is line
+>   36 (DynamoDB metadata table in `get_service()`) — the one legitimate case". As measured on
+>   the current (modified) working-tree copy: there are now **8** such client constructions
+>   (`policies.py:250-252, 499, 565, 600, 664, 762, 866, 932-934`), all on
+>   `settings.GOVERN_AWS_REGION`, and there is **no live `settings.AWS_REGION` use at all** —
+>   the single remaining occurrence is a *comment* at `:132`, because the metadata table now
+>   resolves through `region_config.table_region("POLICIES")` at `:137`. So the "one legitimate
+>   case" was itself subsequently fixed. **Caveat: `policies.py` is uncommitted-modified in the
+>   working tree as of 2026-10-26**, so these are on-disk, not on-`HEAD`, figures.
+> - **Every line citation in this document has drifted** (`App.tsx:330` → `:394`;
+>   `App.tsx:297` for `/secure/policy` not re-checked; `client.ts:2249` → `governA2AApi` now at
+>   `:2542-2554` with four methods, not three). Re-grep before acting.
+>
+> ### Not re-verified
+>
+> AW-P2 (Build-module routes on `AWS_REGION` by design), verification #2 (single-region
+> fallback), #3 (shared-file safety), the untracked-file census in Check 1 (it listed exactly
+> 5 untracked `.ts`/`.tsx`/`.py` files; the tree now carries many more untracked scratch
+> files), and the `governOperationsApi` retype analysis in Check 2. Those are all
+> branch-delta statements about a merged branch and cannot be meaningfully re-run.
+
 ---
 
 ## Pre-release gate (policy round) — 2026-09-02
@@ -22,7 +86,7 @@ None.
 
 ### ACCEPTED-WARNING
 
-**AW-P1 — Latent wrong-region AgentCore client in `govern_operations_service.py` (PRE-EXISTING, out of this round's scope).**
+**AW-P1 — Latent wrong-region AgentCore client in `govern_operations_service.py` (PRE-EXISTING, out of this round's scope).** — **FIXED, verified 2026-10-26: `govern_operations_service.py:520` now passes `self.govern_region`.**
 - `_agentcore_client()` (service line 232-235) builds `bedrock-agentcore-control` with
   `region_name=self.region` (= `AWS_REGION`, us-east-2 in compose). It is used at
   service line 459 for `list_agent_runtimes`. Its sibling `_ssm()` (line 240-242) correctly
@@ -44,7 +108,7 @@ None.
 
 ### Task-by-task verification
 
-1. **Region split correctness — VERIFIED CORRECT.** All 7 `bedrock-agentcore-control` clients
+1. **Region split correctness — VERIFIED CORRECT.** *(Counts superseded 2026-10-26: 8 clients, and the "one legitimate `settings.AWS_REGION`" exception has since been fixed too — see the status header.)* All 7 `bedrock-agentcore-control` clients
    in `policies.py` (lines 57, 131, 171, 194, 246, 287, 318) use `GOVERN_AWS_REGION`; both
    policy-engine ARNs (lines 253, 295) use `GOVERN_AWS_REGION`; observability sets
    `region = GOVERN_AWS_REGION` (line 515) for BOTH `logs` (519) and `cloudwatch` (520)

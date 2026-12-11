@@ -7,7 +7,7 @@
  * it — those measure different things and stay illustrative. Honest live badge;
  * graceful empty state when Bedrock is unavailable.
  */
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { governEvalsApi, type AwsEvaluationJobsResponse, type AwsEvalScoresResponse } from '../../../api/client';
 import { LiveDataBadge } from '../DataSourceIndicator';
 import { RegionCoverageBadge } from '../RegionCoverageBadge';
@@ -153,9 +153,25 @@ export default function LiveBedrockEvals() {
                   const completed = j.status.toLowerCase() === 'completed';
                   const isOpen = openJob === j.name;
                   return (
-                  <>
+                  /* ── KEY ON THE FRAGMENT, NOT THE FIRST ROW. Fixed 2026-11-11. ──────
+                     Each job renders TWO siblings (the row, and its expanded scores row
+                     when open), so the list child React reconciles is this fragment. The
+                     key was on the inner `<tr>`, which React does not see as the list
+                     item — it logged "Each child in a list should have a unique key prop
+                     ... LiveBedrockEvals" on every render of this LIVE panel.
+
+                     Why it matters beyond the warning: without a key React reconciles
+                     these rows BY POSITION, so toggling one job open, or the 60s
+                     auto-refresh reordering jobs, can carry `openJob`'s expanded scores
+                     onto a different job's row. On a surface showing real evaluation jobs
+                     that reads as the wrong model's scores, not as an error. Same defect
+                     class as the drift derive's duplicate React key fixed earlier today.
+
+                     `j.name` is Bedrock's jobName, unique per account+region by the API's
+                     own constraint, so it is a real identity rather than an index. The
+                     `|| i` fallback is kept for a malformed payload. */
+                  <Fragment key={j.name || i}>
                     <tr
-                      key={j.name || i}
                       className={`${i > 0 ? 'border-t border-slate-100' : ''} ${completed ? 'cursor-pointer hover:bg-slate-50/60' : ''}`}
                       onClick={completed ? () => setOpenJob(isOpen ? null : j.name) : undefined}
                     >
@@ -175,7 +191,7 @@ export default function LiveBedrockEvals() {
                         <td colSpan={5} className="px-2"><JobScores jobName={j.name} /></td>
                       </tr>
                     )}
-                  </>
+                  </Fragment>
                   );
                 })}
               </tbody>

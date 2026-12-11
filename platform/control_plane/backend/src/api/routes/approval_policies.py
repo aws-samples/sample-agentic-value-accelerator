@@ -26,22 +26,23 @@ from botocore.exceptions import ClientError
 from fastapi import APIRouter, HTTPException, Depends as RBACDepends
 from pydantic import BaseModel, Field
 
+from core import aws_clients
 from core.config import settings
 from core.rbac import Role, require_role
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/approval-policies", tags=["approval-policies"])
 
-_ddb = None
-
-
 def _table():
-    global _ddb
-    if _ddb is None:
-        _ddb = boto3.resource("dynamodb", region_name=settings.AWS_REGION).Table(
+    # process_cached, not a module-level global: the handle is built through
+    # core.aws_clients, so under a scoped role it holds assumed credentials STATICALLY
+    # and a process-lifetime memo starts raising ExpiredToken ~50 minutes in.
+    return aws_clients.process_cached(
+        "approval_policies:table",
+        lambda: aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
             settings.APPROVAL_POLICIES_TABLE_NAME
-        )
-    return _ddb
+        ),
+    )
 
 
 AVA_ROLES = ["ADMIN", "OPERATOR"]  # VIEWER can't approve anything
@@ -50,7 +51,40 @@ AVA_ROLES = ["ADMIN", "OPERATOR"]  # VIEWER can't approve anything
 # resource_pattern below narrows within a kind (e.g. kind=application,
 # pattern=agent-safety). Adding a new kind here means the enforcement
 # call-site knows to construct `{kind}:{id}` for its own resources.
-RESOURCE_KINDS = ["application", "harness", "memory", "mcp", "a2a", "identity", "*"]
+# `model` ADDED 2026-11-02 for the Govern model platform. Without it a model could only
+# ever be matched by the bare `*` wildcard, which defeats the point of resource_pattern:
+# a policy meant for one model family would apply to every resource of every kind.
+# The enforcement call-site constructs `model:<canonical_model_id>` (see
+# core/model_id.py), so the pattern narrows on the canonical id -- not on an ARN, and not
+# on a cross-region inference-profile form, because `us.`/`global.` prefixes of one
+# logical model must not be three separate policy subjects.
+#
+# `agent`, `skill` and `custom` ADDED 2026-11-15, and their absence was a USER-REACHABLE
+# HTTP 400, not a cosmetic gap. All three are already the ENFORCEMENT vocabulary -- three
+# live route handlers call the engine with exactly these literals:
+#     api/routes/agents.py           policy.evaluate(kind="agent",  action="register")
+#     api/routes/skills.py           policy.evaluate(kind="skill",  action="register")
+#     api/routes/custom_resources.py policy.evaluate(kind="custom", action="register")
+# and `services/approval_policy_bootstrap.py` SEEDS a policy for each one. The bootstrap
+# writes to DynamoDB directly, so it never passed through the check below; this list is
+# consulted only on the authoring path. The consequence, which is the part worth recording:
+# three of the nine seeded policies rendered an Edit button that could not succeed. The
+# Secure -> Approval Policies form submits the whole row, `resource_kind` included, so
+# pressing Save on "AVA Default: Skills register requires OPERATOR" sent
+# `resource_kind="skill"` into `update_policy` below and came back
+# `400 resource_kind must be one of [...]` -- and the kind dropdown could not even DISPLAY
+# the row's current value, because its options come from `/reference`, which publishes this
+# same list. An operator's only way out was to retarget the policy to a kind that happened
+# to be listed.
+# Adding them decides nothing new: the API now accepts the kinds its own engine already
+# evaluates. The inverse half of the mismatch is still real and still named -- `harness` and
+# `memory` are authorable here and seeded by nothing (see `UNSEEDED_KINDS` in
+# tests/test_approval_policy_coverage.py), so a decision about either self-approves on a
+# fresh deployment.
+RESOURCE_KINDS = [
+    "application", "harness", "memory", "mcp", "a2a", "identity", "model",
+    "agent", "skill", "custom", "*",
+]
 
 # Coarse action verbs. Enforcement code turns its own operation into one of
 # these when checking a policy. Everything not listed here today is
@@ -103,8 +137,12 @@ async def get_reference(_=RBACDepends(require_role(Role.VIEWER))):
     }
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/list")
-async def list_policies(_=RBACDepends(require_role(Role.VIEWER))):
+def list_policies(_=RBACDepends(require_role(Role.VIEWER))):
     if not settings.APPROVAL_POLICIES_TABLE_NAME:
         return {"policies": [], "warning": "APPROVAL_POLICIES_TABLE_NAME not configured"}
     try:
@@ -115,7 +153,7 @@ async def list_policies(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/{policy_id}")
-async def get_policy(policy_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_policy(policy_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     try:
         resp = _table().get_item(Key={"policy_id": policy_id})
         item = resp.get("Item")
@@ -127,7 +165,7 @@ async def get_policy(policy_id: str, _=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.post("", status_code=201)
-async def create_policy(req: PolicyCreate, _=RBACDepends(require_role(Role.ADMIN))):
+def create_policy(req: PolicyCreate, _=RBACDepends(require_role(Role.ADMIN))):
     if req.resource_kind not in RESOURCE_KINDS:
         raise HTTPException(status_code=400, detail=f"resource_kind must be one of {RESOURCE_KINDS}")
     if req.required_role not in AVA_ROLES:
@@ -157,7 +195,7 @@ async def create_policy(req: PolicyCreate, _=RBACDepends(require_role(Role.ADMIN
 
 
 @router.patch("/{policy_id}")
-async def update_policy(policy_id: str, req: PolicyUpdate, _=RBACDepends(require_role(Role.ADMIN))):
+def update_policy(policy_id: str, req: PolicyUpdate, _=RBACDepends(require_role(Role.ADMIN))):
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
@@ -185,7 +223,7 @@ async def update_policy(policy_id: str, req: PolicyUpdate, _=RBACDepends(require
 
 
 @router.delete("/{policy_id}", status_code=204)
-async def delete_policy(policy_id: str, _=RBACDepends(require_role(Role.ADMIN))):
+def delete_policy(policy_id: str, _=RBACDepends(require_role(Role.ADMIN))):
     try:
         _table().delete_item(Key={"policy_id": policy_id})
     except ClientError as e:
@@ -193,7 +231,7 @@ async def delete_policy(policy_id: str, _=RBACDepends(require_role(Role.ADMIN)))
 
 
 @router.post("/match")
-async def match_policies(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIEWER))):
+def match_policies(req: PolicyMatchRequest, _=RBACDepends(require_role(Role.VIEWER))):
     """Return every ACTIVE policy that matches (resource_kind, resource_id, action).
 
     Enforcement call-sites will use this to decide whether an operation is

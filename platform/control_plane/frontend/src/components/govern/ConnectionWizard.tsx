@@ -17,8 +17,14 @@
  *
  * The service catalog is imported from DataSourceIndicator rather than restated.
  * This file used to carry its own 22-entry id list and 7-category grouping, which
- * silently drifted out of sync with the 50-source catalog next door; the only
- * thing kept local is the setup guidance, which has no other home.
+ * silently drifted out of sync with the catalog next door; the only thing kept local is
+ * the setup guidance, which has no other home.
+ *
+ * NO COUNT IS STATED HERE ON PURPOSE. This comment said "the 50-source catalog next door"
+ * and the catalog reached 63 on 2026-10-26, so the sentence describing the anti-drift fix
+ * had itself drifted. The size lives in exactly one place — `AWS_SERVICE_GROUPS` — and
+ * src/tests/test_data_source_catalog_completeness.test.ts is what holds it to the backend
+ * registry. Importing the catalog means this file inherits that gate for free.
  */
 
 import { useState, useEffect, useCallback } from 'react';
@@ -26,6 +32,8 @@ import { Link } from 'react-router-dom';
 import { governDataSourcesApi, type DataSourceInfo, type DataSourceProbeStatus } from '../../api/client';
 import { AWS_SERVICE_GROUPS, PROBE_STATUS_CONFIG } from './DataSourceIndicator';
 import { Icon } from './icons';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 
 interface SetupHelp {
   setupSteps: string[];
@@ -157,6 +165,10 @@ const CATEGORY_COLORS: Record<string, { bg: string; border: string; text: string
   emerald: { bg: 'bg-emerald-50', border: 'border-emerald-200', text: 'text-emerald-700', iconBg: 'bg-emerald-100' },
   amber: { bg: 'bg-amber-50', border: 'border-amber-200', text: 'text-amber-700', iconBg: 'bg-amber-100' },
   slate: { bg: 'bg-slate-50', border: 'border-slate-200', text: 'text-slate-700', iconBg: 'bg-slate-100' },
+  // `resilience`, added with that group on 2026-10-26. The `?? CATEGORY_COLORS.slate`
+  // fallback below meant its absence was a silent cosmetic downgrade rather than a crash,
+  // which is the right failure mode and also the reason it would have gone unnoticed.
+  cyan: { bg: 'bg-cyan-50', border: 'border-cyan-200', text: 'text-cyan-700', iconBg: 'bg-cyan-100' },
 };
 
 /** Row tint by measured status. Only the two connected statuses get a positive
@@ -183,6 +195,21 @@ export default function ConnectionWizard({ onDismiss }: { onDismiss?: () => void
   const [isOpen, setIsOpen] = useState(false);
   const [lastRefresh, setLastRefresh] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+
+  /**
+   * OPERATOR, MIRRORING THE SERVER — not ADMIN, and the difference is deliberate.
+   *
+   * `POST /govern/data-sources/refresh` is `require_role(Role.OPERATOR)` at
+   * `backend/src/api/routes/govern_data_sources.py:85`, read out of the route table. The
+   * neighbouring `GET /status` that this panel polls every 60s is `Role.VIEWER`, so the
+   * panel's whole measurement stays visible to a read-only user; only the forced re-probe
+   * — which clears the cache and bills four Cost Explorer calls — is gated.
+   *
+   * `roleRead ? roleLevel : null` keeps UNKNOWN distinct from read-only: a failed identity
+   * read must not tell an operator they lack a role they hold.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(roleRead ? roleLevel : null, 'OPERATOR', 'Forcing a data-source re-probe');
 
   const fetchStatus = useCallback(async () => {
     setLoading(true);
@@ -458,6 +485,17 @@ export default function ConnectionWizard({ onDismiss }: { onDismiss?: () => void
             })}
           </div>
 
+          {/* WHY THE REFRESH IS DEAD, ON SCREEN RATHER THAN IN A TOOLTIP — rendered only
+              when it applies, so an operator or admin sees nothing here. A `div`, not a
+              `<p>`: rendered paragraphs are capped per file by
+              src/tests/test_model_prose_density.test.ts. */}
+          {gate.reason && (
+            <div className="mx-4 mb-3 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
+              <Icon name="lock-closed" className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+              <span>{gate.reason}</span>
+            </div>
+          )}
+
           <div className="px-4 py-3 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="text-[10px] text-slate-500">
@@ -470,11 +508,15 @@ export default function ConnectionWizard({ onDismiss }: { onDismiss?: () => void
               )}
             </div>
             <div className="flex items-center gap-2">
+              {/* The role reason REPLACES the cost explanation in the tooltip rather than
+                  appending to it: when the control cannot be used, what it would have cost
+                  is not the fact the reader needs. The cost sentence returns the moment the
+                  gate allows, because `gate.reason` is null exactly then. */}
               <button
                 onClick={() => void handleRefresh()}
-                disabled={loading || refreshing}
+                disabled={loading || refreshing || !gate.allowed}
                 className="px-2 py-1 text-[10px] text-slate-600 hover:text-slate-800 hover:bg-slate-100 rounded transition-colors disabled:opacity-50"
-                title="Clears the probe cache and re-runs every check, including the four billed Cost Explorer calls ($0.04)."
+                title={gate.reason ?? 'Clears the probe cache and re-runs every check, including the four billed Cost Explorer calls ($0.04).'}
               >
                 {refreshing ? 'Refreshing…' : 'Force refresh ($0.04)'}
               </button>

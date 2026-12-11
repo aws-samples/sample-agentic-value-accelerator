@@ -104,7 +104,18 @@ class ProjectResponse(BaseModel):
     tags: Optional[Dict[str, str]] = Field(None, description="Project tags")
     langfuse_server_id: Optional[str] = Field(None, description="Langfuse server UUID")
     s3_url: str = Field(..., description="S3 presigned URL for download")
-    expires_at: str = Field(..., description="Expiration time for S3 URL (ISO 8601)")
+    # Optional, not required: null means the signing credentials' own expiry could not be
+    # measured, which is the honest answer on the ambient-credential path. A required
+    # field forced the previous writer to derive `now + 7 days`, a value S3 does not
+    # honour once the credentials behind the URL expire (about an hour under an assumed
+    # role). An unmeasured expiry is excluded, never defaulted.
+    expires_at: Optional[str] = Field(
+        None,
+        description=(
+            "When the S3 presigned URL stops being honoured (ISO 8601). Null when the "
+            "expiry of the credentials that signed it is not measurable."
+        ),
+    )
     created_by: str = Field(..., description="User ID who created the project")
     created_at: str = Field(..., description="Creation timestamp (ISO 8601)")
 
@@ -115,7 +126,7 @@ class ProjectResponse(BaseModel):
                 "id": "123e4567-e89b-12d3-a456-426614174000",
                 "project_name": "my-kyc-agent",
                 "framework": "langraph",
-                "template_name": "langraph-agentcore",
+                "template_name": "agent-scaffold-langgraph",
                 "iac_type": "terraform",
                 "aws_region": "us-east-1",
                 "tags": {

@@ -10,6 +10,20 @@ import {
 // Model token prices come from the single shared source so the registry
 // drill-down cannot drift from FinOps. See ./finops/modelPricing.
 import { MODEL_PRICING } from './finops/modelPricing';
+// Provenance fields for compliance controls. Type-only import: nothing in this file
+// sets them, and nothing should — they are derived at the two merge points. See
+// ./controlBasis for why.
+import type { ControlProvenance } from './controlBasis';
+import type { IconName } from './icons';
+// The ONE source of truth for what is known about SR 26-2. Imported, never restated:
+// paraphrasing footnote 3 has already gone wrong once in this file. See ./sr26Provenance.
+import { SR26_GENERATIVE_AND_AGENTIC_AI_EXCLUDED } from './sr26Provenance';
+// The Art.73 control label is DERIVED, not typed here. It used to be a literal and it was
+// wrong in three ways at once (limbs swapped, "immediately" attached to one limb, and
+// death bundled with serious harm) — see ART_73_KNOWN_MISSTATEMENTS. Article 73 facts live
+// in euAiActArticle73.ts and are imported; this file is the catalog SOURCE, so a literal
+// here propagates into the generated backend artifact too.
+import { ART_73_CATALOG_LABEL } from './euAiActArticle73';
 
 // Re-export risk scoring utilities for convenience
 export { getRiskTierFromScore, calculateResidualRiskScore, getRiskTierColors };
@@ -92,13 +106,24 @@ export const TOP_RISKY_USE_CASES = [
   { name: 'Market Surveillance',   riskScore: 42, invocations: 7100,  incidents: 0 },
 ];
 
-// 30-day risk + guardrail trend
-export const RISK_TREND_30D = Array.from({ length: 30 }, (_, i) => ({
-  day: i + 1,
-  trustScore: 72 + Math.round(6 * Math.sin(i / 3) + i * 0.2),
-  guardrailHits: 800 + Math.round(300 * Math.sin(i / 4) + i * 8),
-  violations:   Math.max(0, 20 + Math.round(8 * Math.sin(i / 5) - i * 0.3)),
-}));
+// RISK_TREND_30D IS DELETED, NOT RE-SEEDED.
+//
+// It was a pure sine formula —
+//   trustScore:    72 + 6*sin(i/3) + i*0.2
+//   guardrailHits: 800 + 300*sin(i/4) + i*8
+//   violations:    20 + 8*sin(i/5) - i*0.3
+// — and its only consumer rendered it as the "30-Day Event Trend" area chart on
+// /govern/audit with NO card badge, so it sat under that page's Live header. A reader
+// could take a shape off it ("guardrail hits are cyclical, violations are trending down")
+// and the shape was a trigonometric function with no referent. That is worse than a
+// hand-authored fixture: a fixture at least encodes somebody's estimate.
+//
+// It is deleted rather than badged because a sine wave cannot be made honest by
+// attribution, and leaving the constant exported is an invitation to plot it again.
+// AuditIncidents now derives that chart from the audit-event feed it already holds
+// (bucketing `ts` by calendar day), which is a real measurement carrying the same
+// liveness as the rest of the page. If a trend fixture is ever genuinely needed, author
+// one with a stated basis — do not restore a formula.
 
 // ─────────────────────────── Cost & FinOps ───────────────────────────
 export const COST_HEALTH = {
@@ -232,7 +257,11 @@ export const COMMITMENTS = [
 export type AuditEvent = {
   id: string;
   ts: string;           // ISO-ish; we render human-readable
-  category: 'guardrail' | 'incident' | 'approval' | 'deployment' | 'config' | 'enforcement' | 'a2a';
+  // `control_action` = a fleet-control action (kill switch / fleet controls), written by
+  // api/routes/govern_agent_killswitch.py. Kept in sync with AuditCategory in
+  // backend/src/models/govern_audit.py and with `catBg` in AuditIncidents.tsx; an
+  // unlisted category renders an unstyled badge rather than failing loudly.
+  category: 'guardrail' | 'incident' | 'approval' | 'deployment' | 'config' | 'enforcement' | 'a2a' | 'control_action';
   severity: 'low' | 'medium' | 'high' | 'critical';
   agent?: string;
   actor: string;
@@ -275,45 +304,6 @@ export const INCIDENT_SUMMARY = {
   resolved7d: 14,
   mttrMin: 28, // mean time to resolve, in minutes
 };
-
-// ─────────────────────────── AI Trust Stack (7 layers) ───────────────────────────
-export const TRUST_STACK_LAYERS = [
-  {
-    id: 'L7', name: 'Governance',      score: 86, color: '#6366f1',
-    signals: ['12 policies live', '4 frameworks tracked', 'Audit trail: 100%'],
-    desc: 'Policies, evidence, audit, and regulatory alignment.',
-  },
-  {
-    id: 'L6', name: 'User & Access',    score: 92, color: '#8b5cf6',
-    signals: ['Cognito MFA', 'RBAC on every route', 'Session TTL 8h'],
-    desc: 'Authentication, RBAC, consent, session control.',
-  },
-  {
-    id: 'L5', name: 'Agent',            score: 78, color: '#ec4899',
-    signals: ['34 agents', '7 with Cedar policies', '12 tools shared'],
-    desc: 'Agent identity, Cedar policies, memory, tool bindings.',
-  },
-  {
-    id: 'L4', name: 'Application',      score: 74, color: '#f59e0b',
-    signals: ['6 guardrails active', '4 prompts versioned', '3 KBs live'],
-    desc: 'Guardrails, prompts, retrieval, user-facing flows.',
-  },
-  {
-    id: 'L3', name: 'Model',            score: 81, color: '#10b981',
-    signals: ['5 models in prod', '3 SR 26-2 attested', '2 pending review'],
-    desc: 'Model inventory, cards, evaluations, risk tier.',
-  },
-  {
-    id: 'L2', name: 'Data',             score: 72, color: '#14b8a6',
-    signals: ['18 sources cataloged', 'PII scan: 96%', '2 drift alerts'],
-    desc: 'Lineage, quality, sensitivity, access controls.',
-  },
-  {
-    id: 'L1', name: 'Infrastructure',   score: 94, color: '#3b82f6',
-    signals: ['VPC-only runtime', 'KMS on all storage', 'GuardDuty: clean'],
-    desc: 'VPC, IAM, KMS, network, base AWS controls.',
-  },
-];
 
 // ─────────────────────────── Model Inventory ───────────────────────────
 export const MODELS = [
@@ -428,7 +418,9 @@ export type ModelDetail = {
     baseModelVersion?: string;
     licenseSpdx?: string;           // SPDX license identifier (Apache-2.0, proprietary, etc.)
     licenseUrl?: string;
-    modelHash?: string;             // SHA-256 of model artifacts for integrity
+    // Only set from a real server-computed, write-time-signed digest; DO NOT seed
+    // (a hand-typed sha256 here is a fabricated integrity claim). Unset => "Not computed".
+    modelHash?: string;
     trainingDataSources: {
       id: string;
       name: string;
@@ -496,7 +488,9 @@ export const MODEL_DETAILS: Record<string, ModelDetail> = {
     ],
     attestation: {
       sr26_2: { attested: true, date: '2026-04-28', attester: 'Model Risk Committee' },
-      euAiAct: { classification: 'Limited risk (Art. 52 transparency)', documented: true },
+      // Art. 50, not 52: transparency obligations are Article 50 in the published
+      // Regulation; Article 52 is "Procedure" (GPAI systemic-risk notification).
+      euAiAct: { classification: 'Limited risk (Art. 50 transparency)', documented: true },
       modelCard: { complete: true, url: '#' },
     },
     driftSignals: [
@@ -640,7 +634,6 @@ export const MODEL_DETAILS: Record<string, ModelDetail> = {
       baseModelVersion: '20240307-v1:0',
       licenseSpdx: 'Anthropic-Commercial',
       licenseUrl: 'https://www.anthropic.com/legal/aup',
-      modelHash: 'sha256:a7f8c3d2e1b9f0a4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8',
       trainingDataSources: [
         {
           id: 'tds-anthropic-base',
@@ -858,7 +851,6 @@ export const MODEL_DETAILS: Record<string, ModelDetail> = {
       baseModelVersion: '20251022-v2:0',
       licenseSpdx: 'Anthropic-Commercial',
       licenseUrl: 'https://www.anthropic.com/legal/aup',
-      modelHash: 'sha256:c9d0e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2',
       trainingDataSources: [
         {
           id: 'tds-anthropic-sonnet-base',
@@ -1111,7 +1103,6 @@ export const MODEL_DETAILS: Record<string, ModelDetail> = {
       baseModelVersion: '20261101-v1:0',
       licenseSpdx: 'Anthropic-Commercial',
       licenseUrl: 'https://www.anthropic.com/legal/aup',
-      modelHash: 'sha256:b8c9d4e2f1a0b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0',
       trainingDataSources: [
         {
           id: 'tds-anthropic-opus-base',
@@ -1460,47 +1451,65 @@ export const MODEL_DETAILS: Record<string, ModelDetail> = {
 };
 
 // ─────────────────────────── OSFI E-23 Core Sections ───────────────────────────
-// OSFI E-23 is a principles-based guideline with 6 core sections (not prescriptive controls)
+// OSFI E-23 is a principles-based guideline: it states outcomes and expectations and does
+// NOT enumerate prescriptive controls.
+//
+// FACT-CHECKED 2026-10-23 against OSFI; full record in ./osfiE23Provenance.ts. These six
+// entries were named "Section 2" through "Section 6" plus "Appendix 1: Model Inventory".
+// NONE of those headings exists in the 2027 guideline — that numbering is the shape of the
+// 2017 E-23 it replaces, carried forward onto the new text. The real headings are lettered:
+//   A. Overview (A.1 Purpose, A.2 Scope, A.3 Application, A.4 Key Terms, A.5 Outcomes)
+//   B. Enterprise-wide model risk management (B.1 Organizational enablement, B.2 MRM
+//      framework, B.3 Use of models)
+//   C. Risk-based approach (C.1 Model identification, C.2 Model risk rating, C.3 Risk
+//      management intensity)
+//   D. Model lifecycle management (D.1 Policies, procedures, and controls; D.2 Components
+//      of the model lifecycle — nine of them)
+//   Appendix 1: Information tracking for models
+// The six groupings below are AVA's, and the `name` now says which lettered section each
+// draws from instead of citing a section number the guideline does not have.
 export const OSFI_E23_SECTIONS = [
   {
     id: 'E23-GOV',
-    name: 'Section 2: Governance & Accountability',
+    name: 'Governance & Accountability (E-23 §B.1-B.2)',
     description: 'Board/senior management oversight, enterprise MRM framework, three lines of defense, risk appetite',
     platformMapping: ['Risk Dashboard', 'Compliance Center', 'Approval Pipeline'],
     controlCount: 4,
   },
   {
     id: 'E23-DEV',
-    name: 'Section 3: Model Development',
-    description: 'Documentation of rationale, methodology, data quality, tiering, and AI/ML-specific considerations',
+    name: 'Model Development (E-23 §D.2)',
+    description: 'Documentation of rationale, methodology, data quality, risk rating, and AI/ML-specific considerations',
     platformMapping: ['Model Cards', 'Data Lineage', 'Risk Tier Classification'],
     controlCount: 4,
   },
   {
     id: 'E23-VAL',
-    name: 'Section 4: Model Validation',
-    description: 'Independent validation by qualified personnel, scope (soundness, outcomes, benchmarking), frequency, findings',
+    name: 'Model Review (E-23 §D.2)',
+    description: 'Independent review by qualified personnel, scope (soundness, outcomes, benchmarking), frequency, findings',
     platformMapping: ['AI Governance Gates', 'MRM Attestation', 'Validation Reports'],
     controlCount: 4,
   },
   {
     id: 'E23-IMP',
-    name: 'Section 5: Model Implementation',
+    name: 'Approval & Deployment (E-23 §D.2)',
     description: 'Formal approval before deployment, implementation testing, change management',
     platformMapping: ['Approval Pipeline', 'MLOps Versioning', 'Change Log'],
     controlCount: 3,
   },
   {
     id: 'E23-MON',
-    name: 'Section 6: Ongoing Monitoring',
-    description: 'Performance monitoring, threshold-based re-validation triggers, limitations tracking, decommissioning',
+    name: 'Ongoing Monitoring (E-23 §D.2)',
+    description: 'Performance monitoring, threshold-based re-review triggers, limitations tracking, decommissioning',
     platformMapping: ['Drift Monitoring', 'Performance Dashboards', 'Lifecycle Workflow'],
     controlCount: 4,
   },
   {
     id: 'E23-INV',
-    name: 'Appendix 1: Model Inventory',
-    description: 'Required inventory fields: identification, ownership, tier, purpose, dependencies, metrics, limitations',
+    // The appendix is real; its heading is "Information tracking for models". "Model
+    // Inventory" is a Key Term defined in A.4, not the appendix title.
+    name: 'Appendix 1: Information tracking for models',
+    description: 'Minimum data to track per model: identification, ownership, risk rating, purpose, dependencies, metrics, limitations',
     platformMapping: ['Model Registry', 'OSFI Inventory Fields', 'Dependency Graph'],
     controlCount: 7,
   },
@@ -1904,20 +1913,20 @@ export const AI_GOVERNANCE_GATES = [
     sla: '5 business days',
     description: 'AWS Well-Architected Responsible AI Lens assessment',
     checks: [
-      { check: 'Governance Pillar: AI policies and risk management framework', required: true },
-      { check: 'Governance Pillar: Roles and responsibilities defined', required: true },
-      { check: 'Fairness Pillar: Bias detection and mitigation measures', required: true },
-      { check: 'Fairness Pillar: Demographic parity and equalized odds metrics', required: true },
-      { check: 'Explainability Pillar: Model interpretability methods (SHAP, LIME)', required: true },
-      { check: 'Explainability Pillar: Decision explanations for stakeholders', required: true },
-      { check: 'Privacy & Security Pillar: Data minimization practices', required: true },
-      { check: 'Privacy & Security Pillar: Differential privacy considerations', required: false },
-      { check: 'Robustness Pillar: Adversarial testing and model stability', required: true },
-      { check: 'Robustness Pillar: Drift monitoring and retraining triggers', required: true },
-      { check: 'Transparency Pillar: Model cards and documentation', required: true },
-      { check: 'Transparency Pillar: User disclosure requirements', required: true },
-      { check: 'Controllability Pillar: Human oversight mechanisms', required: true },
-      { check: 'Controllability Pillar: Override and rollback capabilities', required: true },
+      { check: 'Governance (AVA grouping): AI policies and risk management framework', required: true },
+      { check: 'Governance (AVA grouping): Roles and responsibilities defined', required: true },
+      { check: 'Fairness (AVA grouping): Bias detection and mitigation measures', required: true },
+      { check: 'Fairness (AVA grouping): Demographic parity and equalized odds metrics', required: true },
+      { check: 'Explainability (AVA grouping): Model interpretability methods (SHAP, LIME)', required: true },
+      { check: 'Explainability (AVA grouping): Decision explanations for stakeholders', required: true },
+      { check: 'Privacy & Security (AVA grouping): Data minimization practices', required: true },
+      { check: 'Privacy & Security (AVA grouping): Differential privacy considerations', required: false },
+      { check: 'Robustness (AVA grouping): Adversarial testing and model stability', required: true },
+      { check: 'Robustness (AVA grouping): Drift monitoring and retraining triggers', required: true },
+      { check: 'Transparency (AVA grouping): Model cards and documentation', required: true },
+      { check: 'Transparency (AVA grouping): User disclosure requirements', required: true },
+      { check: 'Controllability (AVA grouping): Human oversight mechanisms', required: true },
+      { check: 'Controllability (AVA grouping): Override and rollback capabilities', required: true },
     ],
   },
   {
@@ -2074,7 +2083,69 @@ export type ControlType =
 
 export type ControlCriticality = 'critical' | 'high' | 'medium' | 'low';
 
-export type ComplianceControl = {
+/**
+ * A single framework control.
+ *
+ * `status` IS `'not-started'` ON ALL 826 CONTROLS BELOW, AND THAT IS AN INVARIANT, NOT A
+ * COINCIDENCE. It is pinned by `test_catalog_statuses_are_unassessed.test.ts`, and a new
+ * control row authored with any other literal fails the suite.
+ *
+ * Until 2026-10-26 this catalog seeded 649 `'pass'`, 108 `'in-progress'` and 2 `'fail'`
+ * literals. Nothing measured any of them. They were authored to make the checklist look
+ * complete, and the cost was that the Compliance Center rendered 649 rows labelled
+ * "Compliant" for an estate where the backend could evidence SIX passes out of 826
+ * controls — a 6.1% assessed estate presenting as an 86% complete checklist. The
+ * `MockDataBadge` and the per-row "Illustrative" basis chip disclosed the provenance
+ * correctly and were still no match for the word "Compliant" in a green pill, repeated 649
+ * times. `aws-rai-lens` (35 controls) and `hkma-art` (20) had already been corrected this
+ * way individually; this is the same correction applied to the remaining thirteen
+ * frameworks.
+ *
+ * EXISTENCE IS NOT COVERAGE, and its mirror: a control existing in this catalog is not a
+ * control that has been assessed. This file now states only the OBLIGATION — id, label,
+ * section, criticality, which AWS service could evidence it — and never a verdict. The
+ * verdict is supplied at runtime, or not at all.
+ *
+ * `'not-started'` renders as "Not Assessed" (CONTROL_STATUS_LABELS in ./controlBasis),
+ * never as "N/A": the obligation binds, nobody has looked. The distinction is load-bearing
+ * and is pinned by a unit test.
+ *
+ * THIS DESTROYS NO MEASUREMENT, which is why it is safe. The literal here is only the
+ * pre-merge default; both merge points OVERWRITE `status`:
+ *   - `useComplianceAttestations` — `status: mapApiStatusToMock(att.status)`, basis
+ *     `attested`. The 6 genuinely auto-detected hkma-art rows and the 8 seeded demo
+ *     attestations land through here unchanged.
+ *   - `useControlEvaluation.mergeControl` — overwrites from a live evaluator verdict,
+ *     basis `measured`, for the 46 controls that declare an `autoDetectSource`.
+ * A control with a real probe or a real attestation therefore shows its real verdict; the
+ * 780 with neither now say so instead of claiming a pass.
+ *
+ * It also fixes a quieter defect in `mergeControl`'s no-verdict branch, which deliberately
+ * keeps the existing status when an evaluator runs and cannot answer. That branch used to
+ * preserve a seeded `'pass'`, so a FAILED READ on a probed control rendered as compliant.
+ * It now preserves `'not-started'`.
+ *
+ * The `ControlProvenance` fields mixed in from ./controlBasis carry the provenance
+ * distinction: they are absent on every entry in this file (which `basisOf` reads as
+ * `seeded`) and are attached at the two merge points. Do not hand-annotate them here; a
+ * `basis` written into this catalog would be a literal claiming to be a measurement, which
+ * is the exact defect the field was added to expose.
+ *
+ * WHERE THE 759 AUTHORED VERDICTS WENT, AND WHY THEY ARE NOT COMING BACK HERE. They are in
+ * ./seededControlStatuses, recovered verbatim from commit dc67aecd and keyed on
+ * `framework.id` + `control.id`. The Compliance Center displays them again — per row, as a
+ * dashed slate "Illustrative: …" pill inside a dashed card — by stamping them onto
+ * `ControlProvenance.seededStatus`, which is a THIRD field and not `status`.
+ *
+ * That separation is the whole safety argument, and it is why restoring the literals to
+ * `status` would be a regression rather than a revert. Every percentage, coverage count,
+ * progress bar, status tile, CSV `Status` column and `LiveDataBadge` on that page reads
+ * `status`; none of them reads `seededStatus`. So a seeded verdict cannot leak into a
+ * measured number by someone forgetting to filter it out — it is not in the field the
+ * measured numbers are computed from. Put one back here and the 86% headline returns, this
+ * time with a per-row chip and a page badge that will again lose to the word "Compliant".
+ */
+export type ComplianceControl = ControlProvenance & {
   id: string;
   label: string;
   section?: string;
@@ -2085,10 +2156,121 @@ export type ComplianceControl = {
   owner?: string;
   dueDate?: string;
   lastReviewed?: string;
+  /**
+   * THE OTHER FOUR CATALOG LITERALS, QUARANTINED THE WAY `status` WAS.
+   *
+   * `status` was flipped to `'not-started'` on all 826 rows here and the authored verdicts
+   * recovered into ./seededControlStatuses, stamped onto `ControlProvenance.seededStatus`.
+   * That apparatus — seededStatus, bucketOf, MockDataBadge, dashed cards — covered EXACTLY
+   * ONE FIELD. This file also authors `evidence`, `owner`, `lastReviewed` and `dueDate`
+   * literals on the same 826 rows ("596 test cases, dual framework validation", owner
+   * "QA", lastReviewed "2026-04-15"), and both merge points fell BACK to them with `||`
+   * whenever the backend field was absent.
+   *
+   * WHY THAT WAS WORSE THAN IT SOUNDS. Setting a control to Compliant from the row
+   * dropdown sends `{status, notes}` only, so `owner` is None server-side. The row then
+   * rendered a hand-authored evidence string and a hand-authored owner inside a SOLID
+   * EMERALD card, counted into `basis.backed` under the Measured Coverage Live badge, and
+   * exported with Provenance="Measured" — including into the CSV column headed
+   * "ONLY THESE ARE EVIDENCE".
+   *
+   * So the two merge points now assign these four fields from the backend record ALONE and
+   * move the catalog literal here, where `bucketOf(control) !== 'measured'` gates its
+   * display and every rendering of it is prefixed "Illustrative". Same argument as
+   * `seededStatus`: the separation is the safety property, because the numbers and badges
+   * read the un-prefixed field and none of them reads these.
+   *
+   * `lastReviewed` was the narrowest of the four and the easiest to miss: the backend
+   * populates `last_reviewed` on a NEW-row PASS, so the seeded date surfaced on
+   * fail/in-progress/not-started and on ANY status for an existing row (that branch
+   * requires `reviewed_by`, which the frontend never sends).
+   */
+  seededEvidence?: string;
+  seededOwner?: string;
+  seededLastReviewed?: string;
+  seededDueDate?: string;
   /** How this control can be verified. Defaults to 'non-technical' if not specified. */
   controlType?: ControlType;
-  /** For technical controls, the AWS service that can verify this. */
+  /**
+   * For technical controls, the AWS source AVA calls to evaluate this control.
+   *
+   * ADDING ONE IS AN ASSERTION, AND THE WRONG ONE IS WORSE THAN NONE. The string here is
+   * dispatched by POST /govern/controls/evaluate against the `evaluators` dict in
+   * `services/govern_controls_service.py`. Every one of those evaluators takes `control_id`
+   * and NEVER READS IT - verified by enumerating all eleven - so one source answers every
+   * control that names it with one identical string. Measured live 2026-10-23 against the
+   * demo account, five different controls, one POST:
+   *
+   *   CRI-MS-2.12.2  "Bias detection metrics ... computed"      -> pass 0.85
+   *   CRI-MS-2.9.1   "Explainability methods (SHAP, LIME) ..."  -> pass 0.85
+   *   CRI-MS-4.2.1   "Data drift detection mechanisms ..."      -> pass 0.85
+   *   MON-2          "Drift detection and alerting configured"  -> pass 0.85
+   *   DEV-6          "Bias testing methodology ... documented"  -> pass 0.85
+   *
+   * ...all five on the evidence string "1 models registered, 1 endpoints (1 in-service)".
+   * `bedrock-agents` passed "Kill switch and circuit breakers available" on "7 agents in
+   * registry"; `cloudwatch` passed "Loss ratio impact monitoring for AI-influenced pricing"
+   * on "76 CloudWatch alarms configured" (0 of which watch an AI namespace).
+   *
+   * So the test is the one govern_compliance_service.py states for the persisted path:
+   * EXISTENCE IS EVIDENCE FOR SOME CLAIMS AND FABRICATION FOR OTHERS. Declare a source only
+   * when the control's claim IS the existence or readability of that source's subject.
+   * Coverage, enforcement, configuration, efficacy, a test having been run, a document, or a
+   * negative are NOT established by the resource existing.
+   *
+   * 64 declarations were deleted on that test (2026-10-23): all 41 of `cri-fs-ai-rmf`, 10 of
+   * `sr26-2`, 6 of `nist-ai-rmf`, 4 of `eu-ai-act`, 2 of `naic-ai`, 1 of `finos-air`. The
+   * persisted scanner never wrote any of them, so no stored attestation was left behind to
+   * overwrite - deleting the probe simply stops the checklist tab drawing a live green
+   * verdict nothing measured. Same reasoning, same day, as HKMA-T-9's deleted `sagemaker`.
+   *
+   * THE SIX THAT SURVIVED THAT CULL, and why:
+   *   - `eu-ai-act / Art.12` (cloudtrail) - "Automatic record-keeping / logging enabled".
+   *     The claim IS that logging is on, and `_evaluate_cloudtrail` measures exactly that:
+   *     `GetTrailStatus.IsLogging` plus a floor on Bedrock/SageMaker API activity. It can
+   *     and does FAIL on a stopped trail. Art.20 and Art.26.6 were deleted from the same
+   *     source because theirs is a RETENTION claim, which no CloudTrail read answers.
+   *   - `AI-1`, `LLM02-3`, `LLM09-1`, `AIR-OP-004`, `AIR-OP-020` (bedrock-guardrails) - the
+   *     one evaluator that is not an existence probe. It joins per-agent attachment across
+   *     the fleet and is capped below PASS by construction. Measured live the same day it
+   *     returned FAIL: "7 guardrails exist in this account/region (7 ready); NO guardrail is
+   *     attached to any of the 7 fleet agents whose configuration could be read; 31 of 38
+   *     fleet agents expose no readable guardrail field". Four OTHER guardrail declarations
+   *     were still deleted (NIST-MG-3.2, CRI-MS-2.7.1, CRI-MG-3.2.1, AIR-RC-001): attachment
+   *     coverage cannot evidence a model EVALUATION, an adversarial TEST, or data residency.
+   *
+   * `secrets-manager`, `api-gateway` and `cost-explorer` have NO evaluator on this path at
+   * all and return `unknown` (verified live). They are left in place because the PERSISTED
+   * scanner does write those three controls; the row renderer already distinguishes a
+   * declared-but-unevaluated source from a measured one.
+   *
+   * `rai-posture` IS THE EXCEPTION TO THE RULE ABOVE, AND IT IS A STRUCTURAL ONE. The test
+   * "declare a source only when the control's claim IS the existence of that source's
+   * subject" exists because the eleven other evaluators ignore `control_id`.
+   * `_evaluate_rai_posture` does not: it looks the control up in
+   * core/rai_control_verdicts.CLAIMS_BY_CONTROL, which names ONE grading signal per
+   * control, and returns no verdict for a control it has no claim for rather than
+   * answering from whatever the source read. So this source can evidence coverage,
+   * enforcement and a-test-having-run claims that an existence probe never could - and
+   * declaring it on a control with no claim is inert rather than misleading.
+   *
+   * It is declared on exactly twelve aws-rai-lens controls, which are the twelve
+   * `run_auto_detection` also writes under the same source string, so the rendered verdict
+   * and the persisted attestation come from one derivation. Not one of the twelve can
+   * reach a PASS. See the comment block on the aws-rai-lens framework below for which
+   * twelve, which signal decides each, and why RAI-ROB-1 and RAI-TRANS-5 are excluded.
+   */
   autoDetectSource?: string;
+  /**
+   * AWS services that help SATISFY this control, with the role each plays.
+   *
+   * Distinct from `autoDetectSource`, and the distinction matters: `autoDetectSource` is a
+   * service AVA actually CALLS to evaluate the control's status, and only the eight
+   * evaluators in govern_controls_service.py are valid there. This field is implementation
+   * guidance - "these are the AWS building blocks for this obligation" - and naming a
+   * service here asserts nothing about whether it is deployed or whether the control is met.
+   */
+  awsServices?: { name: string; role: string }[];
   /** Risk weighting - not all controls are equal. Gaps in critical controls demand attention. */
   criticality?: ControlCriticality;
 };
@@ -2114,7 +2296,23 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
     id: 'sr26-2',
     name: 'SR 26-2 — Model Risk Management',
     shortName: 'SR 26-2',
-    description: 'Interagency (Federal Reserve / OCC / FDIC) Revised Guidance on Model Risk Management — SR 26-2 / OCC Bulletin 2026-13, April 17, 2026 — superseding SR 11-7 (2011) and SR 21-8. Applies to all models including AI/ML.',
+    // Verified 2026-10-23 against the Federal Reserve letter (sr2602.htm) AND its
+    // attachment (SR2602a1.pdf, 12pp) — see ./sr26Provenance.ts. Three claims were
+    // REMOVED rather than kept with a hedge:
+    //   - "OCC Bulletin 2026-13" — the letter names no OCC Bulletin or FDIC FIL
+    //     number. The OCC did co-issue, so a companion bulletin is plausible, but a
+    //     specific number asserted on inference is the kind of detail a reviewer
+    //     would check first and the only kind that cannot survive being wrong.
+    //   - "Applies to all models including AI/ML" stated as the letter's scope.
+    //   - "The letter does not mention AI or ML at all." That was read off the COVER
+    //     PAGE, which indeed mentions neither. The attached guidance mentions AI three
+    //     times, in footnote 3, and does so to place generative and agentic AI OUTSIDE
+    //     its scope. So AVA's agent framing is not an open inference from the model
+    //     definition — it is an extension past an express carve-out, which is a
+    //     stronger thing to disclose. See SR26_GENERATIVE_AND_AGENTIC_AI_EXCLUDED.
+    // Section refs below are the letter's real I–VII structure. It has no lettered or
+    // decimal subsections and no section VIII; see SR26_REAL_STRUCTURE.
+    description: 'Interagency (Federal Reserve / OCC / FDIC) Revised Guidance on Model Risk Management — SR 26-2, issued April 17, 2026 — superseding SR 11-7 (2011) and SR 21-8 (2021). The guidance expressly places generative and agentic AI OUTSIDE its scope (footnote 3), stating its principles apply to traditional statistical and quantitative models and to non-generative, non-agentic AI models; applying it to agentic systems is AVA\'s extension beyond that carve-out, not the letter\'s scope.',
     color: '#8b5cf6',
     lastAudit: '2026-04-15',
     nextAudit: '2026-07-15',
@@ -2122,72 +2320,85 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
       {
         name: 'Model Development',
         controls: [
-          { id: 'DEV-1', label: 'Model design documented with objectives, methodology, and assumptions', section: '§IV.A', status: 'pass', evidence: 'Model card template', evidenceLink: '#', owner: 'ML Platform', lastReviewed: '2026-04-10', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'DEV-2', label: 'Input data sources and quality assessment documented', section: '§IV.A', status: 'pass', evidence: 'Data lineage report', owner: 'Data Governance', lastReviewed: '2026-04-12', controlType: 'hybrid', criticality: 'high' },
-          { id: 'DEV-3', label: 'Testing methodology and results documented', section: '§IV.A', status: 'pass', evidence: '596 test cases, dual framework validation', owner: 'QA', lastReviewed: '2026-04-15', controlType: 'hybrid', criticality: 'high' },
-          { id: 'DEV-4', label: 'Limitations and known weaknesses documented', section: '§IV.A', status: 'in-progress', evidence: 'Model card section 4', owner: 'ML Platform', dueDate: '2026-06-01', controlType: 'non-technical', criticality: 'high' },
-          { id: 'DEV-5', label: 'Explainability and interpretability requirements documented', section: '§IV.A.3', status: 'pass', evidence: 'SHAP/LIME integration docs', owner: 'ML Platform', lastReviewed: '2026-05-10', controlType: 'hybrid', criticality: 'high' },
-          { id: 'DEV-6', label: 'Bias testing methodology and results documented', section: '§IV.A.4', status: 'pass', evidence: 'SageMaker Clarify reports', owner: 'RAI Council', lastReviewed: '2026-04-20', controlType: 'hybrid', autoDetectSource: 'sagemaker', criticality: 'critical' },
-          { id: 'DEV-7', label: 'Data quality controls for ML training data', section: '§IV.A.2', status: 'in-progress', evidence: 'Data validation pipeline WIP', owner: 'Data Governance', dueDate: '2026-08-01', controlType: 'technical', autoDetectSource: 'glue', criticality: 'high' },
-          { id: 'DEV-8', label: 'Feature engineering documentation', section: '§IV.A.2', status: 'pass', evidence: 'Feature store metadata', owner: 'ML Platform', lastReviewed: '2026-05-15', controlType: 'hybrid', criticality: 'medium' },
-          { id: 'DEV-9', label: 'Model selection rationale documented', section: '§IV.A.1', status: 'pass', evidence: 'Model comparison analysis', owner: 'ML Platform', lastReviewed: '2026-04-25', controlType: 'non-technical', criticality: 'high' },
+          { id: 'DEV-1', label: 'Model design documented with objectives, methodology, and assumptions', section: '§IV Model Development', status: 'not-started', evidence: 'Model card template', evidenceLink: '#', owner: 'ML Platform', lastReviewed: '2026-04-10', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'DEV-2', label: 'Input data sources and quality assessment documented', section: '§IV Model Development', status: 'not-started', evidence: 'Data lineage report', owner: 'Data Governance', lastReviewed: '2026-04-12', controlType: 'hybrid', criticality: 'high' },
+          { id: 'DEV-3', label: 'Testing methodology and results documented', section: '§IV Model Development', status: 'not-started', evidence: '596 test cases, dual framework validation', owner: 'QA', lastReviewed: '2026-04-15', controlType: 'hybrid', criticality: 'high' },
+          { id: 'DEV-4', label: 'Limitations and known weaknesses documented', section: '§IV Model Development', status: 'not-started', evidence: 'Model card section 4', owner: 'ML Platform', dueDate: '2026-06-01', controlType: 'non-technical', criticality: 'high' },
+          { id: 'DEV-5', label: 'Explainability and interpretability requirements documented', section: '§IV Model Development', status: 'not-started', evidence: 'SHAP/LIME integration docs', owner: 'ML Platform', lastReviewed: '2026-05-10', controlType: 'hybrid', criticality: 'high' },
+          { id: 'DEV-6', label: 'Bias testing methodology and results documented', section: '§IV Model Development', status: 'not-started', evidence: 'SageMaker Clarify reports', owner: 'RAI Council', lastReviewed: '2026-04-20', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'DEV-7', label: 'Data quality controls for ML training data', section: '§IV Model Development', status: 'not-started', evidence: 'Data validation pipeline WIP', owner: 'Data Governance', dueDate: '2026-08-01', controlType: 'technical', criticality: 'high' },
+          { id: 'DEV-8', label: 'Feature engineering documentation', section: '§IV Model Development', status: 'not-started', evidence: 'Feature store metadata', owner: 'ML Platform', lastReviewed: '2026-05-15', controlType: 'hybrid', criticality: 'medium' },
+          { id: 'DEV-9', label: 'Model selection rationale documented', section: '§IV Model Development', status: 'not-started', evidence: 'Model comparison analysis', owner: 'ML Platform', lastReviewed: '2026-04-25', controlType: 'non-technical', criticality: 'high' },
         ],
       },
       {
         name: 'Third-Party Model Risk',
         controls: [
-          { id: 'TPR-1', label: 'Third-party model due diligence completed', section: '§VII.A', status: 'pass', evidence: 'Vendor assessment checklist', owner: 'Vendor Mgmt', lastReviewed: '2026-03-15', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'TPR-2', label: 'Foundation model vendor assessment (Bedrock, OpenAI, etc.)', section: '§VII.A', status: 'pass', evidence: 'AWS Bedrock SOC 2 review', owner: 'Vendor Mgmt', lastReviewed: '2026-04-01', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'TPR-3', label: 'Model supply chain risk assessment', section: '§VII.B', status: 'in-progress', evidence: 'SBOM for ML pipelines WIP', owner: 'Security', dueDate: '2026-08-15', controlType: 'hybrid', criticality: 'high' },
-          { id: 'TPR-4', label: 'Third-party model performance monitoring', section: '§VII.C', status: 'pass', evidence: 'Bedrock latency + cost dashboards', owner: 'Platform', lastReviewed: '2026-05-01', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'high' },
-          { id: 'TPR-5', label: 'Contractual requirements for model vendors documented', section: '§VII.D', status: 'pass', evidence: 'MSA addendum for AI services', owner: 'Legal', lastReviewed: '2026-02-20', controlType: 'non-technical', criticality: 'high' },
-          { id: 'TPR-6', label: 'Exit strategy for third-party models', section: '§VII.E', status: 'in-progress', evidence: 'Model portability runbook draft', owner: 'Platform', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'TPR-1', label: 'Third-party model due diligence completed', section: '§VII', status: 'not-started', evidence: 'Vendor assessment checklist', owner: 'Vendor Mgmt', lastReviewed: '2026-03-15', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'TPR-2', label: 'Foundation model vendor assessment (Bedrock, OpenAI, etc.)', section: '§VII', status: 'not-started', evidence: 'AWS Bedrock SOC 2 review', owner: 'Vendor Mgmt', lastReviewed: '2026-04-01', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'TPR-3', label: 'Model supply chain risk assessment', section: '§VII', status: 'not-started', evidence: 'SBOM for ML pipelines WIP', owner: 'Security', dueDate: '2026-08-15', controlType: 'hybrid', criticality: 'high' },
+          { id: 'TPR-4', label: 'Third-party model performance monitoring', section: '§VII', status: 'not-started', evidence: 'Bedrock latency + cost dashboards', owner: 'Platform', lastReviewed: '2026-05-01', controlType: 'technical', criticality: 'high' },
+          { id: 'TPR-5', label: 'Contractual requirements for model vendors documented', section: '§VII', status: 'not-started', evidence: 'MSA addendum for AI services', owner: 'Legal', lastReviewed: '2026-02-20', controlType: 'non-technical', criticality: 'high' },
+          { id: 'TPR-6', label: 'Exit strategy for third-party models', section: '§VII', status: 'not-started', evidence: 'Model portability runbook draft', owner: 'Platform', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'medium' },
         ],
       },
       {
         name: 'Model Validation',
         controls: [
-          { id: 'VAL-1', label: 'Independent validation performed by qualified personnel', section: '§IV.B', status: 'pass', evidence: 'MRM Committee sign-off', owner: 'Model Risk', lastReviewed: '2026-04-15', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'VAL-2', label: 'Validation scope covers conceptual soundness', section: '§IV.B', status: 'pass', evidence: 'Validation report v2.1', owner: 'Model Risk', lastReviewed: '2026-04-15', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'VAL-3', label: 'Outcomes analysis performed', section: '§IV.B', status: 'pass', evidence: 'Backtesting results Q1', owner: 'Model Risk', lastReviewed: '2026-04-15', controlType: 'hybrid', criticality: 'high' },
-          { id: 'VAL-4', label: 'Validation frequency defined and adhered to', section: '§IV.B', status: 'pass', evidence: 'Quarterly schedule', owner: 'Model Risk', lastReviewed: '2026-04-15', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'VAL-1', label: 'Independent validation performed by qualified personnel', section: '§V Components of Model Validation', status: 'not-started', evidence: 'MRM Committee sign-off', owner: 'Model Risk', lastReviewed: '2026-04-15', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'VAL-2', label: 'Validation scope covers conceptual soundness', section: '§V Conceptual Soundness', status: 'not-started', evidence: 'Validation report v2.1', owner: 'Model Risk', lastReviewed: '2026-04-15', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'VAL-3', label: 'Outcomes analysis performed', section: '§V Outcomes Analysis', status: 'not-started', evidence: 'Backtesting results Q1', owner: 'Model Risk', lastReviewed: '2026-04-15', controlType: 'hybrid', criticality: 'high' },
+          { id: 'VAL-4', label: 'Validation frequency defined and adhered to', section: '§V Components of Model Validation', status: 'not-started', evidence: 'Quarterly schedule', owner: 'Model Risk', lastReviewed: '2026-04-15', controlType: 'non-technical', criticality: 'medium' },
         ],
       },
       {
         name: 'Implementation & Use',
         controls: [
-          { id: 'USE-1', label: 'Appropriate use boundaries documented', section: '§IV.C', status: 'pass', evidence: 'Use case registry', owner: 'Business', lastReviewed: '2026-04-10', controlType: 'non-technical', criticality: 'high' },
-          { id: 'USE-2', label: 'Performance monitoring active', section: '§IV.C', status: 'pass', evidence: 'CloudWatch dashboards', owner: 'Platform', lastReviewed: '2026-05-01', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'high' },
-          { id: 'USE-3', label: 'Overrides and exceptions logged', section: '§IV.C', status: 'in-progress', evidence: 'Partial logging', owner: 'Platform', dueDate: '2026-06-15', controlType: 'technical', autoDetectSource: 'cloudtrail', criticality: 'medium' },
-          { id: 'USE-4', label: 'User training completed', section: '§IV.C', status: 'fail', evidence: 'Training gap identified', owner: 'L&D', dueDate: '2026-07-01', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'USE-1', label: 'Appropriate use boundaries documented', section: '§IV Model Use', status: 'not-started', evidence: 'Use case registry', owner: 'Business', lastReviewed: '2026-04-10', controlType: 'non-technical', criticality: 'high' },
+          { id: 'USE-2', label: 'Performance monitoring active', section: '§IV Model Use', status: 'not-started', evidence: 'CloudWatch dashboards', owner: 'Platform', lastReviewed: '2026-05-01', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'high' },
+          { id: 'USE-3', label: 'Overrides and exceptions logged', section: '§IV Model Use', status: 'not-started', evidence: 'Partial logging', owner: 'Platform', dueDate: '2026-06-15', controlType: 'technical', criticality: 'medium' },
+          { id: 'USE-4', label: 'User training completed', section: '§IV Model Use', status: 'not-started', evidence: 'Training gap identified', owner: 'L&D', dueDate: '2026-07-01', controlType: 'non-technical', criticality: 'medium' },
         ],
       },
       {
         name: 'Governance & Controls',
         controls: [
-          { id: 'GOV-1', label: 'Model inventory maintained', section: '§V', status: 'pass', evidence: 'Model Registry', owner: 'ML Platform', lastReviewed: '2026-05-01', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'critical' },
-          { id: 'GOV-2', label: 'Roles and responsibilities defined', section: '§VI', status: 'pass', evidence: 'RACI matrix', owner: 'MRM Committee', lastReviewed: '2026-03-15', controlType: 'non-technical', criticality: 'high' },
-          { id: 'GOV-3', label: 'Policies and procedures established', section: '§VI', status: 'pass', evidence: 'MRM Policy v3.0', owner: 'Compliance', lastReviewed: '2026-02-20', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'GOV-4', label: 'Board and senior management reporting', section: '§VI', status: 'pass', evidence: 'Quarterly MRM report', owner: 'MRM Committee', lastReviewed: '2026-04-30', controlType: 'non-technical', criticality: 'high' },
+          { id: 'GOV-1', label: 'Model inventory maintained', section: '§VI Model Inventory', status: 'not-started', evidence: 'Model Registry', owner: 'ML Platform', lastReviewed: '2026-05-01', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'critical' },
+          { id: 'GOV-2', label: 'Roles and responsibilities defined', section: '§VI Roles and Responsibilities', status: 'not-started', evidence: 'RACI matrix', owner: 'MRM Committee', lastReviewed: '2026-03-15', controlType: 'non-technical', criticality: 'high' },
+          { id: 'GOV-3', label: 'Policies and procedures established', section: '§VI', status: 'not-started', evidence: 'MRM Policy v3.0', owner: 'Compliance', lastReviewed: '2026-02-20', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'GOV-4', label: 'Board and senior management reporting', section: '§VI', status: 'not-started', evidence: 'Quarterly MRM report', owner: 'MRM Committee', lastReviewed: '2026-04-30', controlType: 'non-technical', criticality: 'high' },
         ],
       },
       {
         name: 'Ongoing Monitoring',
         controls: [
-          { id: 'MON-1', label: 'Continuous performance monitoring (not point-in-time)', section: '§IV.D', status: 'pass', evidence: 'Real-time CloudWatch metrics', owner: 'Platform', lastReviewed: '2026-05-15', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'critical' },
-          { id: 'MON-2', label: 'Drift detection and alerting configured', section: '§IV.D', status: 'pass', evidence: 'SageMaker Model Monitor alerts', owner: 'MLOps', lastReviewed: '2026-05-01', controlType: 'technical', autoDetectSource: 'sagemaker', criticality: 'high' },
-          { id: 'MON-3', label: 'Automated revalidation triggers defined', section: '§IV.D', status: 'in-progress', evidence: 'Threshold-based retraining WIP', owner: 'MLOps', dueDate: '2026-08-01', controlType: 'technical', autoDetectSource: 'sagemaker', criticality: 'high' },
-          { id: 'MON-4', label: 'Outcome analysis vs predictions performed', section: '§IV.D', status: 'pass', evidence: 'Weekly prediction accuracy reports', owner: 'Model Risk', lastReviewed: '2026-05-10', controlType: 'hybrid', criticality: 'high' },
+          { id: 'MON-1', label: 'Continuous performance monitoring (not point-in-time)', section: '§V Ongoing Model Monitoring', status: 'not-started', evidence: 'Real-time CloudWatch metrics', owner: 'Platform', lastReviewed: '2026-05-15', controlType: 'technical', criticality: 'critical' },
+          { id: 'MON-2', label: 'Drift detection and alerting configured', section: '§V Ongoing Model Monitoring', status: 'not-started', evidence: 'SageMaker Model Monitor alerts', owner: 'MLOps', lastReviewed: '2026-05-01', controlType: 'technical', criticality: 'high' },
+          { id: 'MON-3', label: 'Automated revalidation triggers defined', section: '§V Ongoing Model Monitoring', status: 'not-started', evidence: 'Threshold-based retraining WIP', owner: 'MLOps', dueDate: '2026-08-01', controlType: 'technical', criticality: 'high' },
+          { id: 'MON-4', label: 'Outcome analysis vs predictions performed', section: '§V Ongoing Model Monitoring', status: 'not-started', evidence: 'Weekly prediction accuracy reports', owner: 'Model Risk', lastReviewed: '2026-05-10', controlType: 'hybrid', criticality: 'high' },
         ],
       },
       {
-        name: 'AI-Specific Requirements (2026 Additions)',
+        // Was "AI-Specific Requirements (2026 Additions)", which asserted that the
+        // letter contains an AI section and that the 2026 revision ADDED one. It does
+        // not. The attachment's footnote 3 says the opposite: generative and agentic AI
+        // "are not within the scope of this guidance", and the principles apply to
+        // "traditional statistical and quantitative models and non-generative,
+        // non-agentic AI models". So these five controls are AVA's extension PAST an
+        // express exclusion, which the category name and framework description both say.
+        //
+        // These controls previously carried `§VIII.*` section refs. There is no section
+        // VIII — the attachment runs I–VII and the string "VIII" does not occur in it —
+        // so the refs are gone rather than renumbered: AVA's own extension has no clause
+        // in the letter to cite, and inventing a nearby one would restate the defect.
+        // See ./sr26Provenance.ts.
+        name: 'AI Controls (AVA extension, not in the letter)',
         controls: [
-          { id: 'AI-1', label: 'Prompt injection defense documentation', section: '§VIII.A', status: 'pass', evidence: 'Bedrock Guardrails input filtering', owner: 'Security', lastReviewed: '2026-04-25', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
-          { id: 'AI-2', label: 'Hallucination monitoring and controls', section: '§VIII.B', status: 'in-progress', evidence: 'Factual grounding checks in pilot', owner: 'ML Platform', dueDate: '2026-07-15', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'AI-3', label: 'Context window management documented', section: '§VIII.C', status: 'pass', evidence: 'Token budget policies', owner: 'Platform', lastReviewed: '2026-05-01', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'medium' },
-          { id: 'AI-4', label: 'RAG retrieval quality validation', section: '§VIII.D', status: 'in-progress', evidence: 'Relevance scoring framework WIP', owner: 'ML Platform', dueDate: '2026-08-15', controlType: 'hybrid', criticality: 'high' },
-          { id: 'AI-5', label: 'Agent tool use authorization controls', section: '§VIII.E', status: 'fail', evidence: 'Tool permission matrix incomplete', owner: 'Security', dueDate: '2026-07-01', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'critical' },
+          { id: 'AI-1', label: 'Prompt injection defense documentation', section: 'AVA extension (no SR 26-2 section)', status: 'not-started', evidence: 'Bedrock Guardrails input filtering', owner: 'Security', lastReviewed: '2026-04-25', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
+          { id: 'AI-2', label: 'Hallucination monitoring and controls', section: 'AVA extension (no SR 26-2 section)', status: 'not-started', evidence: 'Factual grounding checks in pilot', owner: 'ML Platform', dueDate: '2026-07-15', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'AI-3', label: 'Context window management documented', section: 'AVA extension (no SR 26-2 section)', status: 'not-started', evidence: 'Token budget policies', owner: 'Platform', lastReviewed: '2026-05-01', controlType: 'technical', criticality: 'medium' },
+          { id: 'AI-4', label: 'RAG retrieval quality validation', section: 'AVA extension (no SR 26-2 section)', status: 'not-started', evidence: 'Relevance scoring framework WIP', owner: 'ML Platform', dueDate: '2026-08-15', controlType: 'hybrid', criticality: 'high' },
+          { id: 'AI-5', label: 'Agent tool use authorization controls', section: 'AVA extension (no SR 26-2 section)', status: 'not-started', evidence: 'Tool permission matrix incomplete', owner: 'Security', dueDate: '2026-07-01', controlType: 'technical', criticality: 'critical' },
         ],
       },
     ],
@@ -2205,76 +2416,76 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
         name: 'GOVERN (GV)',
         controls: [
           // GOVERN 1: Policies, processes, procedures, and practices across the organization related to AI risk management
-          { id: 'NIST-GV-1.1', label: 'Legal and regulatory requirements involving AI are understood, managed, and documented', section: 'GOVERN 1.1', status: 'pass', evidence: 'Regulatory tracker v3.1', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'NIST-GV-1.2', label: 'The characteristics of trustworthy AI are integrated into organizational policies, processes, procedures, and practices', section: 'GOVERN 1.2', status: 'pass', evidence: 'AI Policy v2.3', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'NIST-GV-1.3', label: 'Processes, procedures, and practices are in place to determine the needed level of risk management activities based on assessed risk', section: 'GOVERN 1.3', status: 'pass', evidence: 'Risk tiering framework', owner: 'MRM', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-GV-1.4', label: 'The risk management process and its outcomes are established through transparent policies, procedures, and other controls', section: 'GOVERN 1.4', status: 'pass', evidence: 'RACI matrix + governance docs', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-GV-1.5', label: 'Ongoing monitoring and periodic review of the risk management process and its outcomes are planned, organizational roles and responsibilities clearly defined', section: 'GOVERN 1.5', status: 'pass', evidence: 'Quarterly review cadence', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-GV-1.6', label: 'Mechanisms are in place to inventory AI systems and are resourced according to organizational risk priorities', section: 'GOVERN 1.6', status: 'pass', evidence: 'Model Registry + Bedrock inventory', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'critical' },
-          { id: 'NIST-GV-1.7', label: 'Processes and procedures are in place for decommissioning and phasing out AI systems safely and in a manner that does not increase risks', section: 'GOVERN 1.7', status: 'in-progress', evidence: 'Decommission runbook v0.4 draft', owner: 'Platform', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-GV-1.1', label: 'Legal and regulatory requirements involving AI are understood, managed, and documented', section: 'GOVERN 1.1', status: 'not-started', evidence: 'Regulatory tracker v3.1', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'NIST-GV-1.2', label: 'The characteristics of trustworthy AI are integrated into organizational policies, processes, procedures, and practices', section: 'GOVERN 1.2', status: 'not-started', evidence: 'AI Policy v2.3', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'NIST-GV-1.3', label: 'Processes, procedures, and practices are in place to determine the needed level of risk management activities based on assessed risk', section: 'GOVERN 1.3', status: 'not-started', evidence: 'Risk tiering framework', owner: 'MRM', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-GV-1.4', label: 'The risk management process and its outcomes are established through transparent policies, procedures, and other controls', section: 'GOVERN 1.4', status: 'not-started', evidence: 'RACI matrix + governance docs', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-GV-1.5', label: 'Ongoing monitoring and periodic review of the risk management process and its outcomes are planned, organizational roles and responsibilities clearly defined', section: 'GOVERN 1.5', status: 'not-started', evidence: 'Quarterly review cadence', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-GV-1.6', label: 'Mechanisms are in place to inventory AI systems and are resourced according to organizational risk priorities', section: 'GOVERN 1.6', status: 'not-started', evidence: 'Model Registry + Bedrock inventory', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'critical' },
+          { id: 'NIST-GV-1.7', label: 'Processes and procedures are in place for decommissioning and phasing out AI systems safely and in a manner that does not increase risks', section: 'GOVERN 1.7', status: 'not-started', evidence: 'Decommission runbook v0.4 draft', owner: 'Platform', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'medium' },
           // GOVERN 2: Accountability structures are in place
-          { id: 'NIST-GV-2.1', label: 'Roles and responsibilities and lines of communication related to mapping, measuring, and managing AI risks are documented and communicated', section: 'GOVERN 2.1', status: 'pass', evidence: 'RACI matrix published', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'NIST-GV-2.2', label: 'The organization has a defined AI risk management program that oversees operational AI systems', section: 'GOVERN 2.2', status: 'pass', evidence: 'AI RMF Program Charter', owner: 'MRM', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'NIST-GV-2.3', label: 'Executive leadership of the organization takes responsibility for decisions about risks associated with AI system development and deployment', section: 'GOVERN 2.3', status: 'pass', evidence: 'Board AI oversight committee', owner: 'Executive Leadership', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'NIST-GV-2.1', label: 'Roles and responsibilities and lines of communication related to mapping, measuring, and managing AI risks are documented and communicated', section: 'GOVERN 2.1', status: 'not-started', evidence: 'RACI matrix published', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'NIST-GV-2.2', label: 'The organization has a defined AI risk management program that oversees operational AI systems', section: 'GOVERN 2.2', status: 'not-started', evidence: 'AI RMF Program Charter', owner: 'MRM', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'NIST-GV-2.3', label: 'Executive leadership of the organization takes responsibility for decisions about risks associated with AI system development and deployment', section: 'GOVERN 2.3', status: 'not-started', evidence: 'Board AI oversight committee', owner: 'Executive Leadership', controlType: 'non-technical', criticality: 'critical' },
           // GOVERN 3: Workforce diversity, equity, inclusion, and accessibility
-          { id: 'NIST-GV-3.1', label: 'Decision-making related to mapping, measuring, and managing AI risks throughout the lifecycle is informed by a diverse team', section: 'GOVERN 3.1', status: 'pass', evidence: 'Cross-functional AI Council', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-GV-3.2', label: 'Policies and procedures are in place to define and differentiate roles and responsibilities for human-AI configurations and oversight', section: 'GOVERN 3.2', status: 'pass', evidence: 'HITL policy v2.1', owner: 'Operations', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-GV-3.1', label: 'Decision-making related to mapping, measuring, and managing AI risks throughout the lifecycle is informed by a diverse team', section: 'GOVERN 3.1', status: 'not-started', evidence: 'Cross-functional AI Council', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-GV-3.2', label: 'Policies and procedures are in place to define and differentiate roles and responsibilities for human-AI configurations and oversight', section: 'GOVERN 3.2', status: 'not-started', evidence: 'HITL policy v2.1', owner: 'Operations', controlType: 'non-technical', criticality: 'high' },
           // GOVERN 4: Organizational teams are committed to a culture that considers and communicates AI risk
-          { id: 'NIST-GV-4.1', label: 'Organizational policies and practices are in place to foster a critical thinking culture and risk-aware workforce', section: 'GOVERN 4.1', status: 'pass', evidence: 'AI ethics training program', owner: 'L&D', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'NIST-GV-4.2', label: 'Organizational teams document the risks and potential impacts of AI technology', section: 'GOVERN 4.2', status: 'pass', evidence: 'Risk assessment templates', owner: 'MRM', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-GV-4.3', label: 'Organizational practices are in place to enable AI testing, identification of incidents, and information sharing', section: 'GOVERN 4.3', status: 'pass', evidence: 'Incident sharing protocol', owner: 'Security', controlType: 'hybrid', criticality: 'high' },
+          { id: 'NIST-GV-4.1', label: 'Organizational policies and practices are in place to foster a critical thinking culture and risk-aware workforce', section: 'GOVERN 4.1', status: 'not-started', evidence: 'AI ethics training program', owner: 'L&D', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-GV-4.2', label: 'Organizational teams document the risks and potential impacts of AI technology', section: 'GOVERN 4.2', status: 'not-started', evidence: 'Risk assessment templates', owner: 'MRM', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-GV-4.3', label: 'Organizational practices are in place to enable AI testing, identification of incidents, and information sharing', section: 'GOVERN 4.3', status: 'not-started', evidence: 'Incident sharing protocol', owner: 'Security', controlType: 'hybrid', criticality: 'high' },
           // GOVERN 5: Processes are in place for robust engagement with relevant AI actors
-          { id: 'NIST-GV-5.1', label: 'Organizational policies and practices are in place to collect, consider, prioritize, and integrate feedback from those impacted by AI systems', section: 'GOVERN 5.1', status: 'in-progress', evidence: 'Stakeholder feedback portal WIP', owner: 'Product', dueDate: '2026-08-01', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'NIST-GV-5.2', label: 'Mechanisms are established to enable AI actors to regularly incorporate adjudicated feedback from relevant AI actors', section: 'GOVERN 5.2', status: 'in-progress', evidence: 'Feedback loop design', owner: 'Product', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-GV-5.1', label: 'Organizational policies and practices are in place to collect, consider, prioritize, and integrate feedback from those impacted by AI systems', section: 'GOVERN 5.1', status: 'not-started', evidence: 'Stakeholder feedback portal WIP', owner: 'Product', dueDate: '2026-08-01', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-GV-5.2', label: 'Mechanisms are established to enable AI actors to regularly incorporate adjudicated feedback from relevant AI actors', section: 'GOVERN 5.2', status: 'not-started', evidence: 'Feedback loop design', owner: 'Product', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'medium' },
           // GOVERN 6: Policies and procedures are in place to address AI risks and benefits arising from third-party software and data
-          { id: 'NIST-GV-6.1', label: 'Policies and procedures are in place that address AI risks associated with third-party entities, including risks of infringement of intellectual property or personal data', section: 'GOVERN 6.1', status: 'pass', evidence: 'Vendor AI risk policy', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-GV-6.2', label: 'Contingency processes are in place to handle failures or incidents in third-party data or AI systems deemed to be high-risk', section: 'GOVERN 6.2', status: 'pass', evidence: 'Third-party incident playbook', owner: 'Security', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-GV-6.1', label: 'Policies and procedures are in place that address AI risks associated with third-party entities, including risks of infringement of intellectual property or personal data', section: 'GOVERN 6.1', status: 'not-started', evidence: 'Vendor AI risk policy', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-GV-6.2', label: 'Contingency processes are in place to handle failures or incidents in third-party data or AI systems deemed to be high-risk', section: 'GOVERN 6.2', status: 'not-started', evidence: 'Third-party incident playbook', owner: 'Security', controlType: 'non-technical', criticality: 'high' },
         ],
       },
       {
         name: 'MAP (MP)',
         controls: [
           // MAP 1: Context is established and understood
-          { id: 'NIST-MP-1.1', label: 'Intended purposes, potentially beneficial uses, context of use, and users of the AI system are understood and documented', section: 'MAP 1.1', status: 'pass', evidence: 'Use case intake forms', owner: 'Business', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'NIST-MP-1.2', label: 'Interdisciplinary AI actors, competencies, skills, and capacities for establishing context are identified and documented', section: 'MAP 1.2', status: 'pass', evidence: 'Skills matrix', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'NIST-MP-1.3', label: 'The organization\'s mission and relevant goals for the AI system are understood and documented', section: 'MAP 1.3', status: 'pass', evidence: 'Business objectives docs', owner: 'Business', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-MP-1.4', label: 'The business value or context of business use has been clearly defined or, in the case of assessing existing AI systems, re-evaluated', section: 'MAP 1.4', status: 'pass', evidence: 'Business case documentation', owner: 'Business', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-MP-1.5', label: 'Organizational risk tolerances are determined and documented', section: 'MAP 1.5', status: 'pass', evidence: 'Risk appetite statement', owner: 'MRM', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'NIST-MP-1.6', label: 'System requirements (e.g., human-AI interaction) and goals informed by scientific principles are documented', section: 'MAP 1.6', status: 'pass', evidence: 'System requirements docs', owner: 'Architecture', controlType: 'hybrid', criticality: 'high' },
+          { id: 'NIST-MP-1.1', label: 'Intended purposes, potentially beneficial uses, context of use, and users of the AI system are understood and documented', section: 'MAP 1.1', status: 'not-started', evidence: 'Use case intake forms', owner: 'Business', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'NIST-MP-1.2', label: 'Interdisciplinary AI actors, competencies, skills, and capacities for establishing context are identified and documented', section: 'MAP 1.2', status: 'not-started', evidence: 'Skills matrix', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-MP-1.3', label: 'The organization\'s mission and relevant goals for the AI system are understood and documented', section: 'MAP 1.3', status: 'not-started', evidence: 'Business objectives docs', owner: 'Business', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-MP-1.4', label: 'The business value or context of business use has been clearly defined or, in the case of assessing existing AI systems, re-evaluated', section: 'MAP 1.4', status: 'not-started', evidence: 'Business case documentation', owner: 'Business', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-MP-1.5', label: 'Organizational risk tolerances are determined and documented', section: 'MAP 1.5', status: 'not-started', evidence: 'Risk appetite statement', owner: 'MRM', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'NIST-MP-1.6', label: 'System requirements (e.g., human-AI interaction) and goals informed by scientific principles are documented', section: 'MAP 1.6', status: 'not-started', evidence: 'System requirements docs', owner: 'Architecture', controlType: 'hybrid', criticality: 'high' },
           // MAP 2: Categorization of the AI system is performed
-          { id: 'NIST-MP-2.1', label: 'The specific tasks and methods used to implement the tasks the AI system will perform are identified', section: 'MAP 2.1', status: 'pass', evidence: 'Task definitions in model cards', owner: 'ML Platform', controlType: 'hybrid', criticality: 'high' },
-          { id: 'NIST-MP-2.2', label: 'Information about the AI system\'s knowledge limits and how system outputs may be utilized and overseen by humans is documented', section: 'MAP 2.2', status: 'pass', evidence: 'Limitations in model cards', owner: 'ML Platform', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'NIST-MP-2.3', label: 'Scientific integrity and ethics considerations are identified and documented, including those that relate to representative and robust measurement, data protection, and privacy', section: 'MAP 2.3', status: 'pass', evidence: 'Ethics review checklist', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-MP-2.1', label: 'The specific tasks and methods used to implement the tasks the AI system will perform are identified', section: 'MAP 2.1', status: 'not-started', evidence: 'Task definitions in model cards', owner: 'ML Platform', controlType: 'hybrid', criticality: 'high' },
+          { id: 'NIST-MP-2.2', label: 'Information about the AI system\'s knowledge limits and how system outputs may be utilized and overseen by humans is documented', section: 'MAP 2.2', status: 'not-started', evidence: 'Limitations in model cards', owner: 'ML Platform', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'NIST-MP-2.3', label: 'Scientific integrity and ethics considerations are identified and documented, including those that relate to representative and robust measurement, data protection, and privacy', section: 'MAP 2.3', status: 'not-started', evidence: 'Ethics review checklist', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
           // MAP 3: AI capabilities, targeted usage, goals, and expected benefits and costs compared with appropriate benchmarks are understood
-          { id: 'NIST-MP-3.1', label: 'Potential benefits of intended AI system functionality and performance are examined and documented', section: 'MAP 3.1', status: 'pass', evidence: 'Benefit analysis docs', owner: 'Business', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'NIST-MP-3.2', label: 'Potential costs, including non-monetary costs, which result from expected or anticipated AI errors or system functionality are examined and documented', section: 'MAP 3.2', status: 'pass', evidence: 'Cost-benefit analysis', owner: 'Finance', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-MP-3.3', label: 'Targeted application scope is specified and documented based on established context and AI system capabilities', section: 'MAP 3.3', status: 'pass', evidence: 'Scope documentation', owner: 'Product', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-MP-3.4', label: 'Processes for operator and practitioner proficiency with AI system performance and trustworthiness are defined', section: 'MAP 3.4', status: 'in-progress', evidence: 'Operator training curriculum WIP', owner: 'L&D', dueDate: '2026-07-15', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'NIST-MP-3.5', label: 'Processes for human oversight are defined, documented, and integrated into AI system design', section: 'MAP 3.5', status: 'pass', evidence: 'HITL design patterns', owner: 'Architecture', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'NIST-MP-3.1', label: 'Potential benefits of intended AI system functionality and performance are examined and documented', section: 'MAP 3.1', status: 'not-started', evidence: 'Benefit analysis docs', owner: 'Business', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-MP-3.2', label: 'Potential costs, including non-monetary costs, which result from expected or anticipated AI errors or system functionality are examined and documented', section: 'MAP 3.2', status: 'not-started', evidence: 'Cost-benefit analysis', owner: 'Finance', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-MP-3.3', label: 'Targeted application scope is specified and documented based on established context and AI system capabilities', section: 'MAP 3.3', status: 'not-started', evidence: 'Scope documentation', owner: 'Product', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-MP-3.4', label: 'Processes for operator and practitioner proficiency with AI system performance and trustworthiness are defined', section: 'MAP 3.4', status: 'not-started', evidence: 'Operator training curriculum WIP', owner: 'L&D', dueDate: '2026-07-15', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-MP-3.5', label: 'Processes for human oversight are defined, documented, and integrated into AI system design', section: 'MAP 3.5', status: 'not-started', evidence: 'HITL design patterns', owner: 'Architecture', controlType: 'hybrid', criticality: 'critical' },
           // MAP 4: Risks and benefits are mapped for all components of the AI system
-          { id: 'NIST-MP-4.1', label: 'Approaches for mapping AI technology and human impacts of the AI system across the lifecycle are developed and documented', section: 'MAP 4.1', status: 'pass', evidence: 'Impact mapping methodology', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-MP-4.2', label: 'Internal risk controls are identified and documented for the AI system and its deployment context', section: 'MAP 4.2', status: 'pass', evidence: 'Risk controls inventory', owner: 'MRM', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'NIST-MP-4.1', label: 'Approaches for mapping AI technology and human impacts of the AI system across the lifecycle are developed and documented', section: 'MAP 4.1', status: 'not-started', evidence: 'Impact mapping methodology', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-MP-4.2', label: 'Internal risk controls are identified and documented for the AI system and its deployment context', section: 'MAP 4.2', status: 'not-started', evidence: 'Risk controls inventory', owner: 'MRM', controlType: 'hybrid', criticality: 'critical' },
         ],
       },
       {
         name: 'MEASURE (MS)',
         controls: [
           // MEASURE 1: Appropriate methods and metrics are identified and applied
-          { id: 'NIST-MS-1.1', label: 'Approaches and metrics for measurement of AI risks are developed and documented based on intended use, context, and the likelihood of negative impacts', section: 'MEASURE 1.1', status: 'pass', evidence: 'Metrics framework v2.0', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'critical' },
-          { id: 'NIST-MS-1.2', label: 'Appropriateness of metrics and effectiveness of existing controls are regularly reviewed and updated', section: 'MEASURE 1.2', status: 'pass', evidence: 'Quarterly metrics review', owner: 'MRM', controlType: 'hybrid', criticality: 'high' },
-          { id: 'NIST-MS-1.3', label: 'Internal experts are engaged to assess measurement of AI system performance and trustworthiness characteristics', section: 'MEASURE 1.3', status: 'pass', evidence: 'Expert review board', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-MS-1.1', label: 'Approaches and metrics for measurement of AI risks are developed and documented based on intended use, context, and the likelihood of negative impacts', section: 'MEASURE 1.1', status: 'not-started', evidence: 'Metrics framework v2.0', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'critical' },
+          { id: 'NIST-MS-1.2', label: 'Appropriateness of metrics and effectiveness of existing controls are regularly reviewed and updated', section: 'MEASURE 1.2', status: 'not-started', evidence: 'Quarterly metrics review', owner: 'MRM', controlType: 'hybrid', criticality: 'high' },
+          { id: 'NIST-MS-1.3', label: 'Internal experts are engaged to assess measurement of AI system performance and trustworthiness characteristics', section: 'MEASURE 1.3', status: 'not-started', evidence: 'Expert review board', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
           // MEASURE 2: AI systems are evaluated for trustworthy characteristics
-          { id: 'NIST-MS-2.1', label: 'Test sets, metrics, and details about the tools used during evaluation are documented', section: 'MEASURE 2.1', status: 'pass', evidence: 'Eval harness documentation', owner: 'ML Platform', controlType: 'technical', criticality: 'high' },
-          { id: 'NIST-MS-2.2', label: 'AI systems are evaluated for accuracy and precision, and errors are analyzed', section: 'MEASURE 2.2', status: 'pass', evidence: 'Accuracy dashboards', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'critical' },
-          { id: 'NIST-MS-2.3', label: 'AI systems are evaluated for reliability, and results are documented', section: 'MEASURE 2.3', status: 'pass', evidence: 'Reliability metrics', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'high' },
-          { id: 'NIST-MS-2.4', label: 'AI systems\' robustness and resilience are evaluated and documented', section: 'MEASURE 2.4', status: 'pass', evidence: 'Resilience test results', owner: 'Platform', controlType: 'technical', criticality: 'high' },
-          { id: 'NIST-MS-2.5', label: 'AI systems are evaluated for safety and documented', section: 'MEASURE 2.5', status: 'pass', evidence: 'Safety evaluation reports', owner: 'Security', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'NIST-MS-2.6', label: 'AI systems are evaluated for fairness and documented, and bias is assessed', section: 'MEASURE 2.6', status: 'pass', evidence: 'Fairness metrics + bias reports', owner: 'RAI Council', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'NIST-MS-2.7', label: 'AI systems are evaluated for security and resilience against adversarial attacks', section: 'MEASURE 2.7', status: 'in-progress', evidence: 'Red team engagement in flight', owner: 'Security', dueDate: '2026-08-01', controlType: 'technical', autoDetectSource: 'config-rules', criticality: 'critical' },
-          { id: 'NIST-MS-2.8', label: 'AI systems are evaluated for explainability and interpretability', section: 'MEASURE 2.8', status: 'pass', evidence: 'SHAP/LIME implementation', owner: 'ML Platform', controlType: 'technical', criticality: 'high' },
-          { id: 'NIST-MS-2.9', label: 'AI systems are evaluated for privacy risk, and documented', section: 'MEASURE 2.9', status: 'pass', evidence: 'Privacy impact assessment', owner: 'Privacy', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'NIST-MS-2.10', label: 'Privacy risk of the AI system is evaluated relative to data subjects', section: 'MEASURE 2.10', status: 'pass', evidence: 'Data subject risk analysis', owner: 'Privacy', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-MS-2.11', label: 'Fairness and bias metrics are computed and monitored for subgroups', section: 'MEASURE 2.11', status: 'pass', evidence: 'Subgroup fairness dashboards', owner: 'RAI Council', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'critical' },
+          { id: 'NIST-MS-2.1', label: 'Test sets, metrics, and details about the tools used during evaluation are documented', section: 'MEASURE 2.1', status: 'not-started', evidence: 'Eval harness documentation', owner: 'ML Platform', controlType: 'technical', criticality: 'high' },
+          { id: 'NIST-MS-2.2', label: 'AI systems are evaluated for accuracy and precision, and errors are analyzed', section: 'MEASURE 2.2', status: 'not-started', evidence: 'Accuracy dashboards', owner: 'ML Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'NIST-MS-2.3', label: 'AI systems are evaluated for reliability, and results are documented', section: 'MEASURE 2.3', status: 'not-started', evidence: 'Reliability metrics', owner: 'Platform', controlType: 'technical', criticality: 'high' },
+          { id: 'NIST-MS-2.4', label: 'AI systems\' robustness and resilience are evaluated and documented', section: 'MEASURE 2.4', status: 'not-started', evidence: 'Resilience test results', owner: 'Platform', controlType: 'technical', criticality: 'high' },
+          { id: 'NIST-MS-2.5', label: 'AI systems are evaluated for safety and documented', section: 'MEASURE 2.5', status: 'not-started', evidence: 'Safety evaluation reports', owner: 'Security', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'NIST-MS-2.6', label: 'AI systems are evaluated for fairness and documented, and bias is assessed', section: 'MEASURE 2.6', status: 'not-started', evidence: 'Fairness metrics + bias reports', owner: 'RAI Council', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'NIST-MS-2.7', label: 'AI systems are evaluated for security and resilience against adversarial attacks', section: 'MEASURE 2.7', status: 'not-started', evidence: 'Red team engagement in flight', owner: 'Security', dueDate: '2026-08-01', controlType: 'technical', criticality: 'critical' },
+          { id: 'NIST-MS-2.8', label: 'AI systems are evaluated for explainability and interpretability', section: 'MEASURE 2.8', status: 'not-started', evidence: 'SHAP/LIME implementation', owner: 'ML Platform', controlType: 'technical', criticality: 'high' },
+          { id: 'NIST-MS-2.9', label: 'AI systems are evaluated for privacy risk, and documented', section: 'MEASURE 2.9', status: 'not-started', evidence: 'Privacy impact assessment', owner: 'Privacy', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'NIST-MS-2.10', label: 'Privacy risk of the AI system is evaluated relative to data subjects', section: 'MEASURE 2.10', status: 'not-started', evidence: 'Data subject risk analysis', owner: 'Privacy', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-MS-2.11', label: 'Fairness and bias metrics are computed and monitored for subgroups', section: 'MEASURE 2.11', status: 'not-started', evidence: 'Subgroup fairness dashboards', owner: 'RAI Council', controlType: 'technical', criticality: 'critical' },
           // Note: MEASURE 3 was listed with 3.2 in original but NIST AI RMF 1.0 MEASURE only goes to 2.11
           // The official framework has MEASURE 1, 2, 3, 4 but 3 and 4 have no subcategories in the core document
           // Including as documented in the original for backwards compatibility
@@ -2284,22 +2495,22 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
         name: 'MANAGE (MG)',
         controls: [
           // MANAGE 1: AI risks based on assessments and other analytical output from the MAP and MEASURE functions are prioritized, responded to, and managed
-          { id: 'NIST-MG-1.1', label: 'A determination is made as to whether the AI system achieves its intended purposes and stated objectives and whether its development and deployment is aligned with established organizational risk tolerances', section: 'MANAGE 1.1', status: 'pass', evidence: 'Go/no-go assessment framework', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'NIST-MG-1.2', label: 'Treatment of documented AI risks is prioritized based on impact, likelihood, and available resources and methods', section: 'MANAGE 1.2', status: 'pass', evidence: 'Risk prioritization matrix', owner: 'MRM', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-MG-1.3', label: 'Responses to the risk are documented and applied to mitigate identified AI risks', section: 'MANAGE 1.3', status: 'pass', evidence: 'Risk response playbooks', owner: 'MRM', controlType: 'non-technical', criticality: 'high' },
-          { id: 'NIST-MG-1.4', label: 'Negative residual risks are documented and monitored', section: 'MANAGE 1.4', status: 'pass', evidence: 'Residual risk register', owner: 'MRM', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-MG-1.1', label: 'A determination is made as to whether the AI system achieves its intended purposes and stated objectives and whether its development and deployment is aligned with established organizational risk tolerances', section: 'MANAGE 1.1', status: 'not-started', evidence: 'Go/no-go assessment framework', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'NIST-MG-1.2', label: 'Treatment of documented AI risks is prioritized based on impact, likelihood, and available resources and methods', section: 'MANAGE 1.2', status: 'not-started', evidence: 'Risk prioritization matrix', owner: 'MRM', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-MG-1.3', label: 'Responses to the risk are documented and applied to mitigate identified AI risks', section: 'MANAGE 1.3', status: 'not-started', evidence: 'Risk response playbooks', owner: 'MRM', controlType: 'non-technical', criticality: 'high' },
+          { id: 'NIST-MG-1.4', label: 'Negative residual risks are documented and monitored', section: 'MANAGE 1.4', status: 'not-started', evidence: 'Residual risk register', owner: 'MRM', controlType: 'non-technical', criticality: 'medium' },
           // MANAGE 2: Strategies to maximize AI benefits and minimize negative impacts are planned, prepared, implemented, documented, and informed by input from relevant AI actors
-          { id: 'NIST-MG-2.1', label: 'Resources required to manage AI risks are taken into account', section: 'MANAGE 2.1', status: 'pass', evidence: 'Resource allocation plan', owner: 'Finance', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'NIST-MG-2.2', label: 'Mechanisms are in place and applied to sustain the value of deployed AI systems', section: 'MANAGE 2.2', status: 'pass', evidence: 'Value sustainment program', owner: 'Product', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'NIST-MG-2.3', label: 'Mechanisms are in place and applied to enable AI system operators or users to flag and report issues and errors', section: 'MANAGE 2.3', status: 'pass', evidence: 'Feedback and issue reporting UI', owner: 'Product', controlType: 'technical', criticality: 'high' },
-          { id: 'NIST-MG-2.4', label: 'Mechanisms are in place to enable regular review and revision of response actions', section: 'MANAGE 2.4', status: 'pass', evidence: 'Response review cadence', owner: 'Operations', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-MG-2.1', label: 'Resources required to manage AI risks are taken into account', section: 'MANAGE 2.1', status: 'not-started', evidence: 'Resource allocation plan', owner: 'Finance', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-MG-2.2', label: 'Mechanisms are in place and applied to sustain the value of deployed AI systems', section: 'MANAGE 2.2', status: 'not-started', evidence: 'Value sustainment program', owner: 'Product', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-MG-2.3', label: 'Mechanisms are in place and applied to enable AI system operators or users to flag and report issues and errors', section: 'MANAGE 2.3', status: 'not-started', evidence: 'Feedback and issue reporting UI', owner: 'Product', controlType: 'technical', criticality: 'high' },
+          { id: 'NIST-MG-2.4', label: 'Mechanisms are in place to enable regular review and revision of response actions', section: 'MANAGE 2.4', status: 'not-started', evidence: 'Response review cadence', owner: 'Operations', controlType: 'non-technical', criticality: 'medium' },
           // MANAGE 3: AI risks and benefits from third-party resources are managed
-          { id: 'NIST-MG-3.1', label: 'AI risks and benefits from third-party entities are monitored', section: 'MANAGE 3.1', status: 'pass', evidence: 'Vendor risk monitoring', owner: 'Vendor Management', controlType: 'hybrid', autoDetectSource: 'config-rules', criticality: 'high' },
-          { id: 'NIST-MG-3.2', label: 'Pre-trained models are evaluated for performance, bias, and security before deployment and re-evaluated periodically', section: 'MANAGE 3.2', status: 'pass', evidence: 'Foundation model eval reports', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
+          { id: 'NIST-MG-3.1', label: 'AI risks and benefits from third-party entities are monitored', section: 'MANAGE 3.1', status: 'not-started', evidence: 'Vendor risk monitoring', owner: 'Vendor Management', controlType: 'hybrid', autoDetectSource: 'config-rules', criticality: 'high' },
+          { id: 'NIST-MG-3.2', label: 'Pre-trained models are evaluated for performance, bias, and security before deployment and re-evaluated periodically', section: 'MANAGE 3.2', status: 'not-started', evidence: 'Foundation model eval reports', owner: 'ML Platform', controlType: 'technical', criticality: 'critical' },
           // MANAGE 4: Risk treatments, including response and recovery, and communication plans for the identified and measured AI risks are documented and monitored regularly
-          { id: 'NIST-MG-4.1', label: 'Post-deployment AI system monitoring plans are implemented, including mechanisms for capturing and evaluating feedback from users and other relevant AI actors', section: 'MANAGE 4.1', status: 'pass', evidence: 'Observability stack + Langfuse', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'critical' },
-          { id: 'NIST-MG-4.2', label: 'Measurable activities are in place to support response and recovery activities', section: 'MANAGE 4.2', status: 'pass', evidence: 'Incident response metrics', owner: 'Security', controlType: 'hybrid', criticality: 'high' },
-          { id: 'NIST-MG-4.3', label: 'AI system decommissioning mechanisms are in place and documented', section: 'MANAGE 4.3', status: 'in-progress', evidence: 'Decommission runbook v0.5 draft', owner: 'Platform', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'NIST-MG-4.1', label: 'Post-deployment AI system monitoring plans are implemented, including mechanisms for capturing and evaluating feedback from users and other relevant AI actors', section: 'MANAGE 4.1', status: 'not-started', evidence: 'Observability stack + Langfuse', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'NIST-MG-4.2', label: 'Measurable activities are in place to support response and recovery activities', section: 'MANAGE 4.2', status: 'not-started', evidence: 'Incident response metrics', owner: 'Security', controlType: 'hybrid', criticality: 'high' },
+          { id: 'NIST-MG-4.3', label: 'AI system decommissioning mechanisms are in place and documented', section: 'MANAGE 4.3', status: 'not-started', evidence: 'Decommission runbook v0.5 draft', owner: 'Platform', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'medium' },
         ],
       },
     ],
@@ -2316,29 +2527,29 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
       {
         name: 'High-Risk Classification (Art. 6-7)',
         controls: [
-          { id: 'Art.6', label: 'Classification rules for high-risk AI systems applied (Annex III listing or safety component of product under EU harmonization)', section: 'Article 6', status: 'pass', evidence: 'Classification assessment completed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.7', label: 'High-risk classification criteria tracked for Commission amendments to Annex III', section: 'Article 7', status: 'pass', evidence: 'Regulatory monitoring process', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.6', label: 'Classification rules for high-risk AI systems applied (Annex III listing or safety component of product under EU harmonization)', section: 'Article 6', status: 'not-started', evidence: 'Classification assessment completed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.7', label: 'High-risk classification criteria tracked for Commission amendments to Annex III', section: 'Article 7', status: 'not-started', evidence: 'Regulatory monitoring process', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
         ],
       },
       {
         name: 'High-Risk — Provider Requirements (Art. 8-15)',
         controls: [
-          { id: 'Art.8', label: 'Compliance with high-risk requirements ensured (Art. 9-15 obligations)', section: 'Article 8', status: 'pass', evidence: 'Compliance framework documented', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.9', label: 'Risk management system established', section: 'Article 9', status: 'pass', evidence: 'Risk register', owner: 'MRM', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.10', label: 'Data and data governance requirements met', section: 'Article 10', status: 'pass', evidence: 'Data governance framework', owner: 'Data Governance', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'Art.11', label: 'Technical documentation maintained (Annex IV)', section: 'Article 11', status: 'pass', evidence: 'Model cards + docs', owner: 'ML Platform', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.12', label: 'Automatic record-keeping / logging enabled', section: 'Article 12', status: 'pass', evidence: 'CloudTrail + Langfuse', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudtrail', criticality: 'critical' },
-          { id: 'Art.13', label: 'Transparency & information to deployers', section: 'Article 13', status: 'in-progress', evidence: 'User disclosures partial', owner: 'Product', dueDate: '2026-08-01', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.14', label: 'Human oversight measures', section: 'Article 14', status: 'pass', evidence: 'HITL workflows', owner: 'Operations', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'Art.15', label: 'Accuracy, robustness, cybersecurity', section: 'Article 15', status: 'pass', evidence: 'Security review complete', owner: 'Security', controlType: 'technical', autoDetectSource: 'config-rules', criticality: 'critical' },
+          { id: 'Art.8', label: 'Compliance with high-risk requirements ensured (Art. 9-15 obligations)', section: 'Article 8', status: 'not-started', evidence: 'Compliance framework documented', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.9', label: 'Risk management system established', section: 'Article 9', status: 'not-started', evidence: 'Risk register', owner: 'MRM', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.10', label: 'Data and data governance requirements met', section: 'Article 10', status: 'not-started', evidence: 'Data governance framework', owner: 'Data Governance', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'Art.11', label: 'Technical documentation maintained (Annex IV)', section: 'Article 11', status: 'not-started', evidence: 'Model cards + docs', owner: 'ML Platform', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.12', label: 'Automatic record-keeping / logging enabled', section: 'Article 12', status: 'not-started', evidence: 'CloudTrail + Langfuse', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudtrail', criticality: 'critical' },
+          { id: 'Art.13', label: 'Transparency & information to deployers', section: 'Article 13', status: 'not-started', evidence: 'User disclosures partial', owner: 'Product', dueDate: '2026-08-01', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.14', label: 'Human oversight measures', section: 'Article 14', status: 'not-started', evidence: 'HITL workflows', owner: 'Operations', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'Art.15', label: 'Accuracy, robustness, cybersecurity', section: 'Article 15', status: 'not-started', evidence: 'Security review complete', owner: 'Security', controlType: 'technical', criticality: 'critical' },
         ],
       },
       {
         name: 'High-Risk — Conformity & Registration (Art. 16-49)',
         controls: [
-          { id: 'Art.16', label: 'General provider obligations met', section: 'Article 16', status: 'pass', evidence: 'Provider obligations checklist', owner: 'Compliance', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.17', label: 'Quality management system in place', section: 'Article 17', status: 'in-progress', evidence: 'QMS documentation WIP', owner: 'Compliance', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.43', label: 'Conformity assessment completed', section: 'Article 43', status: 'in-progress', evidence: 'Conformity assessment WIP', owner: 'Compliance', dueDate: '2026-10-01', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.16', label: 'General provider obligations met', section: 'Article 16', status: 'not-started', evidence: 'Provider obligations checklist', owner: 'Compliance', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.17', label: 'Quality management system in place', section: 'Article 17', status: 'not-started', evidence: 'QMS documentation WIP', owner: 'Compliance', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.43', label: 'Conformity assessment completed', section: 'Article 43', status: 'not-started', evidence: 'Conformity assessment WIP', owner: 'Compliance', dueDate: '2026-10-01', controlType: 'non-technical', criticality: 'critical' },
           { id: 'Art.47', label: 'EU declaration of conformity drawn up', section: 'Article 47', status: 'not-started', evidence: '—', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
           { id: 'Art.48', label: 'CE marking affixed after conformity assessment', section: 'Article 48', status: 'not-started', evidence: '—', owner: 'Compliance', controlType: 'non-technical', criticality: 'high' },
           { id: 'Art.49', label: 'High-risk AI system registered in EU database before placing on market', section: 'Article 49', status: 'not-started', evidence: '—', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
@@ -2347,218 +2558,365 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
       {
         name: 'Deployer Obligations (Art. 26-29)',
         controls: [
-          { id: 'Art.26', label: 'Deployer obligations met (use per instructions, human oversight, input data, monitoring)', section: 'Article 26', status: 'in-progress', evidence: 'Deployer controls WIP', owner: 'Operations', dueDate: '2026-08-15', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'Art.27', label: 'Fundamental Rights Impact Assessment (FRIA) performed before deployment', section: 'Article 27', status: 'in-progress', evidence: 'HRAIS wizard → FRIA output', owner: 'RAI Council', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.28', label: 'Notification to provider when deployer modifies high-risk AI system or changes intended purpose', section: 'Article 28', status: 'pass', evidence: 'Change notification process documented', owner: 'Operations', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.26', label: 'Deployer obligations met (use per instructions, human oversight, input data, monitoring)', section: 'Article 26', status: 'not-started', evidence: 'Deployer controls WIP', owner: 'Operations', dueDate: '2026-08-15', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'Art.27', label: 'Fundamental Rights Impact Assessment (FRIA) performed before deployment', section: 'Article 27', status: 'not-started', evidence: 'HRAIS wizard → FRIA output', owner: 'RAI Council', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.28', label: 'Notification to provider when deployer modifies high-risk AI system or changes intended purpose', section: 'Article 28', status: 'not-started', evidence: 'Change notification process documented', owner: 'Operations', controlType: 'non-technical', criticality: 'high' },
         ],
       },
       {
         name: 'GPAI Model Obligations (Art. 51-56)',
         controls: [
-          { id: 'Art.51', label: 'GPAI model provider obligations apply (technical docs, downstream info, copyright, training summary)', section: 'Article 51', status: 'pass', evidence: 'Provider obligations assessed', owner: 'Vendor Mgmt', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.52', label: 'Free and open-source GPAI model exception criteria assessed', section: 'Article 52', status: 'pass', evidence: 'OSS model assessment complete', owner: 'Legal', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'Art.53.1a', label: 'Technical documentation maintained per Annex XI', section: 'Article 53(1)(a)', status: 'pass', evidence: 'Provider documentation', owner: 'Vendor Mgmt', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.53.1b', label: 'Information provided to downstream deployers', section: 'Article 53(1)(b)', status: 'pass', evidence: 'Model cards shared', owner: 'ML Platform', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.53.1c', label: 'Copyright policy in place', section: 'Article 53(1)(c)', status: 'pass', evidence: 'Copyright compliance policy', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.53.1d', label: 'Training-content summary available', section: 'Article 53(1)(d)', status: 'in-progress', evidence: 'Awaiting provider docs', owner: 'Vendor Mgmt', dueDate: '2026-08-01', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.54', label: 'Authorized representatives designated for non-EU GPAI providers', section: 'Article 54', status: 'pass', evidence: 'AWS/Anthropic EU representatives confirmed', owner: 'Vendor Mgmt', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'Art.55', label: 'Systemic-risk GPAI model obligations (adversarial eval, incident reporting, cybersecurity)', section: 'Article 55', status: 'in-progress', evidence: 'Red-team + incident process WIP', owner: 'Security', dueDate: '2026-09-15', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'Art.56', label: 'Codes of practice for GPAI models monitored and compliance tracked', section: 'Article 56', status: 'in-progress', evidence: 'Monitoring AI Pact commitments', owner: 'Compliance', dueDate: '2026-10-01', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'Art.51', label: 'GPAI model provider obligations apply (technical docs, downstream info, copyright, training summary)', section: 'Article 51', status: 'not-started', evidence: 'Provider obligations assessed', owner: 'Vendor Mgmt', controlType: 'non-technical', criticality: 'critical' },
+          // `section` corrected 52 -> 53(2). Article 52 is titled "Procedure" and sets the
+          // systemic-risk NOTIFICATION procedure for GPAI models; the free-and-open-source
+          // GPAI carve-out this control is about is Article 53(2) ("The obligations set out
+          // in paragraph 1, points (a) and (b), shall not apply to providers of AI models
+          // that are released under a free and open-source licence..."), with a second
+          // carve-out at Art. 54(6) for authorised representatives. Verified 2026-10-26
+          // against the authentic text, CELEX 32024R1689 (1,262,391 bytes).
+          // `id` is DELIBERATELY left as 'Art.52': it is the key the backend joins
+          // attestations on, not a citation. Renaming it would orphan stored rows (there
+          // are already attestations carrying control ids the catalog has no row for), so
+          // the id is a stable opaque key and `section` is the thing that must be true.
+          { id: 'Art.52', label: 'Free and open-source GPAI model exception criteria assessed', section: 'Article 53(2)', status: 'not-started', evidence: 'OSS model assessment complete', owner: 'Legal', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'Art.53.1a', label: 'Technical documentation maintained per Annex XI', section: 'Article 53(1)(a)', status: 'not-started', evidence: 'Provider documentation', owner: 'Vendor Mgmt', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.53.1b', label: 'Information provided to downstream deployers', section: 'Article 53(1)(b)', status: 'not-started', evidence: 'Model cards shared', owner: 'ML Platform', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.53.1c', label: 'Copyright policy in place', section: 'Article 53(1)(c)', status: 'not-started', evidence: 'Copyright compliance policy', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.53.1d', label: 'Training-content summary available', section: 'Article 53(1)(d)', status: 'not-started', evidence: 'Awaiting provider docs', owner: 'Vendor Mgmt', dueDate: '2026-08-01', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.54', label: 'Authorized representatives designated for non-EU GPAI providers', section: 'Article 54', status: 'not-started', evidence: 'AWS/Anthropic EU representatives confirmed', owner: 'Vendor Mgmt', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'Art.55', label: 'Systemic-risk GPAI model obligations (adversarial eval, incident reporting, cybersecurity)', section: 'Article 55', status: 'not-started', evidence: 'Red-team + incident process WIP', owner: 'Security', dueDate: '2026-09-15', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'Art.56', label: 'Codes of practice for GPAI models monitored and compliance tracked', section: 'Article 56', status: 'not-started', evidence: 'Monitoring AI Pact commitments', owner: 'Compliance', dueDate: '2026-10-01', controlType: 'non-technical', criticality: 'medium' },
         ],
       },
       {
         name: 'Transparency Obligations (Art. 50)',
         controls: [
-          { id: 'Art.50.1', label: 'AI systems interacting with natural persons: users informed they are interacting with AI (unless obvious)', section: 'Article 50(1)', status: 'in-progress', evidence: 'AI disclosure UI', owner: 'Product', dueDate: '2026-08-01', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.50.2', label: 'Emotion recognition / biometric categorization: persons exposed are informed of AI operation', section: 'Article 50(2)', status: 'pass', evidence: 'No emotion/biometric systems deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.50.3', label: 'AI-generated content (image/audio/video): output marked as artificially generated (C2PA or equivalent)', section: 'Article 50(3)', status: 'in-progress', evidence: 'Synthetic content labeling WIP', owner: 'Product', dueDate: '2026-08-15', controlType: 'technical', criticality: 'high' },
-          { id: 'Art.50.4', label: 'Deepfake disclosure: synthetic content resembling real persons/events disclosed unless editorial use', section: 'Article 50(4)', status: 'pass', evidence: 'Deepfake policy documented', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.50.1', label: 'AI systems interacting with natural persons: users informed they are interacting with AI (unless obvious)', section: 'Article 50(1)', status: 'not-started', evidence: 'AI disclosure UI', owner: 'Product', dueDate: '2026-08-01', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.50.2', label: 'Emotion recognition / biometric categorization: persons exposed are informed of AI operation', section: 'Article 50(2)', status: 'not-started', evidence: 'No emotion/biometric systems deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.50.3', label: 'AI-generated content (image/audio/video): output marked as artificially generated (C2PA or equivalent)', section: 'Article 50(3)', status: 'not-started', evidence: 'Synthetic content labeling WIP', owner: 'Product', dueDate: '2026-08-15', controlType: 'technical', criticality: 'high' },
+          { id: 'Art.50.4', label: 'Deepfake disclosure: synthetic content resembling real persons/events disclosed unless editorial use', section: 'Article 50(4)', status: 'not-started', evidence: 'Deepfake policy documented', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
         ],
       },
       {
         name: 'Market Surveillance & Incidents (Art. 71-73)',
         controls: [
           { id: 'Art.71', label: 'EU database registration for high-risk AI systems (provider/deployer data submission)', section: 'Article 71', status: 'not-started', evidence: '—', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.72', label: 'Post-market monitoring system established by provider', section: 'Article 72', status: 'in-progress', evidence: 'Monitoring framework WIP', owner: 'Operations', dueDate: '2026-09-01', controlType: 'hybrid', criticality: 'high' },
-          { id: 'Art.73', label: 'Serious-incident reporting process (provider reports within 15 days general / 2 days death or serious harm / immediate for critical infrastructure)', section: 'Article 73', status: 'in-progress', evidence: 'Incident reporting workflow', owner: 'Compliance', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.72', label: 'Post-market monitoring system established by provider', section: 'Article 72', status: 'not-started', evidence: 'Monitoring framework WIP', owner: 'Operations', dueDate: '2026-09-01', controlType: 'hybrid', criticality: 'high' },
+          { id: 'Art.73', label: ART_73_CATALOG_LABEL, section: 'Article 73', status: 'not-started', evidence: 'Incident reporting workflow', owner: 'Compliance', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'critical' },
         ],
       },
       {
         name: 'Prohibited Practices (Art. 5)',
         controls: [
-          { id: 'Art.5.1a', label: 'No subliminal/manipulative/deceptive techniques', section: 'Article 5(1)(a)', status: 'pass', evidence: 'Use case review', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.5.1b', label: 'No exploitation of vulnerabilities (age, disability, social/economic situation)', section: 'Article 5(1)(b)', status: 'pass', evidence: 'Use case screening', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.5.1c', label: 'No social scoring by public authorities', section: 'Article 5(1)(c)', status: 'pass', evidence: 'Not applicable — private sector', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.5.1d', label: 'No biometric categorization inferring sensitive attributes (race, political, religion, sexual orientation)', section: 'Article 5(1)(d)', status: 'pass', evidence: 'No biometric categorization deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.5.1e', label: 'No untargeted facial image scraping from internet/CCTV', section: 'Article 5(1)(e)', status: 'pass', evidence: 'No facial scraping systems', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.5.1f', label: 'No emotion inference in workplace/education (except medical/safety)', section: 'Article 5(1)(f)', status: 'pass', evidence: 'No emotion inference deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.5.1g', label: 'No predictive policing based solely on profiling', section: 'Article 5(1)(g)', status: 'pass', evidence: 'Not applicable — not law enforcement', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.5.1h', label: 'No real-time remote biometric identification in public spaces (with limited exceptions)', section: 'Article 5(1)(h)', status: 'pass', evidence: 'No RBI systems deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.5.1a', label: 'No subliminal/manipulative/deceptive techniques', section: 'Article 5(1)(a)', status: 'not-started', evidence: 'Use case review', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.5.1b', label: 'No exploitation of vulnerabilities (age, disability, social/economic situation)', section: 'Article 5(1)(b)', status: 'not-started', evidence: 'Use case screening', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.5.1c', label: 'No social scoring by public authorities', section: 'Article 5(1)(c)', status: 'not-started', evidence: 'Not applicable — private sector', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.5.1d', label: 'No biometric categorization inferring sensitive attributes (race, political, religion, sexual orientation)', section: 'Article 5(1)(d)', status: 'not-started', evidence: 'No biometric categorization deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.5.1e', label: 'No untargeted facial image scraping from internet/CCTV', section: 'Article 5(1)(e)', status: 'not-started', evidence: 'No facial scraping systems', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.5.1f', label: 'No emotion inference in workplace/education (except medical/safety)', section: 'Article 5(1)(f)', status: 'not-started', evidence: 'No emotion inference deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.5.1g', label: 'No predictive policing based solely on profiling', section: 'Article 5(1)(g)', status: 'not-started', evidence: 'Not applicable — not law enforcement', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.5.1h', label: 'No real-time remote biometric identification in public spaces (with limited exceptions)', section: 'Article 5(1)(h)', status: 'not-started', evidence: 'No RBI systems deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
         ],
       },
       {
         name: 'High-Risk — Provider Obligations (Art. 18-25)',
         controls: [
           { id: 'Art.18', label: 'CE marking affixed (visible, legible, indelible)', section: 'Article 18', status: 'not-started', evidence: '—', owner: 'Compliance', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.19', label: 'Conformity assessment procedure completed before placing on market', section: 'Article 19', status: 'in-progress', evidence: 'Assessment procedure WIP', owner: 'Compliance', dueDate: '2026-10-01', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'Art.20', label: 'Automatically generated logs retained (minimum period per national law)', section: 'Article 20', status: 'pass', evidence: 'CloudTrail 7-year retention', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudtrail', criticality: 'high' },
-          { id: 'Art.21', label: 'Corrective actions taken and recall procedures established', section: 'Article 21', status: 'in-progress', evidence: 'Recall procedure draft', owner: 'Operations', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.19', label: 'Conformity assessment procedure completed before placing on market', section: 'Article 19', status: 'not-started', evidence: 'Assessment procedure WIP', owner: 'Compliance', dueDate: '2026-10-01', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.20', label: 'Automatically generated logs retained (minimum period per national law)', section: 'Article 20', status: 'not-started', evidence: 'CloudTrail 7-year retention', owner: 'Platform', controlType: 'technical', criticality: 'high' },
+          { id: 'Art.21', label: 'Corrective actions taken and recall procedures established', section: 'Article 21', status: 'not-started', evidence: 'Recall procedure draft', owner: 'Operations', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'high' },
           { id: 'Art.22', label: 'Authorized representative designated (non-EU providers)', section: 'Article 22', status: 'not-started', evidence: '—', owner: 'Legal', controlType: 'non-technical', criticality: 'medium' },
           { id: 'Art.23', label: 'Importer obligations met (verification, documentation, storage)', section: 'Article 23', status: 'not-started', evidence: 'Assessment pending', owner: 'Compliance', controlType: 'non-technical', criticality: 'medium' },
           { id: 'Art.24', label: 'Distributor obligations met (conformity verification before distribution)', section: 'Article 24', status: 'not-started', evidence: 'Assessment pending', owner: 'Compliance', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'Art.25', label: 'Responsibilities along AI value chain documented (provider/importer/distributor/deployer)', section: 'Article 25', status: 'in-progress', evidence: 'Value chain mapping WIP', owner: 'Compliance', dueDate: '2026-09-15', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.25', label: 'Responsibilities along AI value chain documented (provider/importer/distributor/deployer)', section: 'Article 25', status: 'not-started', evidence: 'Value chain mapping WIP', owner: 'Compliance', dueDate: '2026-09-15', controlType: 'non-technical', criticality: 'high' },
         ],
       },
       {
         name: 'Deployer Obligations — Detailed (Art. 26 paragraphs, Art. 29)',
         controls: [
-          { id: 'Art.26.3', label: 'Human oversight implementation (natural persons assigned, competent, authorized, resourced)', section: 'Article 26(3)', status: 'pass', evidence: 'HITL roles assigned', owner: 'Operations', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'Art.26.4', label: 'Input data relevance verified (relevant to intended purpose)', section: 'Article 26(4)', status: 'pass', evidence: 'Data relevance review', owner: 'Data Governance', controlType: 'hybrid', criticality: 'high' },
-          { id: 'Art.26.5', label: 'Monitoring for risks during operation (anomalies, incidents reported)', section: 'Article 26(5)', status: 'pass', evidence: 'Observability + alerting', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'critical' },
-          { id: 'Art.26.6', label: 'Logs retained under deployer control (where applicable)', section: 'Article 26(6)', status: 'pass', evidence: 'CloudTrail + Langfuse log retention', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudtrail', criticality: 'high' },
-          { id: 'Art.26.7', label: 'Workplace AI information provided to workers/representatives', section: 'Article 26(7)', status: 'in-progress', evidence: 'Works council notification process', owner: 'HR', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'high' },
-          { id: 'Art.29', label: 'Fundamental rights impact assessment for certain deployers (public bodies, essential services, credit, life insurance, employment, education)', section: 'Article 29', status: 'in-progress', evidence: 'FRIA expansion underway', owner: 'RAI Council', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'Art.26.3', label: 'Human oversight implementation (natural persons assigned, competent, authorized, resourced)', section: 'Article 26(3)', status: 'not-started', evidence: 'HITL roles assigned', owner: 'Operations', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'Art.26.4', label: 'Input data relevance verified (relevant to intended purpose)', section: 'Article 26(4)', status: 'not-started', evidence: 'Data relevance review', owner: 'Data Governance', controlType: 'hybrid', criticality: 'high' },
+          { id: 'Art.26.5', label: 'Monitoring for risks during operation (anomalies, incidents reported)', section: 'Article 26(5)', status: 'not-started', evidence: 'Observability + alerting', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'Art.26.6', label: 'Logs retained under deployer control (where applicable)', section: 'Article 26(6)', status: 'not-started', evidence: 'CloudTrail + Langfuse log retention', owner: 'Platform', controlType: 'technical', criticality: 'high' },
+          { id: 'Art.26.7', label: 'Workplace AI information provided to workers/representatives', section: 'Article 26(7)', status: 'not-started', evidence: 'Works council notification process', owner: 'HR', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'high' },
+          { id: 'Art.29', label: 'Fundamental rights impact assessment for certain deployers (public bodies, essential services, credit, life insurance, employment, education)', section: 'Article 29', status: 'not-started', evidence: 'FRIA expansion underway', owner: 'RAI Council', dueDate: '2026-09-01', controlType: 'non-technical', criticality: 'critical' },
         ],
       },
       {
         name: 'Annex III — High-Risk Use Case Areas',
         controls: [
-          { id: 'ANNEX-III-1', label: 'Biometric identification and categorization — high-risk classification assessed', section: 'Annex III, para 1', status: 'pass', evidence: 'No biometric systems in scope', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'ANNEX-III-2', label: 'Critical infrastructure management — high-risk classification assessed', section: 'Annex III, para 2', status: 'pass', evidence: 'No critical infra AI deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'ANNEX-III-3', label: 'Education and vocational training — high-risk classification assessed', section: 'Annex III, para 3', status: 'pass', evidence: 'No education AI deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'ANNEX-III-4', label: 'Employment, worker management, self-employment — high-risk classification assessed', section: 'Annex III, para 4', status: 'in-progress', evidence: 'HR AI review underway', owner: 'RAI Council', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'ANNEX-III-5', label: 'Access to essential private/public services (credit, insurance, social benefits) — high-risk classification assessed', section: 'Annex III, para 5', status: 'pass', evidence: 'Credit AI classified high-risk', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'ANNEX-III-6', label: 'Law enforcement — high-risk classification assessed', section: 'Annex III, para 6', status: 'pass', evidence: 'Not applicable — not law enforcement', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'ANNEX-III-7', label: 'Migration, asylum, border control — high-risk classification assessed', section: 'Annex III, para 7', status: 'pass', evidence: 'Not applicable', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'ANNEX-III-8', label: 'Administration of justice and democratic processes — high-risk classification assessed', section: 'Annex III, para 8', status: 'pass', evidence: 'Not applicable', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'ANNEX-III-1', label: 'Biometric identification and categorization — high-risk classification assessed', section: 'Annex III, para 1', status: 'not-started', evidence: 'No biometric systems in scope', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'ANNEX-III-2', label: 'Critical infrastructure management — high-risk classification assessed', section: 'Annex III, para 2', status: 'not-started', evidence: 'No critical infra AI deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'ANNEX-III-3', label: 'Education and vocational training — high-risk classification assessed', section: 'Annex III, para 3', status: 'not-started', evidence: 'No education AI deployed', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'ANNEX-III-4', label: 'Employment, worker management, self-employment — high-risk classification assessed', section: 'Annex III, para 4', status: 'not-started', evidence: 'HR AI review underway', owner: 'RAI Council', dueDate: '2026-08-15', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'ANNEX-III-5', label: 'Access to essential private/public services (credit, insurance, social benefits) — high-risk classification assessed', section: 'Annex III, para 5', status: 'not-started', evidence: 'Credit AI classified high-risk', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'ANNEX-III-6', label: 'Law enforcement — high-risk classification assessed', section: 'Annex III, para 6', status: 'not-started', evidence: 'Not applicable — not law enforcement', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'ANNEX-III-7', label: 'Migration, asylum, border control — high-risk classification assessed', section: 'Annex III, para 7', status: 'not-started', evidence: 'Not applicable', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'ANNEX-III-8', label: 'Administration of justice and democratic processes — high-risk classification assessed', section: 'Annex III, para 8', status: 'not-started', evidence: 'Not applicable', owner: 'RAI Council', controlType: 'non-technical', criticality: 'critical' },
         ],
       },
     ],
   },
+  // FACT-CHECKED 2026-10-24. Two defect classes in this framework's `section` fields:
+  //
+  //   1. PCI DSS WAS CITED IN WITHDRAWN v3.x NUMBERING — 'PCI DSS 3.4', 'PCI DSS 3.2',
+  //      'PCI DSS 4.1' and a bare 'PCI DSS'. Verified against PCI SSC's own published
+  //      document index (docs-pub.pcisecuritystandards.org/doc_library.json, HTTP 200):
+  //      v3.2.1 and v4.0 are both flagged archived, and v4.0.1 is the ONLY version not
+  //      archived. PCI SSC retired v3.2.1 on 31 March 2024 and v4.0 on 31 December 2024,
+  //      so v3.x numbering has cited a withdrawn standard for over two years. There is no
+  //      v4.0.2 — the string does not occur anywhere in PCI's index.
+  //      Two of the three numbers also moved: sensitive authentication data (CVV) is
+  //      Req 3.3 in v4.0.1, and 'Encryption at rest and in transit' spans TWO
+  //      requirements (Req 3.5 at rest, Req 4.2 in transit) because v4.0.1's Requirement 4
+  //      is transmission-only by its own title. Every citation now carries the version.
+  //
+  //   2. BARE INSTRUMENT NAMES USED AS A SECTION — 'GLBA', 'HIPAA', 'SOX', 'GDPR/CCPA',
+  //      'ECOA/FHA', 'GLBA/CCPA', 'GLBA/HIPAA'. These name a statute but cite no provision
+  //      in it, so they are AVA's mapping rather than a citation, and they are now labelled
+  //      as such instead of being given an invented section number. Where a provision IS
+  //      verifiable it is cited: 45 CFR 164.514(b)(2)(i) enumerates the de-identification
+  //      identifiers (A) through (R) — eighteen of them, confirming AVA's count — read from
+  //      the eCFR API (HTTP 200). Note that the rule text does NOT contain the phrase
+  //      "safe harbor" anywhere in 164.514; that is HHS's informal name for the (b)(2)
+  //      method, so the label says whose word it is.
   {
     id: 'data-sensitivity',
     name: 'Data Sensitivity — Pre-Deployment Checks',
     shortName: 'Data Sensitivity',
-    description: 'PII/PHI/PCI controls required before production deployment.',
+    description: 'PII/PHI/PCI controls required before production deployment. PCI citations are to PCI DSS v4.0.1, the only version PCI SSC still lists as active. Where a control names a statute without a provision, the section field says the mapping is AVA’s rather than implying a citation.',
     color: '#ef4444',
     categories: [
       {
         name: 'PII Controls (GLBA/CCPA)',
         controls: [
-          { id: 'DS-PII-1', label: 'Data classification completed for all inputs', section: 'GLBA', status: 'pass', evidence: '27 data types classified', owner: 'Data Governance' },
-          { id: 'DS-PII-2', label: 'PII detection guardrails configured', section: 'GLBA/CCPA', status: 'pass', evidence: 'Bedrock Guardrails active', owner: 'Platform' },
-          { id: 'DS-PII-3', label: 'Protected class data excluded from decisions', section: 'ECOA/FHA', status: 'pass', evidence: 'Feature audit complete', owner: 'RAI Council' },
-          { id: 'DS-PII-4', label: 'Data minimization applied', section: 'GDPR/CCPA', status: 'in-progress', evidence: 'Prompt audit in progress', owner: 'ML Platform', dueDate: '2026-06-15' },
+          { id: 'DS-PII-1', label: 'Data classification completed for all inputs', section: 'GLBA (AVA mapping; no provision cited)', status: 'not-started', evidence: '27 data types classified', owner: 'Data Governance' },
+          { id: 'DS-PII-2', label: 'PII detection guardrails configured', section: 'GLBA / CCPA (AVA mapping; no provision cited)', status: 'not-started', evidence: 'Bedrock Guardrails active', owner: 'Platform' },
+          { id: 'DS-PII-3', label: 'Protected class data excluded from decisions', section: 'ECOA / FHA (AVA mapping; no provision cited)', status: 'not-started', evidence: 'Feature audit complete', owner: 'RAI Council' },
+          { id: 'DS-PII-4', label: 'Data minimization applied', section: 'GDPR / CCPA (AVA mapping; no provision cited)', status: 'not-started', evidence: 'Prompt audit in progress', owner: 'ML Platform', dueDate: '2026-06-15' },
         ],
       },
       {
         name: 'PHI Controls (HIPAA)',
         controls: [
-          { id: 'DS-PHI-1', label: 'PHI de-identification verified (Safe Harbor)', section: 'HIPAA §164.514', status: 'not-started', evidence: 'Not applicable — no PHI workflows', owner: 'Compliance' },
-          { id: 'DS-PHI-2', label: 'All 18 HIPAA identifiers removed or generalized', section: 'HIPAA', status: 'not-started', evidence: 'Not applicable', owner: 'Compliance' },
-          { id: 'DS-PHI-3', label: 'BAA in place for PHI processing', section: 'HIPAA', status: 'not-started', evidence: 'Not applicable', owner: 'Legal' },
+          { id: 'DS-PHI-1', label: 'PHI de-identification verified (“Safe Harbor” method — HHS’s informal name; the rule text does not use the phrase)', section: 'HIPAA §164.514(b)(2)', status: 'not-started', evidence: 'Not applicable — no PHI workflows', owner: 'Compliance' },
+          { id: 'DS-PHI-2', label: 'All 18 HIPAA identifiers removed or generalized', section: 'HIPAA §164.514(b)(2)(i)(A)-(R) — 18 enumerated identifiers', status: 'not-started', evidence: 'Not applicable', owner: 'Compliance' },
+          { id: 'DS-PHI-3', label: 'BAA in place for PHI processing', section: 'HIPAA (AVA mapping; no provision cited)', status: 'not-started', evidence: 'Not applicable', owner: 'Legal' },
         ],
       },
       {
         name: 'PCI Controls (PCI DSS)',
         controls: [
-          { id: 'DS-PCI-1', label: 'PAN masked in all outputs', section: 'PCI DSS 3.4', status: 'pass', evidence: 'Guardrail config', owner: 'Security' },
-          { id: 'DS-PCI-2', label: 'CVV never stored or logged', section: 'PCI DSS 3.2', status: 'pass', evidence: 'Architecture review', owner: 'Security' },
-          { id: 'DS-PCI-3', label: 'Encryption at rest and in transit', section: 'PCI DSS 4.1', status: 'pass', evidence: 'AWS KMS + TLS', owner: 'Security' },
-          { id: 'DS-PCI-4', label: 'Tokenization strategy for sensitive fields', section: 'PCI DSS', status: 'in-progress', evidence: 'Design in review', owner: 'Platform', dueDate: '2026-07-01' },
+          { id: 'DS-PCI-1', label: 'PAN masked in all outputs', section: 'PCI DSS v4.0.1 Req 3.4 (displays of full PAN)', status: 'not-started', evidence: 'Guardrail config', owner: 'Security' },
+          { id: 'DS-PCI-2', label: 'CVV never stored or logged', section: 'PCI DSS v4.0.1 Req 3.3 (sensitive authentication data not stored after authorization)', status: 'not-started', evidence: 'Architecture review', owner: 'Security' },
+          { id: 'DS-PCI-3', label: 'Encryption at rest and in transit', section: 'PCI DSS v4.0.1 Req 3.5 (at rest) / Req 4.2 (in transit)', status: 'not-started', evidence: 'AWS KMS + TLS', owner: 'Security' },
+          { id: 'DS-PCI-4', label: 'Tokenization strategy for sensitive fields', section: 'PCI DSS v4.0.1 Req 3.5.1 (approaches to render PAN unreadable)', status: 'not-started', evidence: 'Design in review', owner: 'Platform', dueDate: '2026-07-01' },
         ],
       },
       {
         name: 'Audit Trail',
         controls: [
-          { id: 'DS-AUDIT-1', label: 'Audit trail for data handling actions', section: 'GLBA/HIPAA', status: 'pass', evidence: 'CloudTrail enabled', owner: 'Platform' },
-          { id: 'DS-AUDIT-2', label: 'Pipeline logs detection and redaction', section: 'SOX', status: 'pass', evidence: 'Langfuse traces', owner: 'Platform' },
+          { id: 'DS-AUDIT-1', label: 'Audit trail for data handling actions', section: 'GLBA / HIPAA (AVA mapping; no provision cited)', status: 'not-started', evidence: 'CloudTrail enabled', owner: 'Platform' },
+          { id: 'DS-AUDIT-2', label: 'Pipeline logs detection and redaction', section: 'SOX (AVA mapping; no provision cited)', status: 'not-started', evidence: 'Langfuse traces', owner: 'Platform' },
         ],
       },
     ],
   },
   {
+    // ─────────────────────────────────────────────────────────────────────────────────
+    // ALL 35 SEEDED STATUSES HERE ARE `not-started`, AND TWELVE OF THEM ARE NOW MEASURED
+    // FROM AWS INSTEAD.
+    //
+    // The seeded literals stay `not-started` deliberately: this array is the un-merged
+    // default, and "not assessed" is the honest thing to render when neither the
+    // attestation merge nor the live evaluation has arrived. Twelve controls now declare
+    // `autoDetectSource: 'rai-posture'`, which routes them to `_evaluate_rai_posture` in
+    // govern_controls_service.py for the rendered verdict and is the same source
+    // `run_auto_detection` in govern_compliance_service.py writes for the PERSISTED one.
+    // Both run ONE derivation - core/rai_control_verdicts.py - so the checklist tab and
+    // the stored attestation cannot disagree. None of the twelve can reach a PASS, and
+    // that is a conclusion rather than a policy: every one has a limb no AWS read returns.
+    //
+    // WHAT THE POSTURE ENDPOINT SAID BEFORE THAT JOIN, and why the literals were deleted:
+    // GET /api/v1/govern/compliance/posture reported this framework as
+    // `pass_count: 0, assessed_count: 0, not_started_count: 35, coverage_pct: 0.0`
+    // (verified against the live backend 2026-10-23, twice - before the literals were
+    // deleted and again before the join was wired). The checklist asserted the opposite
+    // from the same product - 31 `pass` + 4 `in-progress` literals, which rendered as
+    // `31/35 passing` and a `89% checklist marked compliant` headline. An FSI reader saw
+    // "31 of 35 responsible-AI controls passing" on a page where nothing had been
+    // assessed, and the backend row three API calls away said zero. A per-control
+    // "Illustrative" chip already rendered beside each row and did not stop the aggregate
+    // claim, because the aggregate reads `status` and not `basis`.
+    //
+    // THE LITERALS WERE DELETED RATHER THAN RE-BADGED because at the time nothing could
+    // ever have corrected them: no control declared an `autoDetectSource`,
+    // useControlEvaluation.mergeControl returns early when that field is absent, and
+    // `run_auto_detection` wrote no RAI id - so `mergedFramework` for aws-rai-lens was
+    // byte-identical to this array whatever AWS said. Twelve rows are now joined; the
+    // other 23 still are, which is why their `not-started` is load-bearing.
+    //
+    // `not-started` is EXCLUSION, not a zero. Both checklist denominators in the Compliance
+    // Center are `total - notStarted` (ComplianceCenter.tsx `pct` and
+    // controlBasis.tallyChecklist `applicable`), and the framework selector tile's is
+    // `filter(c => c.status !== 'not-started')`. So an unjoined row leaves BOTH the
+    // numerator and the denominator rather than being counted as a failure. On the raw
+    // array that is still all 35 - `tallyChecklist` reads these literals, which is why
+    // test_compliance_unearned_pass asserts `applicable === 0` there and why that
+    // assertion is unaffected by the twelve declarations. Once the merge runs, the twelve
+    // measured rows enter both denominators with 0 passes, which is the honest reading:
+    // twelve controls assessed, none satisfied. The percentage lands on 0 either way, and
+    // on the unjoined 23 it is still a `|| 0` guard catching 0/0 rather than a measurement
+    // - the renderer would ideally print "not assessed" there, and that fix belongs to
+    // ComplianceCenter.tsx.
+    //
+    // `evidence` was rewritten for the same reason. "SageMaker Clarify reports" beside a
+    // `pass` is two claims, not one, and the artifact names here were authored to show the
+    // SHAPE of each obligation. They are kept, prefixed so they cannot be read as evidence
+    // this estate holds. The four seeded `dueDate` values were deleted outright: a
+    // remediation deadline on a control nobody assessed invents a programme of work.
+    //
+    // `lastAudit` / `nextAudit` below are the SAME defect at framework level and are
+    // deliberately left alone: all 15 frameworks carry seeded audit dates, the posture
+    // strip's "attestations active" tile counts `frameworks.filter(fw => fw.lastAudit)`,
+    // and clearing one of fifteen makes that tile harder to read rather than truer. Tracked
+    // as a follow-up, not fixed here.
+    //
+    // WHICH TWELVE, AND WHY NOT THE OTHER 23. The declarations below point at
+    // `rai-posture`, the ONE evaluator in govern_controls_service.py that dispatches on
+    // `control_id`: it looks the control up in core/rai_control_verdicts.CLAIMS_BY_CONTROL,
+    // which names a single GRADING signal per control, and returns no verdict for a control
+    // it has no claim for. That is the inverse of the generic per-source evaluators, which
+    // ignore `control_id` and answer every control naming them with one existence string -
+    // the defect that cost 64 declarations in this file on 2026-10-23.
+    //
+    //   Fairness        RAI-FAIR-1, RAI-FAIR-3   <- ModelBias monitoring EXECUTIONS
+    //   Explainability  RAI-EXP-1, RAI-EXP-2     <- ModelExplainability EXECUTIONS
+    //   Privacy         RAI-PRIV-1               <- invocation-log redaction coverage
+    //   Robustness      RAI-ROB-2, RAI-ROB-3     <- per-agent guardrail attachment; bias drift
+    //   Transparency    RAI-TRANS-1, RAI-TRANS-4 <- approved model cards; non-repudiation set
+    //   Controllability RAI-CTRL-2, RAI-CTRL-4   <- simulated kill-switch armability
+    //   Governance      RAI-GOV-2                <- agents resolving to an owner
+    //
+    // The other 23 are board strategy, policy alignment, protected-attribute documentation,
+    // inclusive design, privacy-preserving-ML evaluation, retraining triggers, human
+    // oversight, escalation paths and tested rollback runbooks - process, documentation and
+    // contractual facts no AWS read returns. Two that look measurable are deliberately
+    // excluded: RAI-ROB-1 ("adversarial testing conducted") and RAI-TRANS-5 ("version
+    // history maintained"). The only posture signal that speaks to either is a CONTEXT
+    // signal, whose denominator is the models the customer chose to evaluate rather than the
+    // governed estate, and a context signal may not decide a verdict. Declaring a source on
+    // one of those would be the substitution HKMA-T-9's `sagemaker` probe was DELETED rather
+    // than re-pointed to avoid.
+    //
+    // THE SEVEN HEADINGS BELOW ARE AVA'S, NOT THE LENS'S — and as of 2026-10-24 they say so
+    // on the surface rather than only here. Verified against the Lens itself
+    // (see ../awsRaiProvenance.ts): the Responsible AI Lens "is structured as a set of
+    // eight focus areas, each of which aligns with a phase in the machine learning
+    // lifecycle", and it names TEN responsible-AI dimensions — Controllability, Privacy,
+    // Security, Safety, Veracity, Robustness, Fairness, Explainability, Transparency,
+    // Governance. AVA's grouping is seven headings: it merges Privacy with Security, folds
+    // Veracity into Robustness, and OMITS Safety entirely. It also called each heading a
+    // "Pillar", which is the word AWS Well-Architected reserves for its own six pillars
+    // (Operational Excellence, Security, Reliability, Performance Efficiency, Cost
+    // Optimization, Sustainability) — so the label merged two AWS taxonomies into a third
+    // that AWS does not publish. Renamed to "<name> (AVA grouping)".
+    //
+    // THERE IS NO SAFETY HEADING HERE, which is why the two strongest measurements on
+    // the posture surface have nowhere clean to land: per-agent guardrail attachment (0 of 7
+    // readable agents) and account-level enforced guardrail configurations (0). Attachment
+    // goes to RAI-ROB-2 because that control's own satisfying artifact is "a guardrail
+    // content policy on the input path"; the enforcement count rides along as context on
+    // the same row. Neither is pushed onto a Governance or Privacy control to find it a home.
+    // ─────────────────────────────────────────────────────────────────────────────────
     id: 'aws-rai-lens',
     name: 'AWS Well-Architected — Responsible AI Lens',
     shortName: 'AWS RAI Lens',
-    description: 'AWS Well-Architected Framework Responsible AI Lens for building trustworthy AI systems on AWS.',
+    description: 'AWS Well-Architected Framework Responsible AI Lens for building trustworthy AI systems on AWS, published 19 November 2025. The Lens itself is structured as eight machine-learning-lifecycle focus areas and names ten responsible-AI dimensions; the seven headings below are AVA’s grouping of 35 controls AVA selected from it, and they omit the Lens’s Safety and Veracity dimensions. The Lens also states, verbatim, “Do not use this guidance as a compliance or assurance checklist”, so scoring these items pass/fail is AVA’s framing and not an AWS conformance scheme. 12 of the 35 controls are measured live from the eight-dimension Responsible-AI posture (SageMaker bias and explainability monitoring executions, approved model cards, per-agent guardrail attachment, invocation-log redaction, the non-repudiation control set, kill-switch armability and fleet ownership); none of the 12 can reach a pass, because each has a limb no AWS read returns. The remaining 23 are process, documentation and contractual obligations with no AWS measurement, and their seeded statuses stay not-started to say so.',
     color: '#ff9900',
     lastAudit: '2026-04-20',
     nextAudit: '2026-10-20',
     categories: [
       {
-        name: 'Governance Pillar',
+        name: 'Governance (AVA grouping)',
         controls: [
-          { id: 'RAI-GOV-1', label: 'AI governance framework established', section: 'Governance', status: 'pass', evidence: 'AI Governance Charter', owner: 'AI Governance' },
-          { id: 'RAI-GOV-2', label: 'Roles and responsibilities for AI defined', section: 'Governance', status: 'pass', evidence: 'RACI matrix', owner: 'AI Governance' },
-          { id: 'RAI-GOV-3', label: 'AI risk management integrated with enterprise risk', section: 'Governance', status: 'pass', evidence: 'ERM integration docs', owner: 'Risk Management' },
-          { id: 'RAI-GOV-4', label: 'AI policies align with organizational values', section: 'Governance', status: 'pass', evidence: 'Policy alignment review', owner: 'Compliance' },
-          { id: 'RAI-GOV-5', label: 'Regular AI governance reviews conducted', section: 'Governance', status: 'pass', evidence: 'Quarterly review cadence', owner: 'AI Governance' },
+          { id: 'RAI-GOV-1', label: 'AI governance framework established', section: 'Governance', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be an AI Governance Charter.', owner: 'AI Governance' },
+          { id: 'RAI-GOV-2', label: 'Roles and responsibilities for AI defined', section: 'Governance', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a RACI matrix.', owner: 'AI Governance', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-GOV-3', label: 'AI risk management integrated with enterprise risk', section: 'Governance', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be ERM integration documentation.', owner: 'Risk Management' },
+          { id: 'RAI-GOV-4', label: 'AI policies align with organizational values', section: 'Governance', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a policy alignment review.', owner: 'Compliance' },
+          { id: 'RAI-GOV-5', label: 'Regular AI governance reviews conducted', section: 'Governance', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a quarterly review record.', owner: 'AI Governance' },
         ],
       },
       {
-        name: 'Fairness Pillar',
+        name: 'Fairness (AVA grouping)',
         controls: [
-          { id: 'RAI-FAIR-1', label: 'Bias detection mechanisms implemented', section: 'Fairness', status: 'pass', evidence: 'SageMaker Clarify reports', owner: 'ML Platform' },
-          { id: 'RAI-FAIR-2', label: 'Protected attributes identified and documented', section: 'Fairness', status: 'pass', evidence: 'Data catalog annotations', owner: 'Data Governance' },
-          { id: 'RAI-FAIR-3', label: 'Fairness metrics defined and monitored', section: 'Fairness', status: 'pass', evidence: 'Demographic parity dashboards', owner: 'RAI Council' },
-          { id: 'RAI-FAIR-4', label: 'Bias mitigation strategies applied', section: 'Fairness', status: 'in-progress', evidence: 'Reweighting in progress', owner: 'ML Platform', dueDate: '2026-07-01' },
-          { id: 'RAI-FAIR-5', label: 'Inclusive design practices followed', section: 'Fairness', status: 'pass', evidence: 'Design review checklist', owner: 'Product' },
+          { id: 'RAI-FAIR-1', label: 'Bias detection mechanisms implemented', section: 'Fairness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be SageMaker Clarify bias reports.', owner: 'ML Platform', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-FAIR-2', label: 'Protected attributes identified and documented', section: 'Fairness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be data catalog annotations.', owner: 'Data Governance' },
+          { id: 'RAI-FAIR-3', label: 'Fairness metrics defined and monitored', section: 'Fairness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be demographic parity monitoring.', owner: 'RAI Council', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-FAIR-4', label: 'Bias mitigation strategies applied', section: 'Fairness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a documented mitigation such as reweighting.', owner: 'ML Platform' },
+          { id: 'RAI-FAIR-5', label: 'Inclusive design practices followed', section: 'Fairness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a design review checklist.', owner: 'Product' },
         ],
       },
       {
-        name: 'Explainability Pillar',
+        name: 'Explainability (AVA grouping)',
         controls: [
-          { id: 'RAI-EXP-1', label: 'Model interpretability methods implemented', section: 'Explainability', status: 'pass', evidence: 'SHAP values integrated', owner: 'ML Platform' },
-          { id: 'RAI-EXP-2', label: 'Feature importance documented', section: 'Explainability', status: 'pass', evidence: 'Model cards updated', owner: 'ML Platform' },
-          { id: 'RAI-EXP-3', label: 'Decision explanations available for stakeholders', section: 'Explainability', status: 'pass', evidence: 'Explanation API', owner: 'ML Platform' },
-          { id: 'RAI-EXP-4', label: 'Explanations appropriate for audience', section: 'Explainability', status: 'in-progress', evidence: 'Consumer-friendly formats WIP', owner: 'Product', dueDate: '2026-06-15' },
-          { id: 'RAI-EXP-5', label: 'Confidence scores provided with predictions', section: 'Explainability', status: 'pass', evidence: 'API response schema', owner: 'ML Platform' },
+          { id: 'RAI-EXP-1', label: 'Model interpretability methods implemented', section: 'Explainability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be integrated SHAP values.', owner: 'ML Platform', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-EXP-2', label: 'Feature importance documented', section: 'Explainability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a populated SageMaker model card.', owner: 'ML Platform', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-EXP-3', label: 'Decision explanations available for stakeholders', section: 'Explainability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be an explanation API.', owner: 'ML Platform' },
+          { id: 'RAI-EXP-4', label: 'Explanations appropriate for audience', section: 'Explainability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be audience-specific explanation formats.', owner: 'Product' },
+          { id: 'RAI-EXP-5', label: 'Confidence scores provided with predictions', section: 'Explainability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be an API response schema carrying confidence.', owner: 'ML Platform' },
         ],
       },
       {
-        name: 'Privacy & Security Pillar',
+        name: 'Privacy & Security (AVA grouping)',
         controls: [
-          { id: 'RAI-PRIV-1', label: 'Data minimization principles applied', section: 'Privacy', status: 'pass', evidence: 'Data inventory', owner: 'Data Governance' },
-          { id: 'RAI-PRIV-2', label: 'Privacy-preserving ML techniques evaluated', section: 'Privacy', status: 'in-progress', evidence: 'Differential privacy PoC', owner: 'ML Platform', dueDate: '2026-08-01' },
-          { id: 'RAI-PRIV-3', label: 'Access controls for AI systems enforced', section: 'Security', status: 'pass', evidence: 'IAM policies', owner: 'Security' },
-          { id: 'RAI-PRIV-4', label: 'Model and data encryption implemented', section: 'Security', status: 'pass', evidence: 'KMS configuration', owner: 'Security' },
-          { id: 'RAI-PRIV-5', label: 'Secure model serving infrastructure', section: 'Security', status: 'pass', evidence: 'VPC + PrivateLink', owner: 'Cloud Architecture' },
+          { id: 'RAI-PRIV-1', label: 'Data minimization principles applied', section: 'Privacy', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a data inventory.', owner: 'Data Governance', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-PRIV-2', label: 'Privacy-preserving ML techniques evaluated', section: 'Privacy', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be an evaluation of techniques such as differential privacy.', owner: 'ML Platform' },
+          { id: 'RAI-PRIV-3', label: 'Access controls for AI systems enforced', section: 'Security', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be scoped IAM policies on the AI data path.', owner: 'Security' },
+          { id: 'RAI-PRIV-4', label: 'Model and data encryption implemented', section: 'Security', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be KMS configuration for models and data at rest.', owner: 'Security' },
+          { id: 'RAI-PRIV-5', label: 'Secure model serving infrastructure', section: 'Security', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be VPC and PrivateLink configuration.', owner: 'Cloud Architecture' },
         ],
       },
       {
-        name: 'Robustness Pillar',
+        name: 'Robustness (AVA grouping)',
         controls: [
-          { id: 'RAI-ROB-1', label: 'Adversarial testing conducted', section: 'Robustness', status: 'pass', evidence: 'Red team reports', owner: 'Security' },
-          { id: 'RAI-ROB-2', label: 'Input validation and sanitization', section: 'Robustness', status: 'pass', evidence: 'Guardrails config', owner: 'Platform' },
-          { id: 'RAI-ROB-3', label: 'Model drift monitoring active', section: 'Robustness', status: 'pass', evidence: 'SageMaker Model Monitor', owner: 'MLOps' },
-          { id: 'RAI-ROB-4', label: 'Retraining triggers defined', section: 'Robustness', status: 'pass', evidence: 'Drift threshold config', owner: 'MLOps' },
-          { id: 'RAI-ROB-5', label: 'Fallback mechanisms implemented', section: 'Robustness', status: 'pass', evidence: 'Graceful degradation docs', owner: 'Platform' },
+          { id: 'RAI-ROB-1', label: 'Adversarial testing conducted', section: 'Robustness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be red-team reports.', owner: 'Security' },
+          { id: 'RAI-ROB-2', label: 'Input validation and sanitization', section: 'Robustness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a guardrail content policy on the input path.', owner: 'Platform', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-ROB-3', label: 'Model drift monitoring active', section: 'Robustness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a SageMaker Model Monitor schedule.', owner: 'MLOps', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-ROB-4', label: 'Retraining triggers defined', section: 'Robustness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a drift threshold configuration.', owner: 'MLOps' },
+          { id: 'RAI-ROB-5', label: 'Fallback mechanisms implemented', section: 'Robustness', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be documented graceful degradation.', owner: 'Platform' },
         ],
       },
       {
-        name: 'Transparency Pillar',
+        name: 'Transparency (AVA grouping)',
         controls: [
-          { id: 'RAI-TRANS-1', label: 'Model cards maintained for all production models', section: 'Transparency', status: 'pass', evidence: 'Model Registry', owner: 'ML Platform' },
-          { id: 'RAI-TRANS-2', label: 'AI system capabilities and limitations documented', section: 'Transparency', status: 'pass', evidence: 'Technical docs', owner: 'ML Platform' },
-          { id: 'RAI-TRANS-3', label: 'Users informed when interacting with AI', section: 'Transparency', status: 'in-progress', evidence: 'Disclosure UI in progress', owner: 'Product', dueDate: '2026-06-30' },
-          { id: 'RAI-TRANS-4', label: 'AI decision audit trail available', section: 'Transparency', status: 'pass', evidence: 'Langfuse traces', owner: 'Platform' },
-          { id: 'RAI-TRANS-5', label: 'Version history and changelog maintained', section: 'Transparency', status: 'pass', evidence: 'Git + Model Registry', owner: 'ML Platform' },
+          { id: 'RAI-TRANS-1', label: 'Model cards maintained for all production models', section: 'Transparency', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a model card per production model.', owner: 'ML Platform', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-TRANS-2', label: 'AI system capabilities and limitations documented', section: 'Transparency', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be capability and limitation documentation.', owner: 'ML Platform' },
+          { id: 'RAI-TRANS-3', label: 'Users informed when interacting with AI', section: 'Transparency', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be an AI disclosure in the user interface.', owner: 'Product' },
+          { id: 'RAI-TRANS-4', label: 'AI decision audit trail available', section: 'Transparency', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a per-decision trace record.', owner: 'Platform', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-TRANS-5', label: 'Version history and changelog maintained', section: 'Transparency', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a model version history.', owner: 'ML Platform' },
         ],
       },
       {
-        name: 'Controllability Pillar',
+        name: 'Controllability (AVA grouping)',
         controls: [
-          { id: 'RAI-CTRL-1', label: 'Human oversight mechanisms in place', section: 'Controllability', status: 'pass', evidence: 'HITL workflows', owner: 'Operations' },
-          { id: 'RAI-CTRL-2', label: 'Manual override capabilities exist', section: 'Controllability', status: 'pass', evidence: 'Override API', owner: 'Platform' },
-          { id: 'RAI-CTRL-3', label: 'Rollback procedures defined and tested', section: 'Controllability', status: 'pass', evidence: 'Runbook v3.2', owner: 'MLOps' },
-          { id: 'RAI-CTRL-4', label: 'Kill switch for AI systems available', section: 'Controllability', status: 'pass', evidence: 'Circuit breaker config', owner: 'Platform' },
-          { id: 'RAI-CTRL-5', label: 'Escalation paths defined for AI issues', section: 'Controllability', status: 'pass', evidence: 'Incident response plan', owner: 'Operations' },
+          { id: 'RAI-CTRL-1', label: 'Human oversight mechanisms in place', section: 'Controllability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a human-in-the-loop workflow.', owner: 'Operations' },
+          { id: 'RAI-CTRL-2', label: 'Manual override capabilities exist', section: 'Controllability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be an override path with its own audit record.', owner: 'Platform', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-CTRL-3', label: 'Rollback procedures defined and tested', section: 'Controllability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be a tested rollback runbook.', owner: 'MLOps' },
+          { id: 'RAI-CTRL-4', label: 'Kill switch for AI systems available', section: 'Controllability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be an armable kill switch with a recorded drill.', owner: 'Platform', autoDetectSource: 'rai-posture' },
+          { id: 'RAI-CTRL-5', label: 'Escalation paths defined for AI issues', section: 'Controllability', status: 'not-started', evidence: 'Not assessed. Satisfying artifact would be an AI incident response plan.', owner: 'Operations' },
         ],
       },
     ],
   },
   {
+    // SR 11-7 → SR 26-2, 2026-10-23. Six controls below cited SR 11-7 as a CURRENT
+    // expectation ("per SR 11-7 requirements", "aligned to SR 11-7"). SR 26-2
+    // supersedes and REPLACES SR 11-7 in full — verified against the Federal Reserve
+    // letter, see ./sr26Provenance.ts — so a control claiming compliance against
+    // SR 11-7 was citing a withdrawn instrument, and the product offered both as live
+    // obligations at once. `OCC 2011-12` is left alone: it is a separate instrument,
+    // not superseded by SR 26-2, and was never part of this defect.
     id: 'cri-fs-ai-rmf',
     name: 'CRI FS AI RMF — Financial Services AI Risk Management',
     shortName: 'CRI FS AI RMF',
@@ -2575,143 +2933,143 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
           // ==========================================
 
           // GV-1.1: Legal/regulatory requirements (6 controls)
-          { id: 'CRI-GV-1.1.1', label: 'AI-related laws and regulations inventoried (ECOA, FCRA, UDAP, state AI laws)', section: 'GOVERN 1.1', status: 'pass', evidence: 'Regulatory inventory spreadsheet with 47 applicable laws/regs', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.1.2', label: 'Regulatory change monitoring process established for AI-specific requirements', section: 'GOVERN 1.1', status: 'pass', evidence: 'RegTech subscription + quarterly legal review cycle', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.1.3', label: 'Legal opinions obtained for high-risk AI use cases (credit, insurance, employment)', section: 'GOVERN 1.1', status: 'pass', evidence: 'Legal opinions on file for 12 Tier-1 models', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.1.4', label: 'Consumer protection requirements mapped to AI decision processes', section: 'GOVERN 1.1', status: 'pass', evidence: 'UDAP/UDAAP mapping matrix for AI-assisted decisions', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.1.5', label: 'Fair lending requirements integrated into AI credit decisioning policies', section: 'GOVERN 1.1', status: 'pass', evidence: 'Fair lending policy v3.0 + disparate impact testing protocols', owner: 'Fair Lending', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.1.6', label: 'Adverse action notice requirements documented for AI-driven decisions', section: 'GOVERN 1.1', status: 'pass', evidence: 'Adverse action reason code library + explainability requirements', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.1.1', label: 'AI Legal, Regulatory, and Policy Integration', section: 'GOVERN 1.1', status: 'not-started', evidence: 'Regulatory inventory spreadsheet with 47 applicable laws/regs', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.1.2', label: 'AI Compliance Responsibilities Management', section: 'GOVERN 1.1', status: 'not-started', evidence: 'RegTech subscription + quarterly legal review cycle', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.1.3', label: 'AI Compliance Validation Procedures', section: 'GOVERN 1.1', status: 'not-started', evidence: 'Legal opinions on file for 12 Tier-1 models', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.1.4', label: 'AI Compliance Documentation', section: 'GOVERN 1.1', status: 'not-started', evidence: 'UDAP/UDAAP mapping matrix for AI-assisted decisions', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.1.5', label: 'Legal Feedback and Change Integration', section: 'GOVERN 1.1', status: 'not-started', evidence: 'Fair lending policy v3.0 + disparate impact testing protocols', owner: 'Fair Lending', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.1.6', label: 'Data Lifecycle and Retention', section: 'GOVERN 1.1', status: 'not-started', evidence: 'Adverse action reason code library + explainability requirements', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
 
           // GV-1.2: Trustworthy AI integration (6 controls)
-          { id: 'CRI-GV-1.2.1', label: 'Trustworthy AI principles formally adopted and board-approved', section: 'GOVERN 1.2', status: 'pass', evidence: 'Board resolution 2025-AI-001 adopting RAI principles', owner: 'Board', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.2.2', label: 'AI ethics policy integrated into enterprise policy framework', section: 'GOVERN 1.2', status: 'pass', evidence: 'AI Governance Policy v2.0 aligned to NIST AI RMF', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.2.3', label: 'Fairness and non-discrimination requirements embedded in AI development standards', section: 'GOVERN 1.2', status: 'pass', evidence: 'ML Development Standards section 4.3 - Fairness Requirements', owner: 'ML Platform', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.2.4', label: 'Transparency requirements defined for AI system outputs and decisions', section: 'GOVERN 1.2', status: 'pass', evidence: 'Transparency policy + model card requirements', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-1.2.5', label: 'Privacy-by-design principles incorporated into AI system development', section: 'GOVERN 1.2', status: 'pass', evidence: 'Privacy impact assessment template for AI + data minimization standards', owner: 'Privacy', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-1.2.6', label: 'Security requirements for AI systems aligned with enterprise security policy', section: 'GOVERN 1.2', status: 'pass', evidence: 'AI Security Addendum to Information Security Policy', owner: 'Security', controlType: 'technical', criticality: 'high' },
+          { id: 'CRI-GV-1.2.1', label: 'AI Principles and Policy Integration', section: 'GOVERN 1.2', status: 'not-started', evidence: 'Board resolution 2025-AI-001 adopting RAI principles', owner: 'Board', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.2.2', label: 'AI Terminology and Scope Glossary', section: 'GOVERN 1.2', status: 'not-started', evidence: 'AI Governance Policy v2.0 aligned to NIST AI RMF', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.2.3', label: 'AI Acceptable Use Policy', section: 'GOVERN 1.2', status: 'not-started', evidence: 'ML Development Standards section 4.3 - Fairness Requirements', owner: 'ML Platform', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.2.4', label: 'AI Trustworthy Principles Training', section: 'GOVERN 1.2', status: 'not-started', evidence: 'Transparency policy + model card requirements', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-1.2.5', label: 'AI Governance and Risk Standards', section: 'GOVERN 1.2', status: 'not-started', evidence: 'Privacy impact assessment template for AI + data minimization standards', owner: 'Privacy', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-1.2.6', label: 'AI Model Standards and Validation', section: 'GOVERN 1.2', status: 'not-started', evidence: 'AI Security Addendum to Information Security Policy', owner: 'Security', controlType: 'technical', criticality: 'high' },
 
           // GV-1.3: Risk tolerance processes (4 controls)
-          { id: 'CRI-GV-1.3.1', label: 'AI risk appetite statement approved by board and communicated', section: 'GOVERN 1.3', status: 'pass', evidence: 'Board-approved AI Risk Appetite Statement 2026', owner: 'Board', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.3.2', label: 'Quantitative risk tolerance thresholds established for AI systems by tier', section: 'GOVERN 1.3', status: 'pass', evidence: 'Risk tolerance matrix with KRIs per model tier', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.3.3', label: 'Escalation procedures defined for AI risks exceeding tolerance', section: 'GOVERN 1.3', status: 'pass', evidence: 'AI Risk Escalation Framework v2.0', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.3.4', label: 'Unacceptable AI use cases explicitly prohibited and communicated', section: 'GOVERN 1.3', status: 'pass', evidence: 'Prohibited AI Use Cases List + annual attestation', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.3.1', label: 'AI Risk Assessment Models', section: 'GOVERN 1.3', status: 'not-started', evidence: 'Board-approved AI Risk Appetite Statement 2026', owner: 'Board', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.3.2', label: 'AI Risk Monitoring and Escalation', section: 'GOVERN 1.3', status: 'not-started', evidence: 'Risk tolerance matrix with KRIs per model tier', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.3.3', label: 'AI Impact Measurement Policies', section: 'GOVERN 1.3', status: 'not-started', evidence: 'AI Risk Escalation Framework v2.0', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.3.4', label: 'AI Use Risk Acceptance and Rejection Framework', section: 'GOVERN 1.3', status: 'not-started', evidence: 'Prohibited AI Use Cases List + annual attestation', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
 
           // GV-1.4: Transparent policies (3 controls)
-          { id: 'CRI-GV-1.4.1', label: 'AI governance policies published and accessible to all employees', section: 'GOVERN 1.4', status: 'pass', evidence: 'Policy portal + mandatory acknowledgment tracking', owner: 'Policy Office', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-1.4.2', label: 'External AI transparency disclosures published (investor, customer)', section: 'GOVERN 1.4', status: 'pass', evidence: 'Annual Report AI section + customer-facing AI disclosure', owner: 'Corporate Communications', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-1.4.3', label: 'AI policy exception process documented with approval authorities', section: 'GOVERN 1.4', status: 'pass', evidence: 'Policy exception workflow + approval matrix', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'CRI-GV-1.4.1', label: 'AI Risk Management Framework', section: 'GOVERN 1.4', status: 'not-started', evidence: 'Policy portal + mandatory acknowledgment tracking', owner: 'Policy Office', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-1.4.2', label: 'AI Risk Documentation Standards', section: 'GOVERN 1.4', status: 'not-started', evidence: 'Annual Report AI section + customer-facing AI disclosure', owner: 'Corporate Communications', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-1.4.3', label: 'AI Documentation Repository and Access', section: 'GOVERN 1.4', status: 'not-started', evidence: 'Policy exception workflow + approval matrix', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
 
           // GV-1.5: Monitoring/periodic review (4 controls)
-          { id: 'CRI-GV-1.5.1', label: 'Quarterly AI governance policy effectiveness reviews conducted', section: 'GOVERN 1.5', status: 'pass', evidence: 'Q1/Q2 2026 policy effectiveness reports', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-1.5.2', label: 'Annual comprehensive AI policy review and update cycle established', section: 'GOVERN 1.5', status: 'pass', evidence: 'Policy review calendar + 2026 update schedule', owner: 'Policy Office', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-1.5.3', label: 'AI system alignment monitoring automated where feasible', section: 'GOVERN 1.5', status: 'pass', evidence: 'Model Registry alignment dashboards + drift alerts', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'high' },
-          { id: 'CRI-GV-1.5.4', label: 'Policy violation tracking and remediation process operational', section: 'GOVERN 1.5', status: 'pass', evidence: 'Violation log + remediation SLAs defined', owner: 'Compliance', controlType: 'hybrid', criticality: 'high' },
+          { id: 'CRI-GV-1.5.1', label: 'AI Performance and Risk Monitoring', section: 'GOVERN 1.5', status: 'not-started', evidence: 'Q1/Q2 2026 policy effectiveness reports', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-1.5.2', label: 'Periodic AI Risk Management Process Review', section: 'GOVERN 1.5', status: 'not-started', evidence: 'Policy review calendar + 2026 update schedule', owner: 'Policy Office', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-1.5.3', label: 'AI Risk Reporting and Oversight', section: 'GOVERN 1.5', status: 'not-started', evidence: 'Model Registry alignment dashboards + drift alerts', owner: 'ML Platform', controlType: 'technical', criticality: 'high' },
+          { id: 'CRI-GV-1.5.4', label: 'Independent AI Risk Management Process Assessment', section: 'GOVERN 1.5', status: 'not-started', evidence: 'Violation log + remediation SLAs defined', owner: 'Compliance', controlType: 'hybrid', criticality: 'high' },
 
           // GV-1.6: AI system inventory (6 controls)
-          { id: 'CRI-GV-1.6.1', label: 'Comprehensive AI system inventory maintained with required metadata', section: 'GOVERN 1.6', status: 'pass', evidence: 'Model Registry with 127 registered AI systems', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'critical' },
-          { id: 'CRI-GV-1.6.2', label: 'AI system discovery process identifies shadow AI and unregistered models', section: 'GOVERN 1.6', status: 'pass', evidence: 'Quarterly shadow AI scan + remediation workflow', owner: 'Security', controlType: 'technical', autoDetectSource: 'cloudtrail', criticality: 'high' },
-          { id: 'CRI-GV-1.6.3', label: 'Model tier classification maintained (Tier 1/2/3 per SR 11-7)', section: 'GOVERN 1.6', status: 'pass', evidence: 'All 127 models classified: 23 Tier-1, 45 Tier-2, 59 Tier-3', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-1.6.4', label: 'AI system ownership and accountability clearly assigned', section: 'GOVERN 1.6', status: 'pass', evidence: 'Model ownership registry + annual attestation', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-1.6.5', label: 'Inventory updates triggered by material changes to AI systems', section: 'GOVERN 1.6', status: 'pass', evidence: 'Change management workflow integrated with registry', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'high' },
-          { id: 'CRI-GV-1.6.6', label: 'AI inventory reconciliation with IT asset management performed', section: 'GOVERN 1.6', status: 'in-progress', evidence: 'Reconciliation process being automated', owner: 'IT Asset Management', controlType: 'technical', dueDate: '2026-09-01', criticality: 'medium' },
+          { id: 'CRI-GV-1.6.1', label: 'AI Inventory Management', section: 'GOVERN 1.6', status: 'not-started', evidence: 'Model Registry with 127 registered AI systems', owner: 'ML Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.6.2', label: 'AI Inventory and Data Integration', section: 'GOVERN 1.6', status: 'not-started', evidence: 'Quarterly shadow AI scan + remediation workflow', owner: 'Security', controlType: 'technical', criticality: 'high' },
+          { id: 'CRI-GV-1.6.3', label: 'AI Inventory Integration for Purchased and Shadow Systems', section: 'GOVERN 1.6', status: 'not-started', evidence: 'All 127 models classified: 23 Tier-1, 45 Tier-2, 59 Tier-3', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-1.6.4', label: 'Risk-Based Inventory Resources', section: 'GOVERN 1.6', status: 'not-started', evidence: 'Model ownership registry + annual attestation', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-1.6.5', label: 'AI Inventory Risk Analysis', section: 'GOVERN 1.6', status: 'not-started', evidence: 'Change management workflow integrated with registry', owner: 'ML Platform', controlType: 'technical', criticality: 'high' },
+          { id: 'CRI-GV-1.6.6', label: 'AI Inventory Audits', section: 'GOVERN 1.6', status: 'not-started', evidence: 'Reconciliation process being automated', owner: 'IT Asset Management', controlType: 'technical', dueDate: '2026-09-01', criticality: 'medium' },
 
           // GV-1.7: Decommissioning (1 control)
-          { id: 'CRI-GV-1.7.1', label: 'AI system decommissioning procedures documented and followed', section: 'GOVERN 1.7', status: 'pass', evidence: 'Decommissioning checklist + 8 models retired YTD per process', owner: 'ML Platform', controlType: 'hybrid', criticality: 'high' },
+          { id: 'CRI-GV-1.7.1', label: 'AI System Decommissioning Policies and Impact Procedures', section: 'GOVERN 1.7', status: 'not-started', evidence: 'Decommissioning checklist + 8 models retired YTD per process', owner: 'ML Platform', controlType: 'hybrid', criticality: 'high' },
 
           // ==========================================
           // GV-2: Accountability Structures (12 controls)
           // ==========================================
 
           // GV-2.1: Roles/responsibilities (4 controls)
-          { id: 'CRI-GV-2.1.1', label: 'AI governance roles defined across three lines of defense', section: 'GOVERN 2.1', status: 'pass', evidence: 'AI RACI matrix across 1LoD/2LoD/3LoD', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-2.1.2', label: 'Board AI oversight responsibilities documented in committee charter', section: 'GOVERN 2.1', status: 'pass', evidence: 'Risk Committee charter section 5.4 - AI Oversight', owner: 'Board', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-2.1.3', label: 'AI model owner responsibilities formally defined and assigned', section: 'GOVERN 2.1', status: 'pass', evidence: 'Model Owner Role Description + attestation process', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-2.1.4', label: 'AI risk management responsibilities integrated into job descriptions', section: 'GOVERN 2.1', status: 'pass', evidence: 'Updated JDs for 34 AI-related roles', owner: 'HR', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'CRI-GV-2.1.1', label: 'AI Risk Management Roles and Responsibilities', section: 'GOVERN 2.1', status: 'not-started', evidence: 'AI RACI matrix across 1LoD/2LoD/3LoD', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-2.1.2', label: 'AI Risk Communication and Escalation', section: 'GOVERN 2.1', status: 'not-started', evidence: 'Risk Committee charter section 5.4 - AI Oversight', owner: 'Board', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-2.1.3', label: 'Roles and Processes Review/Update', section: 'GOVERN 2.1', status: 'not-started', evidence: 'Model Owner Role Description + attestation process', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-2.1.4', label: 'AI Risk Roles in Job and Performance', section: 'GOVERN 2.1', status: 'not-started', evidence: 'Updated JDs for 34 AI-related roles', owner: 'HR', controlType: 'non-technical', criticality: 'medium' },
 
           // GV-2.2: Training (4 controls)
-          { id: 'CRI-GV-2.2.1', label: 'Role-based AI risk training curriculum established', section: 'GOVERN 2.2', status: 'pass', evidence: 'Training matrix: 6 role-specific modules', owner: 'L&D', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-2.2.2', label: 'Board and executive AI literacy training completed annually', section: 'GOVERN 2.2', status: 'pass', evidence: 'Board AI training completed March 2026', owner: 'L&D', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-2.2.3', label: 'AI practitioner technical training and certification tracked', section: 'GOVERN 2.2', status: 'in-progress', evidence: '78% of ML engineers certified; target 95% by Q4', owner: 'L&D', controlType: 'non-technical', dueDate: '2026-10-31', criticality: 'high' },
-          { id: 'CRI-GV-2.2.4', label: 'AI ethics and responsible AI training completion tracked', section: 'GOVERN 2.2', status: 'in-progress', evidence: '82% completion rate; remediation in progress', owner: 'L&D', controlType: 'non-technical', dueDate: '2026-08-31', criticality: 'high' },
+          { id: 'CRI-GV-2.2.1', label: 'AI Risk Management Training and Policies', section: 'GOVERN 2.2', status: 'not-started', evidence: 'Training matrix: 6 role-specific modules', owner: 'L&D', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-2.2.2', label: 'Mandatory AI Risk Management Training', section: 'GOVERN 2.2', status: 'not-started', evidence: 'Board AI training completed March 2026', owner: 'L&D', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-2.2.3', label: 'AI Training Effectiveness Evaluation', section: 'GOVERN 2.2', status: 'not-started', evidence: '78% of ML engineers certified; target 95% by Q4', owner: 'L&D', controlType: 'non-technical', dueDate: '2026-10-31', criticality: 'high' },
+          { id: 'CRI-GV-2.2.4', label: 'Advanced AI Risk Certification Programs', section: 'GOVERN 2.2', status: 'not-started', evidence: '82% completion rate; remediation in progress', owner: 'L&D', controlType: 'non-technical', dueDate: '2026-08-31', criticality: 'high' },
 
           // GV-2.3: Executive leadership (4 controls)
-          { id: 'CRI-GV-2.3.1', label: 'C-suite executive designated as AI risk management owner', section: 'GOVERN 2.3', status: 'pass', evidence: 'CRO designated as AI Risk Executive Sponsor', owner: 'CEO', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-2.3.2', label: 'AI Governance Council established with executive representation', section: 'GOVERN 2.3', status: 'pass', evidence: 'AI Governance Council charter + meeting minutes', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-2.3.3', label: 'Executive performance metrics include AI risk management objectives', section: 'GOVERN 2.3', status: 'pass', evidence: 'CRO/CTO scorecards include AI risk KPIs', owner: 'HR', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-2.3.4', label: 'Board reporting on AI risk includes key risk indicators', section: 'GOVERN 2.3', status: 'pass', evidence: 'Quarterly board AI risk dashboard + KRI trends', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-2.3.1', label: 'Leadership Commitment to Responsible AI', section: 'GOVERN 2.3', status: 'not-started', evidence: 'CRO designated as AI Risk Executive Sponsor', owner: 'CEO', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-2.3.2', label: 'AI Risk Appetite and Thresholds', section: 'GOVERN 2.3', status: 'not-started', evidence: 'AI Governance Council charter + meeting minutes', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-2.3.3', label: 'AI Governance Structure', section: 'GOVERN 2.3', status: 'not-started', evidence: 'CRO/CTO scorecards include AI risk KPIs', owner: 'HR', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-2.3.4', label: 'Board Oversight of AI Risks', section: 'GOVERN 2.3', status: 'not-started', evidence: 'Quarterly board AI risk dashboard + KRI trends', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
 
           // ==========================================
           // GV-3: Workforce Diversity, Equity, Inclusion (3 controls)
           // ==========================================
 
           // GV-3.1: Diverse teams (1 control)
-          { id: 'CRI-GV-3.1.1', label: 'AI development and governance teams include diverse perspectives', section: 'GOVERN 3.1', status: 'pass', evidence: 'RAI Council composition audit + diversity metrics', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-3.1.1', label: 'Multiple Perspectives in AI Risk Teams', section: 'GOVERN 3.1', status: 'not-started', evidence: 'RAI Council composition audit + diversity metrics', owner: 'RAI Council', controlType: 'non-technical', criticality: 'high' },
 
           // GV-3.2: Human-AI configurations (2 controls)
-          { id: 'CRI-GV-3.2.1', label: 'Human-in-the-loop requirements defined by AI system risk tier', section: 'GOVERN 3.2', status: 'pass', evidence: 'HITL policy matrix: Tier-1 requires human approval', owner: 'AI Governance Council', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'CRI-GV-3.2.2', label: 'Human override capabilities implemented for high-risk AI decisions', section: 'GOVERN 3.2', status: 'pass', evidence: 'Override audit trail + usage monitoring dashboard', owner: 'Operations', controlType: 'technical', autoDetectSource: 'cloudtrail', criticality: 'critical' },
+          { id: 'CRI-GV-3.2.1', label: 'Human-AI Supervision Policies', section: 'GOVERN 3.2', status: 'not-started', evidence: 'HITL policy matrix: Tier-1 requires human approval', owner: 'AI Governance Council', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-GV-3.2.2', label: 'Monitoring Human-AI Oversight', section: 'GOVERN 3.2', status: 'not-started', evidence: 'Override audit trail + usage monitoring dashboard', owner: 'Operations', controlType: 'technical', criticality: 'critical' },
 
           // ==========================================
           // GV-4: Risk Culture (13 controls)
           // ==========================================
 
           // GV-4.1: Safety-first mindset (3 controls)
-          { id: 'CRI-GV-4.1.1', label: 'AI safety principles embedded in organizational values and culture', section: 'GOVERN 4.1', status: 'pass', evidence: 'Employee handbook section 2.7 - AI Safety Principles', owner: 'HR', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-4.1.2', label: 'Psychological safety encouraged for reporting AI concerns', section: 'GOVERN 4.1', status: 'pass', evidence: 'Anonymous AI concern reporting channel + no-retaliation policy', owner: 'HR', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-4.1.3', label: 'AI risk awareness campaigns conducted regularly', section: 'GOVERN 4.1', status: 'pass', evidence: 'Q1/Q2 2026 AI risk awareness communications', owner: 'Corporate Communications', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'CRI-GV-4.1.1', label: 'AI Trustworthy Principles and Communication', section: 'GOVERN 4.1', status: 'not-started', evidence: 'Employee handbook section 2.7 - AI Safety Principles', owner: 'HR', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-4.1.2', label: 'Open Risk Communication Policies', section: 'GOVERN 4.1', status: 'not-started', evidence: 'Anonymous AI concern reporting channel + no-retaliation policy', owner: 'HR', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-4.1.3', label: 'AI Safety Lessons and Best Practices', section: 'GOVERN 4.1', status: 'not-started', evidence: 'Q1/Q2 2026 AI risk awareness communications', owner: 'Corporate Communications', controlType: 'non-technical', criticality: 'medium' },
 
           // GV-4.2: Risk documentation (4 controls)
-          { id: 'CRI-GV-4.2.1', label: 'AI risk register maintained with comprehensive risk documentation', section: 'GOVERN 4.2', status: 'pass', evidence: 'AI risk register with 89 identified risks', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-4.2.2', label: 'Model risk assessments documented per SR 11-7 requirements', section: 'GOVERN 4.2', status: 'pass', evidence: 'MRA templates + completed assessments for all Tier-1/2', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-4.2.3', label: 'AI incident documentation standards established and followed', section: 'GOVERN 4.2', status: 'pass', evidence: 'Incident documentation template + retention policy', owner: 'Operations', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-4.2.4', label: 'Risk acceptance documentation requires appropriate authority approval', section: 'GOVERN 4.2', status: 'pass', evidence: 'Risk acceptance workflow with CRO approval for Tier-1', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-4.2.1', label: 'AI Risk and Impact Documentation Templates', section: 'GOVERN 4.2', status: 'not-started', evidence: 'AI risk register with 89 identified risks', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-4.2.2', label: 'Risk Documentation Review and Updates', section: 'GOVERN 4.2', status: 'not-started', evidence: 'MRA templates + completed assessments for all Tier-1/2', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-4.2.3', label: 'Benefits Monitoring and Updates Plan', section: 'GOVERN 4.2', status: 'not-started', evidence: 'Incident documentation template + retention policy', owner: 'Operations', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-4.2.4', label: 'AI Risk Communication and Stakeholder Transparency', section: 'GOVERN 4.2', status: 'not-started', evidence: 'Risk acceptance workflow with CRO approval for Tier-1', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
 
           // GV-4.3: Testing/incident sharing (6 controls)
-          { id: 'CRI-GV-4.3.1', label: 'AI incident database operational with searchable lessons learned', section: 'GOVERN 4.3', status: 'pass', evidence: 'AI Incident DB with 34 documented incidents + root causes', owner: 'Operations', controlType: 'hybrid', autoDetectSource: 'cloudtrail', criticality: 'high' },
-          { id: 'CRI-GV-4.3.2', label: 'Post-incident review process established for AI failures', section: 'GOVERN 4.3', status: 'pass', evidence: 'PIR template + 12 PIRs completed YTD', owner: 'Operations', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-4.3.3', label: 'Quarterly AI lessons-learned sessions conducted cross-functionally', section: 'GOVERN 4.3', status: 'pass', evidence: 'Q1/Q2 2026 lessons-learned session recordings', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'CRI-GV-4.3.4', label: 'AI red team testing program established for high-risk systems', section: 'GOVERN 4.3', status: 'pass', evidence: 'Red team charter + 6 assessments completed YTD', owner: 'Security', controlType: 'technical', criticality: 'high' },
-          { id: 'CRI-GV-4.3.5', label: 'Industry AI incident information sharing participation', section: 'GOVERN 4.3', status: 'pass', evidence: 'FS-ISAC AI working group membership + contribution', owner: 'Security', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'CRI-GV-4.3.6', label: 'Near-miss reporting encouraged and tracked for AI systems', section: 'GOVERN 4.3', status: 'in-progress', evidence: 'Near-miss reporting process being enhanced', owner: 'Operations', controlType: 'non-technical', dueDate: '2026-09-30', criticality: 'medium' },
+          { id: 'CRI-GV-4.3.1', label: 'AI Testing and Validation Strategy', section: 'GOVERN 4.3', status: 'not-started', evidence: 'AI Incident DB with 34 documented incidents + root causes', owner: 'Operations', controlType: 'hybrid', criticality: 'high' },
+          { id: 'CRI-GV-4.3.2', label: 'AI Incident Identification and Resolution', section: 'GOVERN 4.3', status: 'not-started', evidence: 'PIR template + 12 PIRs completed YTD', owner: 'Operations', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-4.3.3', label: 'AI Testing and Incident Response Training', section: 'GOVERN 4.3', status: 'not-started', evidence: 'Q1/Q2 2026 lessons-learned session recordings', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'CRI-GV-4.3.4', label: 'AI Incident Tracking and Analysis', section: 'GOVERN 4.3', status: 'not-started', evidence: 'Red team charter + 6 assessments completed YTD', owner: 'Security', controlType: 'technical', criticality: 'high' },
+          { id: 'CRI-GV-4.3.5', label: 'Secure External AI Incident Sharing', section: 'GOVERN 4.3', status: 'not-started', evidence: 'FS-ISAC AI working group membership + contribution', owner: 'Security', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'CRI-GV-4.3.6', label: 'AI Post-Incident Review and Improvements', section: 'GOVERN 4.3', status: 'not-started', evidence: 'Near-miss reporting process being enhanced', owner: 'Operations', controlType: 'non-technical', dueDate: '2026-09-30', criticality: 'medium' },
 
           // ==========================================
           // GV-5: Stakeholder Engagement (8 controls)
           // ==========================================
 
           // GV-5.1: External feedback (3 controls)
-          { id: 'CRI-GV-5.1.1', label: 'Customer feedback channels established for AI-driven interactions', section: 'GOVERN 5.1', status: 'pass', evidence: 'AI feedback portal + in-app feedback mechanism', owner: 'Customer Experience', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-5.1.2', label: 'Regulatory engagement program for AI-related matters operational', section: 'GOVERN 5.1', status: 'pass', evidence: 'Regulatory liaison program + OCC/Fed engagement log', owner: 'Regulatory Affairs', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-5.1.3', label: 'External stakeholder AI impact assessment process established', section: 'GOVERN 5.1', status: 'pass', evidence: 'Stakeholder impact assessment template + community input process', owner: 'RAI Council', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'CRI-GV-5.1.1', label: 'External Stakeholder Feedback Channels', section: 'GOVERN 5.1', status: 'not-started', evidence: 'AI feedback portal + in-app feedback mechanism', owner: 'Customer Experience', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-5.1.2', label: 'Stakeholder Feedback Policy and Prioritization', section: 'GOVERN 5.1', status: 'not-started', evidence: 'Regulatory liaison program + OCC/Fed engagement log', owner: 'Regulatory Affairs', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-5.1.3', label: 'Industry Collaboration and Responsible AI', section: 'GOVERN 5.1', status: 'not-started', evidence: 'Stakeholder impact assessment template + community input process', owner: 'RAI Council', controlType: 'non-technical', criticality: 'medium' },
 
           // GV-5.2: Adjudicated feedback (5 controls)
-          { id: 'CRI-GV-5.2.1', label: 'AI-related customer complaints tracked and analyzed', section: 'GOVERN 5.2', status: 'pass', evidence: 'AI complaint taxonomy + monthly analysis report', owner: 'Customer Experience', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-5.2.2', label: 'Feedback triage process prioritizes AI system improvements', section: 'GOVERN 5.2', status: 'pass', evidence: 'Feedback triage workflow + prioritization matrix', owner: 'Product', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'CRI-GV-5.2.3', label: 'Customer appeal process for AI-driven decisions documented', section: 'GOVERN 5.2', status: 'pass', evidence: 'AI decision appeal process + SLA tracking', owner: 'Customer Experience', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-5.2.4', label: 'Feedback loop to AI development teams formalized', section: 'GOVERN 5.2', status: 'in-progress', evidence: 'Feedback integration workflow under development', owner: 'Product', controlType: 'non-technical', dueDate: '2026-09-15', criticality: 'medium' },
-          { id: 'CRI-GV-5.2.5', label: 'Stakeholder feedback metrics reported to governance bodies', section: 'GOVERN 5.2', status: 'pass', evidence: 'Quarterly stakeholder feedback dashboard', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'CRI-GV-5.2.1', label: 'Stakeholder Engagement Processes in Development and Deployment', section: 'GOVERN 5.2', status: 'not-started', evidence: 'AI complaint taxonomy + monthly analysis report', owner: 'Customer Experience', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-5.2.2', label: 'Feedback Evaluation and Prioritization', section: 'GOVERN 5.2', status: 'not-started', evidence: 'Feedback triage workflow + prioritization matrix', owner: 'Product', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'CRI-GV-5.2.3', label: 'Feedback Conflict Resolution', section: 'GOVERN 5.2', status: 'not-started', evidence: 'AI decision appeal process + SLA tracking', owner: 'Customer Experience', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-5.2.4', label: 'Impact Assessments with Stakeholder Input', section: 'GOVERN 5.2', status: 'not-started', evidence: 'Feedback integration workflow under development', owner: 'Product', controlType: 'non-technical', dueDate: '2026-09-15', criticality: 'medium' },
+          { id: 'CRI-GV-5.2.5', label: 'Stakeholder Feedback Education and Transparency', section: 'GOVERN 5.2', status: 'not-started', evidence: 'Quarterly stakeholder feedback dashboard', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'medium' },
 
           // ==========================================
           // GV-6: Third-Party/Supply Chain (15 controls)
           // ==========================================
 
           // GV-6.1: Third-party policies (11 controls)
-          { id: 'CRI-GV-6.1.1', label: 'Third-party AI risk management policy established and approved', section: 'GOVERN 6.1', status: 'pass', evidence: 'Third-Party AI Risk Policy v2.0', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-6.1.2', label: 'AI vendor due diligence questionnaire (DDQ) implemented', section: 'GOVERN 6.1', status: 'pass', evidence: 'AI-specific DDQ with 127 questions', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-6.1.3', label: 'Third-party AI risk tiering aligned with vendor criticality', section: 'GOVERN 6.1', status: 'pass', evidence: 'AI vendor risk tier matrix + 45 vendors classified', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-6.1.4', label: 'Contractual AI requirements standardized in vendor agreements', section: 'GOVERN 6.1', status: 'pass', evidence: 'AI contract addendum template + negotiation playbook', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-6.1.5', label: 'Foundation model provider risk assessment completed', section: 'GOVERN 6.1', status: 'pass', evidence: 'Risk assessments for AWS Bedrock, Azure OpenAI, Anthropic', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-6.1.6', label: 'AI model marketplace sourcing policies defined', section: 'GOVERN 6.1', status: 'pass', evidence: 'Model sourcing policy + approved marketplace list', owner: 'Architecture', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-6.1.7', label: 'Third-party AI audit rights negotiated and documented', section: 'GOVERN 6.1', status: 'pass', evidence: 'Audit rights in 89% of critical AI vendor contracts', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-6.1.8', label: 'AI data processing agreements address model training restrictions', section: 'GOVERN 6.1', status: 'pass', evidence: 'DPA AI addendum prohibiting customer data for training', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-GV-6.1.9', label: 'Third-party AI performance monitoring requirements defined', section: 'GOVERN 6.1', status: 'pass', evidence: 'SLA requirements + monitoring dashboards', owner: 'Vendor Management', controlType: 'hybrid', autoDetectSource: 'bedrock-agents', criticality: 'high' },
-          { id: 'CRI-GV-6.1.10', label: 'Subcontractor AI risk flow-down requirements established', section: 'GOVERN 6.1', status: 'pass', evidence: 'Subcontractor requirements in AI vendor contracts', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'medium' },
-          { id: 'CRI-GV-6.1.11', label: 'Third-party AI incident notification requirements contractualized', section: 'GOVERN 6.1', status: 'pass', evidence: 'Incident notification clauses with 24hr SLA', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-6.1.1', label: 'Third-Party AI Evaluation and Selection', section: 'GOVERN 6.1', status: 'not-started', evidence: 'Third-Party AI Risk Policy v2.0', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-6.1.2', label: 'Third-Party System Requirements', section: 'GOVERN 6.1', status: 'not-started', evidence: 'AI-specific DDQ with 127 questions', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-6.1.3', label: 'Procurement and AI Partner Evaluation', section: 'GOVERN 6.1', status: 'not-started', evidence: 'AI vendor risk tier matrix + 45 vendors classified', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-6.1.4', label: 'Due Diligence for AI Vendors', section: 'GOVERN 6.1', status: 'not-started', evidence: 'AI contract addendum template + negotiation playbook', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-6.1.5', label: 'Third-Party AI Risk Documentation', section: 'GOVERN 6.1', status: 'not-started', evidence: 'Risk assessments for AWS Bedrock, Azure OpenAI, Anthropic', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-6.1.6', label: 'Fourth-Party Disclosure and Termination', section: 'GOVERN 6.1', status: 'not-started', evidence: 'Model sourcing policy + approved marketplace list', owner: 'Architecture', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-6.1.7', label: 'System Requirements Review and Updates', section: 'GOVERN 6.1', status: 'not-started', evidence: 'Audit rights in 89% of critical AI vendor contracts', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-6.1.8', label: 'Third-Party Concentration Risk Management', section: 'GOVERN 6.1', status: 'not-started', evidence: 'DPA AI addendum prohibiting customer data for training', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-GV-6.1.9', label: 'Third-Party AI Compliance Monitoring', section: 'GOVERN 6.1', status: 'not-started', evidence: 'SLA requirements + monitoring dashboards', owner: 'Vendor Management', controlType: 'hybrid', criticality: 'high' },
+          { id: 'CRI-GV-6.1.10', label: 'Third-Party AI Incident Protocols', section: 'GOVERN 6.1', status: 'not-started', evidence: 'Subcontractor requirements in AI vendor contracts', owner: 'Vendor Management', controlType: 'non-technical', criticality: 'medium' },
+          { id: 'CRI-GV-6.1.11', label: 'AI Third-Party Training and Resources', section: 'GOVERN 6.1', status: 'not-started', evidence: 'Incident notification clauses with 24hr SLA', owner: 'Legal', controlType: 'non-technical', criticality: 'high' },
 
           // GV-6.2: Contingency processes (4 controls)
-          { id: 'CRI-GV-6.2.1', label: 'AI vendor concentration risk assessed and monitored', section: 'GOVERN 6.2', status: 'pass', evidence: 'Concentration risk dashboard + 3 single-vendor dependencies identified', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-GV-6.2.2', label: 'Multi-provider strategy documented for critical AI services', section: 'GOVERN 6.2', status: 'in-progress', evidence: 'Multi-cloud AI strategy draft under review', owner: 'Architecture', controlType: 'hybrid', dueDate: '2026-08-15', criticality: 'high' },
-          { id: 'CRI-GV-6.2.3', label: 'AI vendor exit strategies and playbooks documented', section: 'GOVERN 6.2', status: 'in-progress', evidence: 'Exit playbooks drafted for top 5 AI vendors', owner: 'Architecture', controlType: 'non-technical', dueDate: '2026-09-01', criticality: 'high' },
-          { id: 'CRI-GV-6.2.4', label: 'AI service continuity testing includes vendor failure scenarios', section: 'GOVERN 6.2', status: 'in-progress', evidence: 'BCP test plan includes AI vendor scenarios; Q3 test scheduled', owner: 'Business Continuity', controlType: 'hybrid', dueDate: '2026-09-30', criticality: 'high' },
+          { id: 'CRI-GV-6.2.1', label: 'Third-Party AI Contingency Plans', section: 'GOVERN 6.2', status: 'not-started', evidence: 'Concentration risk dashboard + 3 single-vendor dependencies identified', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-GV-6.2.2', label: 'Failure and Incident Communication Protocols', section: 'GOVERN 6.2', status: 'not-started', evidence: 'Multi-cloud AI strategy draft under review', owner: 'Architecture', controlType: 'hybrid', dueDate: '2026-08-15', criticality: 'high' },
+          { id: 'CRI-GV-6.2.3', label: 'SLAs and Contracts with AI Vendors', section: 'GOVERN 6.2', status: 'not-started', evidence: 'Exit playbooks drafted for top 5 AI vendors', owner: 'Architecture', controlType: 'non-technical', dueDate: '2026-09-01', criticality: 'high' },
+          { id: 'CRI-GV-6.2.4', label: 'Monitoring and Early Warning Systems', section: 'GOVERN 6.2', status: 'not-started', evidence: 'BCP test plan includes AI vendor scenarios; Q3 test scheduled', owner: 'Business Continuity', controlType: 'hybrid', dueDate: '2026-09-30', criticality: 'high' },
         ],
       },
       {
@@ -2719,147 +3077,147 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
         controls: [
           // MP-1: Context Established (13 controls)
           // MP-1.1: Purpose/laws/settings (4 controls)
-          { id: 'CRI-MP-1.1.1', label: 'Intended purpose and beneficial uses of the AI system defined and documented', section: 'MAP 1.1.1', status: 'pass', evidence: 'AI Use Case Registry + Purpose Statements', owner: 'Architecture', controlType: 'non-technical' },
-          { id: 'CRI-MP-1.1.2', label: 'Applicable laws, regulations, and standards identified for each AI system use case', section: 'MAP 1.1.2', status: 'pass', evidence: 'Regulatory mapping matrix', owner: 'Legal', controlType: 'non-technical' },
-          { id: 'CRI-MP-1.1.3', label: 'Deployment settings and operational environment documented (FSI-specific)', section: 'MAP 1.1.3', status: 'pass', evidence: 'Environment specification documents', owner: 'Platform', controlType: 'technical' },
-          { id: 'CRI-MP-1.1.4', label: 'Contractual and licensing requirements for AI system identified (FSI-specific)', section: 'MAP 1.1.4', status: 'pass', evidence: 'Contract review checklist + licensing matrix', owner: 'Legal', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.1.1', label: 'AI Purpose and Context Documentation', section: 'MAP 1.1.1', status: 'not-started', evidence: 'AI Use Case Registry + Purpose Statements', owner: 'Architecture', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.1.2', label: 'Impact and Stakeholder Impact Assessment', section: 'MAP 1.1.2', status: 'not-started', evidence: 'Regulatory mapping matrix', owner: 'Legal', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.1.3', label: 'Assumptions, Risks, and TEVV Documentation', section: 'MAP 1.1.3', status: 'not-started', evidence: 'Environment specification documents', owner: 'Platform', controlType: 'technical' },
+          { id: 'CRI-MP-1.1.4', label: 'Non-AI Alternatives Evaluation', section: 'MAP 1.1.4', status: 'not-started', evidence: 'Contract review checklist + licensing matrix', owner: 'Legal', controlType: 'non-technical' },
           // MP-1.2: Interdisciplinary actors (1 control)
-          { id: 'CRI-MP-1.2.1', label: 'Interdisciplinary AI actors identified and engaged throughout system lifecycle', section: 'MAP 1.2.1', status: 'pass', evidence: 'Cross-functional team charter + RACI', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.2.1', label: 'Multidisciplinary AI Impact Teams', section: 'MAP 1.2.1', status: 'not-started', evidence: 'Cross-functional team charter + RACI', owner: 'AI Governance Council', controlType: 'non-technical' },
           // MP-1.3: Mission/goals (2 controls)
-          { id: 'CRI-MP-1.3.1', label: 'Mission and business objectives for the AI system documented', section: 'MAP 1.3.1', status: 'pass', evidence: 'Business case documentation', owner: 'Business Units', controlType: 'non-technical' },
-          { id: 'CRI-MP-1.3.2', label: 'Success criteria and key performance indicators aligned with organizational goals (FSI-specific)', section: 'MAP 1.3.2', status: 'pass', evidence: 'KPI framework + goal alignment matrix', owner: 'Business Units', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.3.1', label: 'AI Alignment with Mission and Values', section: 'MAP 1.3.1', status: 'not-started', evidence: 'Business case documentation', owner: 'Business Units', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.3.2', label: 'AI Purpose and Context Review', section: 'MAP 1.3.2', status: 'not-started', evidence: 'KPI framework + goal alignment matrix', owner: 'Business Units', controlType: 'non-technical' },
           // MP-1.4: Business value (1 control)
-          { id: 'CRI-MP-1.4.1', label: 'Business value proposition and expected ROI documented for AI system', section: 'MAP 1.4.1', status: 'pass', evidence: 'Business value assessment + ROI analysis', owner: 'Finance', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.4.1', label: 'AI Business Value and Context Communication', section: 'MAP 1.4.1', status: 'not-started', evidence: 'Business value assessment + ROI analysis', owner: 'Finance', controlType: 'non-technical' },
           // MP-1.5: Risk tolerances (2 controls)
-          { id: 'CRI-MP-1.5.1', label: 'Organizational risk tolerances applied to AI system deployment decisions', section: 'MAP 1.5.1', status: 'pass', evidence: 'Risk appetite alignment review', owner: 'Risk Management', controlType: 'non-technical' },
-          { id: 'CRI-MP-1.5.2', label: 'Risk tolerance thresholds documented per AI use case with escalation triggers (FSI-specific)', section: 'MAP 1.5.2', status: 'pass', evidence: 'Threshold matrix + escalation procedures', owner: 'Risk Management', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.5.1', label: 'AI Risk Tolerance Definitions', section: 'MAP 1.5.1', status: 'not-started', evidence: 'Risk appetite alignment review', owner: 'Risk Management', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.5.2', label: 'Design Decision Rationale Documentation', section: 'MAP 1.5.2', status: 'not-started', evidence: 'Threshold matrix + escalation procedures', owner: 'Risk Management', controlType: 'non-technical' },
           // MP-1.6: System requirements (3 controls)
-          { id: 'CRI-MP-1.6.1', label: 'System requirements prioritized based on context and risk analysis', section: 'MAP 1.6.1', status: 'pass', evidence: 'Requirements prioritization matrix', owner: 'Architecture', controlType: 'non-technical' },
-          { id: 'CRI-MP-1.6.2', label: 'Functional requirements mapped to regulatory obligations (FSI-specific)', section: 'MAP 1.6.2', status: 'pass', evidence: 'Requirement-to-regulation traceability matrix', owner: 'Compliance', controlType: 'non-technical' },
-          { id: 'CRI-MP-1.6.3', label: 'Non-functional requirements (performance, scalability, availability) specified (FSI-specific)', section: 'MAP 1.6.3', status: 'pass', evidence: 'NFR specification document', owner: 'Architecture', controlType: 'technical' },
+          { id: 'CRI-MP-1.6.1', label: 'AI Requirements from Stakeholders', section: 'MAP 1.6.1', status: 'not-started', evidence: 'Requirements prioritization matrix', owner: 'Architecture', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.6.2', label: 'Data Interdependency and Provenance Documentation', section: 'MAP 1.6.2', status: 'not-started', evidence: 'Requirement-to-regulation traceability matrix', owner: 'Compliance', controlType: 'non-technical' },
+          { id: 'CRI-MP-1.6.3', label: 'Context-Informed Data Design', section: 'MAP 1.6.3', status: 'not-started', evidence: 'NFR specification document', owner: 'Architecture', controlType: 'technical' },
 
           // MP-2: System Categorization (11 controls)
           // MP-2.1: Task/method definition (3 controls)
-          { id: 'CRI-MP-2.1.1', label: 'AI system task defined, understood, and scope documented', section: 'MAP 2.1.1', status: 'pass', evidence: 'Task definition documents', owner: 'ML Platform', controlType: 'non-technical' },
-          { id: 'CRI-MP-2.1.2', label: 'AI methodology and approach documented (ML type, algorithm family, architecture)', section: 'MAP 2.1.2', status: 'pass', evidence: 'Technical design documents + model cards', owner: 'ML Platform', controlType: 'technical' },
-          { id: 'CRI-MP-2.1.3', label: 'AI system boundaries and integration points defined (FSI-specific)', section: 'MAP 2.1.3', status: 'pass', evidence: 'System boundary diagrams + integration specs', owner: 'Architecture', controlType: 'technical' },
+          { id: 'CRI-MP-2.1.1', label: 'AI Learning and Decision Tasks', section: 'MAP 2.1.1', status: 'not-started', evidence: 'Task definition documents', owner: 'ML Platform', controlType: 'non-technical' },
+          { id: 'CRI-MP-2.1.2', label: 'Assumptions and Limitations Documentation', section: 'MAP 2.1.2', status: 'not-started', evidence: 'Technical design documents + model cards', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'CRI-MP-2.1.3', label: 'Learning Tasks Review and Updates', section: 'MAP 2.1.3', status: 'not-started', evidence: 'System boundary diagrams + integration specs', owner: 'Architecture', controlType: 'technical' },
           // MP-2.2: Knowledge limits (2 controls)
-          { id: 'CRI-MP-2.2.1', label: 'Knowledge limits and data constraints documented for each AI system', section: 'MAP 2.2.1', status: 'in-progress', evidence: 'Knowledge boundary documentation', owner: 'Data Science', dueDate: '2026-08-15', controlType: 'non-technical' },
-          { id: 'CRI-MP-2.2.2', label: 'Domain applicability boundaries and out-of-distribution detection requirements specified (FSI-specific)', section: 'MAP 2.2.2', status: 'in-progress', evidence: 'OOD detection framework', owner: 'ML Platform', dueDate: '2026-08-30', controlType: 'technical' },
+          { id: 'CRI-MP-2.2.1', label: 'AI Usage and Boundary Documentation', section: 'MAP 2.2.1', status: 'not-started', evidence: 'Knowledge boundary documentation', owner: 'Data Science', dueDate: '2026-08-15', controlType: 'non-technical' },
+          { id: 'CRI-MP-2.2.2', label: 'AI Interdependencies and Dependencies', section: 'MAP 2.2.2', status: 'not-started', evidence: 'OOD detection framework', owner: 'ML Platform', dueDate: '2026-08-30', controlType: 'technical' },
           // MP-2.3: Scientific integrity/TEVV (6 controls)
-          { id: 'CRI-MP-2.3.1', label: 'TEVV and documentation requirements scoped based on system categorization', section: 'MAP 2.3.1', status: 'pass', evidence: 'TEVV scope matrix by risk tier', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'CRI-MP-2.3.2', label: 'AI system risk tier classification determined based on impact and autonomy level', section: 'MAP 2.3.2', status: 'pass', evidence: 'Risk tier classification rubric', owner: 'Risk Management', controlType: 'non-technical' },
-          { id: 'CRI-MP-2.3.3', label: 'Scientific methodology validated and peer-reviewed (FSI-specific)', section: 'MAP 2.3.3', status: 'pass', evidence: 'Methodology review by Model Risk', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'CRI-MP-2.3.4', label: 'Statistical rigor and reproducibility requirements established (FSI-specific)', section: 'MAP 2.3.4', status: 'pass', evidence: 'Statistical standards document + reproducibility checklist', owner: 'Data Science', controlType: 'technical' },
-          { id: 'CRI-MP-2.3.5', label: 'Testing methodology aligned with regulatory expectations (SR 11-7, OCC 2011-12) (FSI-specific)', section: 'MAP 2.3.5', status: 'pass', evidence: 'Regulatory testing alignment matrix', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MP-2.3.6', label: 'Documentation standards for model development and validation defined (FSI-specific)', section: 'MAP 2.3.6', status: 'pass', evidence: 'Model documentation template v3.0', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'CRI-MP-2.3.1', label: 'Development and Operation Documentation', section: 'MAP 2.3.1', status: 'not-started', evidence: 'TEVV scope matrix by risk tier', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'CRI-MP-2.3.2', label: 'TEVV Protocols and Standards', section: 'MAP 2.3.2', status: 'not-started', evidence: 'Risk tier classification rubric', owner: 'Risk Management', controlType: 'non-technical' },
+          { id: 'CRI-MP-2.3.3', label: 'Experimental Design and Statistical Methods', section: 'MAP 2.3.3', status: 'not-started', evidence: 'Methodology review by Model Risk', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'CRI-MP-2.3.4', label: 'Validation Metrics and Rationale', section: 'MAP 2.3.4', status: 'not-started', evidence: 'Statistical standards document + reproducibility checklist', owner: 'Data Science', controlType: 'technical' },
+          { id: 'CRI-MP-2.3.5', label: 'Design and Deployment Validation Feedback', section: 'MAP 2.3.5', status: 'not-started', evidence: 'Regulatory testing alignment matrix', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MP-2.3.6', label: 'Testing Limits and Constraints', section: 'MAP 2.3.6', status: 'not-started', evidence: 'Model documentation template v3.0', owner: 'Model Risk', controlType: 'non-technical' },
 
           // MP-3: Capabilities/Benefits/Costs (13 controls)
           // MP-3.1: Potential benefits (3 controls)
-          { id: 'CRI-MP-3.1.1', label: 'Benefits and positive impacts of AI system documented', section: 'MAP 3.1.1', status: 'pass', evidence: 'Impact assessment - benefits section', owner: 'Business Units', controlType: 'non-technical' },
-          { id: 'CRI-MP-3.1.2', label: 'Quantitative benefit metrics tracked and reported (FSI-specific)', section: 'MAP 3.1.2', status: 'pass', evidence: 'Benefit realization dashboard', owner: 'Finance', controlType: 'hybrid' },
-          { id: 'CRI-MP-3.1.3', label: 'Benefit sustainability and long-term value assessed (FSI-specific)', section: 'MAP 3.1.3', status: 'pass', evidence: 'Long-term value projection model', owner: 'Finance', controlType: 'non-technical' },
+          { id: 'CRI-MP-3.1.1', label: 'AI Design and Deployment Alignment', section: 'MAP 3.1.1', status: 'not-started', evidence: 'Impact assessment - benefits section', owner: 'Business Units', controlType: 'non-technical' },
+          { id: 'CRI-MP-3.1.2', label: 'Impact Feedback from Multidisciplinary Teams', section: 'MAP 3.1.2', status: 'not-started', evidence: 'Benefit realization dashboard', owner: 'Finance', controlType: 'hybrid' },
+          { id: 'CRI-MP-3.1.3', label: 'User Interface and Interpretability Design', section: 'MAP 3.1.3', status: 'not-started', evidence: 'Long-term value projection model', owner: 'Finance', controlType: 'non-technical' },
           // MP-3.2: Potential costs (2 controls)
-          { id: 'CRI-MP-3.2.1', label: 'Costs of AI system assessed including development, deployment, and maintenance', section: 'MAP 3.2.1', status: 'pass', evidence: 'TCO analysis + FinOps dashboard', owner: 'Finance', controlType: 'non-technical' },
-          { id: 'CRI-MP-3.2.2', label: 'Hidden costs and technical debt tracked (FSI-specific)', section: 'MAP 3.2.2', status: 'in-progress', evidence: 'Technical debt register + hidden cost analysis', owner: 'Architecture', dueDate: '2026-09-01', controlType: 'hybrid' },
+          { id: 'CRI-MP-3.2.1', label: 'AI System Justification and Cost-Benefit', section: 'MAP 3.2.1', status: 'not-started', evidence: 'TCO analysis + FinOps dashboard', owner: 'Finance', controlType: 'non-technical' },
+          { id: 'CRI-MP-3.2.2', label: 'Cost and Impact Assessment', section: 'MAP 3.2.2', status: 'not-started', evidence: 'Technical debt register + hidden cost analysis', owner: 'Architecture', dueDate: '2026-09-01', controlType: 'hybrid' },
           // MP-3.3: Application scope (1 control)
-          { id: 'CRI-MP-3.3.1', label: 'System capabilities and limitations characterized and communicated', section: 'MAP 3.3.1', status: 'pass', evidence: 'Model cards with capability/limitation sections', owner: 'ML Platform', controlType: 'hybrid' },
+          { id: 'CRI-MP-3.3.1', label: 'AI Application Scope Definition', section: 'MAP 3.3.1', status: 'not-started', evidence: 'Model cards with capability/limitation sections', owner: 'ML Platform', controlType: 'hybrid' },
           // MP-3.4: Proficiency processes (3 controls)
-          { id: 'CRI-MP-3.4.1', label: 'Technical trustworthiness capabilities identified (accuracy, robustness, security)', section: 'MAP 3.4.1', status: 'pass', evidence: 'Trustworthiness assessment reports', owner: 'Security', controlType: 'technical' },
-          { id: 'CRI-MP-3.4.2', label: 'Personnel proficiency requirements and training programs established (FSI-specific)', section: 'MAP 3.4.2', status: 'pass', evidence: 'AI competency framework + training records', owner: 'HR', controlType: 'non-technical' },
-          { id: 'CRI-MP-3.4.3', label: 'Operational proficiency testing and certification processes defined (FSI-specific)', section: 'MAP 3.4.3', status: 'in-progress', evidence: 'Certification program design', owner: 'Operations', dueDate: '2026-10-01', controlType: 'non-technical' },
+          { id: 'CRI-MP-3.4.1', label: 'Operator and Practitioner Proficiency Levels', section: 'MAP 3.4.1', status: 'not-started', evidence: 'Trustworthiness assessment reports', owner: 'Security', controlType: 'technical' },
+          { id: 'CRI-MP-3.4.2', label: 'Proficiency Assessment and Maintenance Plan', section: 'MAP 3.4.2', status: 'not-started', evidence: 'AI competency framework + training records', owner: 'HR', controlType: 'non-technical' },
+          { id: 'CRI-MP-3.4.3', label: 'Operator and End-User Testing and Feedback', section: 'MAP 3.4.3', status: 'not-started', evidence: 'Certification program design', owner: 'Operations', dueDate: '2026-10-01', controlType: 'non-technical' },
           // MP-3.5: Human oversight (4 controls)
-          { id: 'CRI-MP-3.5.1', label: 'Human oversight requirements established based on risk and automation level', section: 'MAP 3.5.1', status: 'pass', evidence: 'HITL requirements matrix', owner: 'Operations', controlType: 'hybrid' },
-          { id: 'CRI-MP-3.5.2', label: 'Human-in-the-loop decision points identified and documented (FSI-specific)', section: 'MAP 3.5.2', status: 'pass', evidence: 'Decision flow diagrams + HITL checkpoints', owner: 'Operations', controlType: 'hybrid' },
-          { id: 'CRI-MP-3.5.3', label: 'Override and escalation procedures established for human reviewers (FSI-specific)', section: 'MAP 3.5.3', status: 'pass', evidence: 'Override playbook + escalation matrix', owner: 'Operations', controlType: 'non-technical' },
-          { id: 'CRI-MP-3.5.4', label: 'Human oversight effectiveness monitoring and reporting (FSI-specific)', section: 'MAP 3.5.4', status: 'in-progress', evidence: 'Oversight effectiveness dashboard', owner: 'Model Risk', dueDate: '2026-09-15', controlType: 'hybrid' },
+          { id: 'CRI-MP-3.5.1', label: 'Human Oversight Roles and Responsibilities', section: 'MAP 3.5.1', status: 'not-started', evidence: 'HITL requirements matrix', owner: 'Operations', controlType: 'hybrid' },
+          { id: 'CRI-MP-3.5.2', label: 'Oversight Training and Resources', section: 'MAP 3.5.2', status: 'not-started', evidence: 'Decision flow diagrams + HITL checkpoints', owner: 'Operations', controlType: 'hybrid' },
+          { id: 'CRI-MP-3.5.3', label: 'Criteria and Thresholds for Intervention', section: 'MAP 3.5.3', status: 'not-started', evidence: 'Override playbook + escalation matrix', owner: 'Operations', controlType: 'non-technical' },
+          { id: 'CRI-MP-3.5.4', label: 'Oversight Effectiveness Evaluation and Improvement', section: 'MAP 3.5.4', status: 'not-started', evidence: 'Oversight effectiveness dashboard', owner: 'Model Risk', dueDate: '2026-09-15', controlType: 'hybrid' },
 
           // MP-4: Third-Party Risks (5 controls)
           // MP-4.1: Legal risk mapping (3 controls)
-          { id: 'CRI-MP-4.1.1', label: 'Third-party AI component risks mapped across supply chain', section: 'MAP 4.1.1', status: 'pass', evidence: 'AI supply chain risk assessment', owner: 'Vendor Management', controlType: 'non-technical' },
-          { id: 'CRI-MP-4.1.2', label: 'Third-party AI system transparency and auditability requirements established', section: 'MAP 4.1.2', status: 'pass', evidence: 'Vendor transparency requirements in contracts', owner: 'Legal', controlType: 'non-technical' },
-          { id: 'CRI-MP-4.1.3', label: 'Legal and regulatory liability allocation documented for third-party AI components (FSI-specific)', section: 'MAP 4.1.3', status: 'pass', evidence: 'Liability allocation matrix + contract terms', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MP-4.1.1', label: 'Legal Risk Management Processes', section: 'MAP 4.1.1', status: 'not-started', evidence: 'AI supply chain risk assessment', owner: 'Vendor Management', controlType: 'non-technical' },
+          { id: 'CRI-MP-4.1.2', label: 'Third-Party Resource Documentation', section: 'MAP 4.1.2', status: 'not-started', evidence: 'Vendor transparency requirements in contracts', owner: 'Legal', controlType: 'non-technical' },
+          { id: 'CRI-MP-4.1.3', label: 'Legal Risk Communication and Updates', section: 'MAP 4.1.3', status: 'not-started', evidence: 'Liability allocation matrix + contract terms', owner: 'Legal', controlType: 'non-technical', criticality: 'critical' },
           // MP-4.2: Internal controls (2 controls)
-          { id: 'CRI-MP-4.2.1', label: 'Risks from third parties tracked across AI system lifecycle', section: 'MAP 4.2.1', status: 'in-progress', evidence: 'Third-party risk monitoring dashboard', owner: 'Risk Management', dueDate: '2026-09-01', controlType: 'hybrid' },
-          { id: 'CRI-MP-4.2.2', label: 'Internal controls for third-party AI component validation and ongoing monitoring (FSI-specific)', section: 'MAP 4.2.2', status: 'in-progress', evidence: 'Third-party validation framework', owner: 'Model Risk', dueDate: '2026-09-15', controlType: 'hybrid' },
+          { id: 'CRI-MP-4.2.1', label: 'Internal Controls for AI Components', section: 'MAP 4.2.1', status: 'not-started', evidence: 'Third-party risk monitoring dashboard', owner: 'Risk Management', dueDate: '2026-09-01', controlType: 'hybrid' },
+          { id: 'CRI-MP-4.2.2', label: 'Controls Effectiveness and Incident Response', section: 'MAP 4.2.2', status: 'not-started', evidence: 'Third-party validation framework', owner: 'Model Risk', dueDate: '2026-09-15', controlType: 'hybrid' },
 
           // MP-5: Risk Prioritization - FSI Addition (5 controls)
           // MP-5.1: Risk prioritization validation (3 controls)
-          { id: 'CRI-MP-5.1.1', label: 'Risk prioritization methodology documented and validated (FSI Addition)', section: 'MAP 5.1.1', status: 'pass', evidence: 'Risk prioritization framework v2.0', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MP-5.1.2', label: 'Risk priority rankings reviewed and updated on defined schedule (FSI Addition)', section: 'MAP 5.1.2', status: 'pass', evidence: 'Quarterly risk review cadence + update log', owner: 'Risk Management', controlType: 'non-technical' },
-          { id: 'CRI-MP-5.1.3', label: 'Risk prioritization aligned with enterprise risk appetite and strategic objectives (FSI Addition)', section: 'MAP 5.1.3', status: 'pass', evidence: 'ERM alignment assessment', owner: 'Risk Management', controlType: 'non-technical' },
+          { id: 'CRI-MP-5.1.1', label: 'AI Risk Identification, Assessment, and Prioritization', section: 'MAP 5.1.1', status: 'not-started', evidence: 'Risk prioritization framework v2.0', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MP-5.1.2', label: 'AI Risk Profile Development', section: 'MAP 5.1.2', status: 'not-started', evidence: 'Quarterly risk review cadence + update log', owner: 'Risk Management', controlType: 'non-technical' },
+          { id: 'CRI-MP-5.1.3', label: 'Decision Rationale and Stakeholder Validation', section: 'MAP 5.1.3', status: 'not-started', evidence: 'ERM alignment assessment', owner: 'Risk Management', controlType: 'non-technical' },
           // MP-5.2: Stakeholder validation (2 controls)
-          { id: 'CRI-MP-5.2.1', label: 'Key stakeholders validate and approve risk prioritization decisions (FSI Addition)', section: 'MAP 5.2.1', status: 'pass', evidence: 'Risk committee approval records', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'CRI-MP-5.2.2', label: 'Stakeholder feedback mechanisms established for ongoing risk identification (FSI Addition)', section: 'MAP 5.2.2', status: 'pass', evidence: 'Feedback portal + risk submission workflow', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'CRI-MP-5.2.1', label: 'Structured AI stakeholder Engagement', section: 'MAP 5.2.1', status: 'not-started', evidence: 'Risk committee approval records', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'CRI-MP-5.2.2', label: 'Stakeholder Engagement and Mitigation', section: 'MAP 5.2.2', status: 'not-started', evidence: 'Feedback portal + risk submission workflow', owner: 'AI Governance Council', controlType: 'non-technical' },
         ],
       },
       {
         name: 'D3: Model Development',
         controls: [
-          { id: 'MD-1', label: 'Model development standards established', section: 'D3.1', status: 'pass', evidence: 'ML Standards Guide', owner: 'ML Platform' },
-          { id: 'MD-2', label: 'Model design and assumptions documented', section: 'D3.2', status: 'pass', evidence: 'Model cards required', owner: 'ML Platform' },
-          { id: 'MD-3', label: 'Model selection criteria defined (vendor/build)', section: 'D3.3', status: 'pass', evidence: 'Selection rubric', owner: 'Architecture' },
-          { id: 'MD-4', label: 'Testing requirements by risk tier', section: 'D3.4', status: 'pass', evidence: 'Test matrix', owner: 'QA' },
-          { id: 'MD-5', label: 'Bias and fairness testing conducted', section: 'D3.5', status: 'pass', evidence: 'Fairness reports', owner: 'RAI Council' },
-          { id: 'MD-6', label: 'Explainability requirements defined per model risk tier', section: 'D3.6', status: 'pass', evidence: 'Explainability standards matrix', owner: 'ML Platform', controlType: 'hybrid' },
-          { id: 'MD-7', label: 'Fairness testing methodology aligned with ECOA/FCRA requirements', section: 'D3.7', status: 'pass', evidence: 'Fair lending testing protocol', owner: 'Compliance', controlType: 'hybrid' },
-          { id: 'MD-8', label: 'Model documentation standards (model cards) enforced', section: 'D3.8', status: 'pass', evidence: 'Model card template v2.0', owner: 'ML Platform', controlType: 'non-technical' },
-          { id: 'MD-9', label: 'Development environment security controls', section: 'D3.9', status: 'pass', evidence: 'Dev environment hardening checklist', owner: 'Security', controlType: 'technical', autoDetectSource: 'iam' },
+          { id: 'MD-1', label: 'Model development standards established', section: 'D3.1', status: 'not-started', evidence: 'ML Standards Guide', owner: 'ML Platform' },
+          { id: 'MD-2', label: 'Model design and assumptions documented', section: 'D3.2', status: 'not-started', evidence: 'Model cards required', owner: 'ML Platform' },
+          { id: 'MD-3', label: 'Model selection criteria defined (vendor/build)', section: 'D3.3', status: 'not-started', evidence: 'Selection rubric', owner: 'Architecture' },
+          { id: 'MD-4', label: 'Testing requirements by risk tier', section: 'D3.4', status: 'not-started', evidence: 'Test matrix', owner: 'QA' },
+          { id: 'MD-5', label: 'Bias and fairness testing conducted', section: 'D3.5', status: 'not-started', evidence: 'Fairness reports', owner: 'RAI Council' },
+          { id: 'MD-6', label: 'Explainability requirements defined per model risk tier', section: 'D3.6', status: 'not-started', evidence: 'Explainability standards matrix', owner: 'ML Platform', controlType: 'hybrid' },
+          { id: 'MD-7', label: 'Fairness testing methodology aligned with ECOA/FCRA requirements', section: 'D3.7', status: 'not-started', evidence: 'Fair lending testing protocol', owner: 'Compliance', controlType: 'hybrid' },
+          { id: 'MD-8', label: 'Model documentation standards (model cards) enforced', section: 'D3.8', status: 'not-started', evidence: 'Model card template v2.0', owner: 'ML Platform', controlType: 'non-technical' },
+          { id: 'MD-9', label: 'Development environment security controls', section: 'D3.9', status: 'not-started', evidence: 'Dev environment hardening checklist', owner: 'Security', controlType: 'technical' },
         ],
       },
       {
         name: 'D4: Validation & Testing',
         controls: [
-          { id: 'VT-1', label: 'Independent validation by qualified personnel', section: 'D4.1', status: 'pass', evidence: 'MRM sign-off', owner: 'Model Risk' },
-          { id: 'VT-2', label: 'Validation scope covers conceptual soundness', section: 'D4.2', status: 'pass', evidence: 'Validation reports', owner: 'Model Risk' },
-          { id: 'VT-3', label: 'Ongoing testing validates continued fitness', section: 'D4.3', status: 'pass', evidence: 'Scheduled evals', owner: 'MLOps' },
-          { id: 'VT-4', label: 'Red team and adversarial testing', section: 'D4.4', status: 'in-progress', evidence: 'Red team Q2', owner: 'Security', dueDate: '2026-06-30' },
-          { id: 'VT-5', label: 'Outcomes analysis and backtesting', section: 'D4.5', status: 'pass', evidence: 'Quarterly backtests', owner: 'Model Risk' },
-          { id: 'VT-6', label: 'Red team testing requirements for high-risk AI systems', section: 'D4.6', status: 'pass', evidence: 'Red team playbook + findings log', owner: 'Security', controlType: 'technical' },
-          { id: 'VT-7', label: 'Adversarial robustness testing for ML models', section: 'D4.7', status: 'in-progress', evidence: 'Adversarial input testing framework', owner: 'ML Platform', dueDate: '2026-08-01', controlType: 'technical' },
-          { id: 'VT-8', label: 'Production validation vs development validation gap analysis', section: 'D4.8', status: 'pass', evidence: 'Validation environment parity report', owner: 'Model Risk', controlType: 'hybrid' },
+          { id: 'VT-1', label: 'Independent validation by qualified personnel', section: 'D4.1', status: 'not-started', evidence: 'MRM sign-off', owner: 'Model Risk' },
+          { id: 'VT-2', label: 'Validation scope covers conceptual soundness', section: 'D4.2', status: 'not-started', evidence: 'Validation reports', owner: 'Model Risk' },
+          { id: 'VT-3', label: 'Ongoing testing validates continued fitness', section: 'D4.3', status: 'not-started', evidence: 'Scheduled evals', owner: 'MLOps' },
+          { id: 'VT-4', label: 'Red team and adversarial testing', section: 'D4.4', status: 'not-started', evidence: 'Red team Q2', owner: 'Security', dueDate: '2026-06-30' },
+          { id: 'VT-5', label: 'Outcomes analysis and backtesting', section: 'D4.5', status: 'not-started', evidence: 'Quarterly backtests', owner: 'Model Risk' },
+          { id: 'VT-6', label: 'Red team testing requirements for high-risk AI systems', section: 'D4.6', status: 'not-started', evidence: 'Red team playbook + findings log', owner: 'Security', controlType: 'technical' },
+          { id: 'VT-7', label: 'Adversarial robustness testing for ML models', section: 'D4.7', status: 'not-started', evidence: 'Adversarial input testing framework', owner: 'ML Platform', dueDate: '2026-08-01', controlType: 'technical' },
+          { id: 'VT-8', label: 'Production validation vs development validation gap analysis', section: 'D4.8', status: 'not-started', evidence: 'Validation environment parity report', owner: 'Model Risk', controlType: 'hybrid' },
         ],
       },
       {
         name: 'D5: Deployment & Monitoring',
         controls: [
-          { id: 'DM-1', label: 'Deployment approval workflow enforced', section: 'D5.1', status: 'pass', evidence: 'Stage gates active', owner: 'MLOps' },
-          { id: 'DM-2', label: 'Performance monitoring active', section: 'D5.2', status: 'pass', evidence: 'Observability stack', owner: 'Platform' },
-          { id: 'DM-3', label: 'Drift detection and alerts configured', section: 'D5.3', status: 'pass', evidence: 'Drift monitors', owner: 'MLOps' },
-          { id: 'DM-4', label: 'Content safety controls (guardrails)', section: 'D5.4', status: 'pass', evidence: 'Bedrock Guardrails', owner: 'Platform' },
-          { id: 'DM-5', label: 'Kill switch and circuit breakers', section: 'D5.5', status: 'pass', evidence: 'Emergency stop API', owner: 'Platform' },
-          { id: 'DM-6', label: 'Revalidation triggers defined', section: 'D5.6', status: 'pass', evidence: 'Trigger matrix', owner: 'Model Risk' },
-          { id: 'DM-7', label: 'Incident response plan for AI failures', section: 'D5.7', status: 'pass', evidence: 'IR playbook v4', owner: 'Operations' },
-          { id: 'DM-8', label: 'Canary deployment requirements for AI model updates', section: 'D5.8', status: 'pass', evidence: 'Canary deployment pipeline config', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'bedrock-agents' },
-          { id: 'DM-9', label: 'Rollback procedures documented and tested', section: 'D5.9', status: 'pass', evidence: 'Rollback runbook + quarterly drill', owner: 'MLOps', controlType: 'hybrid' },
-          { id: 'DM-10', label: 'A/B testing governance and statistical significance requirements', section: 'D5.10', status: 'in-progress', evidence: 'A/B testing guidelines draft', owner: 'Data Science', dueDate: '2026-08-15', controlType: 'non-technical' },
+          { id: 'DM-1', label: 'Deployment approval workflow enforced', section: 'D5.1', status: 'not-started', evidence: 'Stage gates active', owner: 'MLOps' },
+          { id: 'DM-2', label: 'Performance monitoring active', section: 'D5.2', status: 'not-started', evidence: 'Observability stack', owner: 'Platform' },
+          { id: 'DM-3', label: 'Drift detection and alerts configured', section: 'D5.3', status: 'not-started', evidence: 'Drift monitors', owner: 'MLOps' },
+          { id: 'DM-4', label: 'Content safety controls (guardrails)', section: 'D5.4', status: 'not-started', evidence: 'Bedrock Guardrails', owner: 'Platform' },
+          { id: 'DM-5', label: 'Kill switch and circuit breakers', section: 'D5.5', status: 'not-started', evidence: 'Emergency stop API', owner: 'Platform' },
+          { id: 'DM-6', label: 'Revalidation triggers defined', section: 'D5.6', status: 'not-started', evidence: 'Trigger matrix', owner: 'Model Risk' },
+          { id: 'DM-7', label: 'Incident response plan for AI failures', section: 'D5.7', status: 'not-started', evidence: 'IR playbook v4', owner: 'Operations' },
+          { id: 'DM-8', label: 'Canary deployment requirements for AI model updates', section: 'D5.8', status: 'not-started', evidence: 'Canary deployment pipeline config', owner: 'MLOps', controlType: 'technical' },
+          { id: 'DM-9', label: 'Rollback procedures documented and tested', section: 'D5.9', status: 'not-started', evidence: 'Rollback runbook + quarterly drill', owner: 'MLOps', controlType: 'hybrid' },
+          { id: 'DM-10', label: 'A/B testing governance and statistical significance requirements', section: 'D5.10', status: 'not-started', evidence: 'A/B testing guidelines draft', owner: 'Data Science', dueDate: '2026-08-15', controlType: 'non-technical' },
         ],
       },
       {
         name: 'D6: Third-Party Risk',
         controls: [
-          { id: 'TP-1', label: 'Third-party AI vendor assessment framework', section: 'D6.1', status: 'pass', evidence: 'DDQ template', owner: 'Vendor Management' },
-          { id: 'TP-2', label: 'Concentration risk assessment', section: 'D6.2', status: 'pass', evidence: 'Provider analysis', owner: 'Risk Management' },
-          { id: 'TP-3', label: 'Model provider contracts include AI terms', section: 'D6.3', status: 'pass', evidence: 'Legal review complete', owner: 'Legal' },
-          { id: 'TP-4', label: 'Exit strategy for critical AI providers', section: 'D6.4', status: 'in-progress', evidence: 'Draft plan', owner: 'Architecture', dueDate: '2026-08-01' },
-          { id: 'TP-5', label: 'AI Bill of Materials (AI-BOM) maintained', section: 'D6.5', status: 'pass', evidence: 'SBOM integration', owner: 'Security' },
-          { id: 'TP-6', label: 'AI-BOM tracking for all third-party model components', section: 'D6.6', status: 'pass', evidence: 'AI-BOM inventory in Model Registry', owner: 'Security', controlType: 'technical', autoDetectSource: 'bedrock-agents' },
-          { id: 'TP-7', label: 'Foundation model provider assessment (Anthropic, OpenAI, etc.)', section: 'D6.7', status: 'pass', evidence: 'Provider risk assessments completed', owner: 'Vendor Management', controlType: 'non-technical' },
-          { id: 'TP-8', label: 'Concentration risk monitoring for AI providers', section: 'D6.8', status: 'pass', evidence: 'Multi-provider strategy dashboard', owner: 'Risk Management', controlType: 'hybrid' },
-          { id: 'TP-9', label: 'Exit strategy and portability requirements for AI systems', section: 'D6.9', status: 'in-progress', evidence: 'Portability assessment framework', owner: 'Architecture', dueDate: '2026-09-01', controlType: 'non-technical' },
+          { id: 'TP-1', label: 'Third-party AI vendor assessment framework', section: 'D6.1', status: 'not-started', evidence: 'DDQ template', owner: 'Vendor Management' },
+          { id: 'TP-2', label: 'Concentration risk assessment', section: 'D6.2', status: 'not-started', evidence: 'Provider analysis', owner: 'Risk Management' },
+          { id: 'TP-3', label: 'Model provider contracts include AI terms', section: 'D6.3', status: 'not-started', evidence: 'Legal review complete', owner: 'Legal' },
+          { id: 'TP-4', label: 'Exit strategy for critical AI providers', section: 'D6.4', status: 'not-started', evidence: 'Draft plan', owner: 'Architecture', dueDate: '2026-08-01' },
+          { id: 'TP-5', label: 'AI Bill of Materials (AI-BOM) maintained', section: 'D6.5', status: 'not-started', evidence: 'SBOM integration', owner: 'Security' },
+          { id: 'TP-6', label: 'AI-BOM tracking for all third-party model components', section: 'D6.6', status: 'not-started', evidence: 'AI-BOM inventory in Model Registry', owner: 'Security', controlType: 'technical' },
+          { id: 'TP-7', label: 'Foundation model provider assessment (Anthropic, OpenAI, etc.)', section: 'D6.7', status: 'not-started', evidence: 'Provider risk assessments completed', owner: 'Vendor Management', controlType: 'non-technical' },
+          { id: 'TP-8', label: 'Concentration risk monitoring for AI providers', section: 'D6.8', status: 'not-started', evidence: 'Multi-provider strategy dashboard', owner: 'Risk Management', controlType: 'hybrid' },
+          { id: 'TP-9', label: 'Exit strategy and portability requirements for AI systems', section: 'D6.9', status: 'not-started', evidence: 'Portability assessment framework', owner: 'Architecture', dueDate: '2026-09-01', controlType: 'non-technical' },
         ],
       },
       {
         name: 'D7: Consumer Protection',
         controls: [
-          { id: 'CP-1', label: 'Consumer notification of AI use', section: 'D7.1', status: 'in-progress', evidence: 'Disclosure UI WIP', owner: 'Product', dueDate: '2026-06-30' },
-          { id: 'CP-2', label: 'Adverse action notices compliant', section: 'D7.2', status: 'pass', evidence: 'ECOA review', owner: 'Compliance' },
-          { id: 'CP-3', label: 'Human review available for AI decisions', section: 'D7.3', status: 'pass', evidence: 'Appeal workflow', owner: 'Operations' },
-          { id: 'CP-4', label: 'Complaint handling for AI issues', section: 'D7.4', status: 'pass', evidence: 'Complaint tracking', owner: 'Customer Service' },
-          { id: 'CP-5', label: 'Fair lending compliance for AI credit decisions', section: 'D7.5', status: 'pass', evidence: 'Fair lending review', owner: 'Compliance' },
-          { id: 'CP-6', label: 'Adverse action explanation requirements for AI-driven decisions', section: 'D7.6', status: 'pass', evidence: 'ECOA/Reg B compliant explanation templates', owner: 'Compliance', controlType: 'hybrid' },
-          { id: 'CP-7', label: 'Opt-out mechanisms for AI-assisted decisions', section: 'D7.7', status: 'in-progress', evidence: 'Opt-out workflow design', owner: 'Product', dueDate: '2026-08-01', controlType: 'hybrid' },
-          { id: 'CP-8', label: 'Consumer complaint tracking specific to AI issues', section: 'D7.8', status: 'pass', evidence: 'AI complaint category in CRM', owner: 'Customer Service', controlType: 'non-technical' },
+          { id: 'CP-1', label: 'Consumer notification of AI use', section: 'D7.1', status: 'not-started', evidence: 'Disclosure UI WIP', owner: 'Product', dueDate: '2026-06-30' },
+          { id: 'CP-2', label: 'Adverse action notices compliant', section: 'D7.2', status: 'not-started', evidence: 'ECOA review', owner: 'Compliance' },
+          { id: 'CP-3', label: 'Human review available for AI decisions', section: 'D7.3', status: 'not-started', evidence: 'Appeal workflow', owner: 'Operations' },
+          { id: 'CP-4', label: 'Complaint handling for AI issues', section: 'D7.4', status: 'not-started', evidence: 'Complaint tracking', owner: 'Customer Service' },
+          { id: 'CP-5', label: 'Fair lending compliance for AI credit decisions', section: 'D7.5', status: 'not-started', evidence: 'Fair lending review', owner: 'Compliance' },
+          { id: 'CP-6', label: 'Adverse action explanation requirements for AI-driven decisions', section: 'D7.6', status: 'not-started', evidence: 'ECOA/Reg B compliant explanation templates', owner: 'Compliance', controlType: 'hybrid' },
+          { id: 'CP-7', label: 'Opt-out mechanisms for AI-assisted decisions', section: 'D7.7', status: 'not-started', evidence: 'Opt-out workflow design', owner: 'Product', dueDate: '2026-08-01', controlType: 'hybrid' },
+          { id: 'CP-8', label: 'Consumer complaint tracking specific to AI issues', section: 'D7.8', status: 'not-started', evidence: 'AI complaint category in CRM', owner: 'Customer Service', controlType: 'non-technical' },
         ],
       },
       {
@@ -2867,92 +3225,135 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
         controls: [
           // MS-1: Methods/Metrics Identified (4 controls)
           // MS-1.1: Risk measurement approaches (2 controls)
-          { id: 'CRI-MS-1.1.1', label: 'Risk measurement methodologies are defined and documented including quantitative and qualitative approaches aligned with FSI regulatory expectations', section: 'MEASURE 1.1.1', status: 'pass', evidence: 'Risk measurement methodology v2.0 + OCC/FDIC alignment matrix', owner: 'Model Risk', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'CRI-MS-1.1.2', label: 'Risk tolerance thresholds and acceptance criteria are established with board-approved limits for AI system deployment', section: 'MEASURE 1.1.2', status: 'pass', evidence: 'Board-approved risk appetite statement + threshold matrix', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MS-1.1.1', label: 'AI Risk Metrics and Measurement Selection', section: 'MEASURE 1.1.1', status: 'not-started', evidence: 'Risk measurement methodology v2.0 + OCC/FDIC alignment matrix', owner: 'Model Risk', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-MS-1.1.2', label: 'Unmeasurable Risks and Rationale Documentation', section: 'MEASURE 1.1.2', status: 'not-started', evidence: 'Board-approved risk appetite statement + threshold matrix', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
           // MS-1.2: Control effectiveness (1 control)
-          { id: 'CRI-MS-1.2.1', label: 'Control effectiveness metrics are defined and tracked with periodic validation of control performance against design objectives', section: 'MEASURE 1.2.1', status: 'pass', evidence: 'Control effectiveness dashboard + quarterly validation reports', owner: 'Internal Audit', controlType: 'hybrid' },
+          { id: 'CRI-MS-1.2.1', label: 'Error and Incident Data Analysis', section: 'MEASURE 1.2.1', status: 'not-started', evidence: 'Control effectiveness dashboard + quarterly validation reports', owner: 'Internal Audit', controlType: 'hybrid' },
           // MS-1.3: Independent assessors (1 control)
-          { id: 'CRI-MS-1.3.1', label: 'AI system risks are evaluated by qualified personnel independent from development teams with documented competency requirements', section: 'MEASURE 1.3.1', status: 'pass', evidence: 'Independent MRM validation reports + assessor qualification matrix', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MS-1.3.1', label: 'Independent Expert Evaluation and Stakeholder Consultation', section: 'MEASURE 1.3.1', status: 'not-started', evidence: 'Independent MRM validation reports + assessor qualification matrix', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
 
           // MS-2: Trustworthy Characteristics Evaluated (38 controls)
           // MS-2.1: TEVV documentation (3 controls)
-          { id: 'CRI-MS-2.1.1', label: 'Test, Evaluation, Validation, and Verification (TEVV) framework is documented with defined processes for each AI lifecycle stage', section: 'MEASURE 2.1.1', status: 'pass', evidence: 'TEVV framework v3.0 integrated in MLOps pipeline', owner: 'QA', controlType: 'technical', autoDetectSource: 'sagemaker' },
-          { id: 'CRI-MS-2.1.2', label: 'TEVV test plans specify acceptance criteria, test data requirements, and success metrics for AI system validation', section: 'MEASURE 2.1.2', status: 'pass', evidence: 'Standardized test plan templates + acceptance criteria library', owner: 'QA', controlType: 'technical' },
-          { id: 'CRI-MS-2.1.3', label: 'TEVV results are documented, reviewed, and archived with traceability to requirements and risk assessments', section: 'MEASURE 2.1.3', status: 'pass', evidence: 'Test result repository + traceability matrix', owner: 'QA', controlType: 'technical', autoDetectSource: 'sagemaker' },
+          { id: 'CRI-MS-2.1.1', label: 'TEVV Test Data and Metrics Documentation', section: 'MEASURE 2.1.1', status: 'not-started', evidence: 'TEVV framework v3.0 integrated in MLOps pipeline', owner: 'QA', controlType: 'technical' },
+          { id: 'CRI-MS-2.1.2', label: '2. TEVV Tools and Configuration Documentation', section: 'MEASURE 2.1.2', status: 'not-started', evidence: 'Standardized test plan templates + acceptance criteria library', owner: 'QA', controlType: 'technical' },
+          { id: 'CRI-MS-2.1.3', label: 'Centralized TEVV Repository and Access', section: 'MEASURE 2.1.3', status: 'not-started', evidence: 'Test result repository + traceability matrix', owner: 'QA', controlType: 'technical' },
           // MS-2.2: Human subject evaluation (3 controls)
-          { id: 'CRI-MS-2.2.1', label: 'Human factors evaluation assesses user interaction patterns, cognitive load, and automation bias risks in AI-assisted decisions', section: 'MEASURE 2.2.1', status: 'in-progress', evidence: 'UX research study + interaction audit', owner: 'Product', controlType: 'hybrid', dueDate: '2026-09-15' },
-          { id: 'CRI-MS-2.2.2', label: 'User acceptance testing with representative stakeholders validates AI system usability and decision support effectiveness', section: 'MEASURE 2.2.2', status: 'pass', evidence: 'UAT reports + stakeholder feedback analysis', owner: 'Product', controlType: 'non-technical' },
-          { id: 'CRI-MS-2.2.3', label: 'Trust calibration assessment measures user over-reliance and under-reliance on AI recommendations', section: 'MEASURE 2.2.3', status: 'in-progress', evidence: 'Trust calibration study design', owner: 'RAI Council', controlType: 'hybrid', dueDate: '2026-10-01' },
+          { id: 'CRI-MS-2.2.1', label: 'Human Subject Use and Consent', section: 'MEASURE 2.2.1', status: 'not-started', evidence: 'UX research study + interaction audit', owner: 'Product', controlType: 'hybrid', dueDate: '2026-09-15' },
+          { id: 'CRI-MS-2.2.2', label: 'Representation and Recruitment Process', section: 'MEASURE 2.2.2', status: 'not-started', evidence: 'UAT reports + stakeholder feedback analysis', owner: 'Product', controlType: 'non-technical' },
+          { id: 'CRI-MS-2.2.3', label: 'Adverse Event Monitoring and Review', section: 'MEASURE 2.2.3', status: 'not-started', evidence: 'Trust calibration study design', owner: 'RAI Council', controlType: 'hybrid', dueDate: '2026-10-01' },
           // MS-2.3: Performance/assurance criteria (4 controls)
-          { id: 'CRI-MS-2.3.1', label: 'Performance benchmarks are established with minimum accuracy, precision, recall thresholds for FSI use cases', section: 'MEASURE 2.3.1', status: 'pass', evidence: 'Performance benchmark matrix + regulatory alignment review', owner: 'Model Risk', controlType: 'technical', autoDetectSource: 'sagemaker', criticality: 'critical' },
-          { id: 'CRI-MS-2.3.2', label: 'Model performance is validated across diverse data segments including protected class stratification per ECOA/FHA requirements', section: 'MEASURE 2.3.2', status: 'pass', evidence: 'Stratified performance analysis + demographic parity reports', owner: 'RAI Council', controlType: 'technical', autoDetectSource: 'sagemaker', criticality: 'critical' },
-          { id: 'CRI-MS-2.3.3', label: 'Performance degradation thresholds trigger automated alerts and remediation workflows', section: 'MEASURE 2.3.3', status: 'pass', evidence: 'Alert configuration + escalation matrix', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'cloudwatch' },
-          { id: 'CRI-MS-2.3.4', label: 'Assurance levels are defined and documented with evidence requirements proportional to AI system risk tier', section: 'MEASURE 2.3.4', status: 'pass', evidence: 'Assurance framework + evidence requirements by tier', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'CRI-MS-2.3.1', label: 'Performance and Assurance Criteria', section: 'MEASURE 2.3.1', status: 'not-started', evidence: 'Performance benchmark matrix + regulatory alignment review', owner: 'Model Risk', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MS-2.3.2', label: 'Measurement Methods and Results', section: 'MEASURE 2.3.2', status: 'not-started', evidence: 'Stratified performance analysis + demographic parity reports', owner: 'RAI Council', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MS-2.3.3', label: 'Performance Analysis and Trends', section: 'MEASURE 2.3.3', status: 'not-started', evidence: 'Alert configuration + escalation matrix', owner: 'MLOps', controlType: 'technical' },
+          { id: 'CRI-MS-2.3.4', label: 'Performance Under Realistic Conditions', section: 'MEASURE 2.3.4', status: 'not-started', evidence: 'Assurance framework + evidence requirements by tier', owner: 'Model Risk', controlType: 'non-technical' },
           // MS-2.4: Production monitoring (4 controls)
-          { id: 'CRI-MS-2.4.1', label: 'Real-time production monitoring tracks key performance indicators and anomaly detection for deployed AI systems', section: 'MEASURE 2.4.1', status: 'pass', evidence: 'Production monitoring dashboard + SageMaker Model Monitor', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'sagemaker', criticality: 'critical' },
-          { id: 'CRI-MS-2.4.2', label: 'Input data quality monitoring validates production data against training data distributions and schema expectations', section: 'MEASURE 2.4.2', status: 'pass', evidence: 'Data quality checks + distribution drift alerts', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'cloudwatch' },
-          { id: 'CRI-MS-2.4.3', label: 'Output monitoring tracks prediction distributions, confidence scores, and decision outcome patterns', section: 'MEASURE 2.4.3', status: 'pass', evidence: 'Output monitoring pipeline + pattern analysis dashboard', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'sagemaker' },
-          { id: 'CRI-MS-2.4.4', label: 'Operational metrics (latency, throughput, error rates) are monitored with SLA compliance tracking', section: 'MEASURE 2.4.4', status: 'pass', evidence: 'CloudWatch metrics + SLA dashboard', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch' },
+          { id: 'CRI-MS-2.4.1', label: 'AI Monitoring and Anomaly Detection', section: 'MEASURE 2.4.1', status: 'not-started', evidence: 'Production monitoring dashboard + SageMaker Model Monitor', owner: 'MLOps', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MS-2.4.2', label: 'Performance Tracking and Improvement', section: 'MEASURE 2.4.2', status: 'not-started', evidence: 'Data quality checks + distribution drift alerts', owner: 'MLOps', controlType: 'technical' },
+          { id: 'CRI-MS-2.4.3', label: 'AI Monitoring Integration', section: 'MEASURE 2.4.3', status: 'not-started', evidence: 'Output monitoring pipeline + pattern analysis dashboard', owner: 'MLOps', controlType: 'technical' },
+          { id: 'CRI-MS-2.4.4', label: 'Incident Investigation and Root Cause Analysis', section: 'MEASURE 2.4.4', status: 'not-started', evidence: 'CloudWatch metrics + SLA dashboard', owner: 'Platform', controlType: 'technical' },
           // MS-2.5: Validity/reliability (3 controls)
-          { id: 'CRI-MS-2.5.1', label: 'Statistical validity is assessed through rigorous cross-validation, holdout testing, and confidence interval estimation', section: 'MEASURE 2.5.1', status: 'pass', evidence: 'Validation framework + confidence intervals documented', owner: 'Model Risk', controlType: 'technical', autoDetectSource: 'sagemaker' },
-          { id: 'CRI-MS-2.5.2', label: 'Reliability testing assesses model stability across repeated runs, data variations, and environmental conditions', section: 'MEASURE 2.5.2', status: 'pass', evidence: 'Stability testing reports + variance analysis', owner: 'Model Risk', controlType: 'technical' },
-          { id: 'CRI-MS-2.5.3', label: 'Reproducibility verification ensures model outputs are consistent given identical inputs and conditions', section: 'MEASURE 2.5.3', status: 'pass', evidence: 'Reproducibility test suite + version-controlled artifacts', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'sagemaker' },
+          { id: 'CRI-MS-2.5.1', label: 'Validation and Reliability Testing Process', section: 'MEASURE 2.5.1', status: 'not-started', evidence: 'Validation framework + confidence intervals documented', owner: 'Model Risk', controlType: 'technical' },
+          { id: 'CRI-MS-2.5.2', label: 'Validation Results and Improvement', section: 'MEASURE 2.5.2', status: 'not-started', evidence: 'Stability testing reports + variance analysis', owner: 'Model Risk', controlType: 'technical' },
+          { id: 'CRI-MS-2.5.3', label: 'Generalization and Bias Assessment', section: 'MEASURE 2.5.3', status: 'not-started', evidence: 'Reproducibility test suite + version-controlled artifacts', owner: 'MLOps', controlType: 'technical' },
           // MS-2.6: Safety evaluation (2 controls)
-          { id: 'CRI-MS-2.6.1', label: 'Safety impact assessment identifies potential harms, failure modes, and edge cases specific to FSI consumer protection', section: 'MEASURE 2.6.1', status: 'pass', evidence: 'Safety impact assessment + failure mode catalog', owner: 'RAI Council', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'CRI-MS-2.6.2', label: 'Failure mode testing validates system behavior under adverse conditions including data corruption, adversarial inputs, and infrastructure failures', section: 'MEASURE 2.6.2', status: 'pass', evidence: 'Chaos engineering reports + failure injection test results', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MS-2.6.1', label: 'Safety Risk Assessments and Stress Testing', section: 'MEASURE 2.6.1', status: 'not-started', evidence: 'Safety impact assessment + failure mode catalog', owner: 'RAI Council', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-MS-2.6.2', label: 'Controlled Failures and Fail-Safe Mechanisms', section: 'MEASURE 2.6.2', status: 'not-started', evidence: 'Chaos engineering reports + failure injection test results', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
           // MS-2.7: Security/resilience (4 controls)
-          { id: 'CRI-MS-2.7.1', label: 'Adversarial robustness testing evaluates model resistance to evasion, poisoning, and extraction attacks', section: 'MEASURE 2.7.1', status: 'in-progress', evidence: 'Adversarial testing framework + penetration test schedule', owner: 'Security', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', dueDate: '2026-08-15', criticality: 'critical' },
-          { id: 'CRI-MS-2.7.2', label: 'Model extraction and inference attack resistance is assessed with documented mitigations', section: 'MEASURE 2.7.2', status: 'in-progress', evidence: 'Model security assessment + query rate limiting', owner: 'Security', controlType: 'technical', dueDate: '2026-08-30' },
-          { id: 'CRI-MS-2.7.3', label: 'Infrastructure resilience testing validates AI system availability under load, failover scenarios, and disaster recovery', section: 'MEASURE 2.7.3', status: 'pass', evidence: 'DR testing reports + RTO/RPO validation', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch' },
-          { id: 'CRI-MS-2.7.4', label: 'Supply chain security assessment evaluates third-party model, data, and component risks', section: 'MEASURE 2.7.4', status: 'pass', evidence: 'Vendor security assessments + SBOM inventory', owner: 'Security', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-MS-2.7.1', label: 'Security and Resilience Improvement Process', section: 'MEASURE 2.7.1', status: 'not-started', evidence: 'Adversarial testing framework + penetration test schedule', owner: 'Security', controlType: 'technical', dueDate: '2026-08-15', criticality: 'critical' },
+          { id: 'CRI-MS-2.7.2', label: 'AI Security and Resilience Testing', section: 'MEASURE 2.7.2', status: 'not-started', evidence: 'Model security assessment + query rate limiting', owner: 'Security', controlType: 'technical', dueDate: '2026-08-30' },
+          { id: 'CRI-MS-2.7.3', label: 'Ongoing AI Risk and Threat Assessments', section: 'MEASURE 2.7.3', status: 'not-started', evidence: 'DR testing reports + RTO/RPO validation', owner: 'Platform', controlType: 'technical' },
+          { id: 'CRI-MS-2.7.4', label: 'Security Metrics and Log Monitoring', section: 'MEASURE 2.7.4', status: 'not-started', evidence: 'Vendor security assessments + SBOM inventory', owner: 'Security', controlType: 'hybrid', criticality: 'critical' },
           // MS-2.8: Transparency/accountability (2 controls)
-          { id: 'CRI-MS-2.8.1', label: 'Model documentation meets FSI regulatory requirements including model cards, technical specifications, and limitation statements', section: 'MEASURE 2.8.1', status: 'pass', evidence: 'Model card templates + SR 11-7 aligned documentation', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MS-2.8.2', label: 'Accountability tracking maintains clear ownership, approval chains, and decision audit trails for AI systems', section: 'MEASURE 2.8.2', status: 'pass', evidence: 'RACI matrix + approval workflow logs', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'CRI-MS-2.8.1', label: 'AI Transparency and Accountability Evaluation', section: 'MEASURE 2.8.1', status: 'not-started', evidence: 'Model card templates + SR 26-2 aligned documentation', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MS-2.8.2', label: 'Metrics for Transparency and Accountability', section: 'MEASURE 2.8.2', status: 'not-started', evidence: 'RACI matrix + approval workflow logs', owner: 'Model Risk', controlType: 'non-technical' },
           // MS-2.9: Explainability/interpretation (2 controls)
-          { id: 'CRI-MS-2.9.1', label: 'Explainability methods (SHAP, LIME, attention visualization) are implemented and validated for accuracy', section: 'MEASURE 2.9.1', status: 'pass', evidence: 'SHAP/LIME analysis reports + explanation validation', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'sagemaker' },
-          { id: 'CRI-MS-2.9.2', label: 'Explanation quality is assessed for consumer-facing decisions per adverse action notice requirements (ECOA, FCRA)', section: 'MEASURE 2.9.2', status: 'pass', evidence: 'Adverse action reason code validation + consumer testing', owner: 'RAI Council', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-MS-2.9.1', label: 'Model Explainability and Validation', section: 'MEASURE 2.9.1', status: 'not-started', evidence: 'SHAP/LIME analysis reports + explanation validation', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'CRI-MS-2.9.2', label: 'Interpretability and Decision Context', section: 'MEASURE 2.9.2', status: 'not-started', evidence: 'Adverse action reason code validation + consumer testing', owner: 'RAI Council', controlType: 'hybrid', criticality: 'critical' },
           // MS-2.10: Privacy risks (3 controls)
-          { id: 'CRI-MS-2.10.1', label: 'Privacy impact assessment evaluates data collection, processing, and retention risks specific to AI systems', section: 'MEASURE 2.10.1', status: 'pass', evidence: 'Privacy impact assessment + GLBA alignment review', owner: 'Privacy', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'CRI-MS-2.10.2', label: 'De-identification and anonymization effectiveness is validated with re-identification risk assessment', section: 'MEASURE 2.10.2', status: 'pass', evidence: 'De-id validation reports + k-anonymity verification', owner: 'Security', controlType: 'technical', autoDetectSource: 'cloudwatch' },
-          { id: 'CRI-MS-2.10.3', label: 'Data minimization verification confirms AI systems use only necessary data for stated purposes', section: 'MEASURE 2.10.3', status: 'pass', evidence: 'Data inventory audit + purpose limitation review', owner: 'Privacy', controlType: 'hybrid' },
-          // MS-2.11: Consent management - FSI (2 controls)
-          { id: 'CRI-MS-2.11.1', label: 'Consent management validates customer opt-in/opt-out tracking for AI-driven processing per GLBA and state privacy requirements', section: 'MEASURE 2.11.1', status: 'pass', evidence: 'Consent management platform + CCPA/state law tracking', owner: 'Privacy', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'CRI-MS-2.11.2', label: 'Consent withdrawal mechanisms ensure timely cessation of AI-driven processing and downstream data handling upon customer request', section: 'MEASURE 2.11.2', status: 'pass', evidence: 'Consent withdrawal workflow + processing cessation audit', owner: 'Privacy', controlType: 'technical' },
+          { id: 'CRI-MS-2.10.1', label: 'Initial Privacy Risk Assessment', section: 'MEASURE 2.10.1', status: 'not-started', evidence: 'Privacy impact assessment + GLBA alignment review', owner: 'Privacy', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-MS-2.10.2', label: 'Ongoing AI Privacy Risk Assessment, Monitoring, and Verification', section: 'MEASURE 2.10.2', status: 'not-started', evidence: 'De-id validation reports + k-anonymity verification', owner: 'Security', controlType: 'technical' },
+          { id: 'CRI-MS-2.10.3', label: 'Data Consent and Management', section: 'MEASURE 2.10.3', status: 'not-started', evidence: 'Data inventory audit + purpose limitation review', owner: 'Privacy', controlType: 'hybrid' },
+          // MS-2.11: Measuring Nondiscrimination (1 control objective)
+          //
+          // CORRECTED 2026-10-24 against CRI's published Risk and Control Matrix v1.0
+          // (`View 1-Ctrl Obj Only`, downloaded from cyberriskinstitute.org's own upload
+          // path; see ../criFsAiRmfProvenance.ts for how the "behind a registration form"
+          // claim was refuted). Two defects, both in this one sub-category:
+          //
+          //  1. This sub-category is "Measuring Nondiscrimination" and its single control
+          //     objective is "Context-Specific Fairness and Bias Evaluation". The row below
+          //     described a privacy subject instead. Relabelled to the published subject.
+          //     CRI's own norm is "typically 3-5 control objectives per Sub-Category", so
+          //     one is unusual and is exactly why a second looked plausible.
+          //  2. A second row sat here under a third-level id that is NOT among CRI's 230 —
+          //     the only one of AVA's 230 CRI-shaped ids that is not a published control
+          //     objective. REMOVED rather than relabelled: there is no control there to
+          //     describe, and a relabelled phantom still anchors a reader.
+          //
+          // The privacy subject those two rows carried is NOT lost to CRI, it was just
+          // filed one sub-category too far down: see `CRI_FS_AI_RMF_CONSENT_HOME` and
+          // MS-2.10.3 three lines above, which is CRI's "Data Consent and Management".
+          // No `autoDetectSource` — `cri-fs-ai-rmf` declares no probes at all, and a test
+          // pins that emptiness (see test_compliance_unearned_pass).
+          { id: 'CRI-MS-2.11.1', label: 'Context-Specific Fairness and Bias Evaluation', section: 'MEASURE 2.11.1', status: 'not-started', evidence: 'Context-specific fairness evaluation reports + lifecycle bias source review', owner: 'RAI Council', controlType: 'hybrid', criticality: 'critical' },
           // MS-2.12: Fairness/bias (3 controls)
-          { id: 'CRI-MS-2.12.1', label: 'Fair lending testing evaluates disparate impact across protected classes per ECOA, FHA, and UDAP requirements', section: 'MEASURE 2.12.1', status: 'pass', evidence: 'Fairness metrics dashboard + disparate impact analysis', owner: 'RAI Council', controlType: 'technical', autoDetectSource: 'sagemaker', criticality: 'critical' },
-          { id: 'CRI-MS-2.12.2', label: 'Bias detection metrics (demographic parity, equalized odds, calibration) are calculated and monitored continuously', section: 'MEASURE 2.12.2', status: 'pass', evidence: 'Bias monitoring dashboard + threshold alerts', owner: 'RAI Council', controlType: 'technical', autoDetectSource: 'sagemaker', criticality: 'critical' },
-          { id: 'CRI-MS-2.12.3', label: 'Bias remediation strategies are documented and tested including pre-processing, in-processing, and post-processing techniques', section: 'MEASURE 2.12.3', status: 'pass', evidence: 'Bias remediation playbook + technique validation reports', owner: 'RAI Council', controlType: 'technical' },
+          { id: 'CRI-MS-2.12.1', label: 'AI Resource Efficiency Assessment', section: 'MEASURE 2.12.1', status: 'not-started', evidence: 'Fairness metrics dashboard + disparate impact analysis', owner: 'RAI Council', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MS-2.12.2', label: 'Metrics and Monitoring of AI Resource Efficiency', section: 'MEASURE 2.12.2', status: 'not-started', evidence: 'Bias monitoring dashboard + threshold alerts', owner: 'RAI Council', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MS-2.12.3', label: 'Optimization Strategies for AI Resource Efficiency', section: 'MEASURE 2.12.3', status: 'not-started', evidence: 'Bias remediation playbook + technique validation reports', owner: 'RAI Council', controlType: 'technical' },
           // MS-2.13: Stakeholder feedback/appeals - FSI (3 controls)
-          { id: 'CRI-MS-2.13.1', label: 'Consumer complaint tracking specific to AI-driven decisions is operational with escalation paths to human review', section: 'MEASURE 2.13.1', status: 'pass', evidence: 'AI complaint category in CRM + escalation workflow', owner: 'Customer Service', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MS-2.13.2', label: 'Appeals process for AI-influenced decisions provides timely human review and reconsideration per regulatory timelines', section: 'MEASURE 2.13.2', status: 'pass', evidence: 'Appeals workflow + SLA tracking dashboard', owner: 'Operations', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MS-2.13.3', label: 'Stakeholder feedback is collected, analyzed, and incorporated into AI system improvement cycles', section: 'MEASURE 2.13.3', status: 'pass', evidence: 'Feedback analysis reports + improvement backlog tracking', owner: 'Product', controlType: 'hybrid' },
+          { id: 'CRI-MS-2.13.1', label: 'TEVV Process Review and Continuous Improvement', section: 'MEASURE 2.13.1', status: 'not-started', evidence: 'AI complaint category in CRM + escalation workflow', owner: 'Customer Service', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MS-2.13.2', label: 'TEVV Metrics Analysis', section: 'MEASURE 2.13.2', status: 'not-started', evidence: 'Appeals workflow + SLA tracking dashboard', owner: 'Operations', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MS-2.13.3', label: 'Cost-Effectiveness and Optimization of TEVV', section: 'MEASURE 2.13.3', status: 'not-started', evidence: 'Feedback analysis reports + improvement backlog tracking', owner: 'Product', controlType: 'hybrid' },
 
           // MS-3: AI Risk Tracking - FSI Addition (7 controls)
           // MS-3.1: Risk documentation (2 controls)
-          { id: 'CRI-MS-3.1.1', label: 'AI risk inventory is maintained with complete documentation of identified risks, likelihood, impact, and mitigation status', section: 'MEASURE 3.1.1', status: 'pass', evidence: 'AI risk register + quarterly review reports', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MS-3.1.2', label: 'Risk assessment findings are documented with methodology, assumptions, limitations, and confidence levels', section: 'MEASURE 3.1.2', status: 'pass', evidence: 'Risk assessment repository + audit trail', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'CRI-MS-3.1.1', label: 'AI Risk Tracking and Resource Allocation', section: 'MEASURE 3.1.1', status: 'not-started', evidence: 'AI risk register + quarterly review reports', owner: 'Model Risk', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MS-3.1.2', label: 'AI Risk Documentation and Review', section: 'MEASURE 3.1.2', status: 'not-started', evidence: 'Risk assessment repository + audit trail', owner: 'Model Risk', controlType: 'non-technical' },
           // MS-3.2: Long-term impact evaluation (3 controls)
-          { id: 'CRI-MS-3.2.1', label: 'Long-term societal impact assessment evaluates cumulative effects of AI deployment on communities and markets', section: 'MEASURE 3.2.1', status: 'in-progress', evidence: 'Societal impact framework design', owner: 'RAI Council', controlType: 'non-technical', dueDate: '2026-10-15' },
-          { id: 'CRI-MS-3.2.2', label: 'Financial inclusion impact assessment measures AI effects on access to financial services for underserved populations', section: 'MEASURE 3.2.2', status: 'pass', evidence: 'CRA impact analysis + financial inclusion metrics', owner: 'Community Affairs', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MS-3.2.3', label: 'Systemic risk contribution assessment evaluates AI deployment effects on broader financial system stability', section: 'MEASURE 3.2.3', status: 'in-progress', evidence: 'Systemic risk framework + interconnection analysis', owner: 'Risk Management', controlType: 'non-technical', dueDate: '2026-11-01', criticality: 'critical' },
+          { id: 'CRI-MS-3.2.1', label: 'Measurement Technique Gap Analysis', section: 'MEASURE 3.2.1', status: 'not-started', evidence: 'Societal impact framework design', owner: 'RAI Council', controlType: 'non-technical', dueDate: '2026-10-15' },
+          { id: 'CRI-MS-3.2.2', label: 'Pilot Studies and Approach Refinement', section: 'MEASURE 3.2.2', status: 'not-started', evidence: 'CRA impact analysis + financial inclusion metrics', owner: 'Community Affairs', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MS-3.2.3', label: 'Long-term Impact Evaluation Framework', section: 'MEASURE 3.2.3', status: 'not-started', evidence: 'Systemic risk framework + interconnection analysis', owner: 'Risk Management', controlType: 'non-technical', dueDate: '2026-11-01', criticality: 'critical' },
           // MS-3.3: Continuous improvement (2 controls)
-          { id: 'CRI-MS-3.3.1', label: 'Lessons learned from AI incidents, near-misses, and performance issues are documented and incorporated into improvement cycles', section: 'MEASURE 3.3.1', status: 'pass', evidence: 'Incident postmortem repository + improvement tracking', owner: 'MLOps', controlType: 'non-technical' },
-          { id: 'CRI-MS-3.3.2', label: 'Continuous improvement metrics track risk reduction, control maturity, and process efficiency over time', section: 'MEASURE 3.3.2', status: 'pass', evidence: 'Maturity assessment dashboard + trend analysis', owner: 'Model Risk', controlType: 'hybrid' },
+          { id: 'CRI-MS-3.3.1', label: 'Feedback and Appeals Processes', section: 'MEASURE 3.3.1', status: 'not-started', evidence: 'Incident postmortem repository + improvement tracking', owner: 'MLOps', controlType: 'non-technical' },
+          { id: 'CRI-MS-3.3.2', label: 'Feedback Integration and Process Refinement', section: 'MEASURE 3.3.2', status: 'not-started', evidence: 'Maturity assessment dashboard + trend analysis', owner: 'Model Risk', controlType: 'hybrid' },
 
-          // MS-4: Ongoing Measurement - FSI Addition (10 controls)
+          // MS-4: Gathering Feedback on AI Measurement (11 controls)
+          //
+          // This comment read "Ongoing Measurement - FSI Addition (10 controls)". Both
+          // halves were wrong and are corrected 2026-10-24 from the published Risk and
+          // Control Matrix: MS-4 is one of CRI's own four MEASURE categories, not an AVA or
+          // FSI addition, and with MS-4.3.3 restored below the category carries 11.
           // MS-4.1: Resource allocation for tracking (4 controls)
-          { id: 'CRI-MS-4.1.1', label: 'Dedicated resources are allocated for ongoing AI risk monitoring with defined roles, responsibilities, and capacity', section: 'MEASURE 4.1.1', status: 'pass', evidence: 'Resource allocation matrix + capacity planning', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'CRI-MS-4.1.2', label: 'Budget allocation for AI risk management activities is documented and tracked with annual planning cycle', section: 'MEASURE 4.1.2', status: 'pass', evidence: 'Budget documentation + spend tracking dashboard', owner: 'Finance', controlType: 'non-technical' },
-          { id: 'CRI-MS-4.1.3', label: 'Training and skill development resources are allocated to maintain AI risk management competencies', section: 'MEASURE 4.1.3', status: 'pass', evidence: 'Training curriculum + completion tracking', owner: 'HR', controlType: 'non-technical' },
-          { id: 'CRI-MS-4.1.4', label: 'Technology infrastructure for AI monitoring is resourced with capacity planning for growth', section: 'MEASURE 4.1.4', status: 'pass', evidence: 'Infrastructure capacity plan + scaling roadmap', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch' },
+          { id: 'CRI-MS-4.1.1', label: 'Context-Specific Risk Identification', section: 'MEASURE 4.1.1', status: 'not-started', evidence: 'Resource allocation matrix + capacity planning', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'CRI-MS-4.1.2', label: 'Integration with Organizational Processes', section: 'MEASURE 4.1.2', status: 'not-started', evidence: 'Budget documentation + spend tracking dashboard', owner: 'Finance', controlType: 'non-technical' },
+          { id: 'CRI-MS-4.1.3', label: 'Incorporating Real-World Data', section: 'MEASURE 4.1.3', status: 'not-started', evidence: 'Training curriculum + completion tracking', owner: 'HR', controlType: 'non-technical' },
+          { id: 'CRI-MS-4.1.4', label: 'Validation, Testing, and Effectiveness Evaluation of AI Risk Approaches', section: 'MEASURE 4.1.4', status: 'not-started', evidence: 'Infrastructure capacity plan + scaling roadmap', owner: 'Platform', controlType: 'technical' },
           // MS-4.2: Performance change analysis (4 controls)
-          { id: 'CRI-MS-4.2.1', label: 'Data drift detection mechanisms monitor input data distribution changes with automated alerting', section: 'MEASURE 4.2.1', status: 'pass', evidence: 'SageMaker Model Monitor + drift alerts configured', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'sagemaker', criticality: 'critical' },
-          { id: 'CRI-MS-4.2.2', label: 'Concept drift detection identifies changes in target variable relationships requiring model retraining', section: 'MEASURE 4.2.2', status: 'pass', evidence: 'Concept drift monitoring + retraining triggers', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'sagemaker', criticality: 'critical' },
-          { id: 'CRI-MS-4.2.3', label: 'Performance degradation root cause analysis identifies factors contributing to model performance decline', section: 'MEASURE 4.2.3', status: 'pass', evidence: 'Root cause analysis templates + investigation reports', owner: 'Model Risk', controlType: 'hybrid' },
-          { id: 'CRI-MS-4.2.4', label: 'Revalidation triggers are defined for material changes, time-based reviews, and incident-driven assessments per SR 11-7', section: 'MEASURE 4.2.4', status: 'pass', evidence: 'Revalidation trigger matrix + automated alerts', owner: 'Model Risk', controlType: 'hybrid', autoDetectSource: 'cloudwatch', criticality: 'critical' },
-          // MS-4.3: Knowledge sharing (2 controls)
-          { id: 'CRI-MS-4.3.1', label: 'Internal knowledge sharing mechanisms disseminate AI risk insights, best practices, and lessons learned across the organization', section: 'MEASURE 4.3.1', status: 'pass', evidence: 'Knowledge base + quarterly AI risk forums', owner: 'RAI Council', controlType: 'non-technical' },
-          { id: 'CRI-MS-4.3.2', label: 'External engagement shares AI risk management experiences with industry peers, regulators, and standards bodies', section: 'MEASURE 4.3.2', status: 'pass', evidence: 'Conference participation + regulatory engagement log', owner: 'RAI Council', controlType: 'non-technical' },
+          { id: 'CRI-MS-4.2.1', label: 'Benefits and Performance Assessment', section: 'MEASURE 4.2.1', status: 'not-started', evidence: 'SageMaker Model Monitor + drift alerts configured', owner: 'MLOps', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MS-4.2.2', label: 'Performance Validation via Stakeholder Input', section: 'MEASURE 4.2.2', status: 'not-started', evidence: 'Concept drift monitoring + retraining triggers', owner: 'MLOps', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MS-4.2.3', label: 'Analysis of Performance and Trustworthiness Trends', section: 'MEASURE 4.2.3', status: 'not-started', evidence: 'Root cause analysis templates + investigation reports', owner: 'Model Risk', controlType: 'hybrid' },
+          { id: 'CRI-MS-4.2.4', label: 'Continuous Improvement of AI Trustworthiness', section: 'MEASURE 4.2.4', status: 'not-started', evidence: 'Revalidation trigger matrix + automated alerts', owner: 'Model Risk', controlType: 'hybrid', criticality: 'critical' },
+          // MS-4.3: Gathering Feedback on Real-World Performance (3 control objectives)
+          //
+          // The third was MISSING entirely until 2026-10-24 — it was the only one of CRI's
+          // published 230 that AVA's decomposition did not carry, found by diffing this
+          // checklist's ids against the Risk and Control Matrix rather than by reading.
+          // Added below. Its subject is CRI's "Knowledge Sharing and Industry Contribution":
+          // sharing measured performance findings with the broader AI community, which is
+          // narrower than the general industry engagement the row above it describes.
+          { id: 'CRI-MS-4.3.1', label: 'Stakeholder Feedback on Performance', section: 'MEASURE 4.3.1', status: 'not-started', evidence: 'Knowledge base + quarterly AI risk forums', owner: 'RAI Council', controlType: 'non-technical' },
+          { id: 'CRI-MS-4.3.2', label: 'Root Cause Analysis and Action Plans', section: 'MEASURE 4.3.2', status: 'not-started', evidence: 'Conference participation + regulatory engagement log', owner: 'RAI Council', controlType: 'non-technical' },
+          //
+          // `status: 'not-started'`, matching its 273 siblings and the other 825 controls
+          // in this file. This row was added carrying a seeded `'pass'` on the reasoning
+          // that `'not-started'` would have made it the ONLY CRI row reading "Not
+          // Assessed" out of 274, which a reader would have taken as a specific finding
+          // about this organization. That reasoning was sound about the ASYMMETRY and
+          // wrong about which way to resolve it: the fix for one honest row among 273
+          // fabricated ones is to correct the 273, not to fabricate the 274th. All of CRI
+          // now reads "Not Assessed", so no row carries an implied finding and none claims
+          // an unearned pass.
+          { id: 'CRI-MS-4.3.3', label: 'Knowledge Sharing and Industry Contribution', section: 'MEASURE 4.3.3', status: 'not-started', evidence: 'Published performance findings + industry forum contributions', owner: 'RAI Council', controlType: 'non-technical' },
         ],
       },
       {
@@ -2960,85 +3361,92 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
         controls: [
           // MG-1: AI risks prioritized, responded to, and managed (10 controls)
           // MG-1.1: Proceed/terminate decisions (2 controls)
-          { id: 'CRI-MG-1.1.1', label: 'Deployment proceed/terminate decisions informed by comprehensive risk assessment including residual risk evaluation', section: 'MANAGE 1.1.1', status: 'pass', evidence: 'Risk assessment gateway in deployment pipeline', owner: 'Model Risk', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'CRI-MG-1.1.2', label: 'Risk-benefit analysis documented with quantified trade-offs and stakeholder impact assessment', section: 'MANAGE 1.1.2', status: 'pass', evidence: 'Risk-benefit analysis template + quarterly reviews', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-MG-1.1.1', label: 'AI System Evaluation and Gap Analysis', section: 'MANAGE 1.1.1', status: 'not-started', evidence: 'Risk assessment gateway in deployment pipeline', owner: 'Model Risk', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-MG-1.1.2', label: 'Go/No-Go Decision Criteria', section: 'MANAGE 1.1.2', status: 'not-started', evidence: 'Risk-benefit analysis template + quarterly reviews', owner: 'AI Governance Council', controlType: 'non-technical', criticality: 'high' },
 
           // MG-1.2: Risk prioritization (2 controls)
-          { id: 'CRI-MG-1.2.1', label: 'Risk treatment and mitigation strategies prioritized based on impact severity and likelihood', section: 'MANAGE 1.2.1', status: 'pass', evidence: 'Risk prioritization matrix + heat maps', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-MG-1.2.2', label: 'Resource allocation for risk mitigation aligned with prioritization and organizational capacity', section: 'MANAGE 1.2.2', status: 'pass', evidence: 'Risk treatment plans in Model Registry + budget allocation', owner: 'Risk Management', controlType: 'non-technical' },
+          { id: 'CRI-MG-1.2.1', label: 'AI Risk Prioritization and Framework', section: 'MANAGE 1.2.1', status: 'not-started', evidence: 'Risk prioritization matrix + heat maps', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-MG-1.2.2', label: 'Framework Updates and Performance Monitoring', section: 'MANAGE 1.2.2', status: 'not-started', evidence: 'Risk treatment plans in Model Registry + budget allocation', owner: 'Risk Management', controlType: 'non-technical' },
 
           // MG-1.3: Response development (2 controls)
-          { id: 'CRI-MG-1.3.1', label: 'Risk response strategies documented for each identified AI risk with clear ownership and timelines', section: 'MANAGE 1.3.1', status: 'pass', evidence: 'Risk response playbooks + RACI matrix', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-MG-1.3.2', label: 'Escalation procedures defined for AI risk breaches, emerging risks, and threshold violations', section: 'MANAGE 1.3.2', status: 'pass', evidence: 'AI risk escalation matrix + automated alerts', owner: 'Risk Management', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-MG-1.3.1', label: 'Risk Response Strategy and Options', section: 'MANAGE 1.3.1', status: 'not-started', evidence: 'Risk response playbooks + RACI matrix', owner: 'Risk Management', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-MG-1.3.2', label: 'Responsibility and Decision Criteria', section: 'MANAGE 1.3.2', status: 'not-started', evidence: 'AI risk escalation matrix + automated alerts', owner: 'Risk Management', controlType: 'hybrid', criticality: 'critical' },
 
           // MG-1.4: Residual risk documentation (4 controls)
-          { id: 'CRI-MG-1.4.1', label: 'Residual risks documented and quantified after mitigation controls applied', section: 'MANAGE 1.4.1', status: 'pass', evidence: 'Residual risk register + quantification methodology', owner: 'Model Risk', controlType: 'non-technical', criticality: 'high' },
-          { id: 'CRI-MG-1.4.2', label: 'Residual risk accepted by appropriate authority (per SR 11-7 risk acceptance)', section: 'MANAGE 1.4.2', status: 'pass', evidence: 'Risk acceptance log + sign-off matrix aligned to SR 11-7', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MG-1.4.3', label: 'Residual risk monitoring thresholds established with automated breach detection', section: 'MANAGE 1.4.3', status: 'pass', evidence: 'Threshold configuration + alerting rules', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'cloudwatch' },
-          { id: 'CRI-MG-1.4.4', label: 'Periodic residual risk reassessment scheduled and documented with trend analysis', section: 'MANAGE 1.4.4', status: 'pass', evidence: 'Quarterly residual risk review + trend reports', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'CRI-MG-1.4.1', label: 'Residual Risk Documentation and Management', section: 'MANAGE 1.4.1', status: 'not-started', evidence: 'Residual risk register + quantification methodology', owner: 'Model Risk', controlType: 'non-technical', criticality: 'high' },
+          { id: 'CRI-MG-1.4.2', label: 'Guidance for Downstream Stakeholders', section: 'MANAGE 1.4.2', status: 'not-started', evidence: 'Risk acceptance log + sign-off matrix aligned to SR 26-2', owner: 'Risk Management', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MG-1.4.3', label: 'Regular Residual Risk Reviews', section: 'MANAGE 1.4.3', status: 'not-started', evidence: 'Threshold configuration + alerting rules', owner: 'MLOps', controlType: 'technical' },
+          { id: 'CRI-MG-1.4.4', label: 'Residual Risk Reporting and Feedback', section: 'MANAGE 1.4.4', status: 'not-started', evidence: 'Quarterly residual risk review + trend reports', owner: 'Model Risk', controlType: 'non-technical' },
 
           // MG-2: Benefits maximized and negative impacts minimized (12 controls)
           // MG-2.1: Resource management (3 controls)
-          { id: 'CRI-MG-2.1.1', label: 'Resources required to manage AI risks identified and allocated appropriately', section: 'MANAGE 2.1.1', status: 'pass', evidence: 'Resource allocation plan + budget tracking', owner: 'Finance', controlType: 'non-technical' },
-          { id: 'CRI-MG-2.1.2', label: 'Non-AI alternatives evaluated and documented before AI deployment with cost-benefit comparison', section: 'MANAGE 2.1.2', status: 'pass', evidence: 'Alternative analysis in business case template', owner: 'Business Units', controlType: 'non-technical' },
-          { id: 'CRI-MG-2.1.3', label: 'Resource constraints and dependencies documented with contingency plans', section: 'MANAGE 2.1.3', status: 'pass', evidence: 'Resource dependency matrix + contingency procedures', owner: 'Operations', controlType: 'non-technical' },
+          { id: 'CRI-MG-2.1.1', label: 'AI Risk Management Resource Planning', section: 'MANAGE 2.1.1', status: 'not-started', evidence: 'Resource allocation plan + budget tracking', owner: 'Finance', controlType: 'non-technical' },
+          { id: 'CRI-MG-2.1.2', label: 'Resource Allocation and Budgeting', section: 'MANAGE 2.1.2', status: 'not-started', evidence: 'Alternative analysis in business case template', owner: 'Business Units', controlType: 'non-technical' },
+          { id: 'CRI-MG-2.1.3', label: 'Resource Effectiveness Monitoring', section: 'MANAGE 2.1.3', status: 'not-started', evidence: 'Resource dependency matrix + contingency procedures', owner: 'Operations', controlType: 'non-technical' },
 
           // MG-2.2: Value sustainment (3 controls)
-          { id: 'CRI-MG-2.2.1', label: 'Value maximization strategies implemented with measurable KPIs and ongoing tracking', section: 'MANAGE 2.2.1', status: 'pass', evidence: 'AI value dashboard + ROI tracking', owner: 'Business Units', controlType: 'hybrid' },
-          { id: 'CRI-MG-2.2.2', label: 'Mechanisms in place to sustain value of deployed AI systems over time', section: 'MANAGE 2.2.2', status: 'pass', evidence: 'Value sustainment program + quarterly reviews', owner: 'Product', controlType: 'non-technical' },
-          { id: 'CRI-MG-2.2.3', label: 'Negative impact mitigation strategies in place for identified harms across stakeholder groups', section: 'MANAGE 2.2.3', status: 'pass', evidence: 'Impact mitigation playbooks + stakeholder communication plans', owner: 'RAI Council', controlType: 'non-technical' },
+          { id: 'CRI-MG-2.2.1', label: 'Ongoing AI Performance and Trustworthiness Monitoring', section: 'MANAGE 2.2.1', status: 'not-started', evidence: 'AI value dashboard + ROI tracking', owner: 'Business Units', controlType: 'hybrid' },
+          { id: 'CRI-MG-2.2.2', label: 'Feedback-Driven System Optimization', section: 'MANAGE 2.2.2', status: 'not-started', evidence: 'Value sustainment program + quarterly reviews', owner: 'Product', controlType: 'non-technical' },
+          { id: 'CRI-MG-2.2.3', label: 'Risk Control Effectiveness Review', section: 'MANAGE 2.2.3', status: 'not-started', evidence: 'Impact mitigation playbooks + stakeholder communication plans', owner: 'RAI Council', controlType: 'non-technical' },
 
           // MG-2.3: Unknown risk response (3 controls)
-          { id: 'CRI-MG-2.3.1', label: 'Mechanisms for operators/users to flag and report issues, errors, and unexpected behaviors', section: 'MANAGE 2.3.1', status: 'pass', evidence: 'Feedback and issue reporting UI + escalation workflow', owner: 'Product', controlType: 'technical' },
-          { id: 'CRI-MG-2.3.2', label: 'Unknown and emergent risk detection processes with triage and response procedures', section: 'MANAGE 2.3.2', status: 'pass', evidence: 'Emergent risk detection + triage SOP', owner: 'Risk Management', controlType: 'hybrid' },
-          { id: 'CRI-MG-2.3.3', label: 'Regular review and revision of response actions based on new information and feedback', section: 'MANAGE 2.3.3', status: 'pass', evidence: 'Response review cadence + lessons learned integration', owner: 'Operations', controlType: 'non-technical' },
+          { id: 'CRI-MG-2.3.1', label: 'Monitoring and Responding to Emergent AI Risks', section: 'MANAGE 2.3.1', status: 'not-started', evidence: 'Feedback and issue reporting UI + escalation workflow', owner: 'Product', controlType: 'technical' },
+          { id: 'CRI-MG-2.3.2', label: 'Emergent Risk Stakeholder Communication and Transparency', section: 'MANAGE 2.3.2', status: 'not-started', evidence: 'Emergent risk detection + triage SOP', owner: 'Risk Management', controlType: 'hybrid' },
+          { id: 'CRI-MG-2.3.3', label: 'AI Risk Response Team and Training', section: 'MANAGE 2.3.3', status: 'not-started', evidence: 'Response review cadence + lessons learned integration', owner: 'Operations', controlType: 'non-technical' },
 
           // MG-2.4: Disengage/deactivate mechanisms (3 controls)
-          { id: 'CRI-MG-2.4.1', label: 'Kill switch and circuit breakers available for immediate AI system shutdown with sub-minute RTO', section: 'MANAGE 2.4.1', status: 'pass', evidence: 'Emergency stop API + circuit breaker configs + drill results', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'critical' },
-          { id: 'CRI-MG-2.4.2', label: 'Rollback procedures documented, tested quarterly, and executable within defined SLA', section: 'MANAGE 2.4.2', status: 'pass', evidence: 'Rollback runbook v4 + quarterly drill results + verification checklist', owner: 'MLOps', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'CRI-MG-2.4.3', label: 'AI system deactivation and retirement procedures defined, tested, and executable within SLAs', section: 'MANAGE 2.4.3', status: 'in-progress', evidence: 'Retirement workflow design + data disposition plan', owner: 'ML Platform', dueDate: '2026-09-15', controlType: 'hybrid' },
+          { id: 'CRI-MG-2.4.1', label: 'Performance Monitoring and Action Triggers', section: 'MANAGE 2.4.1', status: 'not-started', evidence: 'Emergency stop API + circuit breaker configs + drill results', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MG-2.4.2', label: 'Disengagement Management and Post-Incident Review', section: 'MANAGE 2.4.2', status: 'not-started', evidence: 'Rollback runbook v4 + quarterly drill results + verification checklist', owner: 'MLOps', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-MG-2.4.3', label: 'Technical Mechanisms for System Shutdown / Disconnection', section: 'MANAGE 2.4.3', status: 'not-started', evidence: 'Retirement workflow design + data disposition plan', owner: 'ML Platform', dueDate: '2026-09-15', controlType: 'hybrid' },
 
           // MG-3: Third-party AI risks and benefits managed (7 controls)
           // MG-3.1: Third-party monitoring (5 controls)
-          { id: 'CRI-MG-3.1.1', label: 'Third-party AI systems monitored continuously for performance and contractual adherence', section: 'MANAGE 3.1.1', status: 'pass', evidence: 'Vendor AI monitoring dashboard + SLA tracking', owner: 'Vendor Management', controlType: 'hybrid', autoDetectSource: 'cloudwatch' },
-          { id: 'CRI-MG-3.1.2', label: 'Third-party AI compliance with organizational policies and regulatory requirements verified', section: 'MANAGE 3.1.2', status: 'pass', evidence: 'Vendor compliance attestations + audit rights', owner: 'Compliance', controlType: 'non-technical' },
-          { id: 'CRI-MG-3.1.3', label: 'Third-party AI risk assessments conducted and documented per vendor risk management policy', section: 'MANAGE 3.1.3', status: 'pass', evidence: 'Vendor AI risk assessments + annual reviews', owner: 'Vendor Management', controlType: 'non-technical' },
-          { id: 'CRI-MG-3.1.4', label: 'Third-party AI incident notification and response coordination procedures established', section: 'MANAGE 3.1.4', status: 'pass', evidence: 'Vendor incident notification clauses + coordination playbook', owner: 'Operations', controlType: 'non-technical' },
-          { id: 'CRI-MG-3.1.5', label: 'Third-party AI data handling and privacy practices verified and monitored', section: 'MANAGE 3.1.5', status: 'pass', evidence: 'Data processing agreements + privacy audit results', owner: 'Privacy', controlType: 'non-technical' },
+          { id: 'CRI-MG-3.1.1', label: 'Third-Party Practitioner Training and Collaboration', section: 'MANAGE 3.1.1', status: 'not-started', evidence: 'Vendor AI monitoring dashboard + SLA tracking', owner: 'Vendor Management', controlType: 'hybrid' },
+          { id: 'CRI-MG-3.1.2', label: 'Vendor Risk and Compliance Assessments', section: 'MANAGE 3.1.2', status: 'not-started', evidence: 'Vendor compliance attestations + audit rights', owner: 'Compliance', controlType: 'non-technical' },
+          { id: 'CRI-MG-3.1.3', label: 'Dependency, Aggregate, and Concentration Risk', section: 'MANAGE 3.1.3', status: 'not-started', evidence: 'Vendor AI risk assessments + annual reviews', owner: 'Vendor Management', controlType: 'non-technical' },
+          { id: 'CRI-MG-3.1.4', label: 'Shared Responsibility', section: 'MANAGE 3.1.4', status: 'not-started', evidence: 'Vendor incident notification clauses + coordination playbook', owner: 'Operations', controlType: 'non-technical' },
+          { id: 'CRI-MG-3.1.5', label: 'Third-Party AI Risk Monitoring', section: 'MANAGE 3.1.5', status: 'not-started', evidence: 'Data processing agreements + privacy audit results', owner: 'Privacy', controlType: 'non-technical' },
 
           // MG-3.2: Pre-trained model monitoring (2 controls)
-          { id: 'CRI-MG-3.2.1', label: 'Pre-trained and foundation models evaluated for performance, bias, and security before deployment', section: 'MANAGE 3.2.1', status: 'pass', evidence: 'Foundation model eval reports + AI-BOM', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
-          { id: 'CRI-MG-3.2.2', label: 'Pre-trained model provenance tracking, license compliance, and version management maintained', section: 'MANAGE 3.2.2', status: 'pass', evidence: 'Foundation model oversight register + license tracking', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents' },
+          { id: 'CRI-MG-3.2.1', label: 'Model Risk and Remediation Protocols', section: 'MANAGE 3.2.1', status: 'not-started', evidence: 'Foundation model eval reports + AI-BOM', owner: 'ML Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MG-3.2.2', label: 'Performance Deviation Detection', section: 'MANAGE 3.2.2', status: 'not-started', evidence: 'Foundation model oversight register + license tracking', owner: 'ML Platform', controlType: 'technical' },
 
           // MG-4: Response, recovery, and communication plans documented and monitored (14 controls)
           // MG-4.1: Post-deployment monitoring (6 controls)
-          { id: 'CRI-MG-4.1.1', label: 'Post-deployment monitoring plans implemented with defined thresholds and escalation', section: 'MANAGE 4.1.1', status: 'pass', evidence: 'Production monitoring stack + PagerDuty integration', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'cloudwatch', criticality: 'critical' },
-          { id: 'CRI-MG-4.1.2', label: 'User feedback capture mechanisms in place with analysis and response procedures', section: 'MANAGE 4.1.2', status: 'pass', evidence: 'Feedback collection pipeline + sentiment analysis', owner: 'Product', controlType: 'technical' },
-          { id: 'CRI-MG-4.1.3', label: 'Model performance degradation detection with automated alerts and response triggers', section: 'MANAGE 4.1.3', status: 'pass', evidence: 'Performance monitoring + degradation alerts', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'sagemaker' },
-          { id: 'CRI-MG-4.1.4', label: 'Canary deployments required for production AI model updates with automated rollback triggers', section: 'MANAGE 4.1.4', status: 'pass', evidence: 'Canary deployment pipeline + automated health checks', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'bedrock-agents' },
-          { id: 'CRI-MG-4.1.5', label: 'A/B testing governance with statistical significance requirements and experiment tracking', section: 'MANAGE 4.1.5', status: 'in-progress', evidence: 'A/B testing governance framework + experiment registry', owner: 'Data Science', dueDate: '2026-08-30', controlType: 'non-technical' },
-          { id: 'CRI-MG-4.1.6', label: 'Outcome monitoring compares actual results against predictions with variance analysis', section: 'MANAGE 4.1.6', status: 'pass', evidence: 'Backtesting reports + outcome tracking dashboard', owner: 'Model Risk', controlType: 'technical', autoDetectSource: 'cloudwatch' },
+          { id: 'CRI-MG-4.1.1', label: 'Post-deployment Oversight', section: 'MANAGE 4.1.1', status: 'not-started', evidence: 'Production monitoring stack + PagerDuty integration', owner: 'MLOps', controlType: 'technical', criticality: 'critical' },
+          { id: 'CRI-MG-4.1.2', label: 'AI Vulnerability and Security Review', section: 'MANAGE 4.1.2', status: 'not-started', evidence: 'Feedback collection pipeline + sentiment analysis', owner: 'Product', controlType: 'technical' },
+          { id: 'CRI-MG-4.1.3', label: 'AI Application and Update Management', section: 'MANAGE 4.1.3', status: 'not-started', evidence: 'Performance monitoring + degradation alerts', owner: 'MLOps', controlType: 'technical' },
+          { id: 'CRI-MG-4.1.4', label: 'Change Management for AI Systems', section: 'MANAGE 4.1.4', status: 'not-started', evidence: 'Canary deployment pipeline + automated health checks', owner: 'MLOps', controlType: 'technical' },
+          { id: 'CRI-MG-4.1.5', label: 'Safety Metrics and Incident Response', section: 'MANAGE 4.1.5', status: 'not-started', evidence: 'A/B testing governance framework + experiment registry', owner: 'Data Science', dueDate: '2026-08-30', controlType: 'non-technical' },
+          { id: 'CRI-MG-4.1.6', label: 'AI Incident Response and Recovery Procedures', section: 'MANAGE 4.1.6', status: 'not-started', evidence: 'Backtesting reports + outcome tracking dashboard', owner: 'Model Risk', controlType: 'technical' },
 
           // MG-4.2: Continual improvement (3 controls)
-          { id: 'CRI-MG-4.2.1', label: 'Measurable activities support response and recovery with defined metrics and SLAs', section: 'MANAGE 4.2.1', status: 'pass', evidence: 'Incident response metrics + SLA tracking', owner: 'Security', controlType: 'hybrid' },
-          { id: 'CRI-MG-4.2.2', label: 'Lessons learned from incidents incorporated into policies, procedures, and controls', section: 'MANAGE 4.2.2', status: 'pass', evidence: 'Post-incident reviews + control updates', owner: 'Operations', controlType: 'non-technical' },
-          { id: 'CRI-MG-4.2.3', label: 'Feedback loops from production operations inform model improvement and risk updates', section: 'MANAGE 4.2.3', status: 'pass', evidence: 'Feedback collection pipeline + model update workflow', owner: 'MLOps', controlType: 'technical', autoDetectSource: 'sagemaker' },
+          { id: 'CRI-MG-4.2.1', label: 'Content Lineage and Provenance Training', section: 'MANAGE 4.2.1', status: 'not-started', evidence: 'Incident response metrics + SLA tracking', owner: 'Security', controlType: 'hybrid' },
+          { id: 'CRI-MG-4.2.2', label: 'Stakeholder Engagement for Improvement', section: 'MANAGE 4.2.2', status: 'not-started', evidence: 'Post-incident reviews + control updates', owner: 'Operations', controlType: 'non-technical' },
+          { id: 'CRI-MG-4.2.3', label: 'Feedback Integration and Continuous Improvement', section: 'MANAGE 4.2.3', status: 'not-started', evidence: 'Feedback collection pipeline + model update workflow', owner: 'MLOps', controlType: 'technical' },
 
           // MG-4.3: Incident communication (5 controls)
-          { id: 'CRI-MG-4.3.1', label: 'Incident response playbooks specific to AI system failures with defined roles and steps', section: 'MANAGE 4.3.1', status: 'pass', evidence: 'AI IR playbook v4 + tabletop exercise results + lessons learned', owner: 'Operations', controlType: 'hybrid', criticality: 'critical' },
-          { id: 'CRI-MG-4.3.2', label: 'Business continuity plans address AI system failures including degradation modes and fallbacks', section: 'MANAGE 4.3.2', status: 'pass', evidence: 'BCP appendix for AI systems + annual BCP test results', owner: 'Operations', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MG-4.3.3', label: 'Regulatory notification procedures for material AI incidents (SR 26-2 alignment)', section: 'MANAGE 4.3.3', status: 'pass', evidence: 'Regulatory notification playbook + SR 26-2 mapping', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MG-4.3.4', label: 'Stakeholder communication procedures for AI failures including notification templates', section: 'MANAGE 4.3.4', status: 'pass', evidence: 'AI incident communication plan + notification templates', owner: 'Communications', controlType: 'non-technical', criticality: 'critical' },
-          { id: 'CRI-MG-4.3.5', label: 'Documentation maintained throughout AI system lifecycle with version control and audit trail', section: 'MANAGE 4.3.5', status: 'pass', evidence: 'Lifecycle documentation in Model Registry + retention policy', owner: 'ML Platform', controlType: 'hybrid' },
+          { id: 'CRI-MG-4.3.1', label: 'System-Specific Incident Processes', section: 'MANAGE 4.3.1', status: 'not-started', evidence: 'AI IR playbook v4 + tabletop exercise results + lessons learned', owner: 'Operations', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'CRI-MG-4.3.2', label: 'Centralized Incident Repository and Analysis', section: 'MANAGE 4.3.2', status: 'not-started', evidence: 'BCP appendix for AI systems + annual BCP test results', owner: 'Operations', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MG-4.3.3', label: 'Incident Communication and Reporting', section: 'MANAGE 4.3.3', status: 'not-started', evidence: 'Regulatory notification playbook + SR 26-2 mapping', owner: 'Compliance', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MG-4.3.4', label: 'Incident Response and Recovery Updates', section: 'MANAGE 4.3.4', status: 'not-started', evidence: 'AI incident communication plan + notification templates', owner: 'Communications', controlType: 'non-technical', criticality: 'critical' },
+          { id: 'CRI-MG-4.3.5', label: 'Authorized Information Sharing and Lessons Learned', section: 'MANAGE 4.3.5', status: 'not-started', evidence: 'Lifecycle documentation in Model Registry + retention policy', owner: 'ML Platform', controlType: 'hybrid' },
         ],
       },
     ],
   },
   {
+    // FACT-CHECKED 2026-10-23 against OSFI; full record in ./osfiE23Provenance.ts. The
+    // name said "(2025)" and the description said "effective January 1, 2025". OSFI
+    // designates this guideline by its EFFECTIVE year, 2027, and publishes no January 2025
+    // date at all: it was published 2025-09-11 and takes effect 2027-05-01. Because this
+    // array generates `backend/src/data/compliance_catalog.json`, the wrong year was also
+    // the framework name the API served. Regenerate after editing:
+    //   cd platform/control_plane/frontend && node scripts/generate-compliance-catalog.mjs
     id: 'osfi-e23',
-    name: 'OSFI E-23 — Model Risk Management (2025)',
+    name: 'OSFI E-23 — Model Risk Management (2027)',
     shortName: 'OSFI E-23',
-    description: 'OSFI Guideline E-23 (Canada), Model Risk Management — effective January 1, 2025. A principles-based guideline for FRFIs covering governance, model lifecycle (development, validation, implementation, monitoring), and model inventory requirements (Appendix 1).',
+    description: 'OSFI Guideline E-23 (Canada), Model Risk Management (2027) — published 2025-09-11, effective 2027-05-01 for all FRFIs. A principles-based guideline covering governance, the model lifecycle (development, validation, implementation, monitoring), and model information tracking (Appendix 1). The 26 controls below are AVA\'s decomposition of its outcomes; the guideline\'s own headings are lettered A to D and it enumerates no numbered control set.',
     color: '#059669',
     lastAudit: '2026-03-15',
     nextAudit: '2026-09-15',
@@ -3046,57 +3454,57 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
       {
         name: 'Governance & Accountability',
         controls: [
-          { id: 'E23-GOV-1', label: 'Board and senior management oversight of model risk with clear accountability', section: 'Section 2: Governance', status: 'pass', evidence: 'Board MRM charter + CRO accountability', owner: 'Board / Risk Committee', controlType: 'non-technical' },
-          { id: 'E23-GOV-2', label: 'Enterprise-wide model risk management framework', section: 'Section 2: Governance', status: 'pass', evidence: 'MRM Policy v3.0 + procedures', owner: 'Risk Management', controlType: 'non-technical' },
-          { id: 'E23-GOV-3', label: 'Three lines of defense structure (business ownership, risk oversight, audit assurance)', section: 'Section 2: Governance', status: 'pass', evidence: 'RACI matrix + 3LoD operating model', owner: 'Risk Management', controlType: 'non-technical' },
-          { id: 'E23-GOV-4', label: 'Model risk appetite statement aligned to enterprise risk appetite', section: 'Section 2: Governance', status: 'pass', evidence: 'Board-approved MRA statement', owner: 'Board / Risk Committee', controlType: 'non-technical' },
+          { id: 'E23-GOV-1', label: 'Board and senior management oversight of model risk with clear accountability', section: 'E-23 §B.1-B.2', status: 'not-started', evidence: 'Board MRM charter + CRO accountability', owner: 'Board / Risk Committee', controlType: 'non-technical' },
+          { id: 'E23-GOV-2', label: 'Enterprise-wide model risk management framework', section: 'E-23 §B.1-B.2', status: 'not-started', evidence: 'MRM Policy v3.0 + procedures', owner: 'Risk Management', controlType: 'non-technical' },
+          { id: 'E23-GOV-3', label: 'Three lines of defense structure (business ownership, risk oversight, audit assurance)', section: 'E-23 §B.1-B.2', status: 'not-started', evidence: 'RACI matrix + 3LoD operating model', owner: 'Risk Management', controlType: 'non-technical' },
+          { id: 'E23-GOV-4', label: 'Model risk appetite statement aligned to enterprise risk appetite', section: 'E-23 §B.1-B.2', status: 'not-started', evidence: 'Board-approved MRA statement', owner: 'Board / Risk Committee', controlType: 'non-technical' },
         ],
       },
       {
         name: 'Model Development',
         controls: [
-          { id: 'E23-DEV-1', label: 'Model rationale, methodology, and assumptions documented', section: 'Section 3: Development', status: 'pass', evidence: 'Model cards + technical documentation', owner: 'ML Platform', controlType: 'hybrid' },
-          { id: 'E23-DEV-2', label: 'Data quality, relevance, and representativeness assessed', section: 'Section 3: Development', status: 'pass', evidence: 'Data quality reports + lineage', owner: 'Data Engineering', controlType: 'technical' },
-          { id: 'E23-DEV-3', label: 'Model tiering based on materiality, complexity, and usage', section: 'Section 3: Development', status: 'pass', evidence: 'Tiering methodology + risk ratings', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'E23-DEV-4', label: 'AI/ML-specific risks addressed (explainability, drift, third-party models)', section: 'Section 3: Development', status: 'in-progress', evidence: 'Explainability module + vendor assessments', owner: 'ML Platform', dueDate: '2026-08-01', controlType: 'hybrid' },
+          { id: 'E23-DEV-1', label: 'Model rationale, methodology, and assumptions documented', section: 'E-23 §D.2 Development', status: 'not-started', evidence: 'Model cards + technical documentation', owner: 'ML Platform', controlType: 'hybrid' },
+          { id: 'E23-DEV-2', label: 'Data quality, relevance, and representativeness assessed', section: 'E-23 §D.2 Development', status: 'not-started', evidence: 'Data quality reports + lineage', owner: 'Data Engineering', controlType: 'technical' },
+          { id: 'E23-DEV-3', label: 'Model tiering based on materiality, complexity, and usage', section: 'E-23 §D.2 Development', status: 'not-started', evidence: 'Tiering methodology + risk ratings', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'E23-DEV-4', label: 'AI/ML-specific risks addressed (explainability, drift, third-party models)', section: 'E-23 §D.2 Development', status: 'not-started', evidence: 'Explainability module + vendor assessments', owner: 'ML Platform', dueDate: '2026-08-01', controlType: 'hybrid' },
         ],
       },
       {
         name: 'Model Validation',
         controls: [
-          { id: 'E23-VAL-1', label: 'Independent validation by qualified personnel', section: 'Section 4: Validation', status: 'pass', evidence: 'MRM team qualifications + independence attestation', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'E23-VAL-2', label: 'Validation scope: conceptual soundness, outcomes analysis, benchmarking', section: 'Section 4: Validation', status: 'pass', evidence: 'Validation framework + templates', owner: 'Model Risk', controlType: 'hybrid' },
-          { id: 'E23-VAL-3', label: 'Validation frequency proportionate to model tier and materiality', section: 'Section 4: Validation', status: 'pass', evidence: 'Validation schedule by tier', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'E23-VAL-4', label: 'Validation findings documented and remediated', section: 'Section 4: Validation', status: 'pass', evidence: 'Validation reports + issue tracker', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'E23-VAL-1', label: 'Independent validation by qualified personnel', section: 'E-23 §D.2 Model review', status: 'not-started', evidence: 'MRM team qualifications + independence attestation', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'E23-VAL-2', label: 'Validation scope: conceptual soundness, outcomes analysis, benchmarking', section: 'E-23 §D.2 Model review', status: 'not-started', evidence: 'Validation framework + templates', owner: 'Model Risk', controlType: 'hybrid' },
+          { id: 'E23-VAL-3', label: 'Validation frequency proportionate to model tier and materiality', section: 'E-23 §D.2 Model review', status: 'not-started', evidence: 'Validation schedule by tier', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'E23-VAL-4', label: 'Validation findings documented and remediated', section: 'E-23 §D.2 Model review', status: 'not-started', evidence: 'Validation reports + issue tracker', owner: 'Model Risk', controlType: 'non-technical' },
         ],
       },
       {
         name: 'Model Implementation',
         controls: [
-          { id: 'E23-IMP-1', label: 'Formal approval process before production deployment', section: 'Section 5: Implementation', status: 'pass', evidence: 'MRM Committee sign-off workflow', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'E23-IMP-2', label: 'Implementation controls and testing', section: 'Section 5: Implementation', status: 'pass', evidence: 'UAT + production validation', owner: 'ML Platform', controlType: 'technical' },
-          { id: 'E23-IMP-3', label: 'Model change management and version control', section: 'Section 5: Implementation', status: 'pass', evidence: 'MLOps versioning + change log', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'E23-IMP-1', label: 'Formal approval process before production deployment', section: 'E-23 §D.2 Approval & deployment', status: 'not-started', evidence: 'MRM Committee sign-off workflow', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'E23-IMP-2', label: 'Implementation controls and testing', section: 'E-23 §D.2 Approval & deployment', status: 'not-started', evidence: 'UAT + production validation', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'E23-IMP-3', label: 'Model change management and version control', section: 'E-23 §D.2 Approval & deployment', status: 'not-started', evidence: 'MLOps versioning + change log', owner: 'ML Platform', controlType: 'technical' },
         ],
       },
       {
         name: 'Ongoing Monitoring',
         controls: [
-          { id: 'E23-MON-1', label: 'Continuous performance monitoring against defined thresholds', section: 'Section 6: Monitoring', status: 'pass', evidence: 'Drift monitoring + KPI dashboards', owner: 'Model Risk', controlType: 'technical' },
-          { id: 'E23-MON-2', label: 'Trigger-based re-validation when thresholds breached', section: 'Section 6: Monitoring', status: 'pass', evidence: 'Alert rules + escalation procedures', owner: 'Model Risk', controlType: 'hybrid' },
-          { id: 'E23-MON-3', label: 'Model limitations and exceptions documented and tracked', section: 'Section 6: Monitoring', status: 'pass', evidence: 'Limitation register + exception log', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'E23-MON-4', label: 'Model retirement/decommissioning process', section: 'Section 6: Monitoring', status: 'in-progress', evidence: 'Retirement workflow WIP', owner: 'ML Platform', dueDate: '2026-09-01', controlType: 'hybrid' },
+          { id: 'E23-MON-1', label: 'Continuous performance monitoring against defined thresholds', section: 'E-23 §D.2 Monitoring', status: 'not-started', evidence: 'Drift monitoring + KPI dashboards', owner: 'Model Risk', controlType: 'technical' },
+          { id: 'E23-MON-2', label: 'Trigger-based re-validation when thresholds breached', section: 'E-23 §D.2 Monitoring', status: 'not-started', evidence: 'Alert rules + escalation procedures', owner: 'Model Risk', controlType: 'hybrid' },
+          { id: 'E23-MON-3', label: 'Model limitations and exceptions documented and tracked', section: 'E-23 §D.2 Monitoring', status: 'not-started', evidence: 'Limitation register + exception log', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'E23-MON-4', label: 'Model retirement/decommissioning process', section: 'E-23 §D.2 Monitoring', status: 'not-started', evidence: 'Retirement workflow WIP', owner: 'ML Platform', dueDate: '2026-09-01', controlType: 'hybrid' },
         ],
       },
       {
-        name: 'Appendix 1: Model Inventory',
+        name: 'Appendix 1: Information tracking for models',
         controls: [
-          { id: 'E23-INV-1', label: 'Model identification (unique ID, name, version)', section: 'Appendix 1', status: 'pass', evidence: 'Model Registry ID fields', owner: 'ML Platform', controlType: 'technical' },
-          { id: 'E23-INV-2', label: 'Model ownership (business owner, developer, validator)', section: 'Appendix 1', status: 'pass', evidence: 'Owner fields in registry', owner: 'Business Units', controlType: 'non-technical' },
-          { id: 'E23-INV-3', label: 'Model tier and risk rating', section: 'Appendix 1', status: 'pass', evidence: 'Tier classification field', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'E23-INV-4', label: 'Model purpose and intended use', section: 'Appendix 1', status: 'pass', evidence: 'Use-case documentation', owner: 'Business Units', controlType: 'non-technical' },
-          { id: 'E23-INV-5', label: 'Upstream/downstream dependencies', section: 'Appendix 1', status: 'pass', evidence: 'Dependency graph', owner: 'ML Platform', controlType: 'technical' },
-          { id: 'E23-INV-6', label: 'Performance metrics and thresholds', section: 'Appendix 1', status: 'pass', evidence: 'KPI catalog per model', owner: 'Model Risk', controlType: 'hybrid' },
-          { id: 'E23-INV-7', label: 'Known limitations and compensating controls', section: 'Appendix 1', status: 'pass', evidence: 'Limitation field + controls mapping', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'E23-INV-1', label: 'Model identification (unique ID, name, version)', section: 'Appendix 1', status: 'not-started', evidence: 'Model Registry ID fields', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'E23-INV-2', label: 'Model ownership (business owner, developer, validator)', section: 'Appendix 1', status: 'not-started', evidence: 'Owner fields in registry', owner: 'Business Units', controlType: 'non-technical' },
+          { id: 'E23-INV-3', label: 'Model tier and risk rating', section: 'Appendix 1', status: 'not-started', evidence: 'Tier classification field', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'E23-INV-4', label: 'Model purpose and intended use', section: 'Appendix 1', status: 'not-started', evidence: 'Use-case documentation', owner: 'Business Units', controlType: 'non-technical' },
+          { id: 'E23-INV-5', label: 'Upstream/downstream dependencies', section: 'Appendix 1', status: 'not-started', evidence: 'Dependency graph', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'E23-INV-6', label: 'Performance metrics and thresholds', section: 'Appendix 1', status: 'not-started', evidence: 'KPI catalog per model', owner: 'Model Risk', controlType: 'hybrid' },
+          { id: 'E23-INV-7', label: 'Known limitations and compensating controls', section: 'Appendix 1', status: 'not-started', evidence: 'Limitation field + controls mapping', owner: 'Model Risk', controlType: 'non-technical' },
         ],
       },
     ],
@@ -3114,143 +3522,143 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
       {
         name: 'Clause 4: Context of the Organization',
         controls: [
-          { id: 'ISO-4.1', label: 'Understanding the organization and its context', section: 'Cl. 4.1', status: 'pass', evidence: 'Context analysis', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'ISO-4.2', label: 'Understanding the needs and expectations of interested parties', section: 'Cl. 4.2', status: 'pass', evidence: 'Stakeholder analysis', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'ISO-4.3', label: 'Determining the scope of the AI management system', section: 'Cl. 4.3', status: 'pass', evidence: 'AIMS scope statement', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'ISO-4.4', label: 'AI management system', section: 'Cl. 4.4', status: 'pass', evidence: 'AIMS documentation', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-4.1', label: 'Understanding the organization and its context', section: 'Cl. 4.1', status: 'not-started', evidence: 'Context analysis', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-4.2', label: 'Understanding the needs and expectations of interested parties', section: 'Cl. 4.2', status: 'not-started', evidence: 'Stakeholder analysis', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-4.3', label: 'Determining the scope of the AI management system', section: 'Cl. 4.3', status: 'not-started', evidence: 'AIMS scope statement', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-4.4', label: 'AI management system', section: 'Cl. 4.4', status: 'not-started', evidence: 'AIMS documentation', owner: 'AI Governance Council', controlType: 'non-technical' },
         ],
       },
       {
         name: 'Clause 5: Leadership',
         controls: [
-          { id: 'ISO-5.1', label: 'Leadership and commitment', section: 'Cl. 5.1', status: 'pass', evidence: 'Executive sponsorship', owner: 'C-Suite', controlType: 'non-technical' },
-          { id: 'ISO-5.2', label: 'AI policy', section: 'Cl. 5.2', status: 'pass', evidence: 'AI Policy v2.0', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'ISO-5.3', label: 'Organizational roles, responsibilities and authorities', section: 'Cl. 5.3', status: 'pass', evidence: 'RACI matrix', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-5.1', label: 'Leadership and commitment', section: 'Cl. 5.1', status: 'not-started', evidence: 'Executive sponsorship', owner: 'C-Suite', controlType: 'non-technical' },
+          { id: 'ISO-5.2', label: 'AI policy', section: 'Cl. 5.2', status: 'not-started', evidence: 'AI Policy v2.0', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-5.3', label: 'Organizational roles, responsibilities and authorities', section: 'Cl. 5.3', status: 'not-started', evidence: 'RACI matrix', owner: 'AI Governance Council', controlType: 'non-technical' },
         ],
       },
       {
         name: 'Clause 6: Planning',
         controls: [
-          { id: 'ISO-6.1', label: 'Actions to address risks and opportunities', section: 'Cl. 6.1', status: 'pass', evidence: 'AI risk register', owner: 'Risk Management', controlType: 'non-technical' },
-          { id: 'ISO-6.2', label: 'AI objectives and planning to achieve them', section: 'Cl. 6.2', status: 'pass', evidence: 'AIMS objectives + OKR tracking', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-6.1', label: 'Actions to address risks and opportunities', section: 'Cl. 6.1', status: 'not-started', evidence: 'AI risk register', owner: 'Risk Management', controlType: 'non-technical' },
+          { id: 'ISO-6.2', label: 'AI objectives and planning to achieve them', section: 'Cl. 6.2', status: 'not-started', evidence: 'AIMS objectives + OKR tracking', owner: 'AI Governance Council', controlType: 'non-technical' },
         ],
       },
       {
         name: 'Clause 7: Support',
         controls: [
-          { id: 'ISO-7.1', label: 'Resources', section: 'Cl. 7.1', status: 'pass', evidence: 'Budget allocation + staffing', owner: 'Finance', controlType: 'non-technical' },
-          { id: 'ISO-7.2', label: 'Competence', section: 'Cl. 7.2', status: 'pass', evidence: 'Skills matrix + certifications', owner: 'HR', controlType: 'non-technical' },
-          { id: 'ISO-7.3', label: 'Awareness', section: 'Cl. 7.3', status: 'in-progress', evidence: 'Training completion 78%', owner: 'L&D', dueDate: '2026-08-30', controlType: 'non-technical' },
-          { id: 'ISO-7.4', label: 'Communication', section: 'Cl. 7.4', status: 'pass', evidence: 'Internal/external communication plan', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'ISO-7.5', label: 'Documented information', section: 'Cl. 7.5', status: 'pass', evidence: 'Document management system', owner: 'Compliance', controlType: 'non-technical' },
+          { id: 'ISO-7.1', label: 'Resources', section: 'Cl. 7.1', status: 'not-started', evidence: 'Budget allocation + staffing', owner: 'Finance', controlType: 'non-technical' },
+          { id: 'ISO-7.2', label: 'Competence', section: 'Cl. 7.2', status: 'not-started', evidence: 'Skills matrix + certifications', owner: 'HR', controlType: 'non-technical' },
+          { id: 'ISO-7.3', label: 'Awareness', section: 'Cl. 7.3', status: 'not-started', evidence: 'Training completion 78%', owner: 'L&D', dueDate: '2026-08-30', controlType: 'non-technical' },
+          { id: 'ISO-7.4', label: 'Communication', section: 'Cl. 7.4', status: 'not-started', evidence: 'Internal/external communication plan', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-7.5', label: 'Documented information', section: 'Cl. 7.5', status: 'not-started', evidence: 'Document management system', owner: 'Compliance', controlType: 'non-technical' },
         ],
       },
       {
         name: 'Clause 8: Operation',
         controls: [
-          { id: 'ISO-8.1', label: 'Operational planning and control', section: 'Cl. 8.1', status: 'pass', evidence: 'Operations manual', owner: 'Operations', controlType: 'hybrid' },
-          { id: 'ISO-8.2', label: 'AI risk assessment', section: 'Cl. 8.2', status: 'pass', evidence: 'Risk assessments per system', owner: 'Risk Management', controlType: 'hybrid' },
-          { id: 'ISO-8.3', label: 'AI risk treatment', section: 'Cl. 8.3', status: 'pass', evidence: 'Risk treatment plans', owner: 'Risk Management', controlType: 'hybrid' },
-          { id: 'ISO-8.4', label: 'AI system impact assessment', section: 'Cl. 8.4', status: 'pass', evidence: 'Impact assessments', owner: 'RAI Council', controlType: 'hybrid' },
+          { id: 'ISO-8.1', label: 'Operational planning and control', section: 'Cl. 8.1', status: 'not-started', evidence: 'Operations manual', owner: 'Operations', controlType: 'hybrid' },
+          { id: 'ISO-8.2', label: 'AI risk assessment', section: 'Cl. 8.2', status: 'not-started', evidence: 'Risk assessments per system', owner: 'Risk Management', controlType: 'hybrid' },
+          { id: 'ISO-8.3', label: 'AI risk treatment', section: 'Cl. 8.3', status: 'not-started', evidence: 'Risk treatment plans', owner: 'Risk Management', controlType: 'hybrid' },
+          { id: 'ISO-8.4', label: 'AI system impact assessment', section: 'Cl. 8.4', status: 'not-started', evidence: 'Impact assessments', owner: 'RAI Council', controlType: 'hybrid' },
         ],
       },
       {
         name: 'Clause 9: Performance Evaluation',
         controls: [
-          { id: 'ISO-9.1', label: 'Monitoring, measurement, analysis and evaluation', section: 'Cl. 9.1', status: 'pass', evidence: 'KPI dashboards', owner: 'AI Governance Council', controlType: 'hybrid' },
-          { id: 'ISO-9.2', label: 'Internal audit', section: 'Cl. 9.2', status: 'pass', evidence: 'Audit report Q1', owner: 'Internal Audit', controlType: 'non-technical' },
-          { id: 'ISO-9.3', label: 'Management review', section: 'Cl. 9.3', status: 'pass', evidence: 'Review minutes', owner: 'C-Suite', controlType: 'non-technical' },
+          { id: 'ISO-9.1', label: 'Monitoring, measurement, analysis and evaluation', section: 'Cl. 9.1', status: 'not-started', evidence: 'KPI dashboards', owner: 'AI Governance Council', controlType: 'hybrid' },
+          { id: 'ISO-9.2', label: 'Internal audit', section: 'Cl. 9.2', status: 'not-started', evidence: 'Audit report Q1', owner: 'Internal Audit', controlType: 'non-technical' },
+          { id: 'ISO-9.3', label: 'Management review', section: 'Cl. 9.3', status: 'not-started', evidence: 'Review minutes', owner: 'C-Suite', controlType: 'non-technical' },
         ],
       },
       {
         name: 'Clause 10: Improvement',
         controls: [
-          { id: 'ISO-10.1', label: 'Continual improvement', section: 'Cl. 10.1', status: 'pass', evidence: 'Improvement log', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'ISO-10.2', label: 'Nonconformity and corrective action', section: 'Cl. 10.2', status: 'pass', evidence: 'CAR tracking', owner: 'Quality', controlType: 'non-technical' },
+          { id: 'ISO-10.1', label: 'Continual improvement', section: 'Cl. 10.1', status: 'not-started', evidence: 'Improvement log', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-10.2', label: 'Nonconformity and corrective action', section: 'Cl. 10.2', status: 'not-started', evidence: 'CAR tracking', owner: 'Quality', controlType: 'non-technical' },
         ],
       },
       // === ANNEX A: REFERENCE CONTROL OBJECTIVES AND CONTROLS (38 controls) ===
       {
         name: 'A.2: AI Policies (2 controls)',
         controls: [
-          { id: 'ISO-A.2.2', label: 'AI policy for AI system development', section: 'A.2.2', status: 'pass', evidence: 'AI development policy', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'ISO-A.2.3', label: 'AI policy for responsible use of AI', section: 'A.2.3', status: 'pass', evidence: 'Responsible AI policy published', owner: 'Communications', controlType: 'non-technical' },
+          { id: 'ISO-A.2.2', label: 'AI policy for AI system development', section: 'A.2.2', status: 'not-started', evidence: 'AI development policy', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-A.2.3', label: 'AI policy for responsible use of AI', section: 'A.2.3', status: 'not-started', evidence: 'Responsible AI policy published', owner: 'Communications', controlType: 'non-technical' },
         ],
       },
       {
         name: 'A.3: Internal Organization (2 controls)',
         controls: [
-          { id: 'ISO-A.3.2', label: 'Roles and responsibilities', section: 'A.3.2', status: 'pass', evidence: 'RACI matrix + job descriptions', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'ISO-A.3.3', label: 'Reporting of concerns', section: 'A.3.3', status: 'pass', evidence: 'Concern reporting channel', owner: 'Internal Audit', controlType: 'non-technical' },
+          { id: 'ISO-A.3.2', label: 'Roles and responsibilities', section: 'A.3.2', status: 'not-started', evidence: 'RACI matrix + job descriptions', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-A.3.3', label: 'Reporting of concerns', section: 'A.3.3', status: 'not-started', evidence: 'Concern reporting channel', owner: 'Internal Audit', controlType: 'non-technical' },
         ],
       },
       {
         name: 'A.4: Resources for AI Systems (5 controls)',
         controls: [
-          { id: 'ISO-A.4.2', label: 'Allocation of resources', section: 'A.4.2', status: 'pass', evidence: 'Resource allocation plan', owner: 'Finance', controlType: 'non-technical' },
-          { id: 'ISO-A.4.3', label: 'AI system competence', section: 'A.4.3', status: 'pass', evidence: 'Skills matrix + certifications', owner: 'HR', controlType: 'non-technical' },
-          { id: 'ISO-A.4.4', label: 'Awareness of individuals working under the organization\'s control', section: 'A.4.4', status: 'in-progress', evidence: 'Training completion 78%', owner: 'L&D', dueDate: '2026-08-30', controlType: 'non-technical' },
-          { id: 'ISO-A.4.5', label: 'Infrastructure and tools', section: 'A.4.5', status: 'pass', evidence: 'Infrastructure inventory', owner: 'Platform', controlType: 'technical' },
-          { id: 'ISO-A.4.6', label: 'Availability of AI system documentation', section: 'A.4.6', status: 'pass', evidence: 'Documentation repository', owner: 'ML Platform', controlType: 'non-technical' },
+          { id: 'ISO-A.4.2', label: 'Allocation of resources', section: 'A.4.2', status: 'not-started', evidence: 'Resource allocation plan', owner: 'Finance', controlType: 'non-technical' },
+          { id: 'ISO-A.4.3', label: 'AI system competence', section: 'A.4.3', status: 'not-started', evidence: 'Skills matrix + certifications', owner: 'HR', controlType: 'non-technical' },
+          { id: 'ISO-A.4.4', label: 'Awareness of individuals working under the organization\'s control', section: 'A.4.4', status: 'not-started', evidence: 'Training completion 78%', owner: 'L&D', dueDate: '2026-08-30', controlType: 'non-technical' },
+          { id: 'ISO-A.4.5', label: 'Infrastructure and tools', section: 'A.4.5', status: 'not-started', evidence: 'Infrastructure inventory', owner: 'Platform', controlType: 'technical' },
+          { id: 'ISO-A.4.6', label: 'Availability of AI system documentation', section: 'A.4.6', status: 'not-started', evidence: 'Documentation repository', owner: 'ML Platform', controlType: 'non-technical' },
         ],
       },
       {
         name: 'A.5: Assessing Impacts of AI Systems (3 controls)',
         controls: [
-          { id: 'ISO-A.5.2', label: 'AI system impact assessment process', section: 'A.5.2', status: 'pass', evidence: 'AIA procedure documented', owner: 'RAI Council', controlType: 'hybrid' },
-          { id: 'ISO-A.5.3', label: 'AI system impact assessment documentation', section: 'A.5.3', status: 'pass', evidence: 'Impact assessment records', owner: 'RAI Council', controlType: 'hybrid' },
-          { id: 'ISO-A.5.4', label: 'Use of AI system impact assessments', section: 'A.5.4', status: 'pass', evidence: 'Impact assessments inform decisions', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-A.5.2', label: 'AI system impact assessment process', section: 'A.5.2', status: 'not-started', evidence: 'AIA procedure documented', owner: 'RAI Council', controlType: 'hybrid' },
+          { id: 'ISO-A.5.3', label: 'AI system impact assessment documentation', section: 'A.5.3', status: 'not-started', evidence: 'Impact assessment records', owner: 'RAI Council', controlType: 'hybrid' },
+          { id: 'ISO-A.5.4', label: 'Use of AI system impact assessments', section: 'A.5.4', status: 'not-started', evidence: 'Impact assessments inform decisions', owner: 'AI Governance Council', controlType: 'non-technical' },
         ],
       },
       {
         name: 'A.6: AI System Life Cycle (11 controls)',
         controls: [
-          { id: 'ISO-A.6.2.2', label: 'Definition of objectives for AI systems', section: 'A.6.2.2', status: 'pass', evidence: 'Use case objectives documented', owner: 'Product', controlType: 'non-technical' },
-          { id: 'ISO-A.6.2.3', label: 'Design and development', section: 'A.6.2.3', status: 'pass', evidence: 'Design documentation + model cards', owner: 'ML Platform', controlType: 'hybrid' },
-          { id: 'ISO-A.6.2.4', label: 'Acquisition of AI system components', section: 'A.6.2.4', status: 'pass', evidence: 'Component sourcing records', owner: 'Procurement', controlType: 'non-technical' },
-          { id: 'ISO-A.6.2.5', label: 'Verification and validation', section: 'A.6.2.5', status: 'pass', evidence: 'V&V test reports', owner: 'Model Risk', controlType: 'hybrid' },
-          { id: 'ISO-A.6.2.6', label: 'Deployment', section: 'A.6.2.6', status: 'pass', evidence: 'Deployment procedures', owner: 'MLOps', controlType: 'technical' },
-          { id: 'ISO-A.6.2.7', label: 'Operation and monitoring', section: 'A.6.2.7', status: 'pass', evidence: 'Monitoring dashboards', owner: 'Operations', controlType: 'technical' },
-          { id: 'ISO-A.6.2.8', label: 'Documentation of AI system', section: 'A.6.2.8', status: 'pass', evidence: 'Model cards + system docs', owner: 'ML Platform', controlType: 'hybrid' },
-          { id: 'ISO-A.6.2.9', label: 'Change management', section: 'A.6.2.9', status: 'pass', evidence: 'Change management workflow', owner: 'ML Platform', controlType: 'hybrid' },
-          { id: 'ISO-A.6.2.10', label: 'Configuration management', section: 'A.6.2.10', status: 'pass', evidence: 'Git + MLflow versioning', owner: 'ML Platform', controlType: 'technical' },
-          { id: 'ISO-A.6.2.11', label: 'Retirement of AI systems', section: 'A.6.2.11', status: 'pass', evidence: 'Decommissioning procedure', owner: 'ML Platform', controlType: 'hybrid' },
-          { id: 'ISO-A.6.2.12', label: 'AI system end of life', section: 'A.6.2.12', status: 'pass', evidence: 'EOL process documented', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-A.6.2.2', label: 'Definition of objectives for AI systems', section: 'A.6.2.2', status: 'not-started', evidence: 'Use case objectives documented', owner: 'Product', controlType: 'non-technical' },
+          { id: 'ISO-A.6.2.3', label: 'Design and development', section: 'A.6.2.3', status: 'not-started', evidence: 'Design documentation + model cards', owner: 'ML Platform', controlType: 'hybrid' },
+          { id: 'ISO-A.6.2.4', label: 'Acquisition of AI system components', section: 'A.6.2.4', status: 'not-started', evidence: 'Component sourcing records', owner: 'Procurement', controlType: 'non-technical' },
+          { id: 'ISO-A.6.2.5', label: 'Verification and validation', section: 'A.6.2.5', status: 'not-started', evidence: 'V&V test reports', owner: 'Model Risk', controlType: 'hybrid' },
+          { id: 'ISO-A.6.2.6', label: 'Deployment', section: 'A.6.2.6', status: 'not-started', evidence: 'Deployment procedures', owner: 'MLOps', controlType: 'technical' },
+          { id: 'ISO-A.6.2.7', label: 'Operation and monitoring', section: 'A.6.2.7', status: 'not-started', evidence: 'Monitoring dashboards', owner: 'Operations', controlType: 'technical' },
+          { id: 'ISO-A.6.2.8', label: 'Documentation of AI system', section: 'A.6.2.8', status: 'not-started', evidence: 'Model cards + system docs', owner: 'ML Platform', controlType: 'hybrid' },
+          { id: 'ISO-A.6.2.9', label: 'Change management', section: 'A.6.2.9', status: 'not-started', evidence: 'Change management workflow', owner: 'ML Platform', controlType: 'hybrid' },
+          { id: 'ISO-A.6.2.10', label: 'Configuration management', section: 'A.6.2.10', status: 'not-started', evidence: 'Git + MLflow versioning', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'ISO-A.6.2.11', label: 'Retirement of AI systems', section: 'A.6.2.11', status: 'not-started', evidence: 'Decommissioning procedure', owner: 'ML Platform', controlType: 'hybrid' },
+          { id: 'ISO-A.6.2.12', label: 'AI system end of life', section: 'A.6.2.12', status: 'not-started', evidence: 'EOL process documented', owner: 'AI Governance Council', controlType: 'non-technical' },
         ],
       },
       {
         name: 'A.7: Data for AI Systems (5 controls)',
         controls: [
-          { id: 'ISO-A.7.2', label: 'Data acquisition', section: 'A.7.2', status: 'pass', evidence: 'Data sourcing procedures', owner: 'Data Engineering', controlType: 'hybrid' },
-          { id: 'ISO-A.7.3', label: 'Data quality for AI systems', section: 'A.7.3', status: 'pass', evidence: 'DQ monitoring + profiling', owner: 'Data Engineering', controlType: 'technical' },
-          { id: 'ISO-A.7.4', label: 'Data labelling', section: 'A.7.4', status: 'pass', evidence: 'Labeling procedures + QA', owner: 'ML Platform', controlType: 'hybrid' },
-          { id: 'ISO-A.7.5', label: 'Data preparation', section: 'A.7.5', status: 'pass', evidence: 'Feature engineering docs', owner: 'ML Platform', controlType: 'technical' },
-          { id: 'ISO-A.7.6', label: 'Data provenance', section: 'A.7.6', status: 'pass', evidence: 'Data lineage system', owner: 'Data Engineering', controlType: 'technical' },
+          { id: 'ISO-A.7.2', label: 'Data acquisition', section: 'A.7.2', status: 'not-started', evidence: 'Data sourcing procedures', owner: 'Data Engineering', controlType: 'hybrid' },
+          { id: 'ISO-A.7.3', label: 'Data quality for AI systems', section: 'A.7.3', status: 'not-started', evidence: 'DQ monitoring + profiling', owner: 'Data Engineering', controlType: 'technical' },
+          { id: 'ISO-A.7.4', label: 'Data labelling', section: 'A.7.4', status: 'not-started', evidence: 'Labeling procedures + QA', owner: 'ML Platform', controlType: 'hybrid' },
+          { id: 'ISO-A.7.5', label: 'Data preparation', section: 'A.7.5', status: 'not-started', evidence: 'Feature engineering docs', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'ISO-A.7.6', label: 'Data provenance', section: 'A.7.6', status: 'not-started', evidence: 'Data lineage system', owner: 'Data Engineering', controlType: 'technical' },
         ],
       },
       {
         name: 'A.8: Information for Interested Parties (4 controls)',
         controls: [
-          { id: 'ISO-A.8.2', label: 'Informing interested parties about AI system interaction', section: 'A.8.2', status: 'pass', evidence: 'AI disclosure notices', owner: 'Communications', controlType: 'non-technical' },
-          { id: 'ISO-A.8.3', label: 'Responsible use of AI systems', section: 'A.8.3', status: 'pass', evidence: 'Responsible use guidelines', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'ISO-A.8.4', label: 'Providing information to users', section: 'A.8.4', status: 'pass', evidence: 'In-product AI notices', owner: 'Product', controlType: 'hybrid' },
-          { id: 'ISO-A.8.5', label: 'Providing information about AI system operations', section: 'A.8.5', status: 'pass', evidence: 'User documentation', owner: 'Product', controlType: 'non-technical' },
+          { id: 'ISO-A.8.2', label: 'Informing interested parties about AI system interaction', section: 'A.8.2', status: 'not-started', evidence: 'AI disclosure notices', owner: 'Communications', controlType: 'non-technical' },
+          { id: 'ISO-A.8.3', label: 'Responsible use of AI systems', section: 'A.8.3', status: 'not-started', evidence: 'Responsible use guidelines', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'ISO-A.8.4', label: 'Providing information to users', section: 'A.8.4', status: 'not-started', evidence: 'In-product AI notices', owner: 'Product', controlType: 'hybrid' },
+          { id: 'ISO-A.8.5', label: 'Providing information about AI system operations', section: 'A.8.5', status: 'not-started', evidence: 'User documentation', owner: 'Product', controlType: 'non-technical' },
         ],
       },
       {
         name: 'A.9: Use of AI Systems (4 controls)',
         controls: [
-          { id: 'ISO-A.9.2', label: 'Intended use', section: 'A.9.2', status: 'pass', evidence: 'Use case documentation', owner: 'Product', controlType: 'non-technical' },
-          { id: 'ISO-A.9.3', label: 'Processes for monitoring, operating and using AI systems', section: 'A.9.3', status: 'pass', evidence: 'Operating procedures', owner: 'Operations', controlType: 'hybrid' },
-          { id: 'ISO-A.9.4', label: 'Human oversight', section: 'A.9.4', status: 'pass', evidence: 'HITL workflows', owner: 'Operations', controlType: 'hybrid' },
-          { id: 'ISO-A.9.5', label: 'Procedures and guidelines for AI system users', section: 'A.9.5', status: 'pass', evidence: 'User guides + training', owner: 'L&D', controlType: 'non-technical' },
+          { id: 'ISO-A.9.2', label: 'Intended use', section: 'A.9.2', status: 'not-started', evidence: 'Use case documentation', owner: 'Product', controlType: 'non-technical' },
+          { id: 'ISO-A.9.3', label: 'Processes for monitoring, operating and using AI systems', section: 'A.9.3', status: 'not-started', evidence: 'Operating procedures', owner: 'Operations', controlType: 'hybrid' },
+          { id: 'ISO-A.9.4', label: 'Human oversight', section: 'A.9.4', status: 'not-started', evidence: 'HITL workflows', owner: 'Operations', controlType: 'hybrid' },
+          { id: 'ISO-A.9.5', label: 'Procedures and guidelines for AI system users', section: 'A.9.5', status: 'not-started', evidence: 'User guides + training', owner: 'L&D', controlType: 'non-technical' },
         ],
       },
       {
         name: 'A.10: Third-party and Customer Relationships (2 controls)',
         controls: [
-          { id: 'ISO-A.10.2', label: 'Terms and conditions for third parties', section: 'A.10.2', status: 'pass', evidence: 'Vendor assessment process', owner: 'Procurement', controlType: 'non-technical' },
-          { id: 'ISO-A.10.3', label: 'Terms and conditions for customers', section: 'A.10.3', status: 'in-progress', evidence: 'Customer T&C review', owner: 'Legal', dueDate: '2026-08-15', controlType: 'non-technical' },
+          { id: 'ISO-A.10.2', label: 'Terms and conditions for third parties', section: 'A.10.2', status: 'not-started', evidence: 'Vendor assessment process', owner: 'Procurement', controlType: 'non-technical' },
+          { id: 'ISO-A.10.3', label: 'Terms and conditions for customers', section: 'A.10.3', status: 'not-started', evidence: 'Customer T&C review', owner: 'Legal', dueDate: '2026-08-15', controlType: 'non-technical' },
         ],
       },
     ],
@@ -3267,73 +3675,73 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
       {
         name: 'LLM01:2025 Prompt Injection',
         controls: [
-          { id: 'LLM01-1', label: 'Prompt injection detection enabled', section: 'LLM01:2025', status: 'pass', evidence: 'Guardrails PROMPT_ATTACK', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
-          { id: 'LLM01-2', label: 'Input sanitization applied', section: 'LLM01:2025', status: 'pass', evidence: 'Input validation layer', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
-          { id: 'LLM01-3', label: 'Indirect (cross-domain) injection prevention', section: 'LLM01:2025', status: 'in-progress', evidence: 'RAG filtering WIP', owner: 'ML Platform', dueDate: '2026-06-15', controlType: 'technical', criticality: 'high' },
+          { id: 'LLM01-1', label: 'Prompt injection detection enabled', section: 'LLM01:2025', status: 'not-started', evidence: 'Guardrails PROMPT_ATTACK', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
+          { id: 'LLM01-2', label: 'Input sanitization applied', section: 'LLM01:2025', status: 'not-started', evidence: 'Input validation layer', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'LLM01-3', label: 'Indirect (cross-domain) injection prevention', section: 'LLM01:2025', status: 'not-started', evidence: 'RAG filtering WIP', owner: 'ML Platform', dueDate: '2026-06-15', controlType: 'technical', criticality: 'high' },
         ],
       },
       {
         name: 'LLM02:2025 Sensitive Information Disclosure',
         controls: [
-          { id: 'LLM02-1', label: 'PII detection and redaction', section: 'LLM02:2025', status: 'pass', evidence: 'Guardrails PII', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
-          { id: 'LLM02-2', label: 'Data classification enforced', section: 'LLM02:2025', status: 'pass', evidence: 'Classification rules', owner: 'Data Governance', controlType: 'hybrid', criticality: 'high' },
-          { id: 'LLM02-3', label: 'Output filtering for sensitive data', section: 'LLM02:2025', status: 'pass', evidence: 'Content filters', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
+          { id: 'LLM02-1', label: 'PII detection and redaction', section: 'LLM02:2025', status: 'not-started', evidence: 'Guardrails PII', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
+          { id: 'LLM02-2', label: 'Data classification enforced', section: 'LLM02:2025', status: 'not-started', evidence: 'Classification rules', owner: 'Data Governance', controlType: 'hybrid', criticality: 'high' },
+          { id: 'LLM02-3', label: 'Output filtering for sensitive data', section: 'LLM02:2025', status: 'not-started', evidence: 'Content filters', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
         ],
       },
       {
         name: 'LLM03:2025 Supply Chain',
         controls: [
-          { id: 'LLM03-1', label: 'Model provenance verified', section: 'LLM03:2025', status: 'pass', evidence: 'Bedrock models only', owner: 'Architecture', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'high' },
-          { id: 'LLM03-2', label: 'Dependency scanning enabled', section: 'LLM03:2025', status: 'pass', evidence: 'Snyk integration', owner: 'Security', controlType: 'technical', criticality: 'high' },
+          { id: 'LLM03-1', label: 'Model provenance verified', section: 'LLM03:2025', status: 'not-started', evidence: 'Bedrock models only', owner: 'Architecture', controlType: 'technical', autoDetectSource: 'bedrock-agents', criticality: 'high' },
+          { id: 'LLM03-2', label: 'Dependency scanning enabled', section: 'LLM03:2025', status: 'not-started', evidence: 'Snyk integration', owner: 'Security', controlType: 'technical', criticality: 'high' },
         ],
       },
       {
         name: 'LLM04:2025 Data and Model Poisoning',
         controls: [
-          { id: 'LLM04-1', label: 'Training data provenance tracked', section: 'LLM04:2025', status: 'pass', evidence: 'Data lineage', owner: 'Data Engineering', controlType: 'hybrid', criticality: 'high' },
-          { id: 'LLM04-2', label: 'Fine-tuning data reviewed', section: 'LLM04:2025', status: 'pass', evidence: 'Review process', owner: 'ML Platform', controlType: 'non-technical', criticality: 'high' },
+          { id: 'LLM04-1', label: 'Training data provenance tracked', section: 'LLM04:2025', status: 'not-started', evidence: 'Data lineage', owner: 'Data Engineering', controlType: 'hybrid', criticality: 'high' },
+          { id: 'LLM04-2', label: 'Fine-tuning data reviewed', section: 'LLM04:2025', status: 'not-started', evidence: 'Review process', owner: 'ML Platform', controlType: 'non-technical', criticality: 'high' },
         ],
       },
       {
         name: 'LLM05:2025 Improper Output Handling',
         controls: [
-          { id: 'LLM05-1', label: 'Output encoding applied', section: 'LLM05:2025', status: 'pass', evidence: 'XSS prevention', owner: 'Security', controlType: 'technical', criticality: 'high' },
-          { id: 'LLM05-2', label: 'Downstream code execution sandboxed', section: 'LLM05:2025', status: 'pass', evidence: 'Sandbox environment', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'LLM05-1', label: 'Output encoding applied', section: 'LLM05:2025', status: 'not-started', evidence: 'XSS prevention', owner: 'Security', controlType: 'technical', criticality: 'high' },
+          { id: 'LLM05-2', label: 'Downstream code execution sandboxed', section: 'LLM05:2025', status: 'not-started', evidence: 'Sandbox environment', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
         ],
       },
       {
         name: 'LLM06:2025 Excessive Agency',
         controls: [
-          { id: 'LLM06-1', label: 'Action scope limited (least privilege)', section: 'LLM06:2025', status: 'pass', evidence: 'Cedar policies', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
-          { id: 'LLM06-2', label: 'Human approval for sensitive actions', section: 'LLM06:2025', status: 'pass', evidence: 'HITL workflows', owner: 'Operations', controlType: 'hybrid', criticality: 'critical' },
+          { id: 'LLM06-1', label: 'Action scope limited (least privilege)', section: 'LLM06:2025', status: 'not-started', evidence: 'Cedar policies', owner: 'Platform', controlType: 'technical', criticality: 'critical' },
+          { id: 'LLM06-2', label: 'Human approval for sensitive actions', section: 'LLM06:2025', status: 'not-started', evidence: 'HITL workflows', owner: 'Operations', controlType: 'hybrid', criticality: 'critical' },
         ],
       },
       {
         name: 'LLM07:2025 System Prompt Leakage',
         controls: [
-          { id: 'LLM07-1', label: 'No secrets/credentials in system prompts', section: 'LLM07:2025', status: 'pass', evidence: 'Secrets in Secrets Manager, not prompts', owner: 'Security', controlType: 'technical', autoDetectSource: 'secrets-manager', criticality: 'critical' },
-          { id: 'LLM07-2', label: 'Guardrails against system-prompt extraction', section: 'LLM07:2025', status: 'in-progress', evidence: 'Prompt-leak probes in red-team backlog', owner: 'ML Platform', dueDate: '2026-07-15', controlType: 'technical', criticality: 'high' },
+          { id: 'LLM07-1', label: 'No secrets/credentials in system prompts', section: 'LLM07:2025', status: 'not-started', evidence: 'Secrets in Secrets Manager, not prompts', owner: 'Security', controlType: 'technical', autoDetectSource: 'secrets-manager', criticality: 'critical' },
+          { id: 'LLM07-2', label: 'Guardrails against system-prompt extraction', section: 'LLM07:2025', status: 'not-started', evidence: 'Prompt-leak probes in red-team backlog', owner: 'ML Platform', dueDate: '2026-07-15', controlType: 'technical', criticality: 'high' },
         ],
       },
       {
         name: 'LLM08:2025 Vector and Embedding Weaknesses',
         controls: [
-          { id: 'LLM08-1', label: 'Access controls on vector store / knowledge base', section: 'LLM08:2025', status: 'pass', evidence: 'KB IAM + per-tenant partitioning', owner: 'Platform', controlType: 'technical', autoDetectSource: 'iam', criticality: 'high' },
-          { id: 'LLM08-2', label: 'Embedding-poisoning / data-leakage checks on ingestion', section: 'LLM08:2025', status: 'in-progress', evidence: 'Ingestion validation WIP', owner: 'Data Engineering', dueDate: '2026-07-30', controlType: 'technical', criticality: 'high' },
+          { id: 'LLM08-1', label: 'Access controls on vector store / knowledge base', section: 'LLM08:2025', status: 'not-started', evidence: 'KB IAM + per-tenant partitioning', owner: 'Platform', controlType: 'technical', autoDetectSource: 'iam', criticality: 'high' },
+          { id: 'LLM08-2', label: 'Embedding-poisoning / data-leakage checks on ingestion', section: 'LLM08:2025', status: 'not-started', evidence: 'Ingestion validation WIP', owner: 'Data Engineering', dueDate: '2026-07-30', controlType: 'technical', criticality: 'high' },
         ],
       },
       {
         name: 'LLM09:2025 Misinformation',
         controls: [
-          { id: 'LLM09-1', label: 'Contextual grounding / hallucination checks', section: 'LLM09:2025', status: 'pass', evidence: 'Guardrails contextual grounding', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'high' },
-          { id: 'LLM09-2', label: 'Human review for critical decisions', section: 'LLM09:2025', status: 'pass', evidence: 'Review workflows', owner: 'Operations', controlType: 'hybrid', criticality: 'high' },
+          { id: 'LLM09-1', label: 'Contextual grounding / hallucination checks', section: 'LLM09:2025', status: 'not-started', evidence: 'Guardrails contextual grounding', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'high' },
+          { id: 'LLM09-2', label: 'Human review for critical decisions', section: 'LLM09:2025', status: 'not-started', evidence: 'Review workflows', owner: 'Operations', controlType: 'hybrid', criticality: 'high' },
         ],
       },
       {
         name: 'LLM10:2025 Unbounded Consumption',
         controls: [
-          { id: 'LLM10-1', label: 'Rate limiting implemented', section: 'LLM10:2025', status: 'pass', evidence: 'API Gateway config', owner: 'Platform', controlType: 'technical', autoDetectSource: 'api-gateway', criticality: 'medium' },
-          { id: 'LLM10-2', label: 'Token / cost quotas and budget circuit-breakers', section: 'LLM10:2025', status: 'pass', evidence: 'Bedrock quotas + budget alerts', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cost-explorer', criticality: 'medium' },
+          { id: 'LLM10-1', label: 'Rate limiting implemented', section: 'LLM10:2025', status: 'not-started', evidence: 'API Gateway config', owner: 'Platform', controlType: 'technical', autoDetectSource: 'api-gateway', criticality: 'medium' },
+          { id: 'LLM10-2', label: 'Token / cost quotas and budget circuit-breakers', section: 'LLM10:2025', status: 'not-started', evidence: 'Bedrock quotas + budget alerts', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cost-explorer', criticality: 'medium' },
         ],
       },
     ],
@@ -3342,268 +3750,315 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
     id: 'mitre-atlas',
     name: 'MITRE ATLAS — Adversarial Threat Landscape for AI Systems',
     shortName: 'MITRE ATLAS',
-    description: 'Knowledge base of adversary tactics and techniques against AI systems. Covers all 12 ATLAS tactics with 50+ technique controls aligned to official MITRE ATLAS Navigator (atlas.mitre.org).',
+    description: 'Knowledge base of adversary tactics and techniques against AI systems. Keyed to MITRE ATLAS v6, collection 2026.09 (atlas.mitre.org). Covers 12 of the 16 ATLAS tactics; Privilege Escalation, Credential Access, Command and Control and Lateral Movement are not covered. The 13th category is AVA-defined and is not an ATLAS tactic. Control statements and technique citations are AVA mappings, not ATLAS publications.',
     color: '#db2777',
     lastAudit: '2026-04-20',
     nextAudit: '2026-10-20',
     categories: [
       {
-        name: 'Reconnaissance (AML.TA0001)',
+        name: 'Reconnaissance (AML.TA0002)',
         controls: [
-          { id: 'ATLAS-REC-1', label: 'Search for victim AI/ML assets (AML.T0000)', section: 'AML.TA0001 Reconnaissance', status: 'pass', evidence: 'AI asset inventory restricted; public disclosure minimized', owner: 'Security' },
-          { id: 'ATLAS-REC-2', label: 'Gather victim ML model info (AML.T0001)', section: 'AML.TA0001 Reconnaissance', status: 'pass', evidence: 'Model metadata access controlled', owner: 'Security' },
-          { id: 'ATLAS-REC-3', label: 'Search for publications about victim (AML.T0002)', section: 'AML.TA0001 Reconnaissance', status: 'pass', evidence: 'Publication review process; ML paper metadata scrubbed', owner: 'Legal' },
-          { id: 'ATLAS-REC-4', label: 'Search for technical artifacts (AML.T0003)', section: 'AML.TA0001 Reconnaissance', status: 'pass', evidence: 'Code repos audited; model cards sanitized', owner: 'Security' },
-          { id: 'ATLAS-REC-5', label: 'Search for open source model code (AML.T0004)', section: 'AML.TA0001 Reconnaissance', status: 'pass', evidence: 'GitHub monitoring for leaked artifacts', owner: 'Security' },
+          { id: 'ATLAS-REC-1', label: 'Search for victim AI/ML assets', section: 'AML.TA0002 Reconnaissance', status: 'not-started', evidence: 'AI asset inventory restricted; public disclosure minimized', owner: 'Security' },
+          { id: 'ATLAS-REC-2', label: 'Gather victim ML model info', section: 'AML.TA0002 Reconnaissance', status: 'not-started', evidence: 'Model metadata access controlled', owner: 'Security' },
+          { id: 'ATLAS-REC-3', label: 'Search for publications about victim', section: 'AML.TA0002 Reconnaissance', status: 'not-started', evidence: 'Publication review process; ML paper metadata scrubbed', owner: 'Legal' },
+          { id: 'ATLAS-REC-4', label: 'Search for technical artifacts', section: 'AML.TA0002 Reconnaissance', status: 'not-started', evidence: 'Code repos audited; model cards sanitized', owner: 'Security' },
+          { id: 'ATLAS-REC-5', label: 'Search for open source model code', section: 'AML.TA0002 Reconnaissance', status: 'not-started', evidence: 'GitHub monitoring for leaked artifacts', owner: 'Security' },
         ],
       },
       {
-        name: 'Resource Development (AML.TA0002)',
+        name: 'Resource Development (AML.TA0003)',
         controls: [
-          { id: 'ATLAS-RES-1', label: 'Acquire public ML artifacts (AML.T0005)', section: 'AML.TA0002 Resource Development', status: 'pass', evidence: 'Artifact sourcing policy; provenance checks', owner: 'ML Platform' },
-          { id: 'ATLAS-RES-2', label: 'Develop adversarial ML attack tools prevention (AML.T0006)', section: 'AML.TA0002 Resource Development', status: 'pass', evidence: 'Red team tool inventory; attack simulation lab', owner: 'Security' },
-          { id: 'ATLAS-RES-3', label: 'Establish account access protections (AML.T0007)', section: 'AML.TA0002 Resource Development', status: 'pass', evidence: 'MFA enforced; service account governance', owner: 'IAM' },
-          { id: 'ATLAS-RES-4', label: 'Obtain hardware/GPU infrastructure controls', section: 'AML.TA0002 Resource Development', status: 'pass', evidence: 'Compute quota enforcement; AWS Service Control Policies', owner: 'Cloud Ops' },
-          { id: 'ATLAS-RES-5', label: 'Poison training data detection (AML.T0020)', section: 'AML.TA0002 Resource Development', status: 'pass', evidence: 'Data lineage + poisoning detection pipelines', owner: 'Data Engineering' },
-          { id: 'ATLAS-RES-6', label: 'Backdoor ML model detection (AML.T0018)', section: 'AML.TA0002 Resource Development', status: 'in-progress', evidence: 'Model scanning + behavior analysis', owner: 'ML Platform', dueDate: '2026-09-15' },
-          { id: 'ATLAS-RES-7', label: 'Publish poisoned datasets detection (AML.T0019)', section: 'AML.TA0002 Resource Development', status: 'pass', evidence: 'Dataset integrity verification; hash validation', owner: 'Data Engineering' },
+          { id: 'ATLAS-RES-1', label: 'Acquire public ML artifacts (AML.T0002)', section: 'AML.TA0003 Resource Development', status: 'not-started', evidence: 'Artifact sourcing policy; provenance checks', owner: 'ML Platform' },
+          { id: 'ATLAS-RES-2', label: 'Develop adversarial ML attack tools prevention (AML.T0017.000)', section: 'AML.TA0003 Resource Development', status: 'not-started', evidence: 'Red team tool inventory; attack simulation lab', owner: 'Security' },
+          { id: 'ATLAS-RES-3', label: 'Establish account access protections (AML.T0021)', section: 'AML.TA0003 Resource Development', status: 'not-started', evidence: 'MFA enforced; service account governance', owner: 'IAM' },
+          { id: 'ATLAS-RES-4', label: 'Obtain hardware/GPU infrastructure controls', section: 'AML.TA0003 Resource Development', status: 'not-started', evidence: 'Compute quota enforcement; AWS Service Control Policies', owner: 'Cloud Ops' },
+          { id: 'ATLAS-RES-5', label: 'Poison training data detection (AML.T0020)', section: 'AML.TA0003 Resource Development', status: 'not-started', evidence: 'Data lineage + poisoning detection pipelines', owner: 'Data Engineering' },
+          { id: 'ATLAS-RES-6', label: 'Backdoor ML model detection', section: 'AML.TA0003 Resource Development', status: 'not-started', evidence: 'Model scanning + behavior analysis', owner: 'ML Platform', dueDate: '2026-09-15' },
+          { id: 'ATLAS-RES-7', label: 'Publish poisoned datasets detection (AML.T0115)', section: 'AML.TA0003 Resource Development', status: 'not-started', evidence: 'Dataset integrity verification; hash validation', owner: 'Data Engineering' },
         ],
       },
       {
-        name: 'Initial Access (AML.TA0003)',
+        name: 'Initial Access (AML.TA0004)',
         controls: [
-          { id: 'ATLAS-IA-1', label: 'Valid credentials protection (AML.T0008)', section: 'AML.TA0003 Initial Access', status: 'pass', evidence: 'Credential rotation; secret scanning', owner: 'Security' },
-          { id: 'ATLAS-IA-2', label: 'Supply chain compromise prevention (AML.T0010)', section: 'AML.TA0003 Initial Access', status: 'pass', evidence: 'SBOM tracking; vendor security assessment', owner: 'Security' },
-          { id: 'ATLAS-IA-3', label: 'ML supply chain compromise detection (AML.T0012)', section: 'AML.TA0003 Initial Access', status: 'pass', evidence: 'Model artifact signing; Hugging Face model provenance', owner: 'ML Platform' },
-          { id: 'ATLAS-IA-4', label: 'Spearphishing attachment detection (AML.T0009)', section: 'AML.TA0003 Initial Access', status: 'pass', evidence: 'Email security; attachment sandboxing', owner: 'Security' },
-          { id: 'ATLAS-IA-5', label: 'LLM prompt injection defenses (AML.T0051)', section: 'AML.TA0003 Initial Access', status: 'pass', evidence: 'Guardrails active; input validation', owner: 'Platform' },
-          { id: 'ATLAS-IA-6', label: 'RAG data poisoning prevention (AML.T0052)', section: 'AML.TA0003 Initial Access', status: 'in-progress', evidence: 'Knowledge base validation WIP', owner: 'Data Engineering', dueDate: '2026-08-30' },
-          { id: 'ATLAS-IA-7', label: 'Compromise ML development tools (AML.T0011)', section: 'AML.TA0003 Initial Access', status: 'pass', evidence: 'Jupyter/notebook security; IDE plugin vetting', owner: 'Security' },
+          { id: 'ATLAS-IA-1', label: 'Valid credentials protection (AML.T0012)', section: 'AML.TA0004 Initial Access', status: 'not-started', evidence: 'Credential rotation; secret scanning', owner: 'Security' },
+          { id: 'ATLAS-IA-2', label: 'Supply chain compromise prevention (AML.T0010)', section: 'AML.TA0004 Initial Access', status: 'not-started', evidence: 'SBOM tracking; vendor security assessment', owner: 'Security' },
+          { id: 'ATLAS-IA-3', label: 'ML supply chain compromise detection (AML.T0010.003)', section: 'AML.TA0004 Initial Access', status: 'not-started', evidence: 'Model artifact signing; Hugging Face model provenance', owner: 'ML Platform' },
+          { id: 'ATLAS-IA-4', label: 'Spearphishing attachment detection', section: 'AML.TA0004 Initial Access', status: 'not-started', evidence: 'Email security; attachment sandboxing', owner: 'Security' },
+          { id: 'ATLAS-IA-5', label: 'LLM prompt injection defenses (AML.T0051)', section: 'AML.TA0004 Initial Access', status: 'not-started', evidence: 'Guardrails active; input validation', owner: 'Platform' },
+          { id: 'ATLAS-IA-6', label: 'RAG data poisoning prevention (AML.T0070)', section: 'AML.TA0004 Initial Access', status: 'not-started', evidence: 'Knowledge base validation WIP', owner: 'Data Engineering', dueDate: '2026-08-30' },
+          { id: 'ATLAS-IA-7', label: 'Compromise ML development tools', section: 'AML.TA0004 Initial Access', status: 'not-started', evidence: 'Jupyter/notebook security; IDE plugin vetting', owner: 'Security' },
         ],
       },
       {
-        name: 'ML Model Access (AML.TA0004)',
+        name: 'AI Model Access (AML.TA0000)',
         controls: [
-          { id: 'ATLAS-AMA-1', label: 'Inference API access controls (AML.T0040)', section: 'AML.TA0004 ML Model Access', status: 'pass', evidence: 'IAM + VPC endpoints; API authentication', owner: 'Security' },
-          { id: 'ATLAS-AMA-2', label: 'Full ML model access protection (AML.T0041)', section: 'AML.TA0004 ML Model Access', status: 'pass', evidence: 'Model weights encrypted; access logging', owner: 'ML Platform' },
-          { id: 'ATLAS-AMA-3', label: 'Physical model access controls (AML.T0042)', section: 'AML.TA0004 ML Model Access', status: 'pass', evidence: 'Edge device security; firmware signing', owner: 'IoT Security' },
-          { id: 'ATLAS-AMA-4', label: 'ML model repository access (AML.T0043)', section: 'AML.TA0004 ML Model Access', status: 'pass', evidence: 'MLflow/SageMaker registry RBAC', owner: 'ML Platform' },
-          { id: 'ATLAS-AMA-5', label: 'Inference API abuse monitoring', section: 'AML.TA0004 ML Model Access', status: 'pass', evidence: 'Query rate monitoring; anomaly detection', owner: 'Security' },
+          { id: 'ATLAS-AMA-1', label: 'Inference API access controls (AML.T0040)', section: 'AML.TA0000 AI Model Access', status: 'not-started', evidence: 'IAM + VPC endpoints; API authentication', owner: 'Security' },
+          { id: 'ATLAS-AMA-2', label: 'Full ML model access protection (AML.T0044)', section: 'AML.TA0000 AI Model Access', status: 'not-started', evidence: 'Model weights encrypted; access logging', owner: 'ML Platform' },
+          { id: 'ATLAS-AMA-3', label: 'Physical model access controls (AML.T0041)', section: 'AML.TA0000 AI Model Access', status: 'not-started', evidence: 'Edge device security; firmware signing', owner: 'IoT Security' },
+          { id: 'ATLAS-AMA-4', label: 'ML model repository access', section: 'AML.TA0000 AI Model Access', status: 'not-started', evidence: 'MLflow/SageMaker registry RBAC', owner: 'ML Platform' },
+          { id: 'ATLAS-AMA-5', label: 'Inference API abuse monitoring', section: 'AML.TA0000 AI Model Access', status: 'not-started', evidence: 'Query rate monitoring; anomaly detection', owner: 'Security' },
         ],
       },
       {
         name: 'Execution (AML.TA0005)',
         controls: [
-          { id: 'ATLAS-EXE-1', label: 'User execution prevention (AML.T0013)', section: 'AML.TA0005 Execution', status: 'pass', evidence: 'User training; phishing simulations', owner: 'Security' },
-          { id: 'ATLAS-EXE-2', label: 'Command and scripting interpreter controls (AML.T0014)', section: 'AML.TA0005 Execution', status: 'pass', evidence: 'Sandbox + code execution restrictions', owner: 'Platform' },
-          { id: 'ATLAS-EXE-3', label: 'LLM plugin compromise prevention (AML.T0053)', section: 'AML.TA0005 Execution', status: 'in-progress', evidence: 'Tool authz review; plugin sandboxing', owner: 'Platform', dueDate: '2026-08-15' },
-          { id: 'ATLAS-EXE-4', label: 'Unsafe ML model deserialization (AML.T0015)', section: 'AML.TA0005 Execution', status: 'pass', evidence: 'Pickle scanning; SafeTensors enforcement', owner: 'ML Platform' },
-          { id: 'ATLAS-EXE-5', label: 'LLM meta prompt extraction prevention (AML.T0056)', section: 'AML.TA0005 Execution', status: 'in-progress', evidence: 'System prompt protection; output filtering', owner: 'Platform', dueDate: '2026-07-30' },
+          { id: 'ATLAS-EXE-1', label: 'User execution prevention (AML.T0011)', section: 'AML.TA0005 Execution', status: 'not-started', evidence: 'User training; phishing simulations', owner: 'Security' },
+          { id: 'ATLAS-EXE-2', label: 'Command and scripting interpreter controls (AML.T0050)', section: 'AML.TA0005 Execution', status: 'not-started', evidence: 'Sandbox + code execution restrictions', owner: 'Platform' },
+          { id: 'ATLAS-EXE-3', label: 'LLM plugin compromise prevention (AML.T0053)', section: 'AML.TA0005 Execution', status: 'not-started', evidence: 'Tool authz review; plugin sandboxing', owner: 'Platform', dueDate: '2026-08-15' },
+          { id: 'ATLAS-EXE-4', label: 'Unsafe ML model deserialization (AML.T0011.000)', section: 'AML.TA0005 Execution', status: 'not-started', evidence: 'Pickle scanning; SafeTensors enforcement', owner: 'ML Platform' },
+          { id: 'ATLAS-EXE-5', label: 'LLM meta prompt extraction prevention (AML.T0056)', section: 'AML.TA0005 Execution', status: 'not-started', evidence: 'System prompt protection; output filtering', owner: 'Platform', dueDate: '2026-07-30' },
         ],
       },
       {
         name: 'Persistence (AML.TA0006)',
         controls: [
-          { id: 'ATLAS-PER-1', label: 'Poison ML model (AML.T0018)', section: 'AML.TA0006 Persistence', status: 'pass', evidence: 'Model integrity checks; baseline comparison', owner: 'ML Platform' },
-          { id: 'ATLAS-PER-2', label: 'Backdoor ML model detection (AML.T0017)', section: 'AML.TA0006 Persistence', status: 'in-progress', evidence: 'Trojan detection scanning; activation analysis', owner: 'ML Platform', dueDate: '2026-09-15' },
-          { id: 'ATLAS-PER-3', label: 'Modify ML pipeline integrity (AML.T0016)', section: 'AML.TA0006 Persistence', status: 'pass', evidence: 'Pipeline signing; immutable infrastructure', owner: 'MLOps' },
-          { id: 'ATLAS-PER-4', label: 'Create account monitoring (AML.T0044)', section: 'AML.TA0006 Persistence', status: 'pass', evidence: 'Account creation alerts; privileged access monitoring', owner: 'IAM' },
-          { id: 'ATLAS-PER-5', label: 'LLM fine-tuning data poisoning (AML.T0058)', section: 'AML.TA0006 Persistence', status: 'in-progress', evidence: 'Fine-tuning data validation; instruction filtering', owner: 'ML Platform', dueDate: '2026-10-01' },
+          { id: 'ATLAS-PER-1', label: 'Poison ML model (AML.T0018.000)', section: 'AML.TA0006 Persistence', status: 'not-started', evidence: 'Model integrity checks; baseline comparison', owner: 'ML Platform' },
+          { id: 'ATLAS-PER-2', label: 'Backdoor ML model detection', section: 'AML.TA0006 Persistence', status: 'not-started', evidence: 'Trojan detection scanning; activation analysis', owner: 'ML Platform', dueDate: '2026-09-15' },
+          { id: 'ATLAS-PER-3', label: 'Modify ML pipeline integrity', section: 'AML.TA0006 Persistence', status: 'not-started', evidence: 'Pipeline signing; immutable infrastructure', owner: 'MLOps' },
+          { id: 'ATLAS-PER-4', label: 'Create account monitoring (AML.T0125)', section: 'AML.TA0006 Persistence', status: 'not-started', evidence: 'Account creation alerts; privileged access monitoring', owner: 'IAM' },
+          { id: 'ATLAS-PER-5', label: 'LLM fine-tuning data poisoning (AML.T0020)', section: 'AML.TA0006 Persistence', status: 'not-started', evidence: 'Fine-tuning data validation; instruction filtering', owner: 'ML Platform', dueDate: '2026-10-01' },
         ],
       },
       {
         name: 'Defense Evasion (AML.TA0007)',
         controls: [
-          { id: 'ATLAS-DEV-1', label: 'Evade ML model detection (AML.T0015)', section: 'AML.TA0007 Defense Evasion', status: 'pass', evidence: 'Adversarial robustness testing; input validation', owner: 'ML Platform' },
-          { id: 'ATLAS-DEV-2', label: 'LLM jailbreak prevention (AML.T0054)', section: 'AML.TA0007 Defense Evasion', status: 'pass', evidence: 'Guardrails prompt-attack filter; jailbreak detection', owner: 'Security' },
-          { id: 'ATLAS-DEV-3', label: 'LLM prompt obfuscation detection (AML.T0055)', section: 'AML.TA0007 Defense Evasion', status: 'pass', evidence: 'Unicode/encoding normalization; obfuscation patterns', owner: 'Security' },
-          { id: 'ATLAS-DEV-4', label: 'Adversarial example detection (AML.T0021)', section: 'AML.TA0007 Defense Evasion', status: 'pass', evidence: 'Perturbation detection; input anomaly scoring', owner: 'ML Platform' },
-          { id: 'ATLAS-DEV-5', label: 'Indicator removal prevention (AML.T0045)', section: 'AML.TA0007 Defense Evasion', status: 'pass', evidence: 'Immutable logging; tamper detection', owner: 'Security' },
-          { id: 'ATLAS-DEV-6', label: 'Masquerading detection (AML.T0046)', section: 'AML.TA0007 Defense Evasion', status: 'pass', evidence: 'File integrity monitoring; naming convention enforcement', owner: 'Security' },
+          { id: 'ATLAS-DEV-1', label: 'Evade ML model detection (AML.T0015)', section: 'AML.TA0007 Defense Evasion', status: 'not-started', evidence: 'Adversarial robustness testing; input validation', owner: 'ML Platform' },
+          { id: 'ATLAS-DEV-2', label: 'LLM jailbreak prevention (AML.T0054)', section: 'AML.TA0007 Defense Evasion', status: 'not-started', evidence: 'Guardrails prompt-attack filter; jailbreak detection', owner: 'Security' },
+          { id: 'ATLAS-DEV-3', label: 'LLM prompt obfuscation detection (AML.T0068)', section: 'AML.TA0007 Defense Evasion', status: 'not-started', evidence: 'Unicode/encoding normalization; obfuscation patterns', owner: 'Security' },
+          { id: 'ATLAS-DEV-4', label: 'Adversarial example detection', section: 'AML.TA0007 Defense Evasion', status: 'not-started', evidence: 'Perturbation detection; input anomaly scoring', owner: 'ML Platform' },
+          { id: 'ATLAS-DEV-5', label: 'Indicator removal prevention', section: 'AML.TA0007 Defense Evasion', status: 'not-started', evidence: 'Immutable logging; tamper detection', owner: 'Security' },
+          { id: 'ATLAS-DEV-6', label: 'Masquerading detection (AML.T0074)', section: 'AML.TA0007 Defense Evasion', status: 'not-started', evidence: 'File integrity monitoring; naming convention enforcement', owner: 'Security' },
         ],
       },
       {
         name: 'Discovery (AML.TA0008)',
         controls: [
-          { id: 'ATLAS-DIS-1', label: 'Discover ML model family (AML.T0022)', section: 'AML.TA0008 Discovery', status: 'pass', evidence: 'Model fingerprint masking; response normalization', owner: 'Platform' },
-          { id: 'ATLAS-DIS-2', label: 'Discover ML model ontology (AML.T0023)', section: 'AML.TA0008 Discovery', status: 'pass', evidence: 'Output label obfuscation; confidence score limiting', owner: 'Platform' },
-          { id: 'ATLAS-DIS-3', label: 'LLM system prompt extraction prevention (AML.T0056)', section: 'AML.TA0008 Discovery', status: 'in-progress', evidence: 'Prompt-leak probes; instruction hiding', owner: 'ML Platform', dueDate: '2026-07-15' },
-          { id: 'ATLAS-DIS-4', label: 'LLM capability probing detection (AML.T0057)', section: 'AML.TA0008 Discovery', status: 'pass', evidence: 'Query pattern analysis; anomaly detection', owner: 'Security' },
-          { id: 'ATLAS-DIS-5', label: 'Discover ML artifacts prevention (AML.T0024)', section: 'AML.TA0008 Discovery', status: 'pass', evidence: 'Artifact access controls; registry permissions', owner: 'ML Platform' },
-          { id: 'ATLAS-DIS-6', label: 'Network service scanning prevention (AML.T0047)', section: 'AML.TA0008 Discovery', status: 'pass', evidence: 'Port scanning detection; service enumeration blocking', owner: 'Security' },
+          { id: 'ATLAS-DIS-1', label: 'Discover ML model family (AML.T0014)', section: 'AML.TA0008 Discovery', status: 'not-started', evidence: 'Model fingerprint masking; response normalization', owner: 'Platform' },
+          { id: 'ATLAS-DIS-2', label: 'Discover ML model ontology (AML.T0013)', section: 'AML.TA0008 Discovery', status: 'not-started', evidence: 'Output label obfuscation; confidence score limiting', owner: 'Platform' },
+          { id: 'ATLAS-DIS-3', label: 'LLM system prompt extraction prevention (AML.T0056)', section: 'AML.TA0008 Discovery', status: 'not-started', evidence: 'Prompt-leak probes; instruction hiding', owner: 'ML Platform', dueDate: '2026-07-15' },
+          { id: 'ATLAS-DIS-4', label: 'LLM capability probing detection (AML.T0069)', section: 'AML.TA0008 Discovery', status: 'not-started', evidence: 'Query pattern analysis; anomaly detection', owner: 'Security' },
+          { id: 'ATLAS-DIS-5', label: 'Discover ML artifacts prevention (AML.T0007)', section: 'AML.TA0008 Discovery', status: 'not-started', evidence: 'Artifact access controls; registry permissions', owner: 'ML Platform' },
+          { id: 'ATLAS-DIS-6', label: 'Network service scanning prevention', section: 'AML.TA0008 Discovery', status: 'not-started', evidence: 'Port scanning detection; service enumeration blocking', owner: 'Security' },
         ],
       },
       {
         name: 'Collection (AML.TA0009)',
         controls: [
-          { id: 'ATLAS-COL-1', label: 'ML artifact collection prevention (AML.T0025)', section: 'AML.TA0009 Collection', status: 'pass', evidence: 'Artifact access logging; DLP controls', owner: 'Security' },
-          { id: 'ATLAS-COL-2', label: 'Data from local system protection (AML.T0048)', section: 'AML.TA0009 Collection', status: 'pass', evidence: 'Endpoint DLP; local model file protection', owner: 'Security' },
-          { id: 'ATLAS-COL-3', label: 'Data from cloud storage protection (AML.T0049)', section: 'AML.TA0009 Collection', status: 'pass', evidence: 'S3 bucket policies; CloudTrail monitoring', owner: 'Cloud Ops' },
-          { id: 'ATLAS-COL-4', label: 'Data from information repositories (AML.T0050)', section: 'AML.TA0009 Collection', status: 'pass', evidence: 'Knowledge base access controls; RAG data protection', owner: 'Data Engineering' },
-          { id: 'ATLAS-COL-5', label: 'Automated collection monitoring (AML.T0026)', section: 'AML.TA0009 Collection', status: 'pass', evidence: 'Batch query detection; bulk access alerts', owner: 'Security' },
+          { id: 'ATLAS-COL-1', label: 'ML artifact collection prevention (AML.T0035)', section: 'AML.TA0009 Collection', status: 'not-started', evidence: 'Artifact access logging; DLP controls', owner: 'Security' },
+          { id: 'ATLAS-COL-2', label: 'Data from local system protection (AML.T0037)', section: 'AML.TA0009 Collection', status: 'not-started', evidence: 'Endpoint DLP; local model file protection', owner: 'Security' },
+          { id: 'ATLAS-COL-3', label: 'Data from cloud storage protection', section: 'AML.TA0009 Collection', status: 'not-started', evidence: 'S3 bucket policies; CloudTrail monitoring', owner: 'Cloud Ops' },
+          { id: 'ATLAS-COL-4', label: 'Data from information repositories (AML.T0036)', section: 'AML.TA0009 Collection', status: 'not-started', evidence: 'Knowledge base access controls; RAG data protection', owner: 'Data Engineering' },
+          { id: 'ATLAS-COL-5', label: 'Automated collection monitoring (AML.T0126)', section: 'AML.TA0009 Collection', status: 'not-started', evidence: 'Batch query detection; bulk access alerts', owner: 'Security' },
         ],
       },
       {
-        name: 'ML Attack Staging (AML.TA0010)',
+        name: 'AI Attack Adaptation (AML.TA0001)',
         controls: [
-          { id: 'ATLAS-STG-1', label: 'Craft adversarial data detection (AML.T0027)', section: 'AML.TA0010 ML Attack Staging', status: 'pass', evidence: 'Input validation; adversarial pattern detection', owner: 'Platform' },
-          { id: 'ATLAS-STG-2', label: 'Black-box optimization prevention (AML.T0028)', section: 'AML.TA0010 ML Attack Staging', status: 'pass', evidence: 'Rate limiting; query pattern analysis', owner: 'Platform' },
-          { id: 'ATLAS-STG-3', label: 'White-box optimization prevention (AML.T0029)', section: 'AML.TA0010 ML Attack Staging', status: 'pass', evidence: 'Gradient masking; model access restrictions', owner: 'ML Platform' },
-          { id: 'ATLAS-STG-4', label: 'Create proxy ML model detection (AML.T0030)', section: 'AML.TA0010 ML Attack Staging', status: 'in-progress', evidence: 'Transfer attack monitoring; model similarity detection', owner: 'ML Platform', dueDate: '2026-10-01' },
-          { id: 'ATLAS-STG-5', label: 'Verify attack detection (AML.T0031)', section: 'AML.TA0010 ML Attack Staging', status: 'pass', evidence: 'Attack validation monitoring; honeypot queries', owner: 'Security' },
+          { id: 'ATLAS-STG-1', label: 'Craft adversarial data detection (AML.T0043)', section: 'AML.TA0001 AI Attack Adaptation', status: 'not-started', evidence: 'Input validation; adversarial pattern detection', owner: 'Platform' },
+          { id: 'ATLAS-STG-2', label: 'Black-box optimization prevention (AML.T0043.001)', section: 'AML.TA0001 AI Attack Adaptation', status: 'not-started', evidence: 'Rate limiting; query pattern analysis', owner: 'Platform' },
+          { id: 'ATLAS-STG-3', label: 'White-box optimization prevention (AML.T0043.000)', section: 'AML.TA0001 AI Attack Adaptation', status: 'not-started', evidence: 'Gradient masking; model access restrictions', owner: 'ML Platform' },
+          { id: 'ATLAS-STG-4', label: 'Create proxy ML model detection (AML.T0005)', section: 'AML.TA0001 AI Attack Adaptation', status: 'not-started', evidence: 'Transfer attack monitoring; model similarity detection', owner: 'ML Platform', dueDate: '2026-10-01' },
+          { id: 'ATLAS-STG-5', label: 'Verify attack detection (AML.T0042)', section: 'AML.TA0001 AI Attack Adaptation', status: 'not-started', evidence: 'Attack validation monitoring; honeypot queries', owner: 'Security' },
         ],
       },
       {
-        name: 'Exfiltration (AML.TA0011)',
+        name: 'Exfiltration (AML.TA0010)',
         controls: [
-          { id: 'ATLAS-EXF-1', label: 'Model extraction via queries prevention (AML.T0032)', section: 'AML.TA0011 Exfiltration', status: 'pass', evidence: 'Query monitoring; extraction detection', owner: 'Security' },
-          { id: 'ATLAS-EXF-2', label: 'Training data extraction prevention (AML.T0033)', section: 'AML.TA0011 Exfiltration', status: 'pass', evidence: 'PII filters; memorization detection', owner: 'Platform' },
-          { id: 'ATLAS-EXF-3', label: 'Membership inference protection (AML.T0034)', section: 'AML.TA0011 Exfiltration', status: 'in-progress', evidence: 'DP evaluation; confidence calibration', owner: 'ML Platform', dueDate: '2026-08-01' },
-          { id: 'ATLAS-EXF-4', label: 'Model inversion prevention (AML.T0035)', section: 'AML.TA0011 Exfiltration', status: 'in-progress', evidence: 'Output perturbation; confidence thresholding', owner: 'ML Platform', dueDate: '2026-09-15' },
-          { id: 'ATLAS-EXF-5', label: 'Exfiltration over web service (AML.T0036)', section: 'AML.TA0011 Exfiltration', status: 'pass', evidence: 'Egress monitoring; data loss prevention', owner: 'Security' },
-          { id: 'ATLAS-EXF-6', label: 'LLM data leakage prevention', section: 'AML.TA0011 Exfiltration', status: 'pass', evidence: 'Output filtering; PII redaction', owner: 'Platform' },
+          { id: 'ATLAS-EXF-1', label: 'Model extraction via queries prevention (AML.T0024.002)', section: 'AML.TA0010 Exfiltration', status: 'not-started', evidence: 'Query monitoring; extraction detection', owner: 'Security' },
+          { id: 'ATLAS-EXF-2', label: 'Training data extraction prevention', section: 'AML.TA0010 Exfiltration', status: 'not-started', evidence: 'PII filters; memorization detection', owner: 'Platform' },
+          { id: 'ATLAS-EXF-3', label: 'Membership inference protection (AML.T0024.000)', section: 'AML.TA0010 Exfiltration', status: 'not-started', evidence: 'DP evaluation; confidence calibration', owner: 'ML Platform', dueDate: '2026-08-01' },
+          { id: 'ATLAS-EXF-4', label: 'Model inversion prevention (AML.T0024.001)', section: 'AML.TA0010 Exfiltration', status: 'not-started', evidence: 'Output perturbation; confidence thresholding', owner: 'ML Platform', dueDate: '2026-09-15' },
+          { id: 'ATLAS-EXF-5', label: 'Exfiltration over web service (AML.T0025)', section: 'AML.TA0010 Exfiltration', status: 'not-started', evidence: 'Egress monitoring; data loss prevention', owner: 'Security' },
+          { id: 'ATLAS-EXF-6', label: 'LLM data leakage prevention', section: 'AML.TA0010 Exfiltration', status: 'not-started', evidence: 'Output filtering; PII redaction', owner: 'Platform' },
         ],
       },
       {
-        name: 'Impact (AML.TA0012)',
+        name: 'Impact (AML.TA0011)',
         controls: [
-          { id: 'ATLAS-IMP-1', label: 'Denial of ML service prevention (AML.T0037)', section: 'AML.TA0012 Impact', status: 'pass', evidence: 'Rate limiting; resource quotas', owner: 'Platform' },
-          { id: 'ATLAS-IMP-2', label: 'Spamming ML system prevention (AML.T0038)', section: 'AML.TA0012 Impact', status: 'pass', evidence: 'Input validation; abuse detection', owner: 'Platform' },
-          { id: 'ATLAS-IMP-3', label: 'ML model integrity monitoring (AML.T0039)', section: 'AML.TA0012 Impact', status: 'pass', evidence: 'Drift detection; baseline comparison', owner: 'MLOps' },
-          { id: 'ATLAS-IMP-4', label: 'Output manipulation detection', section: 'AML.TA0012 Impact', status: 'pass', evidence: 'Anomaly detection; output validation', owner: 'Security' },
-          { id: 'ATLAS-IMP-5', label: 'Financial fraud via AI prevention', section: 'AML.TA0012 Impact', status: 'pass', evidence: 'Transaction monitoring; fraud detection models', owner: 'Security' },
-          { id: 'ATLAS-IMP-6', label: 'Incident response for AI attacks', section: 'AML.TA0012 Impact', status: 'pass', evidence: 'AI-specific IR playbook; ATLAS-aligned runbooks', owner: 'Security' },
+          { id: 'ATLAS-IMP-1', label: 'Denial of ML service prevention (AML.T0029)', section: 'AML.TA0011 Impact', status: 'not-started', evidence: 'Rate limiting; resource quotas', owner: 'Platform' },
+          { id: 'ATLAS-IMP-2', label: 'Spamming ML system prevention (AML.T0046)', section: 'AML.TA0011 Impact', status: 'not-started', evidence: 'Input validation; abuse detection', owner: 'Platform' },
+          { id: 'ATLAS-IMP-3', label: 'ML model integrity monitoring (AML.T0031)', section: 'AML.TA0011 Impact', status: 'not-started', evidence: 'Drift detection; baseline comparison', owner: 'MLOps' },
+          { id: 'ATLAS-IMP-4', label: 'Output manipulation detection', section: 'AML.TA0011 Impact', status: 'not-started', evidence: 'Anomaly detection; output validation', owner: 'Security' },
+          { id: 'ATLAS-IMP-5', label: 'Financial fraud via AI prevention', section: 'AML.TA0011 Impact', status: 'not-started', evidence: 'Transaction monitoring; fraud detection models', owner: 'Security' },
+          { id: 'ATLAS-IMP-6', label: 'Incident response for AI attacks', section: 'AML.TA0011 Impact', status: 'not-started', evidence: 'AI-specific IR playbook; ATLAS-aligned runbooks', owner: 'Security' },
         ],
       },
       {
-        name: 'LLM/GenAI-Specific Techniques',
+        name: 'LLM/GenAI-Specific Controls (AVA-defined)',
         controls: [
-          { id: 'ATLAS-LLM-1', label: 'Multi-turn jailbreak detection', section: 'LLM-Specific', status: 'in-progress', evidence: 'Conversation-level pattern analysis; context tracking', owner: 'Security', dueDate: '2026-08-15' },
-          { id: 'ATLAS-LLM-2', label: 'Context manipulation prevention', section: 'LLM-Specific', status: 'pass', evidence: 'Context window monitoring; injection filtering', owner: 'Platform' },
-          { id: 'ATLAS-LLM-3', label: 'Tool/agent abuse detection', section: 'LLM-Specific', status: 'in-progress', evidence: 'Tool call auditing; scope enforcement; Cedar policies', owner: 'Platform', dueDate: '2026-09-01' },
-          { id: 'ATLAS-LLM-4', label: 'Indirect prompt injection prevention', section: 'LLM-Specific', status: 'in-progress', evidence: 'External content sanitization; retrieval filtering', owner: 'Platform', dueDate: '2026-08-15' },
-          { id: 'ATLAS-LLM-5', label: 'Model confusion/hallucination detection', section: 'LLM-Specific', status: 'pass', evidence: 'Factuality checking; confidence scoring', owner: 'ML Platform' },
-          { id: 'ATLAS-LLM-6', label: 'Excessive agency prevention', section: 'LLM-Specific', status: 'pass', evidence: 'Human-in-the-loop gates; action scope limits', owner: 'Platform' },
+          { id: 'ATLAS-LLM-1', label: 'Multi-turn jailbreak detection', section: 'AVA-defined (not an ATLAS tactic)', status: 'not-started', evidence: 'Conversation-level pattern analysis; context tracking', owner: 'Security', dueDate: '2026-08-15' },
+          { id: 'ATLAS-LLM-2', label: 'Context manipulation prevention', section: 'AVA-defined (not an ATLAS tactic)', status: 'not-started', evidence: 'Context window monitoring; injection filtering', owner: 'Platform' },
+          { id: 'ATLAS-LLM-3', label: 'Tool/agent abuse detection', section: 'AVA-defined (not an ATLAS tactic)', status: 'not-started', evidence: 'Tool call auditing; scope enforcement; Cedar policies', owner: 'Platform', dueDate: '2026-09-01' },
+          { id: 'ATLAS-LLM-4', label: 'Indirect prompt injection prevention', section: 'AVA-defined (not an ATLAS tactic)', status: 'not-started', evidence: 'External content sanitization; retrieval filtering', owner: 'Platform', dueDate: '2026-08-15' },
+          { id: 'ATLAS-LLM-5', label: 'Model confusion/hallucination detection', section: 'AVA-defined (not an ATLAS tactic)', status: 'not-started', evidence: 'Factuality checking; confidence scoring', owner: 'ML Platform' },
+          { id: 'ATLAS-LLM-6', label: 'Excessive agency prevention', section: 'AVA-defined (not an ATLAS tactic)', status: 'not-started', evidence: 'Human-in-the-loop gates; action scope limits', owner: 'Platform' },
         ],
       },
     ],
   },
+  // FACT-CHECKED 2026-10-24 against the NAIC "AI Systems Evaluation Tool 4.0 (Clean)" PDF
+  // at content.naic.org (HTTP 200, 18pp). THE INSTRUMENT IS REAL and AVA's Exhibit B
+  // transcription is faithful — all fourteen of 3a-3n match NAIC's own wording and order,
+  // so this framework was NOT attributed wholesale to AVA. Four narrower defects were:
+  //
+  //   1. THE "§" SIGIL IS AVA'S INVENTION. It appears nowhere in the document. NAIC prints
+  //      a column headed "Ref"; top-level items are bare numerals ("1", "2", "3") and
+  //      sub-items carry a trailing period ("3a."). All citations now use "Ref".
+  //   2. THREE EXHIBIT C CITATIONS WERE FABRICATED. Exhibit C's Ref column runs 1 to 13
+  //      and stops — verified in both v4.0 and the 13 February 2026 draft, and v2.0 has the
+  //      same thirteen rows. There is no Ref 14, 15 or 16, so NAIC-C15/C16/C17 cited rows
+  //      that exist in no version. Their subjects (interpretability documentation, override
+  //      tracking, policyholder notification) are not in Exhibit C at all, so they are
+  //      attributed to AVA rather than renumbered onto unrelated rows.
+  //   3. EXHIBIT A HAS NO Ref COLUMN AND NO ROW IDENTIFIERS. Its rows are operational areas
+  //      (Marketing, Underwriting/Eligibility, Claims/Adjudication, ...) with no numbering,
+  //      so a numeric pinpoint is impossible; the only honest one is the column name.
+  //      NAIC-A1..A5 map one-to-one onto its five non-label columns. NAIC-A6
+  //      (retired/decommissioned) has NO corresponding column — Exhibit A carries exactly
+  //      four count columns and none is about retirement — so it is an AVA extension.
+  //   4. NONE OF THE FOUR EXHIBIT TITLES WAS VERBATIM. Two dropped the word "Systems".
+  //
+  //   5. EXHIBIT D CONFLATED ROWS WITH COLUMNS, the worst of the five. Real Exhibit D is a
+  //      25-row alphabetical data-element table in a column headed "Ref", alongside five
+  //      SEPARATELY numbered columns (1)-(5) — and unlike Exhibit A, Exhibit D really does
+  //      print those parenthesised column numbers. NAIC-D1..D5's labels are the COLUMN
+  //      headers but were cited with row syntax, so "§2" meant column 2 on NAIC-D2 and row
+  //      2 on NAIC-D6, and "§3" likewise on D3 and D7 — two citations each denoting two
+  //      different things. They are now cited as "col. (n)".
+  //      Five ROW citations also pointed at the wrong data element. Three had a correct
+  //      target and were repointed: criminal history was cited at Ref 14 "Job History" and
+  //      is really Ref 5 "Criminal Convictions"; education at Ref 15 "Loss Experience" and
+  //      is really Ref 7 "Education Level"; voice at Ref 13 "Income" and is really Ref 23
+  //      "Voice Analysis". The other two have NO row in the 25 at all — Exhibit D has no
+  //      purchasing/behavioural element (the only behavioural row is Ref 6 "Driving
+  //      Behavior", which is driving-specific) and no IoT or connected-device element — so
+  //      they are AVA extensions rather than being renumbered onto an unrelated row.
+  //      Every Ref above was verified POSITIONALLY: the numbers print inline with their
+  //      rows in the source, and the table ends at 25 (page 16 opens "DEFINITIONS AND
+  //      APPENDIX"). Note that v2.0's Exhibit D had no Ref column at all, so any numbering
+  //      inherited from a 2.0-era reading was never grounded in a printed Ref.
+  //
+  // REPORTED, NOT FIXED: 13 of Exhibit D's 25 rows have no AVA control — including
+  // Ref 8 "Facial or Body Detection / Recognition / Analysis", Ref 19 "Personal Financial
+  // Information" and Ref 20 "Reasonable Accommodations or Policy Modifications", each
+  // arguably higher consumer-risk than some rows that are covered. Adding controls is a
+  // scope decision, not a fact-check, so it is left to one.
   {
     id: 'naic-ai',
     name: 'NAIC AI Systems Evaluation Tool',
     shortName: 'NAIC',
-    description: 'National Association of Insurance Commissioners AI Systems Evaluation (state-pilot) tooling for regulatory assessment, building on the 2023 NAIC Model Bulletin on the Use of AI Systems by Insurers.',
+    description: 'National Association of Insurance Commissioners AI Systems Evaluation Tool, whose own subtitle is "Optional Supplemental Exhibits for State Regulators". It defines its terms in accordance with the 2023 NAIC Model Bulletin on the Use of AI Systems by Insurers. Still a DRAFT under a twelve-state pilot running March to September 2026 and not yet adopted — every page of the source carries a DRAFT footer, and each participating jurisdiction may modify the tool for its own needs.',
     color: '#ea580c',
     lastAudit: '2026-03-30',
     nextAudit: '2026-09-30',
     categories: [
       {
-        name: 'Exhibit A: AI Systems Inventory',
+        name: "Exhibit A: Quantify Regulated Entity's Use of AI Systems",
         controls: [
-          { id: 'NAIC-A1', label: 'AI System count by operational area documented', section: 'Exhibit A', status: 'pass', evidence: 'Model Registry', owner: 'ML Platform' },
-          { id: 'NAIC-A2', label: 'Direct consumer impact AI Systems identified', section: 'Exhibit A', status: 'pass', evidence: 'Use case classification', owner: 'Compliance' },
-          { id: 'NAIC-A3', label: 'Material financial impact AI Systems identified', section: 'Exhibit A', status: 'pass', evidence: 'Risk tiering', owner: 'Finance' },
-          { id: 'NAIC-A4', label: 'AI Systems implemented in past 12 months tracked', section: 'Exhibit A', status: 'pass', evidence: 'Deployment log', owner: 'ML Platform' },
-          { id: 'NAIC-A5', label: 'Use cases documented by operational area (Marketing, Underwriting, Claims, etc.)', section: 'Exhibit A', status: 'pass', evidence: 'Use case registry', owner: 'Business' },
-          { id: 'NAIC-A6', label: 'AI Systems retired/decommissioned in past 12 months tracked', section: 'Exhibit A', status: 'pass', evidence: 'Retirement log', owner: 'ML Platform' },
+          { id: 'NAIC-A1', label: 'AI System count by operational area documented', section: "Exhibit A, col. 'Number of AI System Model(s) Currently in Use'", status: 'not-started', evidence: 'Model Registry', owner: 'ML Platform' },
+          { id: 'NAIC-A2', label: 'Direct consumer impact AI Systems identified', section: "Exhibit A, col. 'Number of AI System Model(s) with Direct Consumer Impact'", status: 'not-started', evidence: 'Use case classification', owner: 'Compliance' },
+          { id: 'NAIC-A3', label: 'Material financial impact AI Systems identified', section: "Exhibit A, col. 'Number of AI System Model(s) with Material Financial Impact'", status: 'not-started', evidence: 'Risk tiering', owner: 'Finance' },
+          { id: 'NAIC-A4', label: 'AI Systems implemented in past 12 months tracked', section: "Exhibit A, col. 'Number of AI System Model(s) Implemented in Past 12 Months'", status: 'not-started', evidence: 'Deployment log', owner: 'ML Platform' },
+          { id: 'NAIC-A5', label: 'Use cases documented by operational area (Marketing, Underwriting, Claims, etc.)', section: "Exhibit A, col. 'AI System Use Case(s)'", status: 'not-started', evidence: 'Use case registry', owner: 'Business' },
+          { id: 'NAIC-A6', label: 'AI Systems retired/decommissioned in past 12 months tracked', section: 'AVA extension (no Exhibit A column)', status: 'not-started', evidence: 'Retirement log', owner: 'ML Platform' },
         ],
       },
       {
-        name: 'Exhibit B: Governance Framework',
+        name: 'Exhibit B: (Checklist) AI Systems Governance and Risk Assessment Framework',
         controls: [
-          { id: 'NAIC-B1', label: 'Written AI Systems Program adopted', section: 'Exhibit B', status: 'pass', evidence: 'AI Governance Charter', owner: 'AI Governance Council' },
-          { id: 'NAIC-B2', label: 'Board of Directors involvement in AI governance', section: 'Exhibit B', status: 'pass', evidence: 'Board minutes', owner: 'Board Secretary' },
-          { id: 'NAIC-B3', label: 'Unfair trade practices risk assessment process', section: 'Exhibit B §3a', status: 'pass', evidence: 'Fair lending analysis', owner: 'Compliance' },
-          { id: 'NAIC-B4', label: 'State and federal law compliance process', section: 'Exhibit B §3b', status: 'pass', evidence: 'Regulatory mapping', owner: 'Legal' },
-          { id: 'NAIC-B5', label: 'Adverse Consumer Outcome risk evaluation', section: 'Exhibit B §3c', status: 'pass', evidence: 'Consumer impact assessment', owner: 'RAI Council' },
-          { id: 'NAIC-B6', label: 'Data privacy and consumer data protection', section: 'Exhibit B §3d', status: 'pass', evidence: 'Privacy impact assessment', owner: 'Privacy' },
-          { id: 'NAIC-B7', label: 'AI suitability evaluation for intended use', section: 'Exhibit B §3e', status: 'pass', evidence: 'Use case validation', owner: 'Business' },
-          { id: 'NAIC-B8', label: 'AI System risks in Enterprise Risk Management (ERM)', section: 'Exhibit B §3f', status: 'pass', evidence: 'ERM integration', owner: 'Risk Management' },
-          { id: 'NAIC-B9', label: 'AI System risks in ORSA (if applicable)', section: 'Exhibit B §3g', status: 'pass', evidence: 'ORSA report', owner: 'Risk Management' },
-          { id: 'NAIC-B10', label: 'AI risks in software development lifecycle (SDLC)', section: 'Exhibit B §3h', status: 'pass', evidence: 'SDLC policy', owner: 'Engineering' },
-          { id: 'NAIC-B11', label: 'AI System risk impact on financial reporting', section: 'Exhibit B §3i', status: 'in-progress', evidence: 'Materiality assessment', owner: 'Finance', dueDate: '2026-07-01' },
-          { id: 'NAIC-B12', label: 'Employee training and prohibited practices defined', section: 'Exhibit B §3j', status: 'pass', evidence: 'Training records', owner: 'L&D' },
-          { id: 'NAIC-B13', label: 'AI System risk levels quantified', section: 'Exhibit B §3k', status: 'pass', evidence: 'Risk scoring model', owner: 'Model Risk' },
-          { id: 'NAIC-B14', label: 'AI vendor procurement standards', section: 'Exhibit B §3l', status: 'pass', evidence: 'Vendor policy', owner: 'Procurement' },
-          { id: 'NAIC-B15', label: 'Consumer complaints from AI tracked and addressed', section: 'Exhibit B §3m', status: 'pass', evidence: 'Complaint tracking', owner: 'Customer Service' },
-          { id: 'NAIC-B16', label: 'Consumer awareness of AI use promoted', section: 'Exhibit B §3n', status: 'in-progress', evidence: 'Disclosure review', owner: 'Product', dueDate: '2026-06-30' },
+          { id: 'NAIC-B1', label: 'Written AI Systems Program adopted', section: 'Exhibit B (Checklist) Ref 1', status: 'not-started', evidence: 'AI Governance Charter', owner: 'AI Governance Council' },
+          { id: 'NAIC-B2', label: 'Board of Directors involvement in AI governance', section: 'Exhibit B (Checklist) Ref 2', status: 'not-started', evidence: 'Board minutes', owner: 'Board Secretary' },
+          { id: 'NAIC-B3', label: 'Unfair trade practices risk assessment process', section: 'Exhibit B (Checklist) Ref 3a', status: 'not-started', evidence: 'Fair lending analysis', owner: 'Compliance' },
+          { id: 'NAIC-B4', label: 'State and federal law compliance process', section: 'Exhibit B (Checklist) Ref 3b', status: 'not-started', evidence: 'Regulatory mapping', owner: 'Legal' },
+          { id: 'NAIC-B5', label: 'Adverse Consumer Outcome risk evaluation', section: 'Exhibit B (Checklist) Ref 3c', status: 'not-started', evidence: 'Consumer impact assessment', owner: 'RAI Council' },
+          { id: 'NAIC-B6', label: 'Data privacy and consumer data protection', section: 'Exhibit B (Checklist) Ref 3d', status: 'not-started', evidence: 'Privacy impact assessment', owner: 'Privacy' },
+          { id: 'NAIC-B7', label: 'AI suitability evaluation for intended use', section: 'Exhibit B (Checklist) Ref 3e', status: 'not-started', evidence: 'Use case validation', owner: 'Business' },
+          { id: 'NAIC-B8', label: 'AI System risks in Enterprise Risk Management (ERM)', section: 'Exhibit B (Checklist) Ref 3f', status: 'not-started', evidence: 'ERM integration', owner: 'Risk Management' },
+          { id: 'NAIC-B9', label: 'AI System risks in ORSA (if applicable)', section: 'Exhibit B (Checklist) Ref 3g', status: 'not-started', evidence: 'ORSA report', owner: 'Risk Management' },
+          { id: 'NAIC-B10', label: 'AI risks in software development lifecycle (SDLC)', section: 'Exhibit B (Checklist) Ref 3h', status: 'not-started', evidence: 'SDLC policy', owner: 'Engineering' },
+          { id: 'NAIC-B11', label: 'AI System risk impact on financial reporting', section: 'Exhibit B (Checklist) Ref 3i', status: 'not-started', evidence: 'Materiality assessment', owner: 'Finance', dueDate: '2026-07-01' },
+          { id: 'NAIC-B12', label: 'Employee training and prohibited practices defined', section: 'Exhibit B (Checklist) Ref 3j', status: 'not-started', evidence: 'Training records', owner: 'L&D' },
+          { id: 'NAIC-B13', label: 'AI System risk levels quantified', section: 'Exhibit B (Checklist) Ref 3k', status: 'not-started', evidence: 'Risk scoring model', owner: 'Model Risk' },
+          { id: 'NAIC-B14', label: 'AI vendor procurement standards', section: 'Exhibit B (Checklist) Ref 3l', status: 'not-started', evidence: 'Vendor policy', owner: 'Procurement' },
+          { id: 'NAIC-B15', label: 'Consumer complaints from AI tracked and addressed', section: 'Exhibit B (Checklist) Ref 3m', status: 'not-started', evidence: 'Complaint tracking', owner: 'Customer Service' },
+          { id: 'NAIC-B16', label: 'Consumer awareness of AI use promoted', section: 'Exhibit B (Checklist) Ref 3n', status: 'not-started', evidence: 'Disclosure review', owner: 'Product', dueDate: '2026-06-30' },
         ],
       },
       {
-        name: 'Exhibit C: High-Risk AI Details',
+        name: 'Exhibit C: High-Risk AI Systems Details',
         controls: [
-          { id: 'NAIC-C1', label: 'High-risk AI model names and versions documented', section: 'Exhibit C §1-2', status: 'pass', evidence: 'Model inventory', owner: 'ML Platform' },
-          { id: 'NAIC-C2', label: 'Model implementation dates recorded', section: 'Exhibit C §3', status: 'pass', evidence: 'Deployment records', owner: 'ML Platform' },
-          { id: 'NAIC-C3', label: 'Model development source identified (internal/third-party)', section: 'Exhibit C §4', status: 'pass', evidence: 'Vendor tracking', owner: 'Procurement' },
-          { id: 'NAIC-C4', label: 'Model risk classification assigned (high/medium/low)', section: 'Exhibit C §5', status: 'pass', evidence: 'Risk tiering', owner: 'Model Risk' },
-          { id: 'NAIC-C5', label: 'Model risks and limitations documented', section: 'Exhibit C §6', status: 'pass', evidence: 'Model cards', owner: 'ML Platform' },
-          { id: 'NAIC-C6', label: 'AI type classified (automate/augment/support)', section: 'Exhibit C §7', status: 'pass', evidence: 'Autonomy classification', owner: 'AI Governance Council' },
-          { id: 'NAIC-C7', label: 'Model output testing (drift, accuracy, fairness, degradation)', section: 'Exhibit C §8', status: 'pass', evidence: 'Evaluation reports', owner: 'Model Risk' },
-          { id: 'NAIC-C8', label: 'Model validation before deployment', section: 'Exhibit C §8', status: 'pass', evidence: 'Validation sign-off', owner: 'Model Risk' },
-          { id: 'NAIC-C9', label: 'Ongoing performance monitoring', section: 'Exhibit C §8', status: 'pass', evidence: 'Monitoring dashboards', owner: 'MLOps' },
-          { id: 'NAIC-C10', label: 'Last model testing date recorded', section: 'Exhibit C §9', status: 'pass', evidence: 'Test log', owner: 'QA' },
-          { id: 'NAIC-C11', label: 'Use cases and model purpose documented', section: 'Exhibit C §10', status: 'pass', evidence: 'Use case registry', owner: 'Business' },
-          { id: 'NAIC-C12', label: 'Financial statement and risk/control impact documented', section: 'Exhibit C §11', status: 'in-progress', evidence: 'Impact analysis', owner: 'Finance', dueDate: '2026-07-15' },
-          { id: 'NAIC-C13', label: 'Compliance with unfair trade/claims laws reviewed', section: 'Exhibit C §12', status: 'pass', evidence: 'Legal review', owner: 'Legal' },
-          { id: 'NAIC-C14', label: 'Regulatory actions disclosed (if any)', section: 'Exhibit C §13', status: 'pass', evidence: 'Disclosure log', owner: 'Compliance' },
-          { id: 'NAIC-C15', label: 'Model interpretability documentation maintained', section: 'Exhibit C §14', status: 'in-progress', evidence: 'Interpretability reports WIP', owner: 'ML Platform', dueDate: '2026-08-15', controlType: 'technical' },
-          { id: 'NAIC-C16', label: 'Decision reversal/override tracking implemented', section: 'Exhibit C §15', status: 'pass', evidence: 'Override audit log', owner: 'Operations', controlType: 'hybrid' },
-          { id: 'NAIC-C17', label: 'Policyholder notification requirements met', section: 'Exhibit C §16', status: 'in-progress', evidence: 'Notification template review', owner: 'Compliance', dueDate: '2026-09-01', controlType: 'non-technical' },
+          { id: 'NAIC-C1', label: 'High-risk AI model names and versions documented', section: 'Exhibit C Ref 1-2', status: 'not-started', evidence: 'Model inventory', owner: 'ML Platform' },
+          { id: 'NAIC-C2', label: 'Model implementation dates recorded', section: 'Exhibit C Ref 3', status: 'not-started', evidence: 'Deployment records', owner: 'ML Platform' },
+          { id: 'NAIC-C3', label: 'Model development source identified (internal/third-party)', section: 'Exhibit C Ref 4', status: 'not-started', evidence: 'Vendor tracking', owner: 'Procurement' },
+          { id: 'NAIC-C4', label: 'Model risk classification assigned (high/medium/low)', section: 'Exhibit C Ref 5', status: 'not-started', evidence: 'Risk tiering', owner: 'Model Risk' },
+          { id: 'NAIC-C5', label: 'Model risks and limitations documented', section: 'Exhibit C Ref 6', status: 'not-started', evidence: 'Model cards', owner: 'ML Platform' },
+          { id: 'NAIC-C6', label: 'AI type classified (automate/augment/support)', section: 'Exhibit C Ref 7', status: 'not-started', evidence: 'Autonomy classification', owner: 'AI Governance Council' },
+          { id: 'NAIC-C7', label: 'Model output testing (drift, accuracy, fairness, degradation)', section: 'Exhibit C Ref 8', status: 'not-started', evidence: 'Evaluation reports', owner: 'Model Risk' },
+          { id: 'NAIC-C8', label: 'Model validation before deployment', section: 'Exhibit C Ref 8', status: 'not-started', evidence: 'Validation sign-off', owner: 'Model Risk' },
+          { id: 'NAIC-C9', label: 'Ongoing performance monitoring', section: 'Exhibit C Ref 8', status: 'not-started', evidence: 'Monitoring dashboards', owner: 'MLOps' },
+          { id: 'NAIC-C10', label: 'Last model testing date recorded', section: 'Exhibit C Ref 9', status: 'not-started', evidence: 'Test log', owner: 'QA' },
+          { id: 'NAIC-C11', label: 'Use cases and model purpose documented', section: 'Exhibit C Ref 10', status: 'not-started', evidence: 'Use case registry', owner: 'Business' },
+          { id: 'NAIC-C12', label: 'Financial statement and risk/control impact documented', section: 'Exhibit C Ref 11', status: 'not-started', evidence: 'Impact analysis', owner: 'Finance', dueDate: '2026-07-15' },
+          { id: 'NAIC-C13', label: 'Compliance with unfair trade/claims laws reviewed', section: 'Exhibit C Ref 12', status: 'not-started', evidence: 'Legal review', owner: 'Legal' },
+          { id: 'NAIC-C14', label: 'Regulatory actions disclosed (if any)', section: 'Exhibit C Ref 13', status: 'not-started', evidence: 'Disclosure log', owner: 'Compliance' },
+          { id: 'NAIC-C15', label: 'Model interpretability documentation maintained', section: 'AVA extension (Exhibit C Ref ends at 13)', status: 'not-started', evidence: 'Interpretability reports WIP', owner: 'ML Platform', dueDate: '2026-08-15', controlType: 'technical' },
+          { id: 'NAIC-C16', label: 'Decision reversal/override tracking implemented', section: 'AVA extension (Exhibit C Ref ends at 13)', status: 'not-started', evidence: 'Override audit log', owner: 'Operations', controlType: 'hybrid' },
+          { id: 'NAIC-C17', label: 'Policyholder notification requirements met', section: 'AVA extension (Exhibit C Ref ends at 13)', status: 'not-started', evidence: 'Notification template review', owner: 'Compliance', dueDate: '2026-09-01', controlType: 'non-technical' },
         ],
       },
       {
-        name: 'Exhibit D: AI Data Details',
+        name: 'Exhibit D: AI Systems Data Details',
         controls: [
-          { id: 'NAIC-D1', label: 'Data element types used in AI Systems documented', section: 'Exhibit D', status: 'pass', evidence: 'Data dictionary', owner: 'Data Governance' },
-          { id: 'NAIC-D2', label: 'AI System type for each data element (ML vs Generative)', section: 'Exhibit D §2', status: 'pass', evidence: 'AI classification', owner: 'ML Platform' },
-          { id: 'NAIC-D3', label: 'Data usage throughout insurance operations described', section: 'Exhibit D §3', status: 'pass', evidence: 'Data lineage', owner: 'Data Governance' },
-          { id: 'NAIC-D4', label: 'Internal data sources identified', section: 'Exhibit D §4', status: 'pass', evidence: 'Source catalog', owner: 'Data Engineering' },
-          { id: 'NAIC-D5', label: 'Third-party data sources and vendors identified', section: 'Exhibit D §5', status: 'pass', evidence: 'Vendor inventory', owner: 'Procurement' },
-          { id: 'NAIC-D6', label: 'Sensitive data elements tracked (Age, Gender, Race/Ethnicity)', section: 'Exhibit D §2', status: 'pass', evidence: 'Sensitive data inventory', owner: 'Privacy' },
-          { id: 'NAIC-D7', label: 'Consumer/insurance scores data usage documented', section: 'Exhibit D §3', status: 'pass', evidence: 'Score usage log', owner: 'Underwriting' },
-          { id: 'NAIC-D8', label: 'Geocoding and geo-demographics usage documented', section: 'Exhibit D §9-10', status: 'pass', evidence: 'Geo data policy', owner: 'Data Governance' },
-          { id: 'NAIC-D9', label: 'Telematics/UBI data usage documented', section: 'Exhibit D §21', status: 'pass', evidence: 'Telematics policy', owner: 'Product' },
-          { id: 'NAIC-D10', label: 'Image/video analysis data usage documented', section: 'Exhibit D §12', status: 'in-progress', evidence: 'Imaging policy draft', owner: 'Claims', dueDate: '2026-08-01' },
-          { id: 'NAIC-D11', label: 'Medical/biometric data handling documented', section: 'Exhibit D §16', status: 'pass', evidence: 'PHI policy', owner: 'Privacy' },
-          { id: 'NAIC-D12', label: 'Non-traditional data elements disclosed', section: 'Exhibit D §25', status: 'pass', evidence: 'Data disclosure', owner: 'Compliance' },
-          { id: 'NAIC-D13', label: 'Social media data usage tracked and controlled', section: 'Exhibit D §18', status: 'in-progress', evidence: 'Social media data policy draft', owner: 'Data Governance', dueDate: '2026-09-01', controlType: 'hybrid' },
-          { id: 'NAIC-D14', label: 'Criminal history data controls and FCRA compliance', section: 'Exhibit D §14', status: 'pass', evidence: 'FCRA compliance review', owner: 'Legal', controlType: 'non-technical' },
-          { id: 'NAIC-D15', label: 'Education records usage restricted (FERPA compliance)', section: 'Exhibit D §15', status: 'pass', evidence: 'FERPA policy', owner: 'Privacy', controlType: 'non-technical' },
-          { id: 'NAIC-D16', label: 'Purchasing/behavioral data tracking documented', section: 'Exhibit D §19', status: 'in-progress', evidence: 'Behavioral data inventory WIP', owner: 'Data Governance', dueDate: '2026-08-15', controlType: 'hybrid' },
-          { id: 'NAIC-D17', label: 'IoT/connected device data usage documented', section: 'Exhibit D §22', status: 'pass', evidence: 'IoT data policy', owner: 'Product', controlType: 'hybrid' },
-          { id: 'NAIC-D18', label: 'Voice/audio data controls and consent documented', section: 'Exhibit D §13', status: 'in-progress', evidence: 'Voice data consent framework', owner: 'Privacy', dueDate: '2026-09-15', controlType: 'hybrid' },
+          { id: 'NAIC-D1', label: 'Data element types used in AI Systems documented', section: 'Exhibit D col. (1)', status: 'not-started', evidence: 'Data dictionary', owner: 'Data Governance' },
+          { id: 'NAIC-D2', label: 'AI System type for each data element (ML vs Generative)', section: 'Exhibit D col. (2)', status: 'not-started', evidence: 'AI classification', owner: 'ML Platform' },
+          { id: 'NAIC-D3', label: 'Data usage throughout insurance operations described', section: 'Exhibit D col. (3)', status: 'not-started', evidence: 'Data lineage', owner: 'Data Governance' },
+          { id: 'NAIC-D4', label: 'Internal data sources identified', section: 'Exhibit D col. (4)', status: 'not-started', evidence: 'Source catalog', owner: 'Data Engineering' },
+          { id: 'NAIC-D5', label: 'Third-party data sources and vendors identified', section: 'Exhibit D col. (5)', status: 'not-started', evidence: 'Vendor inventory', owner: 'Procurement' },
+          { id: 'NAIC-D6', label: 'Sensitive data elements tracked (Age, Gender, Race/Ethnicity)', section: 'Exhibit D Ref 2', status: 'not-started', evidence: 'Sensitive data inventory', owner: 'Privacy' },
+          { id: 'NAIC-D7', label: 'Consumer/insurance scores data usage documented', section: 'Exhibit D Ref 3', status: 'not-started', evidence: 'Score usage log', owner: 'Underwriting' },
+          { id: 'NAIC-D8', label: 'Geocoding and geo-demographics usage documented', section: 'Exhibit D Ref 9-10', status: 'not-started', evidence: 'Geo data policy', owner: 'Data Governance' },
+          { id: 'NAIC-D9', label: 'Telematics/UBI data usage documented', section: 'Exhibit D Ref 21', status: 'not-started', evidence: 'Telematics policy', owner: 'Product' },
+          { id: 'NAIC-D10', label: 'Image/video analysis data usage documented', section: 'Exhibit D Ref 12', status: 'not-started', evidence: 'Imaging policy draft', owner: 'Claims', dueDate: '2026-08-01' },
+          { id: 'NAIC-D11', label: 'Medical/biometric data handling documented', section: 'Exhibit D Ref 16', status: 'not-started', evidence: 'PHI policy', owner: 'Privacy' },
+          { id: 'NAIC-D12', label: 'Non-traditional data elements disclosed', section: 'Exhibit D Ref 25', status: 'not-started', evidence: 'Data disclosure', owner: 'Compliance' },
+          { id: 'NAIC-D13', label: 'Social media data usage tracked and controlled', section: 'Exhibit D Ref 18', status: 'not-started', evidence: 'Social media data policy draft', owner: 'Data Governance', dueDate: '2026-09-01', controlType: 'hybrid' },
+          { id: 'NAIC-D14', label: 'Criminal history data controls and FCRA compliance', section: 'Exhibit D Ref 5', status: 'not-started', evidence: 'FCRA compliance review', owner: 'Legal', controlType: 'non-technical' },
+          { id: 'NAIC-D15', label: 'Education records usage restricted (FERPA compliance)', section: 'Exhibit D Ref 7', status: 'not-started', evidence: 'FERPA policy', owner: 'Privacy', controlType: 'non-technical' },
+          { id: 'NAIC-D16', label: 'Purchasing/behavioral data tracking documented', section: 'AVA extension (no Exhibit D row for purchasing or behavioural data)', status: 'not-started', evidence: 'Behavioral data inventory WIP', owner: 'Data Governance', dueDate: '2026-08-15', controlType: 'hybrid' },
+          { id: 'NAIC-D17', label: 'IoT/connected device data usage documented', section: 'AVA extension (no Exhibit D row for IoT or connected-device data)', status: 'not-started', evidence: 'IoT data policy', owner: 'Product', controlType: 'hybrid' },
+          { id: 'NAIC-D18', label: 'Voice/audio data controls and consent documented', section: 'Exhibit D Ref 23', status: 'not-started', evidence: 'Voice data consent framework', owner: 'Privacy', dueDate: '2026-09-15', controlType: 'hybrid' },
         ],
       },
       {
         name: 'Model Bulletin Principles',
         controls: [
-          { id: 'NAIC-MB-1', label: 'Unfair discrimination testing conducted', section: 'Fair Use', status: 'pass', evidence: 'Bias testing reports', owner: 'RAI Council' },
-          { id: 'NAIC-MB-2', label: 'Protected class analysis performed', section: 'Fair Use', status: 'pass', evidence: 'Demographic analysis', owner: 'Compliance' },
-          { id: 'NAIC-MB-3', label: 'Proxy variable analysis completed', section: 'Fair Use', status: 'pass', evidence: 'Feature correlation', owner: 'ML Platform' },
-          { id: 'NAIC-MB-4', label: 'Clear ownership of AI decisions', section: 'Accountability', status: 'pass', evidence: 'Ownership matrix', owner: 'Business' },
-          { id: 'NAIC-MB-5', label: 'Human accountability for AI outcomes', section: 'Accountability', status: 'pass', evidence: 'RACI defined', owner: 'AI Governance Council' },
-          { id: 'NAIC-MB-6', label: 'AI use disclosed to regulators', section: 'Transparency', status: 'pass', evidence: 'Regulatory filings', owner: 'Compliance' },
-          { id: 'NAIC-MB-7', label: 'Explanation available for decisions', section: 'Transparency', status: 'pass', evidence: 'Explainability API', owner: 'ML Platform' },
-          { id: 'NAIC-MB-8', label: 'Third-party AI model vendor oversight program', section: 'Vendor Oversight', status: 'in-progress', evidence: 'Vendor oversight framework', owner: 'Vendor Management', dueDate: '2026-08-30', controlType: 'non-technical' },
-          { id: 'NAIC-MB-9', label: 'Consumer appeal process documented and accessible', section: 'Consumer Rights', status: 'pass', evidence: 'Appeal process documentation', owner: 'Customer Service', controlType: 'non-technical' },
-          { id: 'NAIC-MB-10', label: 'Periodic independent validation schedule defined', section: 'Validation', status: 'pass', evidence: 'Annual validation calendar', owner: 'Model Risk', controlType: 'non-technical' },
-          { id: 'NAIC-MB-11', label: 'AI model audit trail requirements met', section: 'Audit Trail', status: 'pass', evidence: 'CloudTrail + Langfuse logging', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudtrail' },
+          { id: 'NAIC-MB-1', label: 'Unfair discrimination testing conducted', section: 'Fair Use', status: 'not-started', evidence: 'Bias testing reports', owner: 'RAI Council' },
+          { id: 'NAIC-MB-2', label: 'Protected class analysis performed', section: 'Fair Use', status: 'not-started', evidence: 'Demographic analysis', owner: 'Compliance' },
+          { id: 'NAIC-MB-3', label: 'Proxy variable analysis completed', section: 'Fair Use', status: 'not-started', evidence: 'Feature correlation', owner: 'ML Platform' },
+          { id: 'NAIC-MB-4', label: 'Clear ownership of AI decisions', section: 'Accountability', status: 'not-started', evidence: 'Ownership matrix', owner: 'Business' },
+          { id: 'NAIC-MB-5', label: 'Human accountability for AI outcomes', section: 'Accountability', status: 'not-started', evidence: 'RACI defined', owner: 'AI Governance Council' },
+          { id: 'NAIC-MB-6', label: 'AI use disclosed to regulators', section: 'Transparency', status: 'not-started', evidence: 'Regulatory filings', owner: 'Compliance' },
+          { id: 'NAIC-MB-7', label: 'Explanation available for decisions', section: 'Transparency', status: 'not-started', evidence: 'Explainability API', owner: 'ML Platform' },
+          { id: 'NAIC-MB-8', label: 'Third-party AI model vendor oversight program', section: 'Vendor Oversight', status: 'not-started', evidence: 'Vendor oversight framework', owner: 'Vendor Management', dueDate: '2026-08-30', controlType: 'non-technical' },
+          { id: 'NAIC-MB-9', label: 'Consumer appeal process documented and accessible', section: 'Consumer Rights', status: 'not-started', evidence: 'Appeal process documentation', owner: 'Customer Service', controlType: 'non-technical' },
+          { id: 'NAIC-MB-10', label: 'Periodic independent validation schedule defined', section: 'Validation', status: 'not-started', evidence: 'Annual validation calendar', owner: 'Model Risk', controlType: 'non-technical' },
+          { id: 'NAIC-MB-11', label: 'AI model audit trail requirements met', section: 'Audit Trail', status: 'not-started', evidence: 'CloudTrail + Langfuse logging', owner: 'Platform', controlType: 'technical' },
         ],
       },
       {
         name: 'Actuarial Controls',
         controls: [
-          { id: 'NAIC-ACT-1', label: 'Actuarial soundness validation for AI pricing models', section: 'Actuarial Standards', status: 'pass', evidence: 'Actuarial sign-off process', owner: 'Actuarial', controlType: 'non-technical' },
-          { id: 'NAIC-ACT-2', label: 'Rate adequacy testing with AI components', section: 'Actuarial Standards', status: 'in-progress', evidence: 'Rate adequacy framework', owner: 'Actuarial', dueDate: '2026-09-15', controlType: 'hybrid' },
-          { id: 'NAIC-ACT-3', label: 'Loss ratio impact monitoring for AI-influenced pricing', section: 'Actuarial Standards', status: 'pass', evidence: 'Loss ratio dashboards', owner: 'Actuarial', controlType: 'technical', autoDetectSource: 'cloudwatch' },
+          { id: 'NAIC-ACT-1', label: 'Actuarial soundness validation for AI pricing models', section: 'Actuarial Standards', status: 'not-started', evidence: 'Actuarial sign-off process', owner: 'Actuarial', controlType: 'non-technical' },
+          { id: 'NAIC-ACT-2', label: 'Rate adequacy testing with AI components', section: 'Actuarial Standards', status: 'not-started', evidence: 'Rate adequacy framework', owner: 'Actuarial', dueDate: '2026-09-15', controlType: 'hybrid' },
+          { id: 'NAIC-ACT-3', label: 'Loss ratio impact monitoring for AI-influenced pricing', section: 'Actuarial Standards', status: 'not-started', evidence: 'Loss ratio dashboards', owner: 'Actuarial', controlType: 'technical' },
         ],
       },
       {
         name: 'State-Specific Compliance',
         controls: [
-          { id: 'NAIC-STATE-1', label: 'State-specific unfair claims settlement compliance', section: 'State Compliance', status: 'in-progress', evidence: 'State law mapping WIP', owner: 'Legal', dueDate: '2026-10-01', controlType: 'non-technical' },
-          { id: 'NAIC-STATE-2', label: 'Rate filing disclosure for AI-influenced premiums', section: 'State Compliance', status: 'pass', evidence: 'Rate filing templates', owner: 'Actuarial', controlType: 'non-technical' },
-          { id: 'NAIC-STATE-3', label: 'State data privacy law compliance (CCPA, CPRA, etc.)', section: 'State Compliance', status: 'pass', evidence: 'Privacy law crosswalk', owner: 'Privacy', controlType: 'non-technical' },
+          { id: 'NAIC-STATE-1', label: 'State-specific unfair claims settlement compliance', section: 'State Compliance', status: 'not-started', evidence: 'State law mapping WIP', owner: 'Legal', dueDate: '2026-10-01', controlType: 'non-technical' },
+          { id: 'NAIC-STATE-2', label: 'Rate filing disclosure for AI-influenced premiums', section: 'State Compliance', status: 'not-started', evidence: 'Rate filing templates', owner: 'Actuarial', controlType: 'non-technical' },
+          { id: 'NAIC-STATE-3', label: 'State data privacy law compliance (CCPA, CPRA, etc.)', section: 'State Compliance', status: 'not-started', evidence: 'Privacy law crosswalk', owner: 'Privacy', controlType: 'non-technical' },
         ],
       },
     ],
@@ -3620,32 +4075,32 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
       {
         name: 'Information Integrity & Confabulation',
         controls: [
-          { id: 'GAI-CONF', label: 'Confabulation (hallucination) controls — grounding & fact-checking', section: 'Risk: Confabulation', status: 'pass', evidence: 'Contextual grounding + RAG eval', owner: 'ML Platform' },
-          { id: 'GAI-INFO-INT', label: 'Information Integrity — provenance, watermarking, output labeling', section: 'Risk: Information Integrity', status: 'in-progress', evidence: 'Output provenance WIP', owner: 'ML Platform', dueDate: '2026-08-15' },
+          { id: 'GAI-CONF', label: 'Confabulation (hallucination) controls — grounding & fact-checking', section: 'Risk: Confabulation', status: 'not-started', evidence: 'Contextual grounding + RAG eval', owner: 'ML Platform' },
+          { id: 'GAI-INFO-INT', label: 'Information Integrity — provenance, watermarking, output labeling', section: 'Risk: Information Integrity', status: 'not-started', evidence: 'Output provenance WIP', owner: 'ML Platform', dueDate: '2026-08-15' },
         ],
       },
       {
         name: 'Safety & Harmful Content',
         controls: [
-          { id: 'GAI-CBRN', label: 'CBRN information/capability uplift safeguards', section: 'Risk: CBRN', status: 'pass', evidence: 'Guardrails denied topics', owner: 'Security' },
-          { id: 'GAI-VIOLENT', label: 'Dangerous, violent, or hateful content filtering', section: 'Risk: Dangerous/Violent/Hateful', status: 'pass', evidence: 'Guardrails content filters', owner: 'Platform' },
-          { id: 'GAI-OBSCENE', label: 'Obscene, degrading, and/or abusive content filtering (incl. CSAM/NCII)', section: 'Risk: Obscene/Degrading', status: 'pass', evidence: 'Content filters + abuse policy', owner: 'Trust & Safety' },
+          { id: 'GAI-CBRN', label: 'CBRN information/capability uplift safeguards', section: 'Risk: CBRN', status: 'not-started', evidence: 'Guardrails denied topics', owner: 'Security' },
+          { id: 'GAI-VIOLENT', label: 'Dangerous, violent, or hateful content filtering', section: 'Risk: Dangerous/Violent/Hateful', status: 'not-started', evidence: 'Guardrails content filters', owner: 'Platform' },
+          { id: 'GAI-OBSCENE', label: 'Obscene, degrading, and/or abusive content filtering (incl. CSAM/NCII)', section: 'Risk: Obscene/Degrading', status: 'not-started', evidence: 'Content filters + abuse policy', owner: 'Trust & Safety' },
         ],
       },
       {
         name: 'Bias, Privacy & IP',
         controls: [
-          { id: 'GAI-BIAS', label: 'Harmful bias & homogenization testing', section: 'Risk: Harmful Bias or Homogenization', status: 'pass', evidence: 'Fairness testing (four-fifths)', owner: 'RAI Council' },
-          { id: 'GAI-PRIVACY', label: 'Data privacy — PII handling, memorization & leakage controls', section: 'Risk: Data Privacy', status: 'pass', evidence: 'Guardrails PII + privacy review', owner: 'Privacy' },
-          { id: 'GAI-IP', label: 'Intellectual property — training-data IP & output infringement controls', section: 'Risk: Intellectual Property', status: 'in-progress', evidence: 'IP policy + copyright review', owner: 'Legal', dueDate: '2026-09-01' },
+          { id: 'GAI-BIAS', label: 'Harmful bias & homogenization testing', section: 'Risk: Harmful Bias or Homogenization', status: 'not-started', evidence: 'Fairness testing (four-fifths)', owner: 'RAI Council' },
+          { id: 'GAI-PRIVACY', label: 'Data privacy — PII handling, memorization & leakage controls', section: 'Risk: Data Privacy', status: 'not-started', evidence: 'Guardrails PII + privacy review', owner: 'Privacy' },
+          { id: 'GAI-IP', label: 'Intellectual property — training-data IP & output infringement controls', section: 'Risk: Intellectual Property', status: 'not-started', evidence: 'IP policy + copyright review', owner: 'Legal', dueDate: '2026-09-01' },
         ],
       },
       {
         name: 'Security, Human-AI & Value Chain',
         controls: [
-          { id: 'GAI-INFOSEC', label: 'Information security — prompt injection, data exfiltration, model security', section: 'Risk: Information Security', status: 'pass', evidence: 'Guardrails + Cedar + monitoring', owner: 'Security' },
-          { id: 'GAI-HUMAN-AI', label: 'Human-AI configuration — over-reliance, automation bias, disclosure', section: 'Risk: Human-AI Configuration', status: 'pass', evidence: 'HITL gates + AI disclosure', owner: 'Operations' },
-          { id: 'GAI-VALUE-CHAIN', label: 'Value chain & component integration — third-party model/data due diligence', section: 'Risk: Value Chain', status: 'pass', evidence: 'Vendor due diligence (TPRM)', owner: 'Vendor Management' },
+          { id: 'GAI-INFOSEC', label: 'Information security — prompt injection, data exfiltration, model security', section: 'Risk: Information Security', status: 'not-started', evidence: 'Guardrails + Cedar + monitoring', owner: 'Security' },
+          { id: 'GAI-HUMAN-AI', label: 'Human-AI configuration — over-reliance, automation bias, disclosure', section: 'Risk: Human-AI Configuration', status: 'not-started', evidence: 'HITL gates + AI disclosure', owner: 'Operations' },
+          { id: 'GAI-VALUE-CHAIN', label: 'Value chain & component integration — third-party model/data due diligence', section: 'Risk: Value Chain', status: 'not-started', evidence: 'Vendor due diligence (TPRM)', owner: 'Vendor Management' },
           { id: 'GAI-ENV', label: 'Environmental impacts — compute/energy footprint tracked', section: 'Risk: Environmental', status: 'not-started', evidence: '—', owner: 'Platform' },
         ],
       },
@@ -3663,22 +4118,22 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
       {
         name: 'Consumer Notice & Transparency',
         controls: [
-          { id: 'CO-1', label: 'Consumers notified when an ADMT is used in a consequential decision', section: 'SB 26-189 — Notice', status: 'in-progress', evidence: 'Disclosure UI WIP', owner: 'Product', dueDate: '2026-12-01' },
-          { id: 'CO-2', label: 'Plain-language explanation of adverse decisions provided (within 30 days of request)', section: 'SB 26-189 — Explanation', status: 'in-progress', evidence: 'Adverse-action notice generator', owner: 'Compliance', dueDate: '2026-12-01' },
+          { id: 'CO-1', label: 'Consumers notified when an ADMT is used in a consequential decision', section: 'SB 26-189 — Notice', status: 'not-started', evidence: 'Disclosure UI WIP', owner: 'Product', dueDate: '2026-12-01' },
+          { id: 'CO-2', label: 'Plain-language explanation of adverse decisions provided (within 30 days of request)', section: 'SB 26-189 — Explanation', status: 'not-started', evidence: 'Adverse-action notice generator', owner: 'Compliance', dueDate: '2026-12-01' },
         ],
       },
       {
         name: 'Consumer Rights',
         controls: [
-          { id: 'CO-3', label: 'Right to correct inaccurate personal data feeding the decision', section: 'SB 26-189 — Correction', status: 'in-progress', evidence: 'Data correction workflow', owner: 'Data Governance', dueDate: '2026-12-01' },
-          { id: 'CO-4', label: 'Right to human review of adverse automated decisions', section: 'SB 26-189 — Human Review', status: 'pass', evidence: 'HITL review workflows', owner: 'Operations' },
+          { id: 'CO-3', label: 'Right to correct inaccurate personal data feeding the decision', section: 'SB 26-189 — Correction', status: 'not-started', evidence: 'Data correction workflow', owner: 'Data Governance', dueDate: '2026-12-01' },
+          { id: 'CO-4', label: 'Right to human review of adverse automated decisions', section: 'SB 26-189 — Human Review', status: 'not-started', evidence: 'HITL review workflows', owner: 'Operations' },
         ],
       },
       {
         name: 'Scope & Enforcement',
         controls: [
-          { id: 'CO-5', label: 'Consequential decisions inventory maintained (lending, insurance, employment, housing, etc.)', section: 'SB 26-189 — Scope', status: 'pass', evidence: 'Use case registry', owner: 'AI Governance Council' },
-          { id: 'CO-6', label: 'Effective-date readiness tracked (Jan 1, 2027; AG-only enforcement, no private right of action)', section: 'SB 26-189 — Effective Date', status: 'in-progress', evidence: 'Compliance roadmap', owner: 'Legal', dueDate: '2027-01-01' },
+          { id: 'CO-5', label: 'Consequential decisions inventory maintained (lending, insurance, employment, housing, etc.)', section: 'SB 26-189 — Scope', status: 'not-started', evidence: 'Use case registry', owner: 'AI Governance Council' },
+          { id: 'CO-6', label: 'Effective-date readiness tracked (Jan 1, 2027; AG-only enforcement, no private right of action)', section: 'SB 26-189 — Effective Date', status: 'not-started', evidence: 'Compliance roadmap', owner: 'Legal', dueDate: '2027-01-01' },
         ],
       },
     ],
@@ -3695,72 +4150,236 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
       {
         name: 'AIR-OP: Operational Risks',
         controls: [
-          { id: 'AIR-OP-004', label: 'Hallucination and inaccurate output detection/mitigation', section: 'AIR-OP-004', status: 'pass', evidence: 'Guardrails + RAG grounding', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails' },
-          { id: 'AIR-OP-005', label: 'Foundation model versioning tracked and managed', section: 'AIR-OP-005', status: 'pass', evidence: 'Model registry versions', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents' },
-          { id: 'AIR-OP-006', label: 'Non-deterministic behavior bounded and monitored', section: 'AIR-OP-006', status: 'pass', evidence: 'Temperature controls', owner: 'ML Platform', controlType: 'technical' },
-          { id: 'AIR-OP-007', label: 'Foundation model availability risks addressed', section: 'AIR-OP-007', status: 'pass', evidence: 'Multi-model fallback', owner: 'Architecture', controlType: 'technical' },
-          { id: 'AIR-OP-014', label: 'Inadequate system alignment prevented (goal drift)', section: 'AIR-OP-014', status: 'pass', evidence: 'Alignment drift detection', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch' },
-          { id: 'AIR-OP-016', label: 'Bias and discrimination testing conducted', section: 'AIR-OP-016', status: 'pass', evidence: 'Fairness evals quarterly', owner: 'RAI Council', controlType: 'hybrid' },
-          { id: 'AIR-OP-017', label: 'Explainability requirements met for use case', section: 'AIR-OP-017', status: 'in-progress', evidence: 'Explanation API', owner: 'ML Platform', dueDate: '2026-08-01', controlType: 'hybrid' },
-          { id: 'AIR-OP-018', label: 'Model overreach / expanded use prevented', section: 'AIR-OP-018', status: 'pass', evidence: 'Use boundary enforcement', owner: 'AI Governance Council', controlType: 'non-technical' },
-          { id: 'AIR-OP-019', label: 'Data quality and drift monitored', section: 'AIR-OP-019', status: 'pass', evidence: 'DQ monitors active', owner: 'Data Governance', controlType: 'technical', autoDetectSource: 'cloudwatch' },
-          { id: 'AIR-OP-020', label: 'Reputational risk controls in place', section: 'AIR-OP-020', status: 'pass', evidence: 'Content safety guardrails', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails' },
-          { id: 'AIR-OP-028', label: 'Multi-agent trust boundary violations prevented', section: 'AIR-OP-028', status: 'pass', evidence: 'A2A ceiling controls', owner: 'Platform', controlType: 'technical' },
+          { id: 'AIR-OP-004', label: 'Hallucination and inaccurate output detection/mitigation', section: 'AIR-OP-004', status: 'not-started', evidence: 'Guardrails + RAG grounding', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails' },
+          { id: 'AIR-OP-005', label: 'Foundation model versioning tracked and managed', section: 'AIR-OP-005', status: 'not-started', evidence: 'Model registry versions', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents' },
+          { id: 'AIR-OP-006', label: 'Non-deterministic behavior bounded and monitored', section: 'AIR-OP-006', status: 'not-started', evidence: 'Temperature controls', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'AIR-OP-007', label: 'Foundation model availability risks addressed', section: 'AIR-OP-007', status: 'not-started', evidence: 'Multi-model fallback', owner: 'Architecture', controlType: 'technical' },
+          { id: 'AIR-OP-014', label: 'Inadequate system alignment prevented (goal drift)', section: 'AIR-OP-014', status: 'not-started', evidence: 'Alignment drift detection', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch' },
+          { id: 'AIR-OP-016', label: 'Bias and discrimination testing conducted', section: 'AIR-OP-016', status: 'not-started', evidence: 'Fairness evals quarterly', owner: 'RAI Council', controlType: 'hybrid' },
+          { id: 'AIR-OP-017', label: 'Explainability requirements met for use case', section: 'AIR-OP-017', status: 'not-started', evidence: 'Explanation API', owner: 'ML Platform', dueDate: '2026-08-01', controlType: 'hybrid' },
+          { id: 'AIR-OP-018', label: 'Model overreach / expanded use prevented', section: 'AIR-OP-018', status: 'not-started', evidence: 'Use boundary enforcement', owner: 'AI Governance Council', controlType: 'non-technical' },
+          { id: 'AIR-OP-019', label: 'Data quality and drift monitored', section: 'AIR-OP-019', status: 'not-started', evidence: 'DQ monitors active', owner: 'Data Governance', controlType: 'technical', autoDetectSource: 'cloudwatch' },
+          { id: 'AIR-OP-020', label: 'Reputational risk controls in place', section: 'AIR-OP-020', status: 'not-started', evidence: 'Content safety guardrails', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails' },
+          { id: 'AIR-OP-028', label: 'Multi-agent trust boundary violations prevented', section: 'AIR-OP-028', status: 'not-started', evidence: 'A2A ceiling controls', owner: 'Platform', controlType: 'technical' },
         ],
       },
       {
         name: 'AIR-SEC: Security Risks',
         controls: [
-          { id: 'AIR-SEC-002', label: 'Information leakage to vector store prevented', section: 'AIR-SEC-002', status: 'pass', evidence: 'KB access controls', owner: 'Security', controlType: 'technical', criticality: 'high' },
-          { id: 'AIR-SEC-008', label: 'Foundation model tampering prevented', section: 'AIR-SEC-008', status: 'pass', evidence: 'Bedrock managed models', owner: 'Security', controlType: 'technical', criticality: 'critical' },
-          { id: 'AIR-SEC-009', label: 'Data poisoning detection and prevention', section: 'AIR-SEC-009', status: 'pass', evidence: 'Data provenance tracking', owner: 'Data Engineering', controlType: 'hybrid', criticality: 'high' },
-          { id: 'AIR-SEC-010', label: 'Prompt injection (direct and indirect) mitigated', section: 'AIR-SEC-010', status: 'pass', evidence: 'Guardrails PROMPT_ATTACK', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
-          { id: 'AIR-SEC-024', label: 'Agent action authorization bypass prevented', section: 'AIR-SEC-024', status: 'pass', evidence: 'Cedar policy enforcement', owner: 'Security', controlType: 'technical', criticality: 'critical' },
-          { id: 'AIR-SEC-025', label: 'Tool chain manipulation and injection prevented', section: 'AIR-SEC-025', status: 'pass', evidence: 'Tool allowlist + validation', owner: 'Platform', controlType: 'technical', criticality: 'high' },
-          { id: 'AIR-SEC-026', label: 'MCP server supply chain compromise prevented', section: 'AIR-SEC-026', status: 'in-progress', evidence: 'MCP server registry WIP', owner: 'Security', dueDate: '2026-08-15', controlType: 'hybrid', criticality: 'high' },
-          { id: 'AIR-SEC-027', label: 'Agent state persistence poisoning prevented', section: 'AIR-SEC-027', status: 'pass', evidence: 'Memory integrity checks', owner: 'Platform', controlType: 'technical', criticality: 'medium' },
-          { id: 'AIR-SEC-029', label: 'Agent-mediated credential discovery prevented', section: 'AIR-SEC-029', status: 'pass', evidence: 'Secrets access forbidden', owner: 'Security', controlType: 'technical', criticality: 'critical' },
+          { id: 'AIR-SEC-002', label: 'Information leakage to vector store prevented', section: 'AIR-SEC-002', status: 'not-started', evidence: 'KB access controls', owner: 'Security', controlType: 'technical', criticality: 'high' },
+          { id: 'AIR-SEC-008', label: 'Foundation model tampering prevented', section: 'AIR-SEC-008', status: 'not-started', evidence: 'Bedrock managed models', owner: 'Security', controlType: 'technical', criticality: 'critical' },
+          { id: 'AIR-SEC-009', label: 'Data poisoning detection and prevention', section: 'AIR-SEC-009', status: 'not-started', evidence: 'Data provenance tracking', owner: 'Data Engineering', controlType: 'hybrid', criticality: 'high' },
+          { id: 'AIR-SEC-010', label: 'Prompt injection (direct and indirect) mitigated', section: 'AIR-SEC-010', status: 'not-started', evidence: 'Guardrails PROMPT_ATTACK', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails', criticality: 'critical' },
+          { id: 'AIR-SEC-024', label: 'Agent action authorization bypass prevented', section: 'AIR-SEC-024', status: 'not-started', evidence: 'Cedar policy enforcement', owner: 'Security', controlType: 'technical', criticality: 'critical' },
+          { id: 'AIR-SEC-025', label: 'Tool chain manipulation and injection prevented', section: 'AIR-SEC-025', status: 'not-started', evidence: 'Tool allowlist + validation', owner: 'Platform', controlType: 'technical', criticality: 'high' },
+          { id: 'AIR-SEC-026', label: 'MCP server supply chain compromise prevented', section: 'AIR-SEC-026', status: 'not-started', evidence: 'MCP server registry WIP', owner: 'Security', dueDate: '2026-08-15', controlType: 'hybrid', criticality: 'high' },
+          { id: 'AIR-SEC-027', label: 'Agent state persistence poisoning prevented', section: 'AIR-SEC-027', status: 'not-started', evidence: 'Memory integrity checks', owner: 'Platform', controlType: 'technical', criticality: 'medium' },
+          { id: 'AIR-SEC-029', label: 'Agent-mediated credential discovery prevented', section: 'AIR-SEC-029', status: 'not-started', evidence: 'Secrets access forbidden', owner: 'Security', controlType: 'technical', criticality: 'critical' },
         ],
       },
       {
         name: 'AIR-RC: Regulatory & Compliance Risks',
         controls: [
-          { id: 'AIR-RC-001', label: 'Information leaked to hosted model prevented (data residency)', section: 'AIR-RC-001', status: 'pass', evidence: 'Data classification + guardrails', owner: 'Data Governance', controlType: 'technical', autoDetectSource: 'bedrock-guardrails' },
-          { id: 'AIR-RC-022', label: 'Regulatory compliance and oversight requirements met', section: 'AIR-RC-022', status: 'pass', evidence: 'Compliance mapping complete', owner: 'Compliance', controlType: 'non-technical' },
-          { id: 'AIR-RC-023', label: 'Intellectual property (IP) and copyright risks addressed', section: 'AIR-RC-023', status: 'pass', evidence: 'IP policy + attribution tracking', owner: 'Legal', controlType: 'non-technical' },
+          { id: 'AIR-RC-001', label: 'Information leaked to hosted model prevented (data residency)', section: 'AIR-RC-001', status: 'not-started', evidence: 'Data classification + guardrails', owner: 'Data Governance', controlType: 'technical' },
+          { id: 'AIR-RC-022', label: 'Regulatory compliance and oversight requirements met', section: 'AIR-RC-022', status: 'not-started', evidence: 'Compliance mapping complete', owner: 'Compliance', controlType: 'non-technical' },
+          { id: 'AIR-RC-023', label: 'Intellectual property (IP) and copyright risks addressed', section: 'AIR-RC-023', status: 'not-started', evidence: 'IP policy + attribution tracking', owner: 'Legal', controlType: 'non-technical' },
         ],
       },
       {
         name: 'AIR-PREV: Preventative Mitigations',
         controls: [
-          { id: 'AIR-PREV-002', label: 'Data filtering from external knowledge bases', section: 'AIR-PREV-002', status: 'pass', evidence: 'KB content filters', owner: 'Data Engineering', controlType: 'technical' },
-          { id: 'AIR-PREV-003', label: 'User/App/Model firewalling and filtering', section: 'AIR-PREV-003', status: 'pass', evidence: 'Input guardrails', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails' },
-          { id: 'AIR-PREV-005', label: 'System acceptance testing', section: 'AIR-PREV-005', status: 'pass', evidence: 'QA test suites', owner: 'QA', controlType: 'hybrid' },
-          { id: 'AIR-PREV-006', label: 'Data quality & classification/sensitivity', section: 'AIR-PREV-006', status: 'pass', evidence: 'Data catalog + classification', owner: 'Data Governance', controlType: 'hybrid' },
-          { id: 'AIR-PREV-007', label: 'Legal and contractual frameworks for AI systems', section: 'AIR-PREV-007', status: 'pass', evidence: 'AI use agreements', owner: 'Legal', controlType: 'non-technical' },
-          { id: 'AIR-PREV-008', label: 'Quality of Service (QoS) and DDoS prevention', section: 'AIR-PREV-008', status: 'pass', evidence: 'Rate limits + WAF', owner: 'Platform', controlType: 'technical' },
-          { id: 'AIR-PREV-010', label: 'AI model version pinning', section: 'AIR-PREV-010', status: 'pass', evidence: 'Model registry versions', owner: 'ML Platform', controlType: 'technical', autoDetectSource: 'bedrock-agents' },
-          { id: 'AIR-PREV-012', label: 'Role-based access control for AI data', section: 'AIR-PREV-012', status: 'pass', evidence: 'IAM + Cedar policies', owner: 'Security', controlType: 'technical', autoDetectSource: 'iam' },
-          { id: 'AIR-PREV-014', label: 'Encryption of AI data at rest', section: 'AIR-PREV-014', status: 'pass', evidence: 'KMS encryption', owner: 'Security', controlType: 'technical' },
-          { id: 'AIR-PREV-017', label: 'AI firewall implementation and management', section: 'AIR-PREV-017', status: 'pass', evidence: 'Guardrails firewall config', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails' },
-          { id: 'AIR-PREV-018', label: 'Agent authority least privilege framework', section: 'AIR-PREV-018', status: 'pass', evidence: 'Cedar least-privilege policies', owner: 'Security', controlType: 'technical' },
-          { id: 'AIR-PREV-019', label: 'Tool chain validation and sanitization', section: 'AIR-PREV-019', status: 'pass', evidence: 'Tool allowlist + validation', owner: 'Platform', controlType: 'technical' },
-          { id: 'AIR-PREV-020', label: 'MCP server security governance', section: 'AIR-PREV-020', status: 'in-progress', evidence: 'MCP server registry WIP', owner: 'Security', dueDate: '2026-08-15', controlType: 'hybrid' },
-          { id: 'AIR-PREV-022', label: 'Multi-agent isolation and segmentation', section: 'AIR-PREV-022', status: 'pass', evidence: 'A2A ceiling controls', owner: 'Platform', controlType: 'technical' },
-          { id: 'AIR-PREV-023', label: 'Agentic system credential protection framework', section: 'AIR-PREV-023', status: 'pass', evidence: 'Secrets access forbidden', owner: 'Security', controlType: 'technical' },
+          { id: 'AIR-PREV-002', label: 'Data filtering from external knowledge bases', section: 'AIR-PREV-002', status: 'not-started', evidence: 'KB content filters', owner: 'Data Engineering', controlType: 'technical' },
+          { id: 'AIR-PREV-003', label: 'User/App/Model firewalling and filtering', section: 'AIR-PREV-003', status: 'not-started', evidence: 'Input guardrails', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails' },
+          { id: 'AIR-PREV-005', label: 'System acceptance testing', section: 'AIR-PREV-005', status: 'not-started', evidence: 'QA test suites', owner: 'QA', controlType: 'hybrid' },
+          { id: 'AIR-PREV-006', label: 'Data quality & classification/sensitivity', section: 'AIR-PREV-006', status: 'not-started', evidence: 'Data catalog + classification', owner: 'Data Governance', controlType: 'hybrid' },
+          { id: 'AIR-PREV-007', label: 'Legal and contractual frameworks for AI systems', section: 'AIR-PREV-007', status: 'not-started', evidence: 'AI use agreements', owner: 'Legal', controlType: 'non-technical' },
+          { id: 'AIR-PREV-008', label: 'Quality of Service (QoS) and DDoS prevention', section: 'AIR-PREV-008', status: 'not-started', evidence: 'Rate limits + WAF', owner: 'Platform', controlType: 'technical' },
+          { id: 'AIR-PREV-010', label: 'AI model version pinning', section: 'AIR-PREV-010', status: 'not-started', evidence: 'Model registry versions', owner: 'ML Platform', controlType: 'technical' },
+          { id: 'AIR-PREV-012', label: 'Role-based access control for AI data', section: 'AIR-PREV-012', status: 'not-started', evidence: 'IAM + Cedar policies', owner: 'Security', controlType: 'technical', autoDetectSource: 'iam' },
+          { id: 'AIR-PREV-014', label: 'Encryption of AI data at rest', section: 'AIR-PREV-014', status: 'not-started', evidence: 'KMS encryption', owner: 'Security', controlType: 'technical' },
+          { id: 'AIR-PREV-017', label: 'AI firewall implementation and management', section: 'AIR-PREV-017', status: 'not-started', evidence: 'Guardrails firewall config', owner: 'Platform', controlType: 'technical', autoDetectSource: 'bedrock-guardrails' },
+          { id: 'AIR-PREV-018', label: 'Agent authority least privilege framework', section: 'AIR-PREV-018', status: 'not-started', evidence: 'Cedar least-privilege policies', owner: 'Security', controlType: 'technical' },
+          { id: 'AIR-PREV-019', label: 'Tool chain validation and sanitization', section: 'AIR-PREV-019', status: 'not-started', evidence: 'Tool allowlist + validation', owner: 'Platform', controlType: 'technical' },
+          { id: 'AIR-PREV-020', label: 'MCP server security governance', section: 'AIR-PREV-020', status: 'not-started', evidence: 'MCP server registry WIP', owner: 'Security', dueDate: '2026-08-15', controlType: 'hybrid' },
+          { id: 'AIR-PREV-022', label: 'Multi-agent isolation and segmentation', section: 'AIR-PREV-022', status: 'not-started', evidence: 'A2A ceiling controls', owner: 'Platform', controlType: 'technical' },
+          { id: 'AIR-PREV-023', label: 'Agentic system credential protection framework', section: 'AIR-PREV-023', status: 'not-started', evidence: 'Secrets access forbidden', owner: 'Security', controlType: 'technical' },
         ],
       },
       {
         name: 'AIR-DET: Detective Mitigations',
         controls: [
-          { id: 'AIR-DET-001', label: 'AI data leakage prevention and detection', section: 'AIR-DET-001', status: 'pass', evidence: 'DLP + CloudTrail', owner: 'Security', controlType: 'technical', autoDetectSource: 'cloudtrail' },
-          { id: 'AIR-DET-004', label: 'AI system observability', section: 'AIR-DET-004', status: 'pass', evidence: 'Langfuse + CloudWatch', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch' },
-          { id: 'AIR-DET-009', label: 'AI system alerting and Denial of Wallet (DoW) spend monitoring', section: 'AIR-DET-009', status: 'pass', evidence: 'Cost anomaly alerts', owner: 'FinOps', controlType: 'technical', autoDetectSource: 'cloudwatch' },
-          { id: 'AIR-DET-011', label: 'Human feedback loop for AI systems', section: 'AIR-DET-011', status: 'pass', evidence: 'HITL workflows', owner: 'Operations', controlType: 'hybrid' },
-          { id: 'AIR-DET-013', label: 'Citations and source traceability for AI-generated information', section: 'AIR-DET-013', status: 'pass', evidence: 'RAG citations enabled', owner: 'Platform', controlType: 'technical' },
-          { id: 'AIR-DET-015', label: 'LLM-as-a-Judge automated evaluation', section: 'AIR-DET-015', status: 'in-progress', evidence: 'Eval framework WIP', owner: 'ML Platform', dueDate: '2026-08-15', controlType: 'technical' },
-          { id: 'AIR-DET-016', label: 'Preserving source data access controls in AI systems', section: 'AIR-DET-016', status: 'pass', evidence: 'KB ABAC inheritance', owner: 'Data Governance', controlType: 'technical' },
-          { id: 'AIR-DET-021', label: 'Agent decision audit and explainability', section: 'AIR-DET-021', status: 'in-progress', evidence: 'Explanation API', owner: 'ML Platform', dueDate: '2026-08-01', controlType: 'hybrid' },
+          { id: 'AIR-DET-001', label: 'AI data leakage prevention and detection', section: 'AIR-DET-001', status: 'not-started', evidence: 'DLP + CloudTrail', owner: 'Security', controlType: 'technical', autoDetectSource: 'cloudtrail' },
+          { id: 'AIR-DET-004', label: 'AI system observability', section: 'AIR-DET-004', status: 'not-started', evidence: 'Langfuse + CloudWatch', owner: 'Platform', controlType: 'technical', autoDetectSource: 'cloudwatch' },
+          { id: 'AIR-DET-009', label: 'AI system alerting and Denial of Wallet (DoW) spend monitoring', section: 'AIR-DET-009', status: 'not-started', evidence: 'Cost anomaly alerts', owner: 'FinOps', controlType: 'technical', autoDetectSource: 'cloudwatch' },
+          { id: 'AIR-DET-011', label: 'Human feedback loop for AI systems', section: 'AIR-DET-011', status: 'not-started', evidence: 'HITL workflows', owner: 'Operations', controlType: 'hybrid' },
+          { id: 'AIR-DET-013', label: 'Citations and source traceability for AI-generated information', section: 'AIR-DET-013', status: 'not-started', evidence: 'RAG citations enabled', owner: 'Platform', controlType: 'technical' },
+          { id: 'AIR-DET-015', label: 'LLM-as-a-Judge automated evaluation', section: 'AIR-DET-015', status: 'not-started', evidence: 'Eval framework WIP', owner: 'ML Platform', dueDate: '2026-08-15', controlType: 'technical' },
+          { id: 'AIR-DET-016', label: 'Preserving source data access controls in AI systems', section: 'AIR-DET-016', status: 'not-started', evidence: 'KB ABAC inheritance', owner: 'Data Governance', controlType: 'technical' },
+          { id: 'AIR-DET-021', label: 'Agent decision audit and explainability', section: 'AIR-DET-021', status: 'not-started', evidence: 'Explanation API', owner: 'ML Platform', dueDate: '2026-08-01', controlType: 'hybrid' },
+        ],
+      },
+    ],
+  },
+  // ───────────────────────────── HKMA ART ─────────────────────────────
+  //
+  // Transcribed from the primary source, not from secondary summaries: HKMA circular
+  // B1/15C "Responsible Adoption of Artificial Intelligence" (15 October 2026) and its
+  // Annex A, "Supervisory Guidance for Responsible Adoption of Artificial Intelligence".
+  //
+  // THREE THINGS THIS ENTRY IS DELIBERATE ABOUT.
+  //
+  // 1. Every control is `not-started` and carries no `evidence`. Unlike the seeded
+  //    frameworks above, nothing here has been attested - the guidance was issued days
+  //    ago. Seeding `pass` on an ACCOUNTABILITY framework would be the exact failure the
+  //    framework is about. `owner` is likewise omitted: Principle A.2 requires the
+  //    institution to name owners, so inventing them here would pre-empt the one task the
+  //    control exists to drive.
+  //
+  // 2. Annex A is binding; Annex C is NOT. Annex C ("Concept Note on Governance of
+  //    Agentic Artificial Intelligence") states in its own introduction that it "does not
+  //    constitute specific supervisory requirements at this stage", and the HKMA has said
+  //    a discussion paper will follow. Its four concepts are therefore in their own
+  //    category, flagged in every section string, and carry no `criticality` - ranking a
+  //    non-requirement by criticality would misrepresent it as an obligation.
+  //
+  // 3. `autoDetectSource` is set only where the live probe is ON POINT for the control.
+  //    The evaluators in govern_controls_service.py are generic per SOURCE - they ignore
+  //    control_id - so a source returning PASS evidences that the source's subject exists,
+  //    not that this HKMA control is met. Attaching a probe to, say, the board-strategy
+  //    principle would manufacture conformance out of an unrelated AWS call.
+  //
+  // Scope note worth keeping: Annex A contains NO data-residency, data-localisation or
+  // cross-border inference requirement. Verified by scanning all three published PDFs for
+  // residency/localisation/cross-border/jurisdiction/geographic/inferencing terms - zero
+  // hits. What it does require is data governance (Principle R.5.1). Do not add a
+  // residency control here.
+  {
+    id: 'hkma-art',
+    name: 'HKMA ART — Responsible Adoption of Artificial Intelligence',
+    shortName: 'HKMA ART',
+    description:
+      'Hong Kong Monetary Authority Framework for Responsible Adoption of Artificial Intelligence, anchored on three pillars — Accountability, Resilience and Trust ("ART"). Circular B1/15C, 15 October 2026, applicable to all Authorized Institutions. Supersedes the HKMA "High-level Principles on Artificial Intelligence" dated 1 November 2019. Nine numbered Principles in Annex A, to be applied proportionately to the materiality and risk of each A.I. use case.',
+    color: '#0d9488',
+    categories: [
+      {
+        name: 'A. Accountability',
+        controls: [
+          { id: 'HKMA-A-1', label: 'Board-approved A.I. strategy and governance framework, with roles and responsibilities across the three lines of defence for pre-deployment approval and post-deployment monitoring', section: '§A.1', status: 'not-started', controlType: 'non-technical', criticality: 'critical', notes: 'The board approves the strategy and risk appetite; senior management reviews its continued suitability against the prevailing risk landscape and makes prompt adjustments with board approval.' },
+          { id: 'HKMA-A-2', label: 'A named "owner" assigned to each deployed A.I. use case, with human oversight calibrated as human-in-the-loop, human-on-the-loop or human-in-command', section: '§A.2', status: 'not-started', controlType: 'hybrid', criticality: 'critical', autoDetectSource: 'owner-accountability', notes: 'Owners define each system\'s authority, oversee controls and monitoring, and ensure escalation and remediation. Reviewers need sufficient competence, information, time and authority to challenge, override or stop the system, and the effectiveness of that oversight must be assured (e.g. by testing). Footnote 3 is a material change: the August 2024 consumer-protection circular required human-in-the-loop for customer-facing GenAI, and this guidance now permits on-the-loop or in-command where the use case warrants it.', awsServices: [
+            { name: 'AWS IAM / IAM Identity Center', role: 'Binds an agent\'s actions to a named owner and role, which is the technical anchor for accountability — and the same mechanism revokes that access instantly when oversight demands it.' },
+          ] },
+          // autoDetectSource is `agent-inventory`, NOT `bedrock-agents`, and the AWS
+          // service list below is why: the inventory binding lives on a resource TAG, not
+          // in Bedrock's agent registry. `bedrock-agents` returned PASS on
+          // ListAgents being non-empty ("7 agents in registry"), which is an existence
+          // claim about Bedrock's control plane and answers neither of this control's two
+          // limbs. It also cannot see AgentCore runtimes at all, which on this estate are
+          // 31 of 38 agents. `agent-inventory` is the fleet's use-case tag census across
+          // both platforms. Same source string the backend scanner persists, so the
+          // checklist verdict and the stored attestation are now one measurement.
+          { id: 'HKMA-A-3', label: 'Up-to-date inventory of A.I. use cases approved for deployment, with use of solutions not in the inventory restricted', section: '§A.3', status: 'not-started', controlType: 'hybrid', criticality: 'critical', autoDetectSource: 'agent-inventory', notes: 'The inventory must cover internally developed, third-party and embedded solutions, and record purpose, owner, provider and model, risk classification, lifecycle and approval status, dependencies, and key controls over risk management, access and monitoring. "A.I. use" must be defined, attributes standardised, and upkeep responsibilities assigned. Shadow-A.I. controls are explicitly required. The auto-detect probe measures the use-case tag binding across both classic Bedrock agents and AgentCore runtimes — it evidences the inventory binding, not the recorded attributes, and it evidences no restriction on agents outside the inventory.', awsServices: [
+            { name: 'AWS Config + resource tagging', role: 'Maintains the use-case inventory and flags shadow A.I. — resources running outside the registered inventory.' },
+            { name: 'Amazon Bedrock AgentCore', role: 'Policy controls, quality evaluations and observability for agents at scale, supplying the inventory\'s control and monitoring attributes.' },
+          ] },
+        ],
+      },
+      {
+        name: 'R. Resilience',
+        controls: [
+          { id: 'HKMA-R-4', label: 'Framework to assess the materiality and risk of each A.I. use case, determining the rigour of review and approval before deployment', section: '§R.4', status: 'not-started', controlType: 'non-technical', criticality: 'critical', notes: 'Material or higher-risk use cases require senior management sign-off and oversight, and control and audit functions must demonstrate effective challenge. The assessment considers purpose, impact of failure, and maturity of the use case, and must be revisited as the risk landscape changes.' },
+          { id: 'HKMA-R-4.1', label: 'End-to-end testing, review and validation before deployment and before material changes, assessed against defined acceptance criteria', section: '§R.4 — Testing, review and validation', status: 'not-started', controlType: 'hybrid', criticality: 'critical', autoDetectSource: 'testing-assurance', notes: 'Should cover reliability, security, fairness and output variability under representative AND stressed conditions. Material or higher-risk use cases require independent validation and, where appropriate, adversarial testing. Residual risks must be documented and accepted by the approving authority before deployment or continued use.', awsServices: [
+            { name: 'Amazon Bedrock Evaluations', role: 'Systematic model and output-quality testing, both pre-deployment and continuing through the lifecycle.' },
+          ] },
+          { id: 'HKMA-R-4.2', label: 'On-going monitoring proportionate to the use case, covering the entire process including intermediate steps for A.I. that takes actions', section: '§R.4 — On-going monitoring', status: 'not-started', controlType: 'hybrid', criticality: 'critical', autoDetectSource: 'ai-monitoring', notes: 'The explicit call-out for use cases that TAKE ACTIONS — oversight of intermediate steps leading to final outcomes — is the agentic case. Where A.I. is used to test or monitor other A.I. ("A.I. versus A.I."), the weaknesses and biases of both must be catered for, with human oversight and corroborating checks. The monitoring plan must cover roles, indicators, escalation thresholds, response actions and review frequency, and address drift, misuse, safeguard failures and unfair outcomes.', awsServices: [
+            { name: 'Amazon Bedrock AgentCore', role: 'Agent observability at scale — the route to overseeing intermediate steps rather than only final outcomes.' },
+            { name: 'Amazon CloudWatch', role: 'Metrics, alarms and escalation thresholds for the monitoring plan.' },
+          ] },
+          { id: 'HKMA-R-4.3', label: 'Response and recovery: fallback arrangements, and the ability to contain, suspend or decommission a use case — with a kill switch or equivalent built in for material or higher-risk use cases', section: '§R.4 — Response and recovery', status: 'not-started', controlType: 'hybrid', criticality: 'critical', autoDetectSource: 'agent-killswitch', notes: 'The kill switch must enable prompt suspension, access revocation AND prevention of further actions by the affected model — revoking access without stopping in-flight actions does not satisfy it. Fallback and recovery arrangements need sufficient capacity and expertise for severe but plausible scenarios, including third-party failures. Significant incidents are reportable to the HKMA under prevailing requirements. AVA implements an agent kill switch (POST /govern/agent-killswitch/{agent_id}/arm, dry-run by default) that attaches an IAM Deny to the agent execution role — Deny overrides every Allow, so it binds mid-session rather than only on the next invocation. Two caveats to state in any assessment: session termination works only for session ids the caller already holds, because AWS exposes no enumeration of live runtime sessions; and blocking inbound invocations at the endpoint is not implemented, so a caller still gets a connection even though the agent cannot act on it.', awsServices: [
+            { name: 'AWS IAM / IAM Identity Center', role: 'Instant access revocation — the "access revocation" limb of the kill switch. Note it does not by itself stop actions already in flight, which the guidance also requires.' },
+            { name: 'Cross-region inference', role: 'Model-serving continuity for the fallback and recovery limb. Permissible here because the guidance imposes no restriction on where inferencing takes place.' },
+          ] },
+          // autoDetectSource is `audit-posture`, NOT `cloudtrail`, because this control is
+          // not about whether API calls are logged. `cloudtrail` returned PASS at
+          // confidence 0.95 on a trail being active; R.4.4 asks whether the RECORDS
+          // support auditing and outcome tracing, which turns on what is captured and
+          // whether it can be altered afterwards. `audit-posture` joins the 21 measured
+          // non-repudiation controls — including S3 versioning, a delete-and-overwrite
+          // denial and Object Lock on the invocation-log bucket, none of which is in place
+          // on this estate. Same source string the backend scanner persists.
+          { id: 'HKMA-R-4.4', label: 'Auditable records across the full adoption lifecycle, with records enabling auditing and outcome tracing for material or higher-risk outputs', section: '§R.4 — Auditable records', status: 'not-started', controlType: 'hybrid', criticality: 'critical', autoDetectSource: 'audit-posture', notes: 'Lifecycle documentation covers the risk assessment and selection process, testing, approvals, deployment records and material changes. Outcome-tracing records may include sources, references, models and model VERSIONS, configurations and inputs, and — for generative use cases — prompts and evidence supporting the reasoning behind material outputs. Retention must respect data protection and confidentiality requirements. The auto-detect probe evidences whether outcome-tracing records exist AND whether they are tamper-evident; it does not evidence lifecycle documentation.', awsServices: [
+            { name: 'Amazon Bedrock model invocation logging', role: 'Captures the model, version, configuration, prompts and inputs behind an output — the outcome-tracing records this control names.' },
+            { name: 'AWS CloudTrail', role: 'Immutable record of who invoked which model and when, across the lifecycle.' },
+          ] },
+          { id: 'HKMA-R-5', label: 'Risk management framework adapted to A.I., recognising that adoption brings new risks and complicates existing risk domains', section: '§R.5', status: 'not-started', controlType: 'non-technical', criticality: 'high' },
+          // autoDetectSource is `macie`, NOT `glue` — and Macie is the first AWS service
+          // listed below, so the checklist already named it. `glue` returned PASS on
+          // "1 databases, 1 tables"; the one database was literally `aws:cloudtrail`, a
+          // CloudTrail Lake catalogue entry rather than a governed data domain, with zero
+          // data-quality rulesets behind it, so the probe would have passed identically on
+          // an empty account that had once enabled CloudTrail Lake. R.5.1 requires
+          // personal-data exposure to be MINIMISED, so the measurable question is whether
+          // unmasked personal data is sitting in the estate's storage — which is what
+          // Macie answers, and on this estate it answers yes. Same source string the
+          // backend scanner persists.
+          { id: 'HKMA-R-5.1', label: 'Data governance: fit-for-purpose data used only within approved parameters, with personal-data safeguards and contractual bars on provider re-use for model training', section: '§R.5 — Data governance', status: 'not-started', controlType: 'hybrid', criticality: 'critical', autoDetectSource: 'macie', notes: 'The framework must set out which data types may be used, for what purposes, and the corresponding controls, with responsibility for data management clearly assigned. Requires full compliance with the Personal Data (Privacy) Ordinance, contractual safeguards preventing A.I. service providers from re-using customer personal data or confidential information for training without specific authorisation, and minimisation of personal-data exposure through masking or pseudonymous identifiers. The auto-detect probe measures personal data discovered in S3 by Macie; the approved-data-use parameters and the contractual bar on provider re-use are returned by no AWS read.', awsServices: [
+            { name: 'Amazon Macie', role: 'Discovers personal data in S3 so the approved-data-use parameters can be enforced against what is actually there.' },
+            { name: 'Amazon Comprehend', role: 'PII detection and redaction, complementing Guardrails for the masking and pseudonymisation this control requires.' },
+          ] },
+          { id: 'HKMA-R-5.2', label: 'Third-party risk: due diligence, contractual safeguards and ongoing monitoring of A.I. service providers, with concentration, continuity, substitutability and exit risks assessed', section: '§R.5 — Third-party risks', status: 'not-started', controlType: 'non-technical', criticality: 'high', autoDetectSource: 'third-party-risk', notes: 'The institution remains responsible for all A.I.-generated outcomes regardless of provider. Contracts should cover provider responsibilities, audit rights, data protection, notification of material changes and incidents, and response and recovery. Concentration risk warrants particular attention where material or higher-risk use cases depend on a small group of dominant players.' },
+          { id: 'HKMA-R-5.3', label: 'Cyber risk: layered security and access controls against manipulation of A.I. outcomes and unauthorised access to A.I. data', section: '§R.5 — Cyber risks', status: 'not-started', controlType: 'technical', criticality: 'critical', autoDetectSource: 'bedrock-guardrails', notes: 'Named threats include data poisoning, prompt injection and safeguard bypass. The guidance is explicit that institutions "should not rely solely on model instructions or filters" for assurance — so a guardrail alone does not satisfy this control, which is why the auto-detect probe is partial evidence only.', awsServices: [
+            { name: 'Amazon Bedrock Guardrails', role: 'One layer against prompt injection and safeguard bypass. The guidance is explicit that filters alone are not sufficient assurance, so this is a layer, not the control.' },
+            { name: 'AWS IAM / IAM Identity Center', role: 'Least-privilege access control over the data and tools an A.I. system can reach.' },
+          ] },
+          { id: 'HKMA-R-6', label: 'Sufficient resources and expertise, including talent and role-specific training, to deliver A.I. use cases safely and responsibly', section: '§R.6', status: 'not-started', controlType: 'non-technical', criticality: 'medium', notes: 'Senior management commits resources with a forward-looking view of capacity planning, and scales organisation-wide A.I. communication and exposure in proportion to the degree of A.I. use.' },
+        ],
+      },
+      {
+        name: 'T. Trust',
+        controls: [
+          { id: 'HKMA-T-7', label: 'Accountability for A.I.-generated outputs including actions, with safeguards against unreliable output and defined conditions for withholding, referring or blocking outputs from triggering actions', section: '§T.7', status: 'not-started', controlType: 'hybrid', criticality: 'critical', autoDetectSource: 'bedrock-guardrails', notes: 'Specifically names plausible-but-fabricated outputs ("hallucinations"). Where there may be material impact on a customer, outputs should be anchored in reliable reference sources and/or subject to human validation. The institution must define when outputs must be withheld, referred for review, or restricted from triggering actions when reliability or safety standards are not met.', awsServices: [
+            { name: 'Bedrock Guardrails — Automated Reasoning checks', role: 'Validates responses against a formal policy to reduce hallucination, which is the "plausible but fabricated output" risk this control names.' },
+            { name: 'Bedrock Guardrails — contextual grounding', role: 'Checks an output is anchored in its reference sources, the mitigation the guidance suggests for material customer impact.' },
+          ] },
+          { id: 'HKMA-T-8', label: 'Explainability and transparency: the degree of explainability and its limitations documented per use case, with appropriate information provided to internal and external stakeholders', section: '§T.8', status: 'not-started', controlType: 'non-technical', criticality: 'high', notes: 'Documentation and mitigation should be commensurate with assessed materiality and risk. Stakeholders should receive enough information on purpose, functions, limitations and the basis for material outcomes. Where objectives can still be met, more explainable arrangements should be preferred.', awsServices: [
+            { name: 'AWS Well-Architected Agentic AI Lens', role: 'Architectural guidance for designing, deploying and operating agentic systems, including how to make their behaviour explainable. Distinct from the AWS RAI Lens tracked as its own framework here.' },
+          ] },
+          // NO autoDetectSource, deliberately. This control declared `sagemaker`, whose
+          // probe is an existence check: it passed on "1 SageMaker model registered, 1
+          // endpoint in service". That is a non-sequitur for all three of this control's
+          // limbs — a registered model is not bias monitoring, not a customer-redress
+          // route, and not disclosure of A.I. use to consumers. Nothing in AVA measures
+          // any of the three, so the honest state of this control is NOT ASSESSED, and a
+          // probe that returns PASS from an unrelated resource is worse than no probe:
+          // the backend scanner PERSISTS its verdict as an attestation of record.
+          // Removing the wrong probe is the improvement; do not substitute a different
+          // existence check. SageMaker Clarify stays listed under awsServices as the
+          // service that WOULD evidence the bias limb once it is actually running.
+          { id: 'HKMA-T-9', label: 'Ethical adoption and fair customer treatment, with bias monitoring, a route for affected parties to seek review, and disclosure of A.I. use to consumers', section: '§T.9', status: 'not-started', controlType: 'hybrid', criticality: 'critical', notes: 'A.I.-driven decisions must not discriminate or show unintended bias. Where outputs have actual consequences for customers, requires regular monitoring, benchmarking and reasonableness assessment (e.g. sample review) with mitigating action on anomalies. Affected parties must be able to seek clarification, review or re-assessment, and human reviewers must be empowered to challenge and correct outcomes. Consumers must be informed of A.I. use and the relevant risks before being served, and existing disclosure and opt-out expectations continue to apply.', awsServices: [
+            { name: 'Amazon SageMaker Clarify', role: 'Bias metrics and explainability reports for the regular monitoring and reasonableness assessment this control requires.' },
+          ] },
+        ],
+      },
+      {
+        // NOT a supervisory requirement. See the header comment on this framework.
+        name: 'Annex C — Agentic A.I. (concept note, not yet a requirement)',
+        controls: [
+          { id: 'HKMA-C-A', label: 'Intent-anchored accountability: a clear connection between an agent\'s actions and the underlying business intent, which defines its authorised scope of autonomy and its accountable owner', section: 'Annex C (a) — concept note, not a requirement', status: 'not-started', controlType: 'hybrid', notes: 'The business function responsible for the underlying business intent would generally be expected to be accountable for the agent\'s outcomes; technology functions provide support but "may not always be the accountable owners". Also offers a basis for assessing whether an agent\'s actions remain consistent with the intended purpose.', awsServices: [
+            { name: 'AWS IAM / IAM Identity Center', role: 'Ties each agent action to a named owner and role — the technical substrate for intent-anchored accountability, and the lever for instant revocation.' },
+            { name: 'Amazon Bedrock model invocation logging', role: 'Records which model acted under whose identity, so an action can be traced back to the intent that authorised it.' },
+          ] },
+          { id: 'HKMA-C-B', label: 'Visibility over material A.I. agents: an inventory of material agents with clear component lineage across models, data, tools, infrastructure and third-party services', section: 'Annex C (b) — concept note, not a requirement', status: 'not-started', controlType: 'hybrid', notes: 'Particularly relevant for agents performing material business functions, holding a high degree of autonomy, or able to access sensitive data and important systems. Interdependencies make incident root-cause and impact analysis harder, hence the lineage requirement. The HKMA is also exploring an industry-level registry of material A.I. agents deployed across the sector. AVA now reads a per-agent component lineage (GET /govern/fleet/{agent_id}/lineage): execution role, memory store, code artifact, workload identity, network mode, platform version, and gateways with their tool targets. It also reports what it CANNOT read — the model (it lives in the code artifact), which gateways a specific agent calls, and outbound third-party services — because a graph presented as complete when it is not is worse for incident analysis than one that states its own edges.', awsServices: [
+            { name: 'AWS Config + resource tagging', role: 'Inventory of agent resources and detection of agents running outside it.' },
+            { name: 'Amazon Bedrock AgentCore', role: 'Agent-level observability and policy controls, and the source of the component dependencies the lineage requirement needs.' },
+          ] },
+          { id: 'HKMA-C-C', label: 'Human oversight and intervention for agentic A.I.: active monitoring of agent actions against business intent, with tool- or system-level access suspension and an emergency stop ("kill switch")', section: 'Annex C (c) — concept note, not a requirement', status: 'not-started', controlType: 'hybrid', notes: 'States that the approach "is moving from human in the loop to human on the loop". Intervention points may need to be built into agentic workflows BEFORE actions with material customer implications are carried out — an ex-ante checkpoint, not only an ex-post stop. AVA has the ex-post stop (see R.4.3), and the ex-ante checkpoint is now IN PLACE: Cedar is attached to the reference gateway in ENFORCE mode and evaluating every tool call, with all 8 advertised tools served and legitimate calls allowed. Measured before and after: AllowDecisions went from 0 series — not one request had ever been allowed — to 44 allows in 20 minutes, with 0 denies. Three root causes had to be cleared, and two were not what the original remediation note said. (1) The gateway role, not the backend role, needed bedrock-agentcore:GetPolicyEngine; AWS reports that gap as a ValidationException on UpdateGateway rather than an AccessDenied, so it presented as an opaque failure. (2) Two policies forbade on a MISSING guardrail_attached attribute, which can never be satisfied at an MCP tool boundary because a guardrail is a property of a model invocation; both were removed, and that control belongs on InvokeModel. (3) The decisive one: AgentCore is DEFAULT-DENY in ENFORCE, so an engine holding only forbid statements denies everything however narrowly each forbid is scoped. An 8-tool allow-list permit was required. Note AgentCore has its own static validator that refuses a forbid it computes would deny every request — including for "Any Future Tools" on gateway/* — which makes a gateway-wide forbid unaddable once targets exist, and means the surviving Restricted_Operations policy is grandfathered and could not be created today.', awsServices: [
+            { name: 'AWS IAM / IAM Identity Center', role: 'Suspends an agent\'s access to particular tools or systems, which Annex C names as an intervention measure short of a full stop.' },
+            { name: 'Amazon Bedrock AgentCore', role: 'Observability over agent actions and decisions, which is what "active monitoring against business intent" requires.' },
+          ] },
+          { id: 'HKMA-C-D', label: 'Operating boundaries and safeguards: clearly defined tools, systems and data an agent may access or invoke, supported by a "risk-integrated agent harness"', section: 'Annex C (d) — concept note, not a requirement', status: 'not-started', controlType: 'technical', notes: 'The harness is described as translating business intent, risk appetite and internal controls into practical operating constraints. Safeguards must protect customer and bank data from being accessed, transmitted or misused by agents without authorisation.', awsServices: [
+            { name: 'AWS Well-Architected Agentic AI Lens', role: 'Architectural guidance for designing and operating agentic systems on AWS — the closest published analogue to the "risk-integrated agent harness" this concept describes.' },
+            { name: 'Amazon Bedrock AgentCore', role: 'Policy controls over the tools and systems an agent may invoke, translating risk appetite into runtime constraints.' },
+            { name: 'AWS IAM / IAM Identity Center', role: 'Enforces the boundary itself — which data and systems the agent\'s role can actually reach.' },
+          ] },
         ],
       },
     ],
@@ -3772,25 +4391,48 @@ export const COMPLIANCE_CENTER_FRAMEWORKS: ComplianceFramework[] = [
 // useGovernanceAggregator consume. Counts can never drift from the checklists
 // because they are computed from the same source of truth.
 //   covered = controls marked 'pass'
-//   total   = applicable controls (everything except 'not-started'/N/A)
-//   status  = 'on-track' at ≥80% pass rate, otherwise 'attention'
+//   total   = assessed controls (everything except 'not-started')
+//   status  = 'not-assessed' when total is 0, else 'on-track' at >=80% pass rate,
+//             otherwise 'attention'
+//
+// THREE STATUS VALUES, NEVER TWO. `'not-assessed'` is the third bucket and it exists
+// because this roll-up is DERIVED from the catalog's seeded statuses, and since
+// 2026-10-26 every one of the 826 is `'not-started'`. With two values, `total === 0` fell
+// through `pct >= 80 ? 'on-track' : 'attention'` on a `pct` the line above had already
+// defaulted from 0/0 to 0 — so all fifteen frameworks reported `'attention'` at 0 of 0.
+//
+// That is the alarming mirror of the green wall this change removed, and it is just as
+// fabricated: the Command Center paints `'attention'` amber (#f59e0b) and `'on-track'`
+// emerald, so an estate nobody had assessed would have rendered as fifteen amber bars -
+// a measured finding of widespread non-compliance, invented out of an absence of data.
+// NOT ASSESSED IS NOT THE SAME AS FAILING, so it gets its own token and its own slate
+// colour, and consumers must exclude it from BOTH the covered and the needs-attention
+// bucket rather than letting it land in either.
+//
+// `covered + needsAttention + notAssessed === COMPLIANCE_FRAMEWORKS.length` is the
+// invariant, and it mirrors the one the LIVE path already keeps through
+// `frameworksNotAssessable` in useGovernanceAggregator. Both are pinned by tests.
 export type ComplianceSummaryEntry = {
   name: string;
   covered: number;
+  /** Controls carrying an assessed status. 0 means nothing was assessed, NOT zero controls. */
   total: number;
-  status: 'on-track' | 'attention';
+  status: 'on-track' | 'attention' | 'not-assessed';
 };
 
 export const COMPLIANCE_FRAMEWORKS: ComplianceSummaryEntry[] = COMPLIANCE_CENTER_FRAMEWORKS.map(fw => {
   const controls = fw.categories.flatMap(c => c.controls);
   const total = controls.filter(c => c.status !== 'not-started').length;
   const covered = controls.filter(c => c.status === 'pass').length;
-  const pct = total > 0 ? (covered / total) * 100 : 0;
+  // Explicit `total === 0` arm BEFORE any arithmetic. Deriving a pct first and testing it
+  // cannot express "no denominator": `0 / 0` is NaN, `NaN >= 80` is false, and the
+  // framework silently acquires the pessimistic verdict. There is no pct to compute here,
+  // so none is computed.
   return {
     name: fw.shortName,
     covered,
     total,
-    status: pct >= 80 ? 'on-track' : 'attention',
+    status: total === 0 ? 'not-assessed' : (covered / total) * 100 >= 80 ? 'on-track' : 'attention',
   };
 });
 
@@ -4015,8 +4657,25 @@ export const FRAMEWORK_DETAILS: Record<string, FrameworkDetail> = {
     ],
   },
   'SR 26-2 (MRM)': {
-    name: 'SR 26-2 — Model Risk Management (Fed)',
-    summary: 'Federal Reserve SR 26-2 guidance on model risk management, applied to AI/ML systems.',
+    // Verified 2026-10-23 against the Federal Reserve letter (sr2602.htm) — see
+    // ./sr26Provenance.ts. This is a SECOND framework-description map and it was missed
+    // when the Compliance Center entry (~L2179) was corrected. It claimed:
+    //   - "(Fed)" / "Federal Reserve SR 26-2". SR 26-2 is interagency, issued by the
+    //     Federal Reserve, the OCC and the FDIC "collectively the agencies". Attributing
+    //     it to one agency misstates who a reader is answering to.
+    //   - "applied to AI/ML systems", stated as the instrument's own scope.
+    //   - a follow-up correction that runs AGAINST AVA's interest: this entry then said
+    //     "The letter does not mention AI or ML". That was read off the COVER NOTE
+    //     (sr2602.htm), which indeed mentions neither. The guidance is the ATTACHMENT
+    //     (SR2602a1.pdf) and its footnote 3 mentions AI three times, in order to place
+    //     generative and agentic AI OUTSIDE scope. So the agent framing is an extension
+    //     PAST AN EXPRESS CARVE-OUT, not an inference from a silent instrument — a
+    //     materially weaker position, and the one a reader must be given. The footnote is
+    //     imported verbatim as SR26_GENERATIVE_AND_AGENTIC_AI_EXCLUDED rather than
+    //     paraphrased here, because paraphrasing it is exactly what went wrong.
+    name: 'SR 26-2 — Model Risk Management (Fed / OCC / FDIC)',
+    summary: 'Interagency Revised Guidance on Model Risk Management — SR 26-2, issued April 17, 2026 — superseding SR 11-7 (2011) and SR 21-8 (2021). The guidance expressly places generative and agentic AI OUTSIDE its scope (footnote 3), applying its principles to traditional statistical and quantitative models and to non-generative, non-agentic AI models; scoring agentic systems against it is AVA\'s extension beyond that carve-out, not the letter\'s scope. '
+      + SR26_GENERATIVE_AND_AGENTIC_AI_EXCLUDED,
     categories: [
       {
         name: 'Model development',
@@ -4587,6 +5246,29 @@ export const REPORT_TEMPLATES: ReportTemplate[] = [
 ];
 
 // ─────────────────────────── Comments/Discussion Threads ───────────────────────────
+
+/**
+ * A COMMENT REACTION IS A NAMED KIND, NOT A CHARACTER.
+ *
+ * This field used to be `emoji: string`, and it carried two pictographic literals that
+ * reached the screen through `ModelOperations.tsx` (`{r.emoji} {r.users.length}`). The house
+ * rule is Heroicons via the `Icon` component, never emoji — and `emoji: string` is free
+ * text, so swapping the two literals would have left the next reaction free to reintroduce
+ * one. The type is what has to stop it.
+ *
+ * `REACTION_META` is a TOTAL `Record<ReactionKind, …>`, the same device `FINDING_SLOT` uses
+ * in `loop/modelLifecycleBoard.ts`: a third reaction kind does not COMPILE until someone
+ * picks an icon and a label for it. The `label` is not decoration either — the emoji was
+ * carrying the reaction's meaning, and an unlabelled glyph would drop it, so the render site
+ * is required to surface `label` as accessible text (`Icon` itself is `aria-hidden`).
+ */
+export type ReactionKind = 'thumbs-up' | 'approved';
+
+export const REACTION_META: Record<ReactionKind, { icon: IconName; label: string }> = {
+  'thumbs-up': { icon: 'hand-thumb-up', label: 'Agreed' },
+  'approved': { icon: 'check-circle', label: 'Approved' },
+};
+
 export interface DiscussionThread {
   id: string;
   modelId: string;
@@ -4596,7 +5278,7 @@ export interface DiscussionThread {
   createdDate: string;
   lastActivity: string;
   participants: string[];
-  comments: { id: string; author: string; date: string; text: string; reactions?: { emoji: string; users: string[] }[] }[];
+  comments: { id: string; author: string; date: string; text: string; reactions?: { kind: ReactionKind; users: string[] }[] }[];
 }
 
 export const DISCUSSION_THREADS: DiscussionThread[] = [
@@ -4611,7 +5293,7 @@ export const DISCUSSION_THREADS: DiscussionThread[] = [
     participants: ['J. Chen', 'M. Patel', 'K. Williams', 'MRM Committee'],
     comments: [
       { id: 'c1', author: 'J. Chen', date: '2026-05-20', text: 'Should we include expanded bias testing in the Q3 revalidation given the new CFPB guidance?' },
-      { id: 'c2', author: 'K. Williams', date: '2026-05-21', text: 'Yes, recommend including adverse action analysis for credit decisions. I can share the testing framework.', reactions: [{ emoji: '👍', users: ['J. Chen', 'M. Patel'] }] },
+      { id: 'c2', author: 'K. Williams', date: '2026-05-21', text: 'Yes, recommend including adverse action analysis for credit decisions. I can share the testing framework.', reactions: [{ kind: 'thumbs-up', users: ['J. Chen', 'M. Patel'] }] },
       { id: 'c3', author: 'M. Patel', date: '2026-05-22', text: 'Agreed. Let\'s also add the new EU AI Act transparency requirements since we serve EU customers.' },
       { id: 'c4', author: 'MRM Committee', date: '2026-05-27', text: 'Approved expanded scope. Please update the revalidation plan document.' },
     ],
@@ -4630,7 +5312,7 @@ export const DISCUSSION_THREADS: DiscussionThread[] = [
       { id: 'c6', author: 'Risk', date: '2026-05-16', text: 'Need to see the change impact assessment first. What changed from v4.1?' },
       { id: 'c7', author: 'AI Platform', date: '2026-05-17', text: 'Posted change log in the model card. Main changes: improved latency, updated safety filters.' },
       { id: 'c8', author: 'Compliance', date: '2026-05-20', text: 'Reviewed - no regulatory impact. Cleared from compliance perspective.' },
-      { id: 'c9', author: 'Risk', date: '2026-05-25', text: 'Approved. Marking as resolved.', reactions: [{ emoji: '✅', users: ['Trading Desk', 'AI Platform'] }] },
+      { id: 'c9', author: 'Risk', date: '2026-05-25', text: 'Approved. Marking as resolved.', reactions: [{ kind: 'approved', users: ['Trading Desk', 'AI Platform'] }] },
     ],
   },
   {
@@ -5304,7 +5986,12 @@ export const getToolById = (id: string) => TOOL_REGISTRY.find(t => t.id === id);
 // Used ONLY as a fallback when the live Secure policy backend returns no
 // agent-scoped policies, so the Govern oversight UI can demonstrate the
 // active / draft / none states. Always surfaced as demo data, never as live.
-// agt-mktsurv is intentionally absent — a real governance gap to show ⚠ None.
+// agt-mktsurv is intentionally absent — a real governance gap, so the UI shows a warning
+// "None" state for it. (The glyph that used to stand in for "warning" here was a U+26A0
+// literal. It is spelled out because `test_model_module_no_emoji.test.ts` scans this file's
+// RAW source rather than stripping comments: a comment-stripper that mis-parses a `//`
+// inside a string literal would hide a real rendered emoji, which is the worse failure.
+// Same rule as the secret scanner's — describe the character, never quote it.)
 export interface DemoAgentPolicy {
   resourceId: string;        // matches AGENT_REGISTRY id
   policyId: string;

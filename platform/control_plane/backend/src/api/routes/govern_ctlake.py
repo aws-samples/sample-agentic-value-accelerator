@@ -8,11 +8,10 @@ resolves against the primary governed region (settings.GOVERN_AWS_REGION).
 """
 
 import logging
-from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from services.govern_ctlake_service import CtLakeAiActivityResponse, GovernCtLakeService
@@ -23,18 +22,20 @@ router = APIRouter(prefix="/govern/ctlake", tags=["govern-ctlake"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_ctlake", region_scope.SINGLE_REGION, prefix="/govern/ctlake")
 
-_svc: Optional[GovernCtLakeService] = None
-
 
 def get_service() -> GovernCtLakeService:
-    global _svc
-    if _svc is None:
-        _svc = GovernCtLakeService(region=settings.GOVERN_AWS_REGION)
-    return _svc
+    def _build() -> GovernCtLakeService:
+        return GovernCtLakeService(region=settings.GOVERN_AWS_REGION)
+
+    return aws_clients.process_cached("govern_ctlake:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/ai-activity", response_model=CtLakeAiActivityResponse)
-async def get_ai_activity(
+def get_ai_activity(
     days: int = Query(default=30, ge=1, le=90, description="Trailing window (days); capped server-side to bound scan cost"),
     _=Depends(require_role(Role.VIEWER)),
 ):

@@ -38,13 +38,47 @@ class StripPathPrefixMiddleware:
                 logger.info(f"Stripped prefix: {path} -> {scope['path']}")
         await self.app(scope, receive, send)
 
+# Gate the FastAPI auto-generated documentation surface (Swagger UI /docs,
+# ReDoc /redoc, raw schema /openapi.json) on an explicit opt-in flag.
+#
+# Those three routes are convenient during development but disclose every
+# route, operation id, request/response schema and parameter description to
+# anyone able to reach the API — which is exactly the "publicly accessible
+# web endpoint without strong authentication" shape AWS AppSec flags (Talos
+# UnauthWebEndpoint rule). The API Gateway in front of this app registers
+# $default with AuthorizationType=NONE, so every request is forwarded to
+# this ASGI app and FastAPI serves these routes to anyone.
+#
+# Policy: default closed, opt-in via EXPOSE_FASTAPI_DOCS=true. This is
+# intentionally decoupled from the ENVIRONMENT/_DEV_ENVIRONMENTS gate that
+# controls USE_DEV_AUTH — the deployed "dev" tier is publicly reachable
+# through CloudFront/API Gateway, so "ENVIRONMENT=dev" is NOT a signal that
+# docs can be safely exposed. Operators who want Swagger locally set the
+# flag in docker-compose.yaml; everything else fails closed and the routes
+# are not registered at all. Mounting docs_url/redoc_url/openapi_url=None at
+# construction time makes the routes genuinely absent from the router rather
+# than present-but-401; the latter still discloses the shape of the API.
+if settings.EXPOSE_FASTAPI_DOCS:
+    logger.warning(
+        "DOCS-GATE: FastAPI /docs, /redoc, /openapi.json ENABLED "
+        "(EXPOSE_FASTAPI_DOCS=true, ENVIRONMENT=%r). Expected only on an "
+        "operator-reachable local deployment.",
+        settings.ENVIRONMENT,
+    )
+else:
+    logger.info(
+        "DOCS-GATE: FastAPI docs routes DISABLED (EXPOSE_FASTAPI_DOCS=false, "
+        "ENVIRONMENT=%r). Set EXPOSE_FASTAPI_DOCS=true for local Swagger.",
+        settings.ENVIRONMENT,
+    )
+
 # Create FastAPI application
 app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
-    docs_url="/docs",
-    redoc_url="/redoc",
-    openapi_url="/openapi.json"
+    docs_url="/docs" if settings.EXPOSE_FASTAPI_DOCS else None,
+    redoc_url="/redoc" if settings.EXPOSE_FASTAPI_DOCS else None,
+    openapi_url="/openapi.json" if settings.EXPOSE_FASTAPI_DOCS else None,
 )
 
 # Configure CORS
@@ -74,6 +108,39 @@ async def startup_event():
         log_resolution()
     except Exception as e:
         logger.warning(f"Region resolution report failed (non-fatal): {e}")
+
+    # Then ASSERT it, deliberately outside the try/except above. The report is
+    # best-effort - a broken reporter must not stop a working app - but the assertion is
+    # the opposite, and the two sitting next to each other is exactly how a fatal check
+    # ends up swallowed. If the resolved tiers contradict REGION_TIERS_EXPECTED (or a
+    # committed .env that an ambient variable has beaten), this raises and the app does
+    # not serve. That is the intent: every AWS read in this process would otherwise
+    # succeed against the wrong region and report a measured zero under a Live badge,
+    # which no downstream check can distinguish from an honest absence.
+    from core.region_config import assert_resolution
+    assert_resolution()
+
+    # Size the worker threadpool BEFORE anything can borrow from it. This is the
+    # process's ceiling on concurrent blocking route handlers - 704 of 761 handlers are
+    # plain `def`, so FastAPI runs them here and not on the loop (see
+    # tests/test_api_route_handlers_are_sync.py). Converting them off the loop MOVED the
+    # bottleneck here rather than removing it, and anyio's limiter had never been
+    # configured, so the ceiling was an inherited default of 40 that nobody had sized.
+    #
+    # THIS CALL MUST STAY IN AN `async def` HOOK. The limiter is an anyio RunVar scoped
+    # to the running event loop; set from a worker thread it raises, and set from a
+    # different loop it would size a limiter no request ever uses. It is also placed
+    # before init_db() and before both background producers below, because the
+    # pre-warmer's self-HTTP sweep borrows from this pool - measured at 3-4 of the 40
+    # tokens for the whole 128s sweep (core/threadpool.py has the distribution).
+    #
+    # Live utilisation: GET /health/threadpool. Rationale and measurements:
+    # core/threadpool.py.
+    try:
+        from core.threadpool import configure as configure_threadpool
+        configure_threadpool()
+    except Exception as e:
+        logger.warning(f"Worker threadpool sizing failed (non-fatal): {e}")
 
     # Initialize database
     try:
@@ -141,6 +208,16 @@ async def startup_event():
     # instead of mock fallbacks. Best-effort daemon thread that only publishes the
     # dimensions whose source signal (Bedrock evals / guardrails / invocation logs)
     # is actually live each cycle. Never blocks startup or request handling.
+    #
+    # THIS IS THE SECOND BACKGROUND AWS PRODUCER, AND IT IS STARTED MILLISECONDS AFTER
+    # THE FIRST. Measured 2026-10-23: 11ms and 7ms apart, so the ORDER of these two
+    # blocks buys nothing and the separation has to come from the threads themselves.
+    # It does: core/llm_quality_producer.py holds its first cycle for
+    # `_STARTUP_DELAY_S = 150`, sized from the pre-warmer's measured 81.7-146.8s cold
+    # sweep so the two full sweeps no longer run at once while the app is answering its
+    # first requests. Do not "simplify" that delay away, and do not add a third AWS
+    # producer here without giving it a stagger of its own - this hook is the only place
+    # the collision is visible, because each module in isolation looks fine.
     try:
         from core.llm_quality_producer import start_llm_quality_producer
         start_llm_quality_producer()
@@ -232,7 +309,15 @@ async def global_exception_handler(request: Request, exc):
 
 
 # Import and include routers
-from api.routes import projects_router, langfuse_router, health_router, templates_router, bootstrap_router, deployments_router, applications_router, app_factory_router, users_router, codecommit_router, frontier_agents_router, harness_router, catalog_router, memory_router, mcp_router, a2a_router, identity_providers_router, approval_policies_router, approval_requests_router, skills_router, agents_router, custom_resources_router, guardrails_router, policies_router, llm_gateway_router, prioritization_router, maturity_router, business_cases_router, knowledge_router, operating_model_router, organization_design_router, transformation_value_model_router, service_approval_router, advpo_router, govern_audit_router, govern_conformance_router, govern_graduation_router, govern_sr26_router, govern_enforcement_router, govern_a2a_trust_router, govern_cost_router, govern_models_router, govern_posture_router, govern_evals_router, evaluations_router, govern_risk_posture_router, govern_trail_router, govern_security_router, govern_agentcore_router, govern_guardrails_router, govern_invocation_safety_router, govern_regions_router, govern_data_sources_router, govern_data_catalog_router, fsi_sso_router, govern_fleet_router, govern_compliance_router, govern_sagemaker_router, govern_controls_router, govern_developer_ai_router, govern_guardduty_ai_router, govern_aidlc_router, govern_harness_audit_router, govern_validation_router, govern_harness_policy_router, govern_policy_drift_router, govern_posture_score_router, govern_compliance_evidence_router, govern_llm_quality_router, govern_path_jail_router, govern_capacity_router, govern_iam_router, govern_operations_router, govern_marketplace_router, govern_command_center_router, govern_knowledge_bases_router, govern_xray_router, govern_bedrock_assets_router, govern_security_lake_router, govern_audit_manager_router, govern_governance_router, govern_ctlake_router, govern_macie_router, govern_cost_resource_router, govern_invocations_router, govern_resource_tags_router, govern_trusted_advisor_router, govern_service_quotas_router, govern_compute_optimizer_router, govern_verified_permissions_router, govern_health_router, multicloud_router
+from api.routes import projects_router, langfuse_router, health_router, templates_router, bootstrap_router, deployments_router, applications_router, app_factory_router, users_router, codecommit_router, frontier_agents_router, harness_router, catalog_router, memory_router, mcp_router, a2a_router, identity_providers_router, approval_policies_router, approval_requests_router, skills_router, agents_router, custom_resources_router, guardrails_router, policies_router, llm_gateway_router, prioritization_router, maturity_router, business_cases_router, knowledge_router, operating_model_router, organization_design_router, transformation_value_model_router, service_approval_router, advpo_router, govern_audit_router, govern_conformance_router, govern_graduation_router, govern_sr26_router, govern_enforcement_router, govern_model_enforcement_router, govern_a2a_trust_router, govern_cost_router, govern_models_router, govern_model_gate_policy_router, govern_posture_router, govern_evals_router, evaluations_router, govern_risk_posture_router, govern_trail_router, govern_security_router, govern_agentcore_router, govern_guardrails_router, govern_invocation_safety_router, govern_regions_router, govern_data_sources_router, govern_data_catalog_router, fsi_sso_router, govern_fleet_router, govern_compliance_router, govern_sagemaker_router, govern_controls_router, govern_developer_ai_router, govern_euc_router, govern_pagerduty_router, govern_guardduty_ai_router, govern_aidlc_router, govern_harness_audit_router, govern_validation_router, govern_harness_policy_router, govern_policy_drift_router, govern_posture_score_router, govern_compliance_evidence_router, govern_llm_quality_router, govern_path_jail_router, govern_agent_killswitch_router, govern_capacity_router, govern_iam_router, govern_operations_router, govern_use_case_portfolio_router, govern_marketplace_router, govern_command_center_router, govern_knowledge_bases_router, govern_xray_router, govern_bedrock_assets_router, govern_security_lake_router, govern_audit_manager_router, govern_governance_router, govern_ctlake_router, govern_macie_router, govern_pii_posture_router, govern_inventory_gate_router, govern_cost_resource_router, govern_invocations_router, govern_resource_tags_router, govern_trusted_advisor_router, govern_service_quotas_router, govern_compute_optimizer_router, govern_verified_permissions_router, govern_continuum_router, govern_health_router, multicloud_router
+# Imported from its module rather than re-exported through api.routes.__init__ on
+# purpose: that __init__ is a shared file under concurrent edit, and a direct import
+# registers the same router with the same semantics without touching it.
+from api.routes.govern_audit_posture import router as govern_audit_posture_router
+from api.routes.govern_auditability import router as govern_auditability_router
+from api.routes.govern_model_drift import router as govern_model_drift_router
+from api.routes.govern_model_dependencies import router as govern_model_dependencies_router
+from api.routes.govern_latent_capability import router as govern_latent_capability_router
 
 # Include routers
 app.include_router(projects_router, prefix=settings.API_PREFIX)
@@ -287,9 +372,16 @@ app.include_router(govern_conformance_router, prefix=settings.API_PREFIX)
 app.include_router(govern_graduation_router, prefix=settings.API_PREFIX)
 app.include_router(govern_sr26_router, prefix=settings.API_PREFIX)
 app.include_router(govern_enforcement_router, prefix=settings.API_PREFIX)
+# Same prefix as the line above, a separate module because its region scope differs.
+# See api/routes/govern_model_enforcement.py's docstring.
+app.include_router(govern_model_enforcement_router, prefix=settings.API_PREFIX)
 app.include_router(govern_a2a_trust_router, prefix=settings.API_PREFIX)
 app.include_router(govern_cost_router, prefix=settings.API_PREFIX)
 app.include_router(govern_models_router, prefix=settings.API_PREFIX)
+# Same prefix as the line above, a separate module because its region scope differs:
+# govern_models is MULTI_REGION, the gate-threshold policy store is SINGLE_REGION.
+# See api/routes/govern_model_gate_policy.py's docstring.
+app.include_router(govern_model_gate_policy_router, prefix=settings.API_PREFIX)
 app.include_router(govern_posture_router, prefix=settings.API_PREFIX)
 app.include_router(govern_evals_router, prefix=settings.API_PREFIX)
 app.include_router(evaluations_router, prefix=settings.API_PREFIX)
@@ -307,6 +399,8 @@ app.include_router(govern_compliance_router, prefix=settings.API_PREFIX)
 app.include_router(govern_sagemaker_router, prefix=settings.API_PREFIX)
 app.include_router(govern_controls_router, prefix=settings.API_PREFIX)
 app.include_router(govern_developer_ai_router, prefix=settings.API_PREFIX)
+app.include_router(govern_euc_router, prefix=settings.API_PREFIX)
+app.include_router(govern_pagerduty_router, prefix=settings.API_PREFIX)
 app.include_router(govern_guardduty_ai_router, prefix=settings.API_PREFIX)
 app.include_router(govern_aidlc_router, prefix=settings.API_PREFIX)
 app.include_router(govern_harness_audit_router, prefix=settings.API_PREFIX)
@@ -317,9 +411,11 @@ app.include_router(govern_posture_score_router, prefix=settings.API_PREFIX)
 app.include_router(govern_compliance_evidence_router, prefix=settings.API_PREFIX)
 app.include_router(govern_llm_quality_router, prefix=settings.API_PREFIX)
 app.include_router(govern_path_jail_router, prefix=settings.API_PREFIX)
+app.include_router(govern_agent_killswitch_router, prefix=settings.API_PREFIX)
 app.include_router(govern_capacity_router, prefix=settings.API_PREFIX)
 app.include_router(govern_iam_router, prefix=settings.API_PREFIX)
 app.include_router(govern_operations_router, prefix=settings.API_PREFIX)
+app.include_router(govern_use_case_portfolio_router, prefix=settings.API_PREFIX)
 app.include_router(govern_marketplace_router, prefix=settings.API_PREFIX)
 app.include_router(govern_command_center_router, prefix=settings.API_PREFIX)
 app.include_router(govern_knowledge_bases_router, prefix=settings.API_PREFIX)
@@ -330,6 +426,8 @@ app.include_router(govern_audit_manager_router, prefix=settings.API_PREFIX)
 app.include_router(govern_governance_router, prefix=settings.API_PREFIX)
 app.include_router(govern_ctlake_router, prefix=settings.API_PREFIX)
 app.include_router(govern_macie_router, prefix=settings.API_PREFIX)
+app.include_router(govern_pii_posture_router, prefix=settings.API_PREFIX)
+app.include_router(govern_inventory_gate_router, prefix=settings.API_PREFIX)
 app.include_router(govern_cost_resource_router, prefix=settings.API_PREFIX)
 app.include_router(govern_invocations_router, prefix=settings.API_PREFIX)
 app.include_router(govern_resource_tags_router, prefix=settings.API_PREFIX)
@@ -337,7 +435,13 @@ app.include_router(govern_trusted_advisor_router, prefix=settings.API_PREFIX)
 app.include_router(govern_service_quotas_router, prefix=settings.API_PREFIX)
 app.include_router(govern_compute_optimizer_router, prefix=settings.API_PREFIX)
 app.include_router(govern_verified_permissions_router, prefix=settings.API_PREFIX)
+app.include_router(govern_continuum_router, prefix=settings.API_PREFIX)
 app.include_router(govern_health_router, prefix=settings.API_PREFIX)
+app.include_router(govern_audit_posture_router, prefix=settings.API_PREFIX)
+app.include_router(govern_auditability_router, prefix=settings.API_PREFIX)
+app.include_router(govern_model_drift_router, prefix=settings.API_PREFIX)
+app.include_router(govern_model_dependencies_router, prefix=settings.API_PREFIX)
+app.include_router(govern_latent_capability_router, prefix=settings.API_PREFIX)
 
 # Multi-cloud connectors (Azure, GCP, ServiceNow, Salesforce, Copilot Studio)
 app.include_router(multicloud_router)
@@ -388,9 +492,11 @@ if settings.ROOT_PATH:
     app.include_router(govern_graduation_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_sr26_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_enforcement_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_model_enforcement_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_a2a_trust_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_cost_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_models_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_model_gate_policy_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_posture_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_evals_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_risk_posture_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
@@ -405,6 +511,8 @@ if settings.ROOT_PATH:
     app.include_router(govern_sagemaker_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_controls_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_developer_ai_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_euc_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_pagerduty_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_guardduty_ai_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_aidlc_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_harness_audit_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
@@ -414,9 +522,11 @@ if settings.ROOT_PATH:
     app.include_router(govern_compliance_evidence_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_llm_quality_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_path_jail_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_agent_killswitch_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_capacity_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_iam_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_operations_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_use_case_portfolio_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_marketplace_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_command_center_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_knowledge_bases_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
@@ -427,6 +537,8 @@ if settings.ROOT_PATH:
     app.include_router(govern_governance_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_ctlake_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_macie_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_pii_posture_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_inventory_gate_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_cost_resource_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_invocations_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_resource_tags_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
@@ -434,7 +546,41 @@ if settings.ROOT_PATH:
     app.include_router(govern_service_quotas_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_compute_optimizer_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_verified_permissions_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_continuum_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
     app.include_router(govern_health_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_model_drift_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_model_dependencies_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+
+    # ── ADDED 2026-11-18: FOUR ROUTERS THAT WERE MOUNTED ABOVE AND NOT HERE ──
+    #
+    # This block is a hand-maintained DUPLICATE of the unprefixed mounts above, and
+    # nothing asserted the two agreed. Measured on the deployed demo: block 1 had 103
+    # distinct routers, this block had 99, and the four below were reachable in-process
+    # and 404 through the API Gateway stage.
+    #
+    # WHY IT HID FOR SO LONG, which is the part worth remembering: the divergence is
+    # invisible everywhere except behind a stage prefix. Local dev, the container's own
+    # internal calls and every test import mount at API_PREFIX and pass. The deployed
+    # app's `cache_prewarm` calls `/api/v1/govern/data-sources/status` on 127.0.0.1 and
+    # got a 401 -- proof the route EXISTED -- while the same path through `/dev` returned
+    # 404 in the same log file, seconds apart. Two contradictory statuses for one route
+    # is the signature of this bug.
+    #
+    # And the 404 was not visible as a 404: CloudFront's CustomErrorResponses rewrite
+    # 404 to /index.html with status 200, so the browser received HTML for an API call,
+    # and `DataSourceIndicator.tsx` (`sources[id]?.status ?? 'not_probed'`) rendered all
+    # 63 data sources as "not probed". A missing mount presented as a measurement gap.
+    #
+    # THE REAL FIX IS TO DERIVE THIS BLOCK FROM THE ONE ABOVE rather than restate it --
+    # see tests/test_stage_prefixed_mounts_match.py, which fails if they ever diverge
+    # again. These four lines close the live defect; the gate stops the next one.
+    app.include_router(govern_data_sources_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_data_catalog_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_validation_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_audit_posture_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_auditability_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+    app.include_router(govern_latent_capability_router, prefix=f"{settings.ROOT_PATH}{settings.API_PREFIX}")
+
     app.include_router(multicloud_router, prefix=settings.ROOT_PATH)
 
 

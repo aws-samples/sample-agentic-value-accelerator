@@ -1,9 +1,134 @@
+/**
+ * GuardrailTemplateList — the `/secure/guardrails` templates tab.
+ *
+ * WHY THIS FILE READS TWO ROUTES INSTEAD OF ONE
+ * ---------------------------------------------
+ * `GET /api/v1/guardrails` returns a bare `[]` BOTH when the account has no guardrail
+ * templates and when the DynamoDB table holding them could not be read at all. The
+ * backend knows the difference (`guardrail_service.py` catches ResourceNotFoundException
+ * and publishes the reason on `GET /guardrails/store-status`); this component used to
+ * discard it, swallow the list error too, and render "No guardrails yet — create your
+ * first guardrail template" plus four zeros over a store nothing could reach. Measured
+ * 2026-12-08: that table does not exist in any probed region, so the reassuring empty
+ * state was the live state rather than a hypothetical.
+ *
+ * This is the site where that matters most, because it is the one a human reads as a
+ * verdict about their account. An unreadable store and an empty store no longer produce
+ * the same sentence: the store-status read is fetched beside the list, every count goes
+ * through `templateDerivedCount` (null, never zero), and the withheld arm prints an em
+ * dash with the BACKEND's own sentence — which names the table and the region searched.
+ *
+ * The three states are the module's shared `SourceRenderState` vocabulary, and the two
+ * helpers are imported from `components/govern/useGuardrailMetrics` rather than copied,
+ * so this surface degrades exactly the way every other Govern surface already does.
+ */
 import { useState, useEffect, useMemo } from 'react';
 import { guardrailsApi } from '../../api/client';
+import type { AwsGuardrailStoreStatus } from '../../api/client';
 import type { GuardrailTemplate, GuardrailStatus } from '../../types';
+import type { SourceRenderState } from '../govern/governanceSourceLiveness';
+import { templateStoreRead, templateDerivedCount } from '../govern/useGuardrailMetrics';
+import type { GuardrailTemplateStoreRead } from '../govern/useGuardrailMetrics';
+import { NOT_MEASURED, NotMeasuredChip } from '../govern/KpiProvenance';
+import { LiveDataBadge } from '../govern/DataSourceIndicator';
+import { Icon } from '../govern/icons';
 
 interface Props {
   onCreateNew: () => void;
+}
+
+/** What this screen calls the population, on the badge and in its own sentences. */
+const SOURCE_LABEL = 'AVA guardrail template table';
+
+/**
+ * Value + label for one stat tile, gated on the READ and never on the number.
+ *
+ * Built ONCE for all four tiles on purpose: two tiles on the same screen must not be able
+ * to disagree about whether there is a number or why there isn't (the same reason
+ * FleetOverview keeps one `guardrailUnmeasuredReason` and AiOpsZone one `gWhy`).
+ *
+ * `value === null` in the second arm is type narrowing, not a second gate —
+ * `templateDerivedCount` returns a number on exactly the `measured` state. A measured `0`
+ * takes the last arm and renders as `0`, because an empty-but-readable table is a real
+ * finding and withholding it would hide one.
+ */
+export function StatBlock({ state, value, label, why, valueClass, labelClass }: {
+  state: SourceRenderState;
+  value: number | null;
+  label: string;
+  why: string;
+  valueClass: string;
+  labelClass: string;
+}) {
+  if (state === 'pending') {
+    return (
+      <>
+        <p
+          className="text-2xl font-bold text-slate-300 cursor-help"
+          title="The guardrail read is still in flight. Not yet read is not zero."
+        >
+          {NOT_MEASURED}
+        </p>
+        <p className={labelClass}>{label}</p>
+      </>
+    );
+  }
+  if (state !== 'measured' || value === null) {
+    return (
+      <>
+        <strong className="block text-2xl font-bold text-slate-400">{NOT_MEASURED}</strong>
+        <p className={labelClass}>{label}</p>
+        <span className="mt-1 inline-flex"><NotMeasuredChip title={why} /></span>
+      </>
+    );
+  }
+  return (
+    <>
+      <p className={valueClass}>{value}</p>
+      <p className={labelClass}>{label}</p>
+    </>
+  );
+}
+
+/**
+ * THE EMPTY STATE FOR A STORE NOBODY COULD READ, which is a different screen from an
+ * account with no guardrails.
+ *
+ * The sibling arm says "No guardrails yet — create your first guardrail template". That
+ * is a VERDICT about the account, and for the eleven months this file shipped it was also
+ * what an unreachable DynamoDB table looked like: the list route answers `[]` either way.
+ * So this arm states what was actually established — nothing — carries the backend's own
+ * sentence verbatim, and badges itself not-live. It asserts no cause of its own.
+ *
+ * Exported so the rendered half of the gate can exercise it directly; `useEffect` does not
+ * run under `renderToStaticMarkup`, so the mounted component cannot reach this arm in SSR.
+ */
+export function StoreUnreadableEmptyState({ why, onCreateNew }: {
+  why: string;
+  onCreateNew: () => void;
+}) {
+  return (
+    <div className="text-center py-16 border border-dashed border-amber-200 rounded-xl bg-amber-50/40">
+      <Icon name="shield-exclamation" className="w-12 h-12 mx-auto text-amber-400 mb-4" strokeWidth={1} />
+      <h3 className="text-sm font-semibold text-slate-700 mb-1">
+        <strong className="text-slate-400">{NOT_MEASURED}</strong>{' '}
+        The guardrail template store was not read
+      </h3>
+      <p className="text-xs text-slate-600 max-w-md mx-auto mb-2">
+        This screen cannot say whether this account has guardrail templates. It is not
+        reporting zero of them.
+      </p>
+      <p className="text-xs text-slate-500 max-w-md mx-auto mb-4">{why}</p>
+      <div className="flex items-center justify-center gap-2 mb-5">
+        <LiveDataBadge live={false} source={SOURCE_LABEL} detail={why} />
+        <NotMeasuredChip title={why} />
+      </div>
+      <button onClick={onCreateNew} className="btn-primary text-sm inline-flex items-center gap-2">
+        <Icon name="plus" className="w-4 h-4" strokeWidth={2} />
+        Create Guardrail
+      </button>
+    </div>
+  );
 }
 
 const statusStyles: Record<GuardrailStatus, { bg: string; text: string; dot: string }> = {
@@ -23,6 +148,16 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
   const [loading, setLoading] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterStatus>('all');
+  const [storeStatus, setStoreStatus] = useState<AwsGuardrailStoreStatus | null>(null);
+  /**
+   * The LIST read's own failure, kept separate from the store's provenance.
+   *
+   * "The HTTP read failed" and "the read succeeded and the store behind it is unreadable"
+   * are different facts, and routing the second through the first would lie about which
+   * one happened. This used to be swallowed entirely, so a dead API rendered the same
+   * "No guardrails yet" as a healthy empty account.
+   */
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     loadTemplates();
@@ -31,10 +166,24 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
   const loadTemplates = async () => {
     setLoading(true);
     try {
-      const data = await guardrailsApi.list();
+      // The provenance call sits in the SAME Promise.all as the list, never after it and
+      // never conditionally on the list being empty: the ambiguity it resolves is
+      // invisible from the list alone, so this component cannot know when to ask.
+      // `.catch(() => null)` because a provenance read that fails must not take out the
+      // data read — `templateStoreRead` treats a missing status as unknown, not reachable.
+      const [data, status] = await Promise.all([
+        guardrailsApi.list(),
+        guardrailsApi.storeStatus().catch(() => null),
+      ]);
       setTemplates(data.filter((t) => t.status !== 'deleted'));
-    } catch {
-      // API might not be deployed yet — show empty state
+      setStoreStatus(status);
+      setError(null);
+    } catch (err) {
+      setTemplates([]);
+      // A stale status must not survive a failed load, or the next render claims a
+      // provenance this attempt never established.
+      setStoreStatus(null);
+      setError(err instanceof Error ? err.message : 'the request did not complete');
     } finally {
       setLoading(false);
     }
@@ -64,11 +213,54 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
     return features;
   };
 
+  /**
+   * THE TEMPLATE STORE'S OWN PROVENANCE. Every number below is gated on this and nothing
+   * is gated on `templates.length`, which is the value that reads the same whether the
+   * table was empty or unreadable.
+   */
+  const templateStore: GuardrailTemplateStoreRead = useMemo(
+    () => templateStoreRead({
+      status: storeStatus,
+      loading,
+      listFailed: error !== null,
+      templateCount: templates.length,
+    }),
+    [storeStatus, loading, error, templates.length],
+  );
+
+  /**
+   * Why there is no count, in the words of whoever knows — built once for the whole file.
+   *
+   * The transport failure gets this surface's own sentence; everything else carries
+   * `templateStore.note` VERBATIM, because that is the backend's sentence and it names the
+   * table and the region it searched, which is the actionable half. Never reworded to
+   * "store unavailable", never given a cause this screen cannot measure.
+   */
+  const storeWhy = error !== null
+    ? `The guardrail template list failed: ${error}. Nobody read the store, so there is no count to report.`
+    : templateStore.note
+      ?? 'The guardrail read has not answered, so there is no count to report.';
+
+  /**
+   * Counts over the template population, or NULL when that population was never read.
+   *
+   * `templateDerivedCount` returns the number on a store that answered — INCLUDING a
+   * genuine 0, which must render as 0 — and null otherwise. `templates.length` on its own,
+   * `?? 0`, `|| 0` and `status?.reachable ?? true` all typecheck and all put the
+   * fabricated zero straight back.
+   */
   const stats = useMemo(() => {
-    const active = templates.filter(t => t.status === 'active').length;
-    const draft = templates.filter(t => t.status === 'draft').length;
-    const failed = templates.filter(t => t.status === 'failed').length;
-    const totalFilters = templates.reduce((sum, t) => {
+    const active = templateDerivedCount(
+      templateStore, templates.filter(t => t.status === 'active').length,
+    );
+    const draft = templateDerivedCount(
+      templateStore, templates.filter(t => t.status === 'draft').length,
+    );
+    const failed = templateDerivedCount(
+      templateStore, templates.filter(t => t.status === 'failed').length,
+    );
+    const total = templateDerivedCount(templateStore, templates.length);
+    const totalFilters = templateDerivedCount(templateStore, templates.reduce((sum, t) => {
       let count = 0;
       if (t.content_filters?.length) count += t.content_filters.length;
       if (t.pii_entities?.length) count += t.pii_entities.length;
@@ -77,18 +269,26 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
       if (t.word_filter?.enable_profanity) count += 1;
       if (t.contextual_grounding?.enabled) count += 1;
       return sum + count;
-    }, 0);
-    return { active, draft, failed, totalFilters };
-  }, [templates]);
+    }, 0));
+    return { active, draft, failed, total, totalFilters };
+  }, [templates, templateStore]);
 
   const filtered = filter === 'all' ? templates : templates.filter(t => t.status === filter);
 
-  if (loading) {
+  // PENDING — the reads have not answered yet. "Not yet read" is not "nothing there", so
+  // this arm must not reach either verdict below.
+  if (templateStore.state === 'pending') {
     return (
       <div className="flex items-center justify-center py-20">
         <div className="w-6 h-6 border-2 border-slate-200 border-t-blue-600 rounded-full animate-spin" />
       </div>
     );
+  }
+
+  // UNMEASURED and nothing in hand — the case this whole file exists to separate. The arm
+  // below says the account has no guardrails, and that sentence needs a read behind it.
+  if (templateStore.state !== 'measured' && templates.length === 0) {
+    return <StoreUnreadableEmptyState why={storeWhy} onCreateNew={onCreateNew} />;
   }
 
   if (templates.length === 0) {
@@ -98,9 +298,18 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
           <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m0-10.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" />
         </svg>
         <h3 className="text-sm font-semibold text-slate-700 mb-1">No guardrails yet</h3>
-        <p className="text-xs text-slate-500 max-w-sm mx-auto mb-4">
+        <p className="text-xs text-slate-500 max-w-sm mx-auto mb-3">
           Create your first guardrail template to protect your AI agents with content filtering, PII detection, and more.
         </p>
+        {/* The store ANSWERED and holds nothing. That is a measurement, so it gets a Live
+            badge and the sentence above is entitled to assert it. */}
+        <div className="flex items-center justify-center mb-4">
+          <LiveDataBadge
+            live
+            source={SOURCE_LABEL}
+            detail={`The ${SOURCE_LABEL} was read and holds no guardrail templates. A measured zero, not a failed lookup.`}
+          />
+        </div>
         <button onClick={onCreateNew} className="btn-primary text-sm inline-flex items-center gap-2">
           <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
             <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
@@ -113,6 +322,20 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
 
   return (
     <div className="space-y-6">
+      {/* Where these numbers came from — or, on the Demo arm, that they did not come. */}
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-medium text-slate-500">{SOURCE_LABEL}</span>
+        <span className="inline-flex items-center gap-2">
+          <LiveDataBadge
+            live={templateStore.state === 'measured'}
+            source={SOURCE_LABEL}
+            detail={`Guardrail templates read from the AVA control-plane table${
+              templateStore.controlRegion ? ` in ${templateStore.controlRegion}` : ''}.`}
+          />
+          {templateStore.state !== 'measured' && <NotMeasuredChip title={storeWhy} />}
+        </span>
+      </div>
+
       {/* Stats row */}
       <div className="grid grid-cols-4 gap-4">
         <div className="card bg-gradient-to-br from-blue-50 to-indigo-50 border-blue-100">
@@ -123,8 +346,14 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
               </svg>
             </div>
             <div>
-              <p className="text-2xl font-bold text-blue-900">{templates.length}</p>
-              <p className="text-xs text-blue-600 font-medium">Total Guardrails</p>
+              <StatBlock
+                state={templateStore.state}
+                value={stats.total}
+                label="Total Guardrails"
+                why={storeWhy}
+                valueClass="text-2xl font-bold text-blue-900"
+                labelClass="text-xs text-blue-600 font-medium"
+              />
             </div>
           </div>
         </div>
@@ -134,8 +363,14 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
               <span className="w-3 h-3 rounded-full bg-green-500 animate-pulse" />
             </div>
             <div>
-              <p className="text-2xl font-bold text-slate-900">{stats.active}</p>
-              <p className="text-xs text-slate-500 font-medium">Active</p>
+              <StatBlock
+                state={templateStore.state}
+                value={stats.active}
+                label="Active"
+                why={storeWhy}
+                valueClass="text-2xl font-bold text-slate-900"
+                labelClass="text-xs text-slate-500 font-medium"
+              />
             </div>
           </div>
         </div>
@@ -147,8 +382,14 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
               </svg>
             </div>
             <div>
-              <p className="text-2xl font-bold text-slate-900">{stats.totalFilters}</p>
-              <p className="text-xs text-slate-500 font-medium">Total Filters</p>
+              <StatBlock
+                state={templateStore.state}
+                value={stats.totalFilters}
+                label="Total Filters"
+                why={storeWhy}
+                valueClass="text-2xl font-bold text-slate-900"
+                labelClass="text-xs text-slate-500 font-medium"
+              />
             </div>
           </div>
         </div>
@@ -160,8 +401,14 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
               </svg>
             </div>
             <div>
-              <p className="text-2xl font-bold text-slate-900">{stats.draft}</p>
-              <p className="text-xs text-slate-500 font-medium">Draft</p>
+              <StatBlock
+                state={templateStore.state}
+                value={stats.draft}
+                label="Draft"
+                why={storeWhy}
+                valueClass="text-2xl font-bold text-slate-900"
+                labelClass="text-xs text-slate-500 font-medium"
+              />
             </div>
           </div>
         </div>
@@ -193,7 +440,20 @@ export default function GuardrailTemplateList({ onCreateNew }: Props) {
       {/* Guardrail list */}
       {filtered.length === 0 && (
         <div className="text-center py-12 border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
-          <p className="text-sm text-slate-500">No {filter} guardrails found</p>
+          {/* "No active guardrails found" is a claim about the whole population. It is only
+              available over a store that answered; otherwise the rows in hand may be a
+              floor and the sentence would overstate what was read. */}
+          {templateStore.state === 'measured' ? (
+            <p className="text-sm text-slate-500">No {filter} guardrails found</p>
+          ) : (
+            <span className="inline-flex flex-col items-center gap-1.5">
+              <p className="text-sm text-slate-500">
+                <strong className="text-slate-400">{NOT_MEASURED}</strong>{' '}
+                How many {filter} guardrail templates exist was not read.
+              </p>
+              <NotMeasuredChip title={storeWhy} />
+            </span>
+          )}
         </div>
       )}
       <div className="space-y-3">

@@ -56,7 +56,7 @@ class SubstitutionService:
                 text_content = content.decode('utf-8')
 
                 # Substitute variables
-                processed_content = self._substitute_in_text(text_content, variables)
+                processed_content = self.substitute(text_content, variables)
 
                 # Encode back to bytes
                 processed_files[file_path] = processed_content.encode('utf-8')
@@ -70,16 +70,23 @@ class SubstitutionService:
 
         return processed_files
 
-    def _substitute_in_text(self, text: str, variables: Dict[str, Any]) -> str:
+    def substitute(self, text: str, variables: Dict[str, Any]) -> str:
         """
-        Substitute variables in text content
+        Substitute variables in one string of text content
 
         Args:
             text: Text content
-            variables: Variables to substitute
+            variables: Variables to substitute. Keys are UPPER_SNAKE placeholder
+                names — the pattern is `${([A-Z_]+)}`, so a lower-case key can
+                never match. A placeholder with no matching key is left verbatim
+                rather than being blanked.
 
         Returns:
             Processed text
+
+        Public because it is the counterpart of the already-public
+        `extract_variables(text)`: both operate on a bare string, and the pair is
+        what lets a caller check a template before rendering it.
         """
         def replacer(match):
             var_name = match.group(1)

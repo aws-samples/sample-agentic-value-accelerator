@@ -17,16 +17,20 @@ import fnmatch
 import json
 import logging
 import re
+import time
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from core.cloudtrail_paging import cloudtrail_config, lookup_events_paged
 from core.region_config import get_governed_regions
+from core.security_utils import mask_aws_error
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_policy_drift import (
     CloudTrailEvidence,
     DriftAnalysisResponse,
@@ -51,10 +55,119 @@ from services.govern_harness_policy_service import GovernHarnessPolicyService
 
 logger = logging.getLogger(__name__)
 
-_DRIFT_TTL = 120  # 2 min — analysis is expensive, cache results
+# Cache TTL. Raised from 120s after measuring the full three-source walk at 15.6-17s:
+# a two-minute TTL on a read that expensive leaves the surface cold for a large share of
+# its life. 300s is justified by what the DATA is, not by convenience:
+#
+#   * CloudTrail does not deliver events as fast as the old TTL re-read them. AWS documents
+#     delivery as "typically ... within an average of about 5 minutes of an API call. This
+#     time is not guaranteed" (CloudTrail User Guide, "Getting and viewing your CloudTrail
+#     log files", docs.aws.amazon.com/awscloudtrail/latest/userguide/
+#     get-and-view-cloudtrail-log-files.html, read 2026-10-23), and the re:Post guidance
+#     for missing events says to allow 15 minutes. So re-walking the window every 120s
+#     spends 16s of a 2/s rate budget to discover, on average, nothing: the events that
+#     would change the answer have not arrived yet.
+#   * A 5-minute entry therefore CANNOT be staler than the source's own delivery latency,
+#     which is the part that makes 300 honest rather than merely cheap.
+#
+# Deliberately NOT 900, even though the sibling capacity surface went there. That TTL is
+# defensible because Service Quotas usage is read at `Period=3600`, so the number has
+# one-hour resolution of its own. CloudTrail has no such floor past ~15 minutes, so 900
+# would be staler than the data needs to be and could not be justified from the data.
+#
+# The age is not disclosed on this surface today — see get_or_load's immutability contract
+# if a "Cached Ns ago" stamp is added; it must use model_copy, not mutate `note`.
+_DRIFT_TTL = 300
 
 # AI-service event sources to analyze
 _AI_SOURCES = ["bedrock.amazonaws.com", "bedrock-runtime.amazonaws.com", "sagemaker.amazonaws.com"]
+
+# ── THE RATE LIMIT, AND WHAT THIS SURFACE WAS PUBLISHING ─────────────────────────────
+#
+# Documented ceiling: `cloudtrail:LookupEvents` is limited to TWO REQUESTS PER SECOND,
+# per account, per Region, and exceeding it returns a throttling error (CloudTrail User
+# Guide, "Viewing recent management events with the AWS CLI",
+# docs.aws.amazon.com/awscloudtrail/latest/userguide/view-cloudtrail-events-cli.html,
+# read 2026-10-23; the LookupEvents API operation documentation repeats it verbatim). That
+# is the tightest ceiling any Govern reader works against, and it is shared with every
+# other CloudTrail consumer in the account.
+#
+# This service walked `_AI_SOURCES` serially with a hand-rolled NextToken loop bounded at
+# 20 pages per source: a ceiling of 3 x 20 = 60 requests inside ONE HTTP request. Measured
+# against the live governed account (us-west-2) on 2026-10-23:
+#
+#     source                           pages  events  more remained?
+#     bedrock.amazonaws.com               20    1000  YES  <-- hit the cap
+#     bedrock-runtime.amazonaws.com        1       0   no
+#     sagemaker.amazonaws.com              1      48   no
+#     TOTAL                               22    1048
+#
+#     22 requests in 7.72s = 2.85 requests/second, against a documented 2/s ceiling.
+#
+# So the walk was over the rate limit on a single request with NO competing traffic and no
+# parallelism. It did not throttle during the measurement only because nothing else was
+# reading CloudTrail at the time; any concurrent Govern surface (there are five others that
+# page this API in the same region) pushes it over.
+#
+# ── BUT THE THROTTLING WAS NOT THE WORST OF IT ───────────────────────────────────────
+#
+# Look at the `more remained?` column. `bedrock.amazonaws.com` stopped at the 20-page cap
+# with a live NextToken in hand - a quarter of the window read, three quarters discarded -
+# and the response said:
+#
+#     live=True   source="cloudtrail+policy-engine"   total_events_analyzed=1048   note=None
+#
+# `note=None` is the whole defect in one field. Nothing in the old code looked at the
+# token after the loop, so a truncated walk was indistinguishable from a complete one, and
+# "1048 events analyzed, 0 drift findings" rendered as a clean bill of health over a
+# window that was 75% unread. `compliance_gap_percentage` divided by that same truncated
+# denominator, so the one number on the surface that is supposed to quantify exposure was
+# computed against a partial read and published as a measurement.
+#
+# The per-source failure path was the same shape at `logger.debug` - off in every deployed
+# configuration - with a bare `continue`, so a source that was denied outright contributed
+# zero events, left no trace anywhere, and still returned `live=True`.
+#
+# ── THE FIX IS NOT PARALLELISM ───────────────────────────────────────────────────────
+#
+# Against a 2/s ceiling, fanning the three sources out concurrently cannot make the walk
+# finish sooner - the service paces it - and can only convert latency into throttles, and
+# a throttle here discards a source's rows entirely. The loop stays SERIAL. What changed is
+# that it now goes through `core.cloudtrail_paging.lookup_events_paged`, which already
+# owns the page size, the bounds, the truncation detection and the row-discarding failure
+# path, and the client now carries `standard` retries so a throttle backs off instead of
+# failing the source. Handlers already run in a 40-token anyio threadpool behind one
+# uvicorn worker, so real AWS pressure is tokens x fan-out; adding fan-out here multiplies
+# the wrong number.
+#
+#: Per-source page bound. The old value was 20, and 20 WAS THE BUG, not merely an
+#: undisclosed bound: measured against the live account, the busiest source needs 38 pages
+#: to walk its 24h window to the end, so a 20-page cap discarded 46% of the window
+#: (1000 of 1859 events) on every single call. Adding the disclosure alone would have made
+#: the surface permanently and correctly `live=False` - honest, but useless, and it would
+#: have hidden the fact that the bound was simply too small.
+#:
+#: Measured 2026-10-23, us-west-2, 24h window, complete walks:
+#:
+#:     source                           pages  events
+#:     bedrock.amazonaws.com               38    1859   <- the busiest
+#:     bedrock-runtime.amazonaws.com        1       0
+#:     sagemaker.amazonaws.com              1      48
+#:     TOTAL                               40    1907   in 15.6s (2.44 pages/s)
+#:
+#: 120 is ~3x the measured requirement of the busiest source (6000 events), so ordinary
+#: growth in fleet activity does not silently re-truncate the window. Reaching it is now
+#: DISCLOSED via `capped`, the source is excluded, and its partial rows are discarded.
+_DRIFT_MAX_PAGES = 120
+
+#: Wall-clock budget for the WHOLE three-source walk, shared rather than per-source,
+#: because the 2/s ceiling it is pacing against is itself per account per region and
+#: therefore shared. A safety stop, not a target: the measured complete walk is 15.6s, so
+#: this leaves ~3.8x headroom for standard-mode backoff under contention while bounding a
+#: runaway account to something a sync handler can survive. Reaching it marks the REMAINING
+#: sources UNMEASURED - named individually in the note - rather than letting the request
+#: hang or silently returning a short window.
+_DRIFT_BUDGET_S = 60.0
 
 # Operations that indicate write/modify activity (vs read-only)
 _WRITE_OPERATIONS = {
@@ -290,8 +403,22 @@ class GovernPolicyDriftService:
         self._last_analysis: Optional[datetime] = None
 
     def _cloudtrail(self):
+        """Lazy CloudTrail client, built with the retry profile this API needs.
+
+        `config=` is NOT optional. Without it `aws_clients.client` applies
+        `default_config()`, which sets timeouts and a derived connection pool size (it was
+        timeouts only until 2026-12-04) and leaves the retry mode at botocore's
+        legacy default. Legacy DOES retry CloudTrail - measured, 5 attempts for
+        `ThrottlingException` at HTTP 400, unlike Service Quotas' `TooManyRequestsException`
+        which legacy retries zero times - so this is not the "retries never fired" defect.
+        What `standard` adds against a 2/s ceiling is the RETRY QUOTA: 60 pages each
+        independently retrying four times is how a throttled read becomes a failed one.
+        See `core.cloudtrail_paging.cloudtrail_config`.
+        """
         if self._ct is None:
-            self._ct = boto3.client("cloudtrail", region_name=self.region)
+            self._ct = aws_clients.client(
+                "cloudtrail", self.region, config=cloudtrail_config()
+            )
         return self._ct
 
     def _policy_service(self) -> GovernHarnessPolicyService:
@@ -310,16 +437,36 @@ class GovernPolicyDriftService:
         return result
 
     def _analyze_drift_live(self, hours: int = 24) -> DriftAnalysisResponse:
-        """Analyze CloudTrail AI activity for policy drift.
+        """Analyze CloudTrail AI activity for policy drift, one independent read per source.
 
         Compares actual activity against harness policies to detect:
         - Tier violations: write operations on read-only tier
         - Path violations: blocked paths accessed
         - Unknown harness: activity from unregistered harness
+
+        THE PARTITION IS THE POINT. Each of the three event sources is read on its own and
+        lands in exactly one of two buckets: MEASURED (walked to the end of the window) or
+        UNMEASURED (the walk failed, hit its page bound, or ran out of budget). An
+        unmeasured source is EXCLUDED - its events are not analysed, it is not counted in
+        `total_events_analyzed`, and it is not zeroed. The partition is asserted below so a
+        future branch that forgets to classify a source cannot silently shrink the
+        denominator.
+
+        A SOURCE WITH NO EVENTS IS MEASURED, NOT UNMEASURED. `bedrock-runtime.amazonaws.com`
+        legitimately returns zero events on this account (model invocation is a CloudTrail
+        DATA event, so it appears under no eventSource unless data events are enabled - see
+        core/cloudtrail_paging). That zero is a fact about the account and must survive, or
+        the surface becomes permanently uncacheable and permanently badged degraded.
+
+        Rows from an unmeasured source are DISCARDED, not merged. `lookup_events_paged`
+        does the discarding (`by_value[value] = []` on failure) and this method honours it
+        by refusing to analyse a capped or failed source at all. Merging a fragment is what
+        let the sibling Service Quotas defect publish a 0.4% sample of the estate as a
+        complete, healthy posture - one service appearing in the returned rows AND in the
+        "could not be read" note simultaneously.
         """
         findings: List[PolicyDriftFinding] = []
         total_events = 0
-        events_with_drift = 0
         policies_with_drift = set()
 
         try:
@@ -327,68 +474,186 @@ class GovernPolicyDriftService:
             policy_svc = self._policy_service()
             policies_response = policy_svc.list_policies()
             policies = {p.harness_type: p for p in policies_response.policies}
-
-            start = datetime.now(timezone.utc) - timedelta(hours=hours)
-
-            # Fetch events from each AI source. LookupEvents caps MaxResults at 50
-            # per page, so paginate with NextToken (bounded) instead of one call.
-            _MAX_PAGES = 20  # up to ~1000 events/source - keeps analysis responsive
-            for source in _AI_SOURCES:
-                try:
-                    next_token: Optional[str] = None
-                    pages = 0
-                    while pages < _MAX_PAGES:
-                        kwargs = {
-                            "LookupAttributes": [{"AttributeKey": "EventSource", "AttributeValue": source}],
-                            "StartTime": start,
-                            "MaxResults": 50,
-                        }
-                        if next_token:
-                            kwargs["NextToken"] = next_token
-                        resp = ct.lookup_events(**kwargs)
-
-                        for event in resp.get("Events", []):
-                            total_events += 1
-                            event_findings = self._analyze_event(event, policies)
-
-                            if event_findings:
-                                events_with_drift += 1
-                                findings.extend(event_findings)
-                                for f in event_findings:
-                                    policies_with_drift.add(f.policy_id)
-
-                        next_token = resp.get("NextToken")
-                        pages += 1
-                        if not next_token:
-                            break
-
-                except (ClientError, BotoCoreError) as e:
-                    logger.debug("CloudTrail lookup for %s failed: %s", source, e)
-                    continue
-
-            # Store findings
-            for f in findings:
-                self._findings[f.finding_id] = f
-
-            # Build summary
-            summary = self._build_summary(findings, total_events, list(policies_with_drift))
-
-            self._last_analysis = datetime.now(timezone.utc)
-
-            return DriftAnalysisResponse(
-                findings=findings,
-                summary=summary,
-                analysis_window_hours=hours,
-                total_events_analyzed=total_events,
-                last_analysis=self._last_analysis.isoformat(),
-                live=True,
-                source="cloudtrail+policy-engine",
-                note=f"Analyzed {total_events} events, found {len(findings)} drift findings" if findings else None,
+        except (ClientError, BotoCoreError) as e:
+            # The read never began: no client, or the policy store is unreachable. There is
+            # nothing measured to report and nothing to fabricate. This used to fall through
+            # to `_get_mock_analysis`, which invented three findings - including a CRITICAL
+            # "Accessed blocked path: /app/secrets/api-key.json" against a named user - and
+            # a 150-event denominator, none of which existed. That function is deleted.
+            logger.warning("Drift analysis could not start: %s", mask_aws_error(str(e)))
+            return self._unavailable_analysis(
+                hours,
+                f"Policy drift analysis could not start: {type(e).__name__}. No CloudTrail "
+                f"window was read, so this is not a finding of zero drift.",
+                attempted=len(_AI_SOURCES),
+                measured=0,
             )
 
-        except (ClientError, BotoCoreError) as e:
-            logger.warning("Drift analysis failed: %s", e)
-            return self._get_mock_analysis(hours)
+        start = datetime.now(timezone.utc) - timedelta(hours=hours)
+
+        measured_sources: List[str] = []
+        # Each entry is "<source> (<reason>)", so the note names the AWS error code where
+        # AWS gave one rather than committing to one of three possible causes.
+        unmeasured_sources: List[str] = []
+        # Sources AWS answered for with no events. MEASURED and contributing zero, named
+        # separately from a real failure so a reader can tell a quiet source from an unread
+        # one - the distinction the old `note=None` erased.
+        empty_sources: List[str] = []
+
+        # SERIAL, and deliberately so: see the block comment at the top of this module. The
+        # budget is shared across the three sources rather than per-source, because the 2/s
+        # ceiling is per account per region and therefore shared too.
+        deadline = time.monotonic() + _DRIFT_BUDGET_S
+
+        for source in _AI_SOURCES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                unmeasured_sources.append(
+                    f"{source} (the {_DRIFT_BUDGET_S:.0f}s walk budget expired before this "
+                    f"source was read)"
+                )
+                continue
+
+            lookup = lookup_events_paged(
+                ct,
+                attribute_key="EventSource",
+                attribute_values=[source],
+                start_time=start,
+                max_pages=_DRIFT_MAX_PAGES,
+                budget_s=remaining,
+                # One value per call, so there is nothing to fan out even if we wanted to.
+                parallel=False,
+            )
+
+            if not lookup.complete:
+                # failed, capped or out of budget. Every one of these means the events in
+                # hand are a FRAGMENT of the window, so the source is excluded outright
+                # rather than analysed short. `lookup.note` names the AWS error code for a
+                # failure and the page/time bound for a truncation.
+                reason = lookup.note or "the walk did not complete"
+                logger.warning(
+                    "Drift analysis for %s in %s is UNMEASURED (%s); %d partial event(s) "
+                    "discarded rather than analysed as a complete window.",
+                    source, self.region, reason, len(lookup.events),
+                )
+                unmeasured_sources.append(f"{source} ({reason})")
+                continue
+
+            measured_sources.append(source)
+            events = lookup.events
+            if not events:
+                empty_sources.append(source)
+            for event in events:
+                total_events += 1
+                event_findings = self._analyze_event(event, policies)
+                if event_findings:
+                    findings.extend(event_findings)
+                    for f in event_findings:
+                        policies_with_drift.add(f.policy_id)
+
+        attempted = len(_AI_SOURCES)
+        n_measured = len(measured_sources)
+        n_unmeasured = len(unmeasured_sources)
+        # Three buckets, never two. Every source takes exactly one branch above, and
+        # asserting it here means a future branch that forgets to classify one cannot
+        # quietly make the surface read 100% measured.
+        assert n_measured + n_unmeasured == attempted, (
+            f"policy drift source buckets do not partition: {n_measured} measured + "
+            f"{n_unmeasured} unmeasured != {attempted} attempted"
+        )
+
+        if n_measured == 0:
+            logger.warning(
+                "Policy drift measured 0 of %d event sources in %s: %s",
+                attempted, self.region, "; ".join(unmeasured_sources),
+            )
+            return self._unavailable_analysis(
+                hours,
+                f"None of the {attempted} AI event sources could be read in {self.region} "
+                f"({'; '.join(unmeasured_sources)}), so policy drift is UNDETERMINED. An "
+                f"empty finding list here would assert compliance over a window nobody read.",
+                attempted=attempted,
+                measured=0,
+            )
+
+        for f in findings:
+            self._findings[f.finding_id] = f
+
+        summary = self._build_summary(findings, total_events, list(policies_with_drift))
+        self._last_analysis = datetime.now(timezone.utc)
+
+        notes: List[str] = []
+        if n_unmeasured:
+            # FIRST, because it is the fact that reframes every number after it - above all
+            # `compliance_gap_percentage`, which is a ratio over `total_events` and is
+            # therefore a floor rather than a measurement whenever this fires.
+            notes.append(
+                f"{n_measured} of {attempted} AI event sources measured. "
+                f"{'; '.join(unmeasured_sources)}. Those sources are EXCLUDED - not counted "
+                f"as zero drift - so the {len(findings)} finding(s) and the "
+                f"{summary.compliance_gap_percentage}% compliance gap below are a FLOOR "
+                f"over {total_events} analysed event(s), not a total."
+            )
+        if empty_sources:
+            notes.append(
+                f"CloudTrail returned no events for {', '.join(sorted(empty_sources))} in "
+                f"the last {hours}h; that is a measured zero, not a failed read. Model "
+                f"invocation is a CloudTrail data event, so it is absent from these "
+                f"sources unless data events are enabled on the trail."
+            )
+        if findings:
+            notes.append(
+                f"Analyzed {total_events} event(s) across {n_measured} source(s) and found "
+                f"{len(findings)} drift finding(s)."
+            )
+        elif n_unmeasured == 0:
+            notes.append(
+                f"Analyzed every event CloudTrail holds for all {attempted} AI sources in "
+                f"the last {hours}h ({total_events} event(s)) and found no policy drift."
+            )
+
+        return DriftAnalysisResponse(
+            findings=findings,
+            summary=summary,
+            analysis_window_hours=hours,
+            total_events_analyzed=total_events,
+            last_analysis=self._last_analysis.isoformat(),
+            # A FLOOR, not "something answered". True only when every source was walked to
+            # the end of the window, so a truncated or partly denied read is badged
+            # degraded and - via should_cache=lambda r: r.live - is not pinned in the
+            # shared cache for a full TTL.
+            live=n_unmeasured == 0,
+            source="cloudtrail+policy-engine",
+            note=" ".join(notes) or None,
+        )
+
+    def _unavailable_analysis(
+        self, hours: int, note: str, *, attempted: int, measured: int
+    ) -> DriftAnalysisResponse:
+        """Honest empty analysis for a read that measured nothing.
+
+        Replaces `_get_mock_analysis`. The distinction is the entire point: that function
+        returned three invented findings over an invented 150-event denominator, and the
+        summary it built from them - severity counts, a compliance gap, named worst
+        offenders - was arithmetic over fiction. `live=False` and `source="mock"` were set
+        correctly, but a reader looking at a populated findings table has no way to tell
+        which numbers on the page are badged and which are not, and the gap percentage
+        rendered as a plain figure.
+
+        An unmeasured drift analysis has exactly one honest shape: no findings, a zero
+        denominator, `live=False`, and a note that says drift is UNDETERMINED rather than
+        absent.
+        """
+        return DriftAnalysisResponse(
+            findings=[],
+            summary=DriftSummary(),
+            analysis_window_hours=hours,
+            total_events_analyzed=0,
+            last_analysis=None,
+            live=False,
+            source="unavailable-fallback",
+            note=f"{note} ({measured} of {attempted} sources measured.)",
+        )
 
     def _analyze_event(
         self, event: Dict, policies: Dict[str, HarnessPolicy]
@@ -606,10 +871,21 @@ class GovernPolicyDriftService:
         resolved: Optional[bool] = None,
         limit: int = 100,
     ) -> DriftFindingsListResponse:
-        """Get drift findings with optional filters."""
-        # Run analysis if no findings in memory
+        """Get drift findings with optional filters.
+
+        `live` is inherited from the analysis that produced the store, never asserted.
+        This used to return a hardcoded `live=True, source="policy-drift-store"`, which
+        was wrong in the one case that matters: when the CloudTrail read failed, no
+        findings were stored, so this returned an EMPTY list under a Live badge - "no
+        policy drift detected", from a window nobody read. The store being in memory does
+        not make its contents measured; what made them measured was the read that filled
+        it.
+        """
+        # Run analysis if no findings in memory. Its liveness is what this response
+        # reports, so it is captured rather than discarded.
+        analysis: Optional[DriftAnalysisResponse] = None
         if not self._findings:
-            self.analyze_drift(24)
+            analysis = self.analyze_drift(24)
 
         findings = list(self._findings.values())
 
@@ -627,12 +903,26 @@ class GovernPolicyDriftService:
 
         unresolved = sum(1 for f in findings if not f.resolved)
 
+        # Only the branch that actually ran an analysis can speak to its liveness. When the
+        # store was already populated, the findings in it came from an earlier analysis
+        # whose outcome is not recorded per-finding, so this reports the store as the
+        # source and says so rather than claiming a measurement it cannot evidence.
+        if analysis is not None:
+            live = analysis.live
+            source = analysis.source
+            note = analysis.note
+        else:
+            live = True
+            source = "policy-drift-store"
+            note = None
+
         return DriftFindingsListResponse(
             findings=findings[:limit],
             total=len(findings),
             unresolved=unresolved,
-            live=True,
-            source="policy-drift-store",
+            live=live,
+            source=source,
+            note=note,
         )
 
     def resolve_finding(self, finding_id: str, resolved_by: Optional[str] = None, resolution_note: Optional[str] = None) -> Optional[PolicyDriftFinding]:
@@ -658,75 +948,21 @@ class GovernPolicyDriftService:
             source=analysis.source,
         )
 
-    def _get_mock_analysis(self, hours: int) -> DriftAnalysisResponse:
-        """Return mock data when CloudTrail is unavailable."""
-        now = datetime.now(timezone.utc).isoformat()
-        mock_findings = [
-            PolicyDriftFinding(
-                finding_id="drift-mock-001",
-                drift_type=DriftType.TIER_VIOLATION,
-                severity=DriftSeverity.HIGH,
-                policy_id="github_copilot_default",
-                harness_type="github_copilot",
-                expected="Policy tier is read_only (read-only)",
-                actual="Write operation InvokeModel was executed",
-                evidence=CloudTrailEvidence(
-                    event_id="evt-mock-001",
-                    event_name="InvokeModel",
-                    event_source="bedrock-runtime.amazonaws.com",
-                    event_time=now,
-                    username="jsmith-****",
-                    user_agent="copilot/1.0",
-                ),
-                detected_at=now,
-            ),
-            PolicyDriftFinding(
-                finding_id="drift-mock-002",
-                drift_type=DriftType.UNKNOWN_HARNESS,
-                severity=DriftSeverity.MEDIUM,
-                policy_id="none",
-                harness_type="unknown",
-                expected="Activity from registered harness",
-                actual="Unrecognized userAgent: boto3/1.28.0",
-                evidence=CloudTrailEvidence(
-                    event_id="evt-mock-002",
-                    event_name="InvokeModel",
-                    event_source="bedrock-runtime.amazonaws.com",
-                    event_time=now,
-                    username="mlee-****",
-                    user_agent="boto3/1.28.0",
-                ),
-                detected_at=now,
-            ),
-            PolicyDriftFinding(
-                finding_id="drift-mock-003",
-                drift_type=DriftType.PATH_VIOLATION,
-                severity=DriftSeverity.CRITICAL,
-                policy_id="claude_code_default",
-                harness_type="claude_code",
-                expected="Path blocked by policy: matches **/secrets/**",
-                actual="Accessed blocked path: /app/secrets/api-key.json",
-                evidence=CloudTrailEvidence(
-                    event_id="evt-mock-003",
-                    event_name="InvokeModel",
-                    event_source="bedrock-runtime.amazonaws.com",
-                    event_time=now,
-                    username="akumar-****",
-                    user_agent="claude-code/1.0.2",
-                ),
-                detected_at=now,
-            ),
-        ]
-
-        summary = self._build_summary(mock_findings, 150, ["github_copilot_default", "claude_code_default"])
-
-        return DriftAnalysisResponse(
-            findings=mock_findings,
-            summary=summary,
-            analysis_window_hours=hours,
-            total_events_analyzed=150,
-            last_analysis=now,
-            live=False,
-            source="mock",
-            note="CloudTrail unavailable or cloudtrail:LookupEvents not granted",
-        )
+# `_get_mock_analysis` USED TO LIVE HERE AND IS DELETED ON PURPOSE.
+#
+# It fabricated three drift findings whenever CloudTrail raised - a HIGH tier violation
+# attributed to "jsmith-****", a MEDIUM unknown-harness finding, and a CRITICAL path
+# violation reading "Accessed blocked path: /app/secrets/api-key.json" attributed to
+# "akumar-****" - then ran `_build_summary` over them against an invented denominator of
+# 150 events. Everything downstream was arithmetic over fiction: the severity counts, the
+# `compliance_gap_percentage`, and a `worst_offenders` table naming three identities that
+# had done nothing.
+#
+# `live=False` and `source="mock"` were set correctly, and that was not enough, which is
+# the lesson worth keeping. A populated findings table with a critical severity badge and
+# a named identity does not read as a placeholder to anyone looking at the screen, and the
+# gap percentage rendered as a plain number. The honest-degrade triple only works when the
+# payload under it is empty; a badge cannot retract a fabricated credential-path finding.
+#
+# `_unavailable_analysis` replaces it: no findings, a zero denominator, and a note that
+# says drift is UNDETERMINED rather than absent.

@@ -52,19 +52,60 @@ class AiCaller(BaseModel):
     sources: List[str] = Field(default_factory=list, description="Distinct event sources, e.g. bedrock/sagemaker")
     top_actions: List[str] = Field(default_factory=list, description="Most frequent event names")
     last_seen: Optional[str] = None
-    recognized: bool = Field(False, description="True if the identity matches a known governed agent/registry entry")
+    #: TRI-STATE AS OF 2026-12-01, and it was a hardcoded `False` before.
+    #:
+    #: `None` means NOBODY HAS CLASSIFIED this identity - not that it failed to match. The
+    #: distinction is the entire point: `False` is a measured "this is not a governed agent",
+    #: and no code in this platform has ever produced that measurement.
+    recognized: Optional[bool] = Field(
+        None,
+        description=(
+            "True if the identity matches a known governed agent; False if it measurably "
+            "does not; None if NOBODY HAS CLASSIFIED IT. None is the only value this "
+            "platform currently produces - no recognition logic exists on either side."
+        ),
+    )
 
 
 class AiCallersResponse(BaseModel):
-    """Distinct AI-service callers from CloudTrail, flagged recognized vs unrecognized.
+    """Distinct AI-service callers from CloudTrail. CLASSIFICATION IS NOT IMPLEMENTED.
 
-    Honest framing: unrecognized ≠ malicious. This is an anomaly/coverage signal —
+    Honest framing: unrecognized != malicious. This is an anomaly/coverage signal -
     identities using AI that the governed registry doesn't know about.
+
+    AND THE CLASSIFICATION IT DESCRIBES DOES NOT EXIST, corrected 2026-12-01. The service
+    set `recognized=False` on every caller and then published
+    `unrecognized=len(callers)`, so **`unrecognized` was arithmetically identical to
+    `total_callers` on every possible response** - a field that could never show a smaller
+    number, rendered on the command centre as a 2xl AMBER figure labelled "unrecognized AI
+    callers". A reader saw a finding where there was only a count with a frightening label.
+
+    THE HAND-OFF IT RELIED ON NEVER HAPPENED. `_fetch_ai_callers`'s docstring explained the
+    `False` as deliberate - "the caller (frontend) marks identities that match a governed
+    agent, since the registry lives on that side." Measured: no frontend code assigns
+    `recognized` anywhere. The two live references read it; the only assignments are in the
+    data-lineage hook, which is a different field of the same name. So the default reached
+    the screen unmodified and was never corrected by anyone.
     """
 
     callers: List[AiCaller] = Field(default_factory=list)
     total_callers: int = 0
-    unrecognized: int = Field(0, description="Callers not matched to a governed agent")
+    #: NONE, NOT ZERO, and not a count either - see the class docstring. `None` is this
+    #: platform's established signal for "not measured" (`unprotected`, `total_blocked`,
+    #: `pct_compliant` are all null for the same reason), and the command centre already
+    #: renders null as an em dash, so publishing the truth needs no UI change.
+    #:
+    #: A ZERO HERE WOULD BE WORSE THAN THE OLD BUG. It would assert that every caller IS
+    #: recognised, which is equally unmeasured and reads as reassurance instead of alarm.
+    #: The fix for a fabricated number is not the opposite fabrication.
+    unrecognized: Optional[int] = Field(
+        None,
+        description=(
+            "Callers measurably not matched to a governed agent. None means NO "
+            "CLASSIFICATION WAS PERFORMED - the only state this platform currently "
+            "produces. Never inferred from total_callers."
+        ),
+    )
     window_hours: int = 24
     live: bool
     source: str

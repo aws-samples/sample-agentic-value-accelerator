@@ -31,7 +31,7 @@ export default function CommandCenter() {
           <div>
             <div className="flex items-center gap-3">
               <h1 className="text-3xl font-semibold text-slate-900 tracking-tight">Command Center</h1>
-              <CoreBadge pillar="see" />
+              <CoreBadge module="command-center" />
             </div>
             <p className="text-slate-500 mt-1 max-w-2xl">
               Aggregated governance view — trust scores, compliance posture, risk exposure, and real-time alerts across your entire AI fleet.

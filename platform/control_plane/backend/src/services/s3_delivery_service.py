@@ -9,13 +9,16 @@ from typing import Dict, Any
 
 from services.substitution_service import SubstitutionService
 from services.zip_service import ZipService
+from core import aws_clients
+from core import region_config
 
 logger = logging.getLogger(__name__)
 
 
 class S3DeliveryService:
-    def __init__(self, region: str = "us-east-1"):
-        self.s3 = boto3.client("s3", region_name=region)
+    def __init__(self, region: str | None = None):
+        region = region or region_config.control_region()
+        self.s3 = aws_clients.client("s3", region)
         self.substitution = SubstitutionService()
         self.zipper = ZipService()
 

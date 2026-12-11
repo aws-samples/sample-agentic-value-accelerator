@@ -1,0 +1,25 @@
+# Keep local state, caches and credentials out of the image build context.
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local AgentCore CLI state and logs (deployment-specific)
+.cli/
+*.log
+
+# Never ship credentials or local env files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local scratch
+.DS_Store
+build/
+dist/

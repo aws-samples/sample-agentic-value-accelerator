@@ -8,9 +8,26 @@ import {
   Radar, RadarChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
 import { Play, Settings2, Sparkles, Trash2 } from 'lucide-react';
-import type { Category, EvaluatedApp, EvalRun } from './types';
+import type { EvaluatedApp, EvalRun } from './types';
 import { CATEGORY_LABELS } from './types';
 import { evaluationApi } from './api';
+// The registry that MINTS `uc-` ids (backend prioritization.py:
+// `f"uc-{uuid.uuid4().hex[:10]}"`), so the picker's options can only ever be ids that
+// exist. Chosen over `useCasePortfolioApi.portfolio`, which is the governed view but
+// reads the AWS fleet and is ~66s cold — far too slow for a control beside a button.
+import { prioritizationApi, type UseCase } from '../../api/client';
+import {
+  completedRunTrend,
+  evaluatorCountText,
+  hardGateHeadline,
+  hardGateTriple,
+  measuredPointCount,
+  overallScoreText,
+  radarData,
+  runEvaluatorTriple,
+  unmeasuredCategoryNames,
+  unmeasuredNote,
+} from './scoreBasis';
 import ScoreCard, { DemoBadge, VerdictBadge } from './ScoreCard';
 import PromotionGate from './PromotionGate';
 import SuiteBuilder from './SuiteBuilder';
@@ -29,6 +46,18 @@ export default function EvaluationDetail() {
   const [enrolling, setEnrolling] = useState(false);
   const [enrollError, setEnrollError] = useState<string | null>(null);
   const [currentSuiteName, setCurrentSuiteName] = useState<string | null>(null);
+  // ── Scope attribution for the NEXT run ───────────────────────────────────
+  // `''` means the operator has not attributed this run, and it is the default on
+  // purpose: a pre-selected first use case would attribute every run to whatever the
+  // registry happened to list first, which is a fabricated join that nobody chose.
+  const [scopeUseCaseId, setScopeUseCaseId] = useState('');
+  const [useCases, setUseCases] = useState<UseCase[]>([]);
+  // THREE STATES, not two. `useCases.length === 0` cannot distinguish "the registry is
+  // empty" from "the registry could not be read", and those need opposite UI: the first
+  // says register a use case, the second says the read failed. Without this the select
+  // would render empty and silently imply nobody has registered anything.
+  const [useCasesLive, setUseCasesLive] = useState(false);
+  const [useCasesError, setUseCasesError] = useState<string | null>(null);
 
   // Auto-enrollment: draft a suite scaffold server-side, then open the
   // builder pre-filled with the draft for human review.
@@ -88,6 +117,31 @@ export default function EvaluationDetail() {
     };
   }, [deploymentId]);
 
+  // The registered use cases the next run can be attributed to. A SEPARATE effect from
+  // the app load above, and deliberately not awaited inside it: the registry read is
+  // independent of this deployment, and chaining it would make a slow or failed registry
+  // read delay (or break) the page's own data.
+  useEffect(() => {
+    let closed = false;
+    prioritizationApi
+      .list()
+      .then((rows) => {
+        if (closed) return;
+        setUseCases(rows);
+        setUseCasesLive(true);
+        setUseCasesError(null);
+      })
+      .catch((e: unknown) => {
+        if (closed) return;
+        // live stays FALSE, so the control renders as unavailable rather than as empty.
+        setUseCasesLive(false);
+        setUseCasesError(e instanceof Error ? e.message : 'The use case registry could not be read.');
+      });
+    return () => {
+      closed = true;
+    };
+  }, []);
+
   const startRun = async () => {
     if (!deploymentId || simulating) return;
     setSimulating(true);
@@ -104,7 +158,12 @@ export default function EvaluationDetail() {
     }
     // Real mode navigates to the backend's run. A real backend error is
     // surfaced inline — never masked with demo data.
-    const { data, demo: startDemo, error } = await evaluationApi.startRun(deploymentId);
+    // `scopeUseCaseId` is '' when nothing was attributed, and `startRun` omits the key
+    // entirely in that case rather than sending a blank — see its doc comment.
+    const { data, demo: startDemo, error } = await evaluationApi.startRun(
+      deploymentId,
+      scopeUseCaseId || undefined,
+    );
     if (!data) {
       setSimulating(false);
       setRunError(error ?? 'Failed to start evaluation run.');
@@ -129,13 +188,17 @@ export default function EvaluationDetail() {
     );
   }
 
-  const trend = app.history
-    .filter((h) => h.status === 'completed')
-    .reverse()
-    .map((h) => ({
-      date: new Date(h.startedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
-      score: h.overallScore,
-    }));
+  // `score` stays `null` for a run that scored nothing. Recharts draws a GAP for a null
+  // with `connectNulls={false}`; substituting 0 would draw a cliff to the floor, which is
+  // a measured catastrophe rather than a missing reading.
+  const trendPoints = completedRunTrend(app.history);
+  const trend = trendPoints.map((p) => ({
+    date: new Date(p.startedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+    score: p.score,
+  }));
+  // Gate on the points that can actually plot, not on the row count: two unmeasured runs
+  // would render an axis with no line, which reads as a broken chart.
+  const plottableTrendPoints = measuredPointCount(trendPoints);
 
   return (
     <div className="relative min-h-[calc(100dvh-4rem)]">
@@ -179,6 +242,86 @@ export default function EvaluationDetail() {
           </div>
         </div>
 
+        {/*
+          ATTRIBUTION FOR THE NEXT RUN — the writer that makes this field real.
+          Without a control here, `EvalRun.scope_use_case_id` would be a
+          declared-but-never-populated column, which is exactly the state
+          `BusinessCase.scope_use_case_id` is in: validated, with a backend writer, and no
+          frontend path that sets it, so the product never populates it. A gate wired to
+          an unwritable field reports a confident zero forever.
+
+          Hidden in demo mode for the same reason the suite caption is: a demo run is
+          simulated client-side and POSTs nothing, so offering an attribution control
+          there would be a control that silently does nothing.
+        */}
+        {!demo && (
+          <div className="-mt-2 mb-5 flex flex-wrap items-center justify-end gap-2">
+            {/*
+              A SPAN, NOT A `<label htmlFor>`. The select renders in only ONE of the three
+              states below, so a label pointing at `eval-scope-uc` would dangle in the
+              other two - an association to a control that is not on the page, which a
+              screen reader announces as a label with no field. The select carries its own
+              `aria-label` instead, which keeps the accessible name without needing a
+              fourth branch to decide whether a label is safe to render.
+            */}
+            <span className="text-xs font-medium text-slate-500">Attribute this run to</span>
+            {useCasesLive && useCases.length > 0 && (
+              <select
+                id="eval-scope-uc"
+                aria-label="Attribute this run to a registered use case"
+                value={scopeUseCaseId}
+                onChange={(e) => setScopeUseCaseId(e.target.value)}
+                className="text-sm border border-slate-200 rounded-lg px-3 py-2 bg-white text-slate-700 focus:outline-none focus:border-indigo-500 max-w-xs"
+              >
+                {/*
+                  The unattributed option is FIRST and is the default. Its label says what
+                  the consequence is, because an operator choosing it is choosing to leave
+                  the run unjoinable rather than skipping a formality.
+                */}
+                <option value="">No use case — run will not count as gate evidence</option>
+                {[...useCases]
+                  .sort((a, b) => a.name.localeCompare(b.name))
+                  .map((uc) => (
+                    <option key={uc.use_case_id} value={uc.use_case_id}>
+                      {uc.name}
+                    </option>
+                  ))}
+              </select>
+            )}
+            {/*
+              MEASURED EMPTY. The registry answered and holds nothing, so the honest
+              statement is that no use case exists to attribute to — not that the control
+              is broken.
+            */}
+            {useCasesLive && useCases.length === 0 && (
+              <span className="text-xs text-slate-400">
+                no registered use cases — register one in Plan to attribute a run
+              </span>
+            )}
+            {/*
+              UNREADABLE, and deliberately NOT rendered as an empty select. An empty
+              dropdown would assert that nobody has registered a use case, which is a fact
+              about the estate, on the strength of a failed read.
+            */}
+            {!useCasesLive && (
+              <span
+                className="text-xs text-amber-600"
+                title={useCasesError ?? undefined}
+              >
+                use case registry unavailable — this run cannot be attributed
+              </span>
+            )}
+            {/*
+              Echo the chosen ANCHOR, not just the name. The join key is the `uc-` id, and
+              showing it is what lets an operator confirm the run will land on the
+              initiative they meant rather than on a same-named duplicate.
+            */}
+            {scopeUseCaseId && (
+              <code className="text-[11px] text-slate-400 font-mono">{scopeUseCaseId}</code>
+            )}
+          </div>
+        )}
+
         {currentSuiteName && !demo && (
           <p className="-mt-3 mb-5 text-xs text-slate-400 text-right">
             Run Evaluation uses the newest saved suite:{' '}
@@ -201,9 +344,18 @@ export default function EvaluationDetail() {
 
         {app.lastRun && app.lastRun.status === 'completed' && (
           <p className="text-sm text-slate-500 mb-6">
-            {run?.suiteName ?? 'Evaluation suite'} — {app.lastRun.evaluatorsPassed}/{app.lastRun.evaluatorsTotal} passing
-            &nbsp;|&nbsp; Hard gates: {app.lastRun.hardGatesPassed}/{app.lastRun.hardGatesTotal}
-            &nbsp;|&nbsp; Overall: {app.lastRun.overallScore.toFixed(1)}%
+            {run?.suiteName ?? 'Evaluation suite'} —{' '}
+            {/* Three buckets. "9/10 passing" cannot distinguish an evaluator that FAILED
+                from one that never ran, and those are opposite findings. */}
+            {evaluatorCountText(
+              app.lastRun.evaluatorsPassed,
+              app.lastRun.evaluatorsTotal,
+              runEvaluatorTriple(app.lastRun),
+            )}
+            &nbsp;|&nbsp; Hard gates:{' '}
+            {hardGateHeadline(app.lastRun.hardGatesPassed, app.lastRun.hardGatesTotal, hardGateTriple(app.lastRun))}
+            {unmeasuredNote(hardGateTriple(app.lastRun)) && ` (${unmeasuredNote(hardGateTriple(app.lastRun))})`}
+            &nbsp;|&nbsp; Overall: {overallScoreText(app.lastRun.overallScore)}
           </p>
         )}
 
@@ -257,45 +409,61 @@ export default function EvaluationDetail() {
             </div>
 
             <div className="lg:col-span-2 space-y-5">
-              {run && run.results.length > 0 && (
-                <div className="bg-white/90 backdrop-blur-sm rounded-2xl border border-slate-200/70 p-5">
-                  <h2 className="text-base font-bold text-slate-900 mb-1">Category profile</h2>
-                  <div className="h-52">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <RadarChart
-                        data={Object.entries(
-                          run.results.reduce((acc, r) => {
-                            (acc[r.category] ??= []).push(r.score);
-                            return acc;
-                          }, {} as Record<Category, number[]>),
-                        ).map(([cat, vals]) => ({
-                          category: CATEGORY_LABELS[cat as Category] ?? cat,
-                          score: Math.round(vals.reduce((s, v) => s + v, 0) / vals.length),
-                        }))}
-                        margin={{ top: 10, right: 30, bottom: 5, left: 30 }}
-                      >
-                        <PolarGrid stroke="#e2e8f0" />
-                        <PolarAngleAxis dataKey="category" tick={{ fontSize: 11, fill: '#64748b' }} />
-                        <PolarRadiusAxis domain={[0, 100]} tick={false} axisLine={false} />
-                        <Radar dataKey="score" stroke="#6366f1" fill="#6366f1" fillOpacity={0.22} isAnimationActive={false} />
-                        <Tooltip formatter={(v) => [`${v}%`, 'Score']} />
-                      </RadarChart>
-                    </ResponsiveContainer>
+              {run && run.results.length > 0 && (() => {
+                // The old inline reduce pushed every `r.score` into its category bucket
+                // and divided by the bucket length. `0 + null === 0` in JS, so a failed
+                // judge call pulled its category mean toward zero while still counting
+                // in the denominator: a read failure rendered as a quality collapse.
+                // `radarData` averages the MEASURED rows only and EXCLUDES a category
+                // that measured nothing — a zero-radius vertex is a claim of total
+                // failure, so the excluded ones are named in the caption instead.
+                const points = radarData(run.results).map((p) => ({
+                  category: CATEGORY_LABELS[p.category] ?? p.category,
+                  score: p.score,
+                }));
+                const missing = unmeasuredCategoryNames(run.results, (c) => CATEGORY_LABELS[c] ?? c);
+                return (
+                  <div className="bg-white/90 backdrop-blur-sm rounded-2xl border border-slate-200/70 p-5">
+                    <h2 className="text-base font-bold text-slate-900 mb-1">Category profile</h2>
+                    {points.length > 0 ? (
+                      <div className="h-52">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <RadarChart data={points} margin={{ top: 10, right: 30, bottom: 5, left: 30 }}>
+                            <PolarGrid stroke="#e2e8f0" />
+                            <PolarAngleAxis dataKey="category" tick={{ fontSize: 11, fill: '#64748b' }} />
+                            <PolarRadiusAxis domain={[0, 100]} tick={false} axisLine={false} />
+                            <Radar dataKey="score" stroke="#6366f1" fill="#6366f1" fillOpacity={0.22} isAnimationActive={false} />
+                            <Tooltip formatter={(v) => [`${v}%`, 'Score']} />
+                          </RadarChart>
+                        </ResponsiveContainer>
+                      </div>
+                    ) : (
+                      <p className="text-sm text-slate-500 py-6">
+                        No category scored on this run, so there is no profile to plot. An empty
+                        polygon would be a measurement of zero.
+                      </p>
+                    )}
+                    {missing.length > 0 && (
+                      <p className="text-xs text-slate-400 mt-1">
+                        Not plotted because nothing in them scored: {missing.join(', ')}.
+                      </p>
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {run && (
                 <PromotionGate
                   overallScore={run.overallScore}
                   hardGatesPassed={run.hardGatesPassed}
                   hardGatesTotal={run.hardGatesTotal}
+                  hardGatesUnmeasured={run.hardGatesUnmeasured}
                   verdict={run.verdict}
                   results={run.results}
                 />
               )}
 
-              {trend.length > 1 && (
+              {plottableTrendPoints > 1 && (
                 <div className="bg-white/90 backdrop-blur-sm rounded-2xl border border-slate-200/70 p-5">
                   <h2 className="text-base font-bold text-slate-900 mb-3">Score trend</h2>
                   <div className="h-40">
@@ -305,10 +473,20 @@ export default function EvaluationDetail() {
                         <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#94a3b8' }} />
                         <YAxis domain={[70, 100]} tick={{ fontSize: 11, fill: '#94a3b8' }} />
                         <Tooltip />
-                        <Line type="monotone" dataKey="score" stroke="#6366f1" strokeWidth={2} dot={{ r: 3 }} isAnimationActive={false} />
+                        {/* `connectNulls={false}` is the default and is stated here on
+                            purpose: a run that scored nothing must be a GAP in the line.
+                            Bridging it would interpolate a score nobody measured; a 0
+                            would draw a cliff to the floor of the axis. */}
+                        <Line type="monotone" dataKey="score" stroke="#6366f1" strokeWidth={2} dot={{ r: 3 }} connectNulls={false} isAnimationActive={false} />
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
+                  {plottableTrendPoints < trend.length && (
+                    <p className="text-xs text-slate-400 mt-1">
+                      {trend.length - plottableTrendPoints} of {trend.length} runs scored nothing and
+                      are gaps in the line, not zeroes.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -346,9 +524,14 @@ export default function EvaluationDetail() {
                         <span className="text-xs text-slate-500 tabular-nums w-24 shrink-0">
                           {new Date(h.startedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
                         </span>
-                        <span className="text-sm font-bold text-slate-800 tabular-nums w-14">{h.overallScore.toFixed(1)}%</span>
+                        <span
+                          className={`text-sm font-bold tabular-nums w-14 ${h.overallScore === null ? 'text-slate-400 text-[11px] font-semibold leading-tight' : 'text-slate-800'}`}
+                        >
+                          {overallScoreText(h.overallScore)}
+                        </span>
                         <span className="text-xs text-slate-500 flex-1">
-                          hard {h.hardGatesPassed}/{h.hardGatesTotal} · {h.evaluatorsPassed}/{h.evaluatorsTotal} passing
+                          hard {hardGateHeadline(h.hardGatesPassed, h.hardGatesTotal, hardGateTriple(h))} ·{' '}
+                          {evaluatorCountText(h.evaluatorsPassed, h.evaluatorsTotal, runEvaluatorTriple(h))}
                         </span>
                         <VerdictBadge verdict={h.verdict} />
                       </button>

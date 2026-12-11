@@ -17,7 +17,33 @@
  * - Compact mode for embedding in Command Center
  *
  * Migrated from AI Trust Tool with adaptations for AVA's live data architecture.
+ *
+ * ── WHERE THE SENTENCES LIVE, AFTER THE 2026-11-09 PROSE PASS ──────────────────────────
+ * This surface rendered FOUR paragraphs. All four were RELOCATED, none deleted:
+ *
+ *   the header subtitle          -> `title=` on the `h3`. The badge beside it already names
+ *                                   WHICH sources are live, which is the useful half.
+ *   the LLM-quality provenance   -> `LLM_QUALITY_PROVENANCE`, rendered as the section
+ *                                   heading's `title=` AND as the `title=` of a visible
+ *                                   "proxy, not per-response" chip. The chip exists because
+ *                                   that clause is what stops a reader quoting a number from
+ *                                   the dimension grid as a per-response measurement — a
+ *                                   caveat behind a hover alone would not survive that.
+ *                                   One const, two sites, so the two cannot drift apart.
+ *   the drill-down KPI definition -> `title=` on the drill-down heading, which names the KPI
+ *                                   it defines. The green / amber / red threshold numbers it
+ *                                   sat above are untouched and still render as the legend.
+ *   `intervention.description`   -> `title=` on the button it describes. It was a `<p>`
+ *                                   INSIDE a `<button>`, which is invalid HTML as well as
+ *                                   dense, so the move fixes the nesting too.
+ *
+ * NOTHING HERE CLAIMED THE ABOVE-A-WRITE-CONTROL EXCEPTION, because this surface performs no
+ * write: the interventions panel's only action, "View Runbook", has no handler, and
+ * `requiresApproval` is a label rather than a gate. The two `llmSnap.note` arms and the
+ * static fallback sentence were already `div`s and are untouched — the server's own note is
+ * the one thing here that says WHICH degrade arm was taken.
  */
+import { seededRandom } from './seededRandom';
 import { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -26,7 +52,7 @@ import {
 } from 'recharts';
 import { useLiveKPIs } from './useLiveKPIs';
 import { Icon, type IconName } from './icons';
-import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
+import { LiveDataBadge, MockDataBadge, PendingDataBadge } from './DataSourceIndicator';
 import {
   governLlmQualityApi,
   type LlmQualitySnapshot, type LlmQualityTrend, type LlmQualityDimension,
@@ -84,7 +110,10 @@ const QUALITY_THRESHOLDS: Record<string, QualityThreshold> = {
     label: 'Cost per Invocation',
     unit: '$',
     icon: 'currency-dollar',
-    description: 'Average cost per model invocation',
+    // The description states the two windows because this tile is the only one on the
+    // grid whose value is a ratio of two differently-windowed sources. "Average cost per
+    // model invocation" implied one period and one measurement.
+    description: 'Average cost per model invocation. Cost (Cost Explorer, trailing 3 calendar months) and invocations (CloudWatch, trailing 7 days) cover different periods, so each is reduced to a daily rate before dividing.',
   },
   complianceScore: {
     green: 95,
@@ -100,7 +129,10 @@ const QUALITY_THRESHOLDS: Record<string, QualityThreshold> = {
 // Navigation links for each metric
 const METRIC_LINKS: Record<string, { to: string; label: string }> = {
   errorRate: { to: '/govern/audit?tab=metrics', label: 'Audit Metrics' },
-  guardrailIntervention: { to: '/govern/guardrails', label: 'Guardrails' },
+  // /govern/guardrails is NOT a route. It fell through App.tsx's catch-all
+  // `Navigate to="/"`, so clicking this ejected the user out of Govern onto the AVA
+  // home page - verified live. The guardrail surface lives under Secure.
+  guardrailIntervention: { to: '/secure/guardrails', label: 'Guardrails' },
   safetyScore: { to: '/govern/safety', label: 'AI Safety' },
   latencyP99: { to: '/govern/fleet', label: 'Fleet Health' },
   costPerInvocation: { to: '/govern/finops', label: 'FinOps' },
@@ -117,8 +149,21 @@ const ILLUSTRATIVE_KPIS = {
   complianceScore: 94,
 };
 
+/**
+ * The house chip. A sentence relocated off this surface lands in the `title=` of one of
+ * these, which keeps the half a reader must not miss on screen and the full method one
+ * hover away — the same shape `drift/ModelDriftPanel.tsx` and `dossier/ModelList.tsx` use.
+ */
+const CHIP = 'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]';
+
 type QualityStatus = 'green' | 'amber' | 'red';
 
+/** Classify a MEASURED value. Callers must not pass null.
+ *
+ *  Deliberately NOT widened to accept null: returning `QualityStatus | null` pushes
+ *  nulls into object-index positions across the colour maps below. The null check
+ *  belongs at the call site, where the surface can say "not measured" in words.
+ */
 const getStatus = (value: number, threshold: QualityThreshold): QualityStatus => {
   if (threshold.invert) {
     if (value >= threshold.green) return 'green';
@@ -234,32 +279,37 @@ const INTERVENTIONS: Intervention[] = [
 
 interface TrendPoint {
   time: string;
-  errorRate: number;
-  guardrailIntervention: number;
-  safetyScore: number;
+  // Only latencyP99 can be real (live overlay); the rest exist only on the
+  // illustrative base series and are absent from live-overlay points.
+  errorRate?: number;
+  guardrailIntervention?: number;
+  safetyScore?: number;
   latencyP99: number;
-  costPerInvocation: number;
-  complianceScore: number;
+  costPerInvocation?: number;
+  complianceScore?: number;
 }
 
+// Seeded-deterministic ILLUSTRATIVE data (stable across renders/reloads); not
+// measured and must not be relabelled as such.
 const generateTrendData = (hours = 24): TrendPoint[] => {
+  const rand = seededRandom('ai-quality-trend');
   const data: TrendPoint[] = [];
   const now = new Date();
 
   for (let i = hours; i >= 0; i--) {
     const time = new Date(now.getTime() - i * 60 * 60 * 1000);
     // Add some realistic variation
-    const baseError = 0.3 + Math.random() * 0.4;
-    const baseGuardrail = 4 + Math.random() * 3;
+    const baseError = 0.3 + rand() * 0.4;
+    const baseGuardrail = 4 + rand() * 3;
 
     data.push({
       time: time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       errorRate: Math.round(baseError * 100) / 100,
       guardrailIntervention: Math.round(baseGuardrail * 10) / 10,
-      safetyScore: Math.round((97 + Math.random() * 2.5) * 10) / 10,
-      latencyP99: Math.round((2 + Math.random() * 1.5) * 100) / 100,
-      costPerInvocation: Math.round((0.008 + Math.random() * 0.004) * 1000) / 1000,
-      complianceScore: Math.round((92 + Math.random() * 6) * 10) / 10,
+      safetyScore: Math.round((97 + rand() * 2.5) * 10) / 10,
+      latencyP99: Math.round((2 + rand() * 1.5) * 100) / 100,
+      costPerInvocation: Math.round((0.008 + rand() * 0.004) * 1000) / 1000,
+      complianceScore: Math.round((92 + rand() * 6) * 10) / 10,
     });
   }
 
@@ -268,10 +318,61 @@ const generateTrendData = (hours = 24): TrendPoint[] => {
 
 // LLM output-quality dimensions surfaced from the live snapshot that have no
 // dedicated KPI tile (latency/error already have tiles). Rendered live-only.
+/**
+ * ONE string, TWO render sites (the section heading's `title=` and the chip's), so the
+ * provenance a reader is given cannot differ between them. It was a paragraph above the
+ * dimension grid until 2026-11-09.
+ */
+// ONE UNBROKEN LITERAL, deliberately, even though it is a long line. Written first as three
+// concatenated fragments, which put the clause breaks MID-PHRASE: `not a direct per-response
+// measurement` then existed nowhere in the source, so a grep for it returned nothing and any
+// future source-text gate on it would be unfailable. The string a reader sees should be
+// findable in the file that renders it.
+const LLM_QUALITY_PROVENANCE = 'Derived from Bedrock guardrail + invocation telemetry and Bedrock evaluation jobs — a governance-grade proxy, not a direct per-response measurement.';
+
 const LLM_QUALITY_DIMS: LlmQualityDimension[] = [
   'groundedness', 'relevance', 'coherence', 'citation_accuracy',
   'harmful_rate', 'refusal_rate', 'tokens_per_response',
 ];
+
+/**
+ * KPI tile -> the CloudWatch series its 24h trend can be drawn from.
+ *
+ * ── EXACTLY ONE OF THE SIX IS DRAWABLE, AND THAT IS A MEASUREMENT ────────────────────
+ * Measured 2026-11-16 by listing the namespace
+ * (`aws cloudwatch list-metrics --namespace AVA/LLMQuality --region us-east-1`): it holds
+ * FOUR metrics -- `groundedness_score`, `relevance_score`, `coherence_score`,
+ * `harmful_rate` -- and each carries `Dimensions: []`, i.e. no ModelId breakdown.
+ *
+ *   safetyScore           -> `harmful_rate`, inverted. REAL series: 365 five-minute
+ *                            datapoints over the trailing 3 days, and 48 daily points
+ *                            back to 2026-09-14 with genuine movement
+ *                            (98.28 -> 98.56 -> 98.62). This one is wired.
+ *   latencyP99            -> would need `latency_p99_ms`. NOT in the namespace; the
+ *                            trend endpoint returns `live: false, source: "no-series"`.
+ *   errorRate             -> no custom metric, and AWS/Bedrock publishes no error series
+ *                            for these models (`error_rate_pct` null on 10 of 10 rows).
+ *   guardrailIntervention -> no custom metric.
+ *   costPerInvocation     -> Cost Explorer, which is not a 24h time series and bills per
+ *                            request. Deliberately not fetched on a drill-down click.
+ *   complianceScore       -> AWS Config, no CloudWatch series.
+ *
+ * A KPI absent from this map does not get a fetch. That is the point: the map is the
+ * reason the other five charts stay illustrative, written as data rather than prose, so
+ * adding a producer for one of them is a one-line change here.
+ */
+const KPI_TREND_SOURCE: Partial<Record<string, { dimension: LlmQualityDimension; invert?: boolean }>> = {
+  safetyScore: { dimension: 'harmful_rate', invert: true },
+};
+
+/** Why a KPI has no live 24h series. Rendered as the MockDataBadge's reason. */
+const NO_TREND_REASON: Record<string, string> = {
+  errorRate: 'no error-rate series exists: AVA/LLMQuality has no error metric and AWS/Bedrock returned no InvocationClientErrors/InvocationServerErrors datapoint for these models',
+  guardrailIntervention: 'no guardrail-intervention series is published to AVA/LLMQuality',
+  latencyP99: 'AVA/LLMQuality holds no latency_p99_ms metric, so GetMetricStatistics returns an empty series for it',
+  costPerInvocation: 'cost comes from Cost Explorer, which bills per request and is not a 24h series — it is deliberately not fetched on a drill-down click',
+  complianceScore: 'compliance comes from AWS Config rule evaluations, which publish no CloudWatch time series',
+};
 
 // ─────────────────────────── Component Props ───────────────────────────
 
@@ -291,22 +392,97 @@ export default function AIQualityMonitor({ compact = false, className = '' }: AI
   // metrics / Bedrock Guardrails). Graceful: a failed fetch leaves these null so
   // the KPIs and trend fall back to clearly-badged illustrative values.
   const [llmSnap, setLlmSnap] = useState<LlmQualitySnapshot | null>(null);
-  const [latencyTrend, setLatencyTrend] = useState<LlmQualityTrend | null>(null);
+  /**
+   * The drilled KPI's live trend, or null. Keyed by KPI so a stale response for a
+   * previously-open drill-down cannot be plotted under the newly-opened one's heading.
+   */
+  const [kpiTrend, setKpiTrend] = useState<{ key: string; trend: LlmQualityTrend } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    Promise.allSettled([
-      governLlmQualityApi.metrics(),
-      governLlmQualityApi.trend('latency_p99', 24),
-    ]).then(([snap, trend]) => {
-      if (cancelled) return;
-      setLlmSnap(snap.status === 'fulfilled' ? snap.value : null);
-      setLatencyTrend(trend.status === 'fulfilled' ? trend.value : null);
-    });
+    governLlmQualityApi.metrics()
+      .then(v => { if (!cancelled) setLlmSnap(v); })
+      .catch(() => { if (!cancelled) setLlmSnap(null); });
     return () => { cancelled = true; };
   }, []);
 
+  /**
+   * Fetch a trend ONLY for a KPI that has a CloudWatch series, and only once it is
+   * drilled into. The previous version fetched `latency_p99` unconditionally on mount --
+   * a metric that does not exist in the namespace, so every page load paid a
+   * GetMetricStatistics call to be told "no datapoints" and then drew a seeded line.
+   */
+  useEffect(() => {
+    const src = drillDown ? KPI_TREND_SOURCE[drillDown] : undefined;
+    if (!drillDown || !src) { setKpiTrend(null); return; }
+    let cancelled = false;
+    governLlmQualityApi.trend(src.dimension, 24)
+      .then(v => { if (!cancelled) setKpiTrend({ key: drillDown, trend: v }); })
+      .catch(() => { if (!cancelled) setKpiTrend(null); });
+    return () => { cancelled = true; };
+  }, [drillDown]);
+
   const llmLive = !!llmSnap?.live;
+
+  /**
+   * Measured / unmeasured / stale, taken from the SERVER'S OWN accounting rather than
+   * re-derived here.
+   *
+   * `measured_dimensions` is asserted by the backend to be exactly the dimensions in
+   * `metrics`, so deriving it from `metrics.map(m => m.dimension)` would be equivalent
+   * TODAY — and would silently diverge the moment the two disagreed, with this surface
+   * having no way to notice. Reading the published field means a backend that breaks its
+   * own invariant shows up here instead of being papered over.
+   *
+   * The fallbacks exist because the three fields are optional on the wire: a container
+   * running an older build returns the snapshot without them. `unmeasured` falling back
+   * to the dimensions NOT present in `metrics` keeps the grid honest against that older
+   * shape too, and `measured` falling back to what `metrics` actually carries never
+   * over-claims.
+   */
+  const measuredDims = useMemo<LlmQualityDimension[]>(
+    () => llmSnap?.measured_dimensions ?? llmSnap?.metrics.map(m => m.dimension) ?? [],
+    [llmSnap],
+  );
+  const unmeasuredDims = useMemo<LlmQualityDimension[]>(
+    () => llmSnap?.unmeasured_dimensions
+      ?? LLM_QUALITY_DIMS.filter(d => !llmSnap?.metrics.some(m => m.dimension === d)),
+    [llmSnap],
+  );
+  const staleDims = useMemo<LlmQualityDimension[]>(() => llmSnap?.stale_dimensions ?? [], [llmSnap]);
+
+  /**
+   * Coverage SCOPED TO THE GRID BELOW, which is not the same as the namespace's coverage.
+   *
+   * Caught by driving the page: the badge read "3 of 8 quality dimensions measured in
+   * AVA/LLMQuality" over a grid showing SEVEN tiles, two of them populated. Both halves
+   * were off:
+   *   · The denominator was the API's eight dimensions, but `LLM_QUALITY_DIMS` renders
+   *     seven -- `latency_p99` has its own KPI tile and is deliberately not in this grid.
+   *     So a reader counting the tiles got a different answer from the badge.
+   *   · "in AVA/LLMQuality" was wrong for one of the three. `latency_p99` is read from
+   *     AWS/Bedrock `InvocationLatency`, not from the custom namespace, so attributing
+   *     all three to AVA/LLMQuality mis-stated the source of the number.
+   *
+   * The whole-namespace accounting is still published -- it is the server's `note`, which
+   * renders under the grid. This is the figure that must match the tiles a reader can see.
+   */
+  const gridCoverage = useMemo(() => {
+    const measured = LLM_QUALITY_DIMS.filter(d => measuredDims.includes(d));
+    return { measured: measured.length, total: LLM_QUALITY_DIMS.length };
+  }, [measuredDims]);
+
+  /**
+   * The drilled KPI's series, live ONLY when it belongs to the KPI now open AND came
+   * back with datapoints. `live && datapoints.length > 0` rather than `live` alone:
+   * a live-but-empty series would otherwise render an empty chart under a Live badge,
+   * which reads as "measured, and flat at nothing".
+   */
+  const liveTrend = useMemo(() => {
+    if (!drillDown || kpiTrend?.key !== drillDown) return null;
+    const t = kpiTrend.trend;
+    return t.live && t.datapoints.length > 0 ? t : null;
+  }, [drillDown, kpiTrend]);
 
   // Real safety score = 100 − harmful-output rate (Bedrock Guardrails custom
   // metric). Null when the LLM-quality feed is not live or lacks the dimension.
@@ -318,22 +494,32 @@ export default function AIQualityMonitor({ compact = false, className = '' }: AI
     return Math.max(0, Math.min(100, +(100 - pct).toFixed(1)));
   }, [llmSnap]);
 
-  // Trend series for the drill-down chart. The latency-P99 series is overlaid
-  // with the real CloudWatch trend when live; the other series stay illustrative.
+  /**
+   * The drill-down chart's series.
+   *
+   * ── A LIVE SERIES REPLACES THE WHOLE DATASET, IT DOES NOT OVERLAY IT ────────────────
+   * The old version mapped a live latency series into points carrying ONLY `latencyP99`
+   * and returned them for every KPI -- while the chart's `dataKey` is `{drillDown}`. So
+   * a live latency trend silently blanked the other five charts: drilling into errorRate
+   * plotted `point.errorRate`, which did not exist on any point. It never bit only
+   * because `latency_p99_ms` has no datapoints, so the live arm was unreachable.
+   *
+   * Now the series carries exactly one key -- the KPI being drilled -- and the
+   * illustrative fallback is returned only when that KPI has no live series. The two
+   * datasets are never mixed inside one point.
+   */
   const trendData = useMemo<TrendPoint[]>(() => {
-    const base = generateTrendData(24);
-    const dps = latencyTrend?.live ? latencyTrend.datapoints : [];
-    if (dps.length === 0) return base;
-    return dps.map((dp, i) => {
-      const b = base[Math.min(i, base.length - 1)];
-      const seconds = dp.value > 100 ? dp.value / 1000 : dp.value; // ms→s heuristic
-      return {
-        ...b,
-        time: new Date(dp.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        latencyP99: +seconds.toFixed(2),
-      };
-    });
-  }, [latencyTrend]);
+    if (!drillDown || !liveTrend) return generateTrendData(24);
+    const src = KPI_TREND_SOURCE[drillDown];
+    return liveTrend.datapoints.map(dp => ({
+      time: new Date(dp.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      // `invert` turns a harmful-rate percentage into a safety score. Clamped because a
+      // rate above 100 would otherwise render a negative score.
+      [drillDown]: src?.invert
+        ? +Math.max(0, Math.min(100, 100 - dp.value)).toFixed(2)
+        : +dp.value.toFixed(2),
+    })) as unknown as TrendPoint[];
+  }, [drillDown, liveTrend]);
 
   // Per-KPI liveness. A KPI is only "live" when its underlying AWS source is
   // live — gating on the flag (not on truthiness) means a genuine live 0 (e.g. a
@@ -382,11 +568,13 @@ function costPerInvocationDaily(
     latencyP99: kpiLive.latencyP99 ? kpis.avgLatencyMs / 1000 : ILLUSTRATIVE_KPIS.latencyP99,
     // Both operands normalised to a DAILY rate before dividing.
     //
-    // `totalCost` is a 12-MONTH Cost Explorer total (governCostApi.byModel(12)) and
-    // `totalInvocations` is a 7-DAY CloudWatch count (runtimeMetrics(7)), so the
-    // previous `totalCost / totalInvocations` divided a year of spend by a week of
-    // traffic and overstated cost per invocation by roughly the window ratio - about
-    // 52x. useLiveMetrics.ts already normalises this way; this surface did not.
+    // `totalCost` is a THREE-CALENDAR-MONTH Cost Explorer total (useLiveKPIs now calls
+    // governCostApi.byModel(COMMAND_CENTER_COST_MONTHS), and reports the span it actually
+    // got as `kpis.costWindowDays`) while `totalInvocations` is a 7-DAY CloudWatch count
+    // (runtimeMetrics(7)). The windows are still different, so the normalisation is still
+    // required: the previous `totalCost / totalInvocations` divided a quarter of spend by a
+    // week of traffic. The window is read from `kpis.costWindowDays` rather than named
+    // here, so this stays correct if the shared window changes again.
     costPerInvocation: kpiLive.costPerInvocation
       ? costPerInvocationDaily(kpis.totalCost, kpis.costWindowDays, kpis.totalInvocations, kpis.runtimeWindowDays)
       : ILLUSTRATIVE_KPIS.costPerInvocation,
@@ -395,12 +583,34 @@ function costPerInvocationDaily(
 
   const allKpisLive = useMemo(() => Object.values(kpiLive).every(Boolean), [kpiLive]);
 
+  /**
+   * The KPIs currently showing an illustrative constant, BY NAME.
+   *
+   * The aggregate badge was already honest — it goes Mock whenever any tile is not live
+   * — but its reason, "Some KPIs illustrative until their AWS source is live", named
+   * neither which ones nor how many, so a reader could not tell a surface with one
+   * un-sourced tile from one with six. The per-tile badges have always carried that
+   * detail; this lifts the roll-up to the header where the aggregate claim is made.
+   *
+   * Derived from `kpiLive`, the same record the tiles and `allKpisLive` read, so the
+   * header cannot name a different set than the grid shows.
+   */
+  const illustrativeKpis = useMemo(
+    () => Object.entries(kpiLive)
+      .filter(([, live]) => !live)
+      .map(([key]) => QUALITY_THRESHOLDS[key]?.label ?? key),
+    [kpiLive],
+  );
+
   // Count status by severity
   const statusCounts = useMemo(() => {
     const counts = { green: 0, amber: 0, red: 0 };
     Object.entries(kpiValues).forEach(([key, value]) => {
       const threshold = QUALITY_THRESHOLDS[key];
-      if (threshold) {
+      // An unmeasured KPI is counted in NO status bucket, so the buckets sum to the
+      // measured population rather than to every KPI. Counting null as green would
+      // inflate the healthy tally on the strength of a number nobody read.
+      if (threshold && value !== null) {
         counts[getStatus(value, threshold)]++;
       }
     });
@@ -417,7 +627,10 @@ function costPerInvocationDaily(
     if (statusCounts.amber >= 2 || kpiValues.guardrailIntervention > 15) {
       recommended.push(INTERVENTIONS.find(i => i.id === 'tighten')!);
     }
-    if (kpiValues.errorRate > 2 || kpiValues.latencyP99 > 5) {
+    // `null > 2` is false, so an unmeasured error rate silently withheld this
+    // recommendation before — which is the correct outcome but for the wrong reason.
+    // Stated explicitly: we do not recommend throttling on a number we never read.
+    if ((kpiValues.errorRate !== null && kpiValues.errorRate > 2) || kpiValues.latencyP99 > 5) {
       recommended.push(INTERVENTIONS.find(i => i.id === 'throttle')!);
     }
 
@@ -456,6 +669,24 @@ function costPerInvocationDaily(
             const threshold = QUALITY_THRESHOLDS[key];
             const link = METRIC_LINKS[key];
             if (!threshold) return null;
+            // An unmeasured KPI renders neutral with the words, not a status colour and
+            // not a number. Green here would assert a healthy metric from an absent one.
+            if (value === null) {
+              return (
+                <Link
+                  key={key}
+                  to={link?.to ?? '/govern'}
+                  className="p-2 rounded border bg-slate-50 border-slate-200 hover:opacity-80 hover:shadow-sm transition-all block"
+                  title="Not measured — no series for this metric, so the value is unknown rather than zero."
+                >
+                  <div className="text-[11px] font-semibold italic text-slate-400">not measured</div>
+                  <div className="text-[10px] text-slate-500 uppercase tracking-wide truncate">
+                    {threshold.label}
+                  </div>
+                  <div className="text-[9px] text-blue-600 mt-0.5">{link?.label ?? 'View'} →</div>
+                </Link>
+              );
+            }
             const status = getStatus(value, threshold);
             return (
               <Link
@@ -483,7 +714,7 @@ function costPerInvocationDaily(
         <div className="mt-2 flex justify-end">
           {allKpisLive
             ? <LiveDataBadge detail={liveSources.length ? `Live sources: ${liveSources.join(', ')}` : undefined} />
-            : <MockDataBadge integration="Some KPIs illustrative until their AWS source is live" />}
+            : <MockDataBadge integration={`${illustrativeKpis.length} of ${Object.keys(kpiLive).length} KPIs illustrative until their AWS source is live: ${illustrativeKpis.join(', ')}`} />}
         </div>
       </div>
     );
@@ -500,14 +731,20 @@ function costPerInvocationDaily(
             <Icon name="chart-bar" className="w-5 h-5 text-violet-600" />
           </div>
           <div>
-            <h3 className="text-base font-semibold text-slate-900">AI Quality Monitor</h3>
-            <p className="text-xs text-slate-500">Operational health metrics — live where connected</p>
+            {/* The subtitle qualifies the title, and the badge to its right already names
+                WHICH sources are live, so it is a `title=` and not a second header line. */}
+            <h3
+              className="text-base font-semibold text-slate-900 cursor-help"
+              title="Operational health metrics — live where connected."
+            >
+              AI Quality Monitor
+            </h3>
           </div>
         </div>
         <div className="flex items-center gap-2">
           {allKpisLive
             ? <LiveDataBadge detail={liveSources.length ? `Live sources: ${liveSources.join(', ')}` : undefined} />
-            : <MockDataBadge integration="Some KPIs illustrative until their AWS source is live" />}
+            : <MockDataBadge integration={`${illustrativeKpis.length} of ${Object.keys(kpiLive).length} KPIs illustrative until their AWS source is live: ${illustrativeKpis.join(', ')}`} />}
           <button
             onClick={refresh}
             className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded transition-colors"
@@ -549,9 +786,74 @@ function costPerInvocationDaily(
       <div className="p-4">
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
           {Object.entries(QUALITY_THRESHOLDS).map(([key, threshold]) => {
-            const value = kpiValues[key as keyof typeof kpiValues] ?? 0;
-            const status = getStatus(value, threshold);
+            const value = kpiValues[key as keyof typeof kpiValues];
             const isExpanded = drillDown === key;
+
+            /*
+             * THE UNMEASURED ARM, AND IT WAS THE ONLY CONSUMER IN THIS FILE MISSING IT.
+             *
+             * This line was `kpiValues[...] ?? 0`, and measured 2026-11-12 by driving
+             * `/govern/models/operate` in a browser it rendered `0.000%` ERROR RATE, badged
+             * "Healthy" in emerald, under a LiveDataBadge, against `Target: <0.5%`. Three
+             * compounding claims from one `?? 0`: a fabricated value, a health verdict
+             * derived from it, and live provenance stamped on both.
+             *
+             * THE BACKEND HAD ALREADY REFUSED TO SEND THAT ZERO, in the payload, in words.
+             * `GET /govern/models/runtime-metrics?days=7` returns `live: true` with
+             * `fleet_error_rate_pct: null`, `error_rate_pct` null on 10 of 10 rows, and a
+             * note reading: "Error rate NOT MEASURED: 0 of 22 InvocationClientErrors/
+             * InvocationServerErrors reads returned a datapoint, so AWS/Bedrock publishes no
+             * error series for these models. Reported as null, NOT as 0% - a 0% error rate
+             * is the most flattering reading." So the honesty decision was taken correctly
+             * at the source and this `??` undid it one layer up.
+             *
+             * WHY THE LIVE FLAG DOES NOT ANSWER THIS. `kpiLive.errorRate` is
+             * `liveFlags.runtime` — whether the ENDPOINT answered, not whether the FIELD was
+             * measured. Those are independent: a live response can carry a null field, which
+             * is exactly the live-and-unmeasured state the tile had no arm for. The comment
+             * on `kpiLive` is right that gating on the flag preserves a genuine live 0; it
+             * just never anticipated a live null.
+             *
+             * THE CORRECT PATTERN WAS ALREADY IN THIS FILE, ~120 lines up: the compact grid
+             * has had a `value === null` arm rendering "not measured" in slate since it was
+             * written, and `statusCounts` and `recommendedInterventions` both exclude null
+             * explicitly with comments saying why. Three of four consumers were right. That
+             * is the `ModelDenyPlanPanel` shape — a component defeating its own correct
+             * handling a hundred lines away — so this arm is deliberately a near-copy of the
+             * compact one rather than a new invention.
+             */
+            if (value === null || value === undefined) {
+              return (
+                <div
+                  key={key}
+                  className="p-3 rounded-lg border-2 bg-slate-50 border-slate-200 cursor-pointer transition-all"
+                  onClick={() => setDrillDown(isExpanded ? null : key)}
+                  title={'Not measured — AWS publishes no series for this metric over the '
+                    + 'measured window, so the value is unknown rather than zero. A 0 here '
+                    + 'would be the most flattering available reading.'}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <Icon name={threshold.icon} className="w-4 h-4 text-slate-400" />
+                    <div className="w-2 h-2 rounded-full bg-slate-300" />
+                  </div>
+                  <div className="text-base font-semibold italic text-slate-400 py-1">
+                    not measured
+                  </div>
+                  <div className="text-xs text-slate-500 mt-0.5">{threshold.label}</div>
+                  <div className="mt-2 flex flex-wrap items-center gap-1">
+                    {/*
+                      NOT a LiveDataBadge and NOT a MockDataBadge. The source IS connected
+                      and answered, so "illustrative" would be false; the field was not
+                      measured, so "Live" would be the original defect. Pending is the
+                      third state and the only honest one here.
+                    */}
+                    <PendingDataBadge api="CloudWatch AWS/Bedrock — source connected, no datapoint for this metric" />
+                  </div>
+                </div>
+              );
+            }
+
+            const status = getStatus(value, threshold);
 
             return (
               <div
@@ -581,10 +883,22 @@ function costPerInvocationDaily(
                   }`}>
                     {status === 'green' ? 'Healthy' : status === 'amber' ? 'Warning' : 'Critical'}
                   </span>
+                  {/* A5. `safetyScore`'s reason WAS FALSE and false in the flattering
+                      direction — it claimed "no direct AWS safety metric" while
+                      `harmful_rate` is a real CloudWatch metric in AVA/LLMQuality that
+                      `safetyLive` already reads and inverts (100 − rate). It is not a
+                      heuristic and the coefficient is not fabricated. So this arm is now
+                      reachable only when that metric returns no datapoint, and it says
+                      so — naming the metric, which is the actionable half. */}
                   {kpiLive[key]
-                    ? <LiveDataBadge />
+                    ? <LiveDataBadge
+                        source={key === 'safetyScore' ? 'CloudWatch' : undefined}
+                        detail={key === 'safetyScore'
+                          ? 'Derived from the AVA/LLMQuality harmful_rate metric as 100 − rate. Fleet-wide: the metric carries no ModelId dimension, so this is not per-model.'
+                          : undefined}
+                      />
                     : <MockDataBadge integration={key === 'safetyScore'
-                        ? 'Derived heuristic — no direct AWS safety metric'
+                        ? 'CloudWatch returned no harmful_rate datapoint in AVA/LLMQuality for this window, so the safety score is unknown rather than low'
                         : 'Live source not connected — illustrative value'} />}
                 </div>
               </div>
@@ -598,29 +912,89 @@ function costPerInvocationDaily(
           tile. Renders live values when the feed is emitting, else an honest note. */}
       <div className="px-4 pb-4">
         <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-3">
-          <div className="flex items-center gap-2 mb-2">
-            <Icon name="chart-bar" className="w-4 h-4 text-violet-500" />
-            <h4 className="text-xs font-semibold text-slate-700">LLM Output Quality</h4>
-            {llmLive
-              ? <LiveDataBadge source="CloudWatch" detail={`LLM quality custom metrics · ${llmSnap?.metrics.length ?? 0} dimensions`} />
-              : <MockDataBadge integration="LLM quality: CloudWatch custom metrics / Bedrock Guardrails" />}
-          </div>
           {/* Provenance: these dimensions are DERIVED from governance telemetry (a
-              governance-grade proxy), not measured on every model response. */}
-          <p className="text-[10px] text-slate-400 mb-2 leading-snug">
-            Derived from Bedrock guardrail + invocation telemetry and Bedrock evaluation jobs — a governance-grade proxy, not a direct per-response measurement.
-          </p>
+              governance-grade proxy), not measured on every model response.
+              The full sentence is the heading's `title=`. The half that stops a number in
+              the grid below being quoted as a per-response measurement stays ON SCREEN as
+              the chip, because that is the claim a reader would otherwise make. */}
+          <div className="flex items-center gap-2 mb-2 flex-wrap">
+            <Icon name="chart-bar" className="w-4 h-4 text-violet-500" />
+            <h4
+              className="text-xs font-semibold text-slate-700 cursor-help"
+              title={LLM_QUALITY_PROVENANCE}
+            >
+              LLM Output Quality
+            </h4>
+            {/* A3. The badge now counts MEASURED dimensions against the dimensions ASKED
+                FOR, which is the denominator a reader needs. It used to say
+                `${llmSnap.metrics.length} dimensions` — and `metrics` was total over the
+                enum, server-filled from a `_MOCK_VALUES` table, so it ALWAYS said 8 and
+                the count was the same whether 8 or 1 had been measured. */}
+            {llmLive
+              ? <LiveDataBadge
+                  source="CloudWatch"
+                  detail={`${gridCoverage.measured} of the ${gridCoverage.total} dimensions below measured`
+                    + ` · read from ${llmSnap?.namespace ?? 'AVA/LLMQuality'}, which publishes no ModelId dimension, so these are fleet-wide`
+                    + `${staleDims.length ? ` · ${staleDims.length} stale` : ''}`}
+                />
+              : <MockDataBadge integration={`no quality dimension was measured — ${llmSnap?.note ?? 'the AVA/LLMQuality read did not come back live'}`} />}
+            <span
+              className={`${CHIP} bg-slate-100 text-slate-500 border-slate-200/70 cursor-help`}
+              title={LLM_QUALITY_PROVENANCE}
+            >
+              proxy, not per-response
+            </span>
+          </div>
           {llmLive && llmSnap && llmSnap.metrics.length > 0 ? (
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {LLM_QUALITY_DIMS.map(dim => {
                 const m = llmSnap.metrics.find(x => x.dimension === dim);
                 const unit = m?.unit && m.unit !== 'None' ? (m.unit.includes('%') ? '%' : ` ${m.unit}`) : '';
+                const stale = !!m && staleDims.includes(dim);
+                /*
+                 * AN ABSENT DIMENSION IS NOW A STATEMENT, NOT AN EM DASH.
+                 *
+                 * This grid always rendered seven tiles and did `metrics.find(dim)`, with
+                 * `—` for a miss. The `find` never missed, because the server made
+                 * `metrics` total over the enum by filling the gaps from `_MOCK_VALUES`.
+                 * So the em-dash arm was effectively dead code and the tiles it was
+                 * written to protect showed `relevance 92.3` and `coherence 89.1` — the
+                 * table's literals — under the Live badge beside this heading.
+                 *
+                 * With the server emitting only measured dimensions the miss arm is live
+                 * for the first time, and `—` alone is too weak for it: a dash reads as
+                 * "zero-ish" or "loading". It says "not measured" in words, in slate, and
+                 * names the CloudWatch metric that would have to publish.
+                 */
                 return (
-                  <div key={dim} className="bg-white rounded border border-slate-100 p-2">
+                  <div key={dim} className={`rounded border p-2 ${m ? 'bg-white border-slate-100' : 'bg-slate-100/70 border-slate-200'}`}>
                     <div className="text-[10px] text-slate-400 uppercase tracking-wide truncate">{dim.replace(/_/g, ' ')}</div>
-                    <div className="text-sm font-bold font-mono text-slate-800">
-                      {m ? `${m.value}${unit}` : <span className="text-slate-300">—</span>}
-                    </div>
+                    {m ? (
+                      <div className="flex items-baseline gap-1">
+                        <span className="text-sm font-bold font-mono text-slate-800">{m.value}{unit}</span>
+                        {stale && (
+                          <span
+                            className="text-[9px] font-semibold text-amber-600 cursor-help"
+                            title={`Measured, but the newest datapoint for ${m.metric_name ?? dim} is ${Math.round((m.age_seconds ?? 0) / 3600)}h old — older than the ${Math.round((llmSnap.stale_after_seconds ?? 3600) / 60)}min staleness horizon. The value is real and it is not current.`}
+                          >
+                            STALE
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <div
+                        className="text-[11px] font-medium italic text-slate-400 cursor-help"
+                        title={unmeasuredDims.includes(dim)
+                          /* The server NAMED this dimension as unmeasured, so the absence
+                             is its own statement rather than our inference from a `.find()`
+                             miss. Those are different confidences and the tooltip says
+                             which one the reader is getting. */
+                          ? `Not measured: the server reports no datapoint for ${llmSnap.namespace ?? 'AVA/LLMQuality'}/${dim} in the trailing ${llmSnap.period_minutes}min window. Unknown rather than zero — nothing publishes it yet.`
+                          : `Not present in this response. The server did not list ${dim} as either measured or unmeasured, so its state is unknown; treat it as unmeasured rather than zero.`}
+                      >
+                        not measured
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -654,10 +1028,30 @@ function costPerInvocationDaily(
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
               <Icon name={QUALITY_THRESHOLDS[drillDown].icon} className="w-5 h-5 text-violet-600" />
-              <h4 className="font-medium text-slate-900">{QUALITY_THRESHOLDS[drillDown].label} — 24h Trend</h4>
-              {drillDown === 'latencyP99' && latencyTrend?.live
-                ? <LiveDataBadge source="CloudWatch" detail="Latency P99 — live LLM-quality trend" />
-                : <MockDataBadge integration="Illustrative trend — historical KPI series not wired" />}
+              {/* The KPI's definition qualifies the KPI this panel is drilling into, so it
+                  is the heading's `title=`. The thresholds it used to sit above still render
+                  below as the green / amber / red legend, with their numbers. */}
+              <h4
+                className="font-medium text-slate-900 cursor-help"
+                title={QUALITY_THRESHOLDS[drillDown].description}
+              >
+                {QUALITY_THRESHOLDS[drillDown].label} — 24h Trend
+              </h4>
+              {/* A4. WIRED for the one KPI that has a CloudWatch series, and the reason
+                  is NAMED for the five that do not. The old pair claimed the live arm for
+                  `latencyP99` — the one dimension measurably absent from the namespace —
+                  and its mock reason, "historical KPI series not wired", was wrong about
+                  the cause: the series is not un-wired, it does not exist. `trend()` is
+                  the same wire for both, and it answers `live: true` with 365 real
+                  datapoints for harmful_rate. */}
+              {liveTrend
+                ? <LiveDataBadge
+                    source="CloudWatch"
+                    detail={`${liveTrend.datapoints.length} datapoints from AVA/LLMQuality/${liveTrend.metric_name ?? KPI_TREND_SOURCE[drillDown]?.dimension}`
+                      + `${KPI_TREND_SOURCE[drillDown]?.invert ? ', inverted to a score (100 − rate)' : ''}`
+                      + ` over the trailing ${liveTrend.period_hours}h`}
+                  />
+                : <MockDataBadge integration={`illustrative 24h series — ${NO_TREND_REASON[drillDown] ?? 'no CloudWatch series exists for this KPI'}`} />}
             </div>
             <button
               onClick={() => setDrillDown(null)}
@@ -666,8 +1060,6 @@ function costPerInvocationDaily(
               <Icon name="x-mark" className="w-4 h-4" />
             </button>
           </div>
-          <p className="text-xs text-slate-500 mb-3">{QUALITY_THRESHOLDS[drillDown].description}</p>
-
           {/* Threshold Legend */}
           <div className="flex items-center gap-4 mb-3 text-xs">
             <div className="flex items-center gap-1">
@@ -683,6 +1075,18 @@ function costPerInvocationDaily(
               <span className="text-slate-500">Red: &gt;{QUALITY_THRESHOLDS[drillDown].amber}{QUALITY_THRESHOLDS[drillDown].unit}</span>
             </div>
           </div>
+
+          {/* THE SERVER'S GAP CAVEAT, on screen rather than on a hover. CloudWatch omits
+              periods with no data instead of zero-filling, so a Recharts line joins
+              straight across an outage — measured on this namespace, `groundedness_score`
+              returned 6 points for a 24h/1h window, not 24. A reader looking at a
+              continuous line needs to know the x-axis is not continuous. */}
+          {liveTrend?.note && (
+            <div className="flex items-start gap-1.5 text-[10px] text-amber-700 bg-amber-50/60 border border-amber-200 rounded px-2 py-1.5 mb-2">
+              <Icon name="information-circle" className="w-3.5 h-3.5 mt-px shrink-0" />
+              <span>{liveTrend.note}</span>
+            </div>
+          )}
 
           {/* Trend Chart */}
           <div className="h-48">
@@ -736,8 +1140,15 @@ function costPerInvocationDaily(
 
               return (
                 <div key={intervention.id}>
+                  {/* The description qualifies the intervention this button selects, so it
+                      is the button's own `title=`. It was a `<p>` INSIDE the `<button>`,
+                      which is also invalid HTML — a button takes phrasing content, so the
+                      relocation fixes the nesting as well as the density. No write happens
+                      from this panel (the one action, View Runbook, has no handler), so the
+                      above-a-write-control exception does not apply here. */}
                   <button
                     onClick={() => setSelectedIntervention(isSelected ? null : intervention)}
+                    title={intervention.description}
                     className={`w-full text-left p-3 rounded-lg border transition-all ${
                       isRecommended
                         ? 'bg-white border-amber-300 hover:border-amber-400'
@@ -770,7 +1181,6 @@ function costPerInvocationDaily(
                         <span className="text-xs font-medium text-amber-600">Recommended</span>
                       )}
                     </div>
-                    <p className="text-xs text-slate-500 mt-1">{intervention.description}</p>
                   </button>
 
                   {/* Expanded Details */}

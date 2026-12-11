@@ -1,0 +1,845 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AgentCore App Stack - AWS Bedrock AgentCore components (Gateway, OAuth2 Provider, Target, Runtime) plus Agent Proxy and OAuth Callback Lambdas'
+
+# ============================================================================
+# PARAMETERS
+# ============================================================================
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name (dev, staging, prod)
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  # --------------------------------------------------------------------------
+  # Amazon Cognito Configuration (derived in the parent from Backend stack
+  # Cognito outputs — replaces the former Azure Entra ID parameters).
+  # --------------------------------------------------------------------------
+  CognitoDiscoveryUrl:
+    Type: String
+    Description: Cognito OIDC discovery URL for the Gateway CUSTOM_JWT authorizer and OAuth2 provider
+    MinLength: 10
+
+  CognitoTokenUrl:
+    Type: String
+    Description: Cognito OAuth2 token endpoint (hosted UI /oauth2/token)
+    MinLength: 10
+
+  CognitoHostedUiDomain:
+    Type: String
+    Description: Cognito Hosted UI base domain
+    MinLength: 10
+
+  CognitoDomainPrefix:
+    Type: String
+    Description: Cognito Hosted UI domain prefix (used to populate the gateway secret contract key cognito_domain)
+    MinLength: 3
+
+  CognitoSpaClientId:
+    Type: String
+    Description: Cognito SPA app client ID — allowed audience for end-user JWTs on the Gateway
+    MinLength: 3
+
+  CognitoM2MClientId:
+    Type: String
+    Description: Cognito machine-to-machine app client ID (client-credentials) used by the OAuth2 credential provider
+    MinLength: 3
+
+  CognitoM2MClientSecret:
+    Type: String
+    Description: Cognito machine-to-machine app client secret for the OAuth2 credential provider
+    NoEcho: true
+    MinLength: 3
+
+  CognitoGatewayScope:
+    Type: String
+    Description: Full custom resource-server scope requested for the gateway client-credentials token (e.g. orders-api/gateway.invoke)
+    Default: orders-api/gateway.invoke
+    MinLength: 3
+
+  BedrockModelId:
+    Type: String
+    Description: Bedrock model ID for agent runtime
+    Default: us.anthropic.claude-sonnet-4-5-20250929-v1:0
+
+  LogLevel:
+    Type: String
+    Description: Log level for agent runtime and Lambda functions
+    Default: INFO
+    AllowedValues:
+      - DEBUG
+      - INFO
+      - WARNING
+      - ERROR
+
+  S3Bucket:
+    Type: String
+    Description: S3 bucket containing agent deployment package, OpenAPI schema, and Lambda packages
+
+  ApiUrl:
+    Type: String
+    Description: Backend API Gateway URL (from Backend API Stack)
+    MinLength: 10
+
+  AllowOrigin:
+    Type: String
+    Description: CORS Allow-Origin header value for Agent Proxy Lambda
+    Default: '*'
+
+  DeploymentSuffix:
+    Type: String
+    Description: Timestamp suffix (yyyymmddHHMM) to make resource names unique across deployments
+    Default: ''
+
+# ============================================================================
+# RESOURCES
+# Resource creation order (respecting dependencies):
+#   1. IAM Roles (no dependencies)
+#   2. OAuthCallbackTable (DynamoDB) ← referenced by OAuthCallbackLambdaRole
+#   3. OAuthCallbackLambda + API Gateway routes ← must exist before AgentCoreRuntime
+#   4. PolicyEngine                       ← no dependencies; created first among AgentCore policy resources
+#   5. AgentCoreGateway                   ← DependsOn: PolicyEngine; must exist before GatewayTarget
+#   6. OAuth2CredentialProvider           ← must exist before GatewayTarget
+#   7. GatewayTarget                      ← DependsOn: [AgentCoreGateway, OAuth2CredentialProvider]; populates Cedar schema
+#   8. PermitPolicy                       ← DependsOn: [PolicyEngine, GatewayTarget]; Cedar schema must be ready
+#   9. ForbidPolicy                       ← DependsOn: [PolicyEngine, AgentCoreGateway, GatewayTarget]; Cedar schema must be ready
+#  10. AgentCoreRuntime                   ← references Gateway URL + Callback URL
+#  11. AgentProxyLambda + FunctionUrl     ← depends on AgentCoreRuntime ARN
+# ============================================================================
+Resources:
+
+  # --------------------------------------------------------------------------
+  # IAM ROLES — no dependencies, created first
+  # --------------------------------------------------------------------------
+
+  GatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-agentcore-gateway-role-${DeploymentSuffix}'
+      Description: IAM role for AgentCore Gateway
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AdministratorAccess
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Project
+          Value: AgentCore
+
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-agentcore-runtime-role-${DeploymentSuffix}'
+      Description: IAM role for AgentCore Runtime with least-privilege permissions
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AgentCoreRuntimePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - !Sub 'arn:aws:bedrock:*::foundation-model/*'
+                  - !Sub 'arn:aws:bedrock:*:*:inference-profile/*'
+                  - !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:*'
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogStreams
+                  - logs:CreateLogGroup
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*'
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*:log-stream:*'
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - xray:GetSamplingRules
+                  - xray:GetSamplingTargets
+                Resource: '*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:PutDeliverySource
+                  - logs:PutDeliveryDestination
+                  - logs:CreateDelivery
+                  - logs:GetDeliverySource
+                  - logs:DeleteDeliverySource
+                  - logs:DeleteDeliveryDestination
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetResourceOauth2Token
+                Resource:
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default'
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/*'
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default'
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/*'
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:CreateWorkloadIdentity
+                  - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+                Resource:
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default'
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/*'
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/oauth2/*'
+                  - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Environment}-gateway-secret*'
+              - Effect: Allow
+                Action: sts:GetWebIdentityToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${S3Bucket}'
+                  - !Sub 'arn:aws:s3:::${S3Bucket}/*'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Project
+          Value: AgentCore
+
+  OAuthCallbackLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-oauth-cb-lambda-role-${DeploymentSuffix}'
+      Description: Execution role for OAuth Callback Lambda function
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: OAuthCallbackPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                Resource: !GetAtt OAuthCallbackTable.Arn
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:CompleteResourceTokenAuth
+                  - bedrock-agentcore:GetResourceTokenAuthSession
+                Resource: '*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: '*'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Project
+          Value: AgentApp
+
+  # --------------------------------------------------------------------------
+  # OAUTH CALLBACK LAMBDA — must be created before AgentCoreRuntime
+  # --------------------------------------------------------------------------
+
+  OAuthCallbackLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-oauth-callback-${DeploymentSuffix}'
+      Description: OAuth2 callback handler for AgentCore Gateway authentication
+      Runtime: python3.12
+      Handler: oauth2_callback_server.handler
+      Role: !GetAtt OAuthCallbackLambdaRole.Arn
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: lambda-code/oauth2_callback_server.zip
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          LOG_LEVEL: !Ref LogLevel
+          OAUTH_CALLBACK_TABLE: !Sub 'agentcore-oauth-cb-${DeploymentSuffix}'
+      Timeout: 30
+      MemorySize: 256
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Project
+          Value: AgentApp
+
+  # Integration: GET /oauth2/callback + POST /userIdentifier/token → OAuthCallbackLambda
+  OAuthCallbackIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref AgentProxyApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt OAuthCallbackLambda.Arn
+      PayloadFormatVersion: '2.0'
+
+  OAuthCallbackRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref AgentProxyApi
+      RouteKey: 'GET /oauth2/callback'
+      Target: !Sub 'integrations/${OAuthCallbackIntegration}'
+
+  UserIdentifierTokenRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref AgentProxyApi
+      RouteKey: 'POST /userIdentifier/token'
+      Target: !Sub 'integrations/${OAuthCallbackIntegration}'
+
+  # Permission for API Gateway to invoke OAuth Callback Lambda
+  OAuthCallbackApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OAuthCallbackLambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${AgentProxyApi}/*'
+
+  # --------------------------------------------------------------------------
+  # DYNAMODB TABLE FOR OAUTH CALLBACK TOKEN STORAGE
+  # Used by oauth2_callback_server.py to temporarily store user tokens
+  # during the 3-legged OAuth flow.
+  # --------------------------------------------------------------------------
+  OAuthCallbackTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'agentcore-oauth-cb-${DeploymentSuffix}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Project
+          Value: AgentApp
+
+  # --------------------------------------------------------------------------
+  # POLICY ENGINE — no dependencies; created before AgentCoreGateway and policies
+  # --------------------------------------------------------------------------
+
+  PolicyEngine:
+    Type: AWS::BedrockAgentCore::PolicyEngine
+    Properties:
+      Name: !Sub '${Environment}_orders_gateway_policy_${DeploymentSuffix}'
+      Description: Cedar policy engine for the AgentCore Orders Gateway — evaluates permit and forbid policies on every gateway request
+
+  # --------------------------------------------------------------------------
+  # PERMIT POLICY — DependsOn: GatewayTarget; allows all calls to the gateway.
+  # Must wait for GatewayTarget so the Cedar schema is populated with the
+  # gateway's action/resource types before policy validation runs.
+  # --------------------------------------------------------------------------
+
+  PermitPolicy:
+    Type: AWS::BedrockAgentCore::Policy
+    DependsOn:
+      - PolicyEngine
+      - GatewayTarget
+    Properties:
+      Name: !Sub '${Environment}_permit_orders_policy_${DeploymentSuffix}'
+      PolicyEngineId: !GetAtt PolicyEngine.PolicyEngineId
+      ValidationMode: IGNORE_ALL_FINDINGS
+      Definition:
+        Cedar:
+          Statement: |
+            // Allow all calls to the gateway
+            permit (
+                principal,
+                action,
+                resource is AgentCore::Gateway
+            );
+
+  # --------------------------------------------------------------------------
+  # AGENTCORE GATEWAY
+  # --------------------------------------------------------------------------
+
+  AgentCoreGateway:
+    Type: AWS::BedrockAgentCore::Gateway
+    DependsOn: PolicyEngine
+    Properties:
+      Name: !Sub '${Environment}-orders-gateway-${DeploymentSuffix}'
+      Description: AgentCore Gateway for Orders API with MCP protocol and JWT authentication
+      ProtocolType: MCP
+      RoleArn: !GetAtt GatewayRole.Arn
+      AuthorizerType: CUSTOM_JWT
+      AuthorizerConfiguration:
+        CustomJWTAuthorizer:
+          # Cognito OIDC discovery document — JWKS is resolved from it automatically.
+          DiscoveryUrl: !Ref CognitoDiscoveryUrl
+          # Accept both end-user (SPA) and machine-to-machine (M2M) Cognito tokens.
+          # Cognito sets `aud` = app client id for end-user tokens, and `client_id`
+          # (with aud absent) for client-credentials tokens; list both client ids.
+          AllowedAudience:
+            - !Ref CognitoSpaClientId
+            - !Ref CognitoM2MClientId
+      ProtocolConfiguration:
+        Mcp:
+          SupportedVersions:
+            - '2025-03-26'
+            - '2025-11-25'
+          # Reference account uses SEMANTIC search
+          SearchType: SEMANTIC
+      ExceptionLevel: DEBUG
+      PolicyEngineConfiguration:
+        Arn: !GetAtt PolicyEngine.PolicyEngineArn
+        Mode: ENFORCE
+      Tags:
+        Environment: !Ref Environment
+        ManagedBy: CloudFormation
+        Project: AgentCore
+
+  # --------------------------------------------------------------------------
+  # FORBID POLICY — DependsOn: [PolicyEngine, AgentCoreGateway, GatewayTarget]; blocks qty >= 100.
+  # Must wait for GatewayTarget so the Cedar schema contains the action
+  # identifiers (target___action) before policy validation runs.
+  # --------------------------------------------------------------------------
+
+  ForbidPolicy:
+    Type: AWS::BedrockAgentCore::Policy
+    DependsOn:
+      - PolicyEngine
+      - AgentCoreGateway
+      - GatewayTarget
+    Properties:
+      Name: !Sub '${Environment}_forbid_orders_policy_${DeploymentSuffix}'
+      PolicyEngineId: !GetAtt PolicyEngine.PolicyEngineId
+      Definition:
+        Cedar:
+          Statement: !Sub |
+            // Forbid any quantity updates over 100
+            forbid (
+                principal,
+                action in
+                    [AgentCore::Action::"${Environment}-orders-api-target-${DeploymentSuffix}___createOrder",
+                     AgentCore::Action::"${Environment}-orders-api-target-${DeploymentSuffix}___updateOrder"],
+                resource ==
+                    AgentCore::Gateway::"${AgentCoreGateway.GatewayArn}"
+            )
+            when
+            {
+                ((context has input) && ((context.input) has qty)) &&
+                (!(((context.input).qty) < 100))
+            };
+      ValidationMode: IGNORE_ALL_FINDINGS
+
+  # --------------------------------------------------------------------------
+  # OAUTH2 CREDENTIAL PROVIDER
+  # --------------------------------------------------------------------------
+
+  # OAuth2 provider decision:
+  # AgentCore Identity ships typed vendors (GoogleOauth2, MicrosoftOauth2,
+  # GithubOauth2, SlackOauth2, SalesforceOauth2 ...) but has NO native
+  # "CognitoOauth2" vendor. For Cognito we therefore use the generic
+  # CredentialProviderVendor: CustomOauth2 with CustomOauth2ProviderConfig.
+  # OauthDiscovery.DiscoveryUrl points at Cognito's OIDC discovery document, so
+  # AgentCore resolves the token/authorize endpoints itself (no need to hand-set
+  # Oauth2AuthorizationServerMetadata). ClientId/ClientSecret are the Cognito
+  # M2M app client credentials; ClientAuthenticationMethod CLIENT_SECRET_POST
+  # matches Cognito's token endpoint (client_id/client_secret in the POST body).
+  # VERIFY against current AWS docs: the exact field name (Oauth2ProviderConfigInput
+  # vs Oauth2ProviderConfig) and that CustomOauth2 is accepted in your region.
+  OAuth2CredentialProvider:
+    Type: AWS::BedrockAgentCore::OAuth2CredentialProvider
+    Properties:
+      Name: !Sub '${Environment}-cognito-oauth2-provider-${DeploymentSuffix}'
+      CredentialProviderVendor: CustomOauth2
+      Oauth2ProviderConfigInput:
+        CustomOauth2ProviderConfig:
+          ClientId: !Ref CognitoM2MClientId
+          ClientSecret: !Ref CognitoM2MClientSecret
+          ClientAuthenticationMethod: CLIENT_SECRET_POST
+          OauthDiscovery:
+            DiscoveryUrl: !Ref CognitoDiscoveryUrl
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Project
+          Value: AgentCore
+
+  # --------------------------------------------------------------------------
+  # GATEWAY TARGET
+  # --------------------------------------------------------------------------
+
+  GatewayTarget:
+    Type: AWS::BedrockAgentCore::GatewayTarget
+    DependsOn:
+      - AgentCoreGateway
+      - OAuth2CredentialProvider
+    Properties:
+      Name: !Sub '${Environment}-orders-api-target-${DeploymentSuffix}'
+      Description: Gateway target for Orders API with OAuth2 authorization
+      GatewayIdentifier: !GetAtt AgentCoreGateway.GatewayIdentifier
+      CredentialProviderConfigurations:
+        - CredentialProviderType: OAUTH
+          CredentialProvider:
+            OauthCredentialProvider:
+              ProviderArn: !GetAtt OAuth2CredentialProvider.CredentialProviderArn
+              GrantType: AUTHORIZATION_CODE
+              # Use the API Gateway oauth2/callback route — matches reference account
+              DefaultReturnUrl: !Sub 'https://${AgentProxyApi}.execute-api.${AWS::Region}.amazonaws.com/oauth2/callback'
+              # Cognito custom resource-server scope (e.g. orders-api/gateway.invoke)
+              Scopes:
+                - !Ref CognitoGatewayScope
+      TargetConfiguration:
+        Mcp:
+          OpenApiSchema:
+            S3:
+              Uri: !Sub 's3://${S3Bucket}/openapi-schema.yaml'
+
+  # --------------------------------------------------------------------------
+  # GATEWAY SECRET — stores Gateway credentials for the AgentCore Runtime
+  # Created here so the runtime has access to the Gateway URL and client
+  # credentials without any post-deployment manual steps.
+  # DependsOn: AgentCoreGateway (needs GatewayUrl)
+  # --------------------------------------------------------------------------
+
+  GatewaySecret:
+    Type: AWS::SecretsManager::Secret
+    DependsOn: AgentCoreGateway
+    Properties:
+      Name: !Sub '${Environment}-gateway-secret-${DeploymentSuffix}'
+      Description: !Sub 'AgentCore gateway credentials for ${Environment} environment'
+      # Cognito gateway secret contract (consumed by order_agent.py for the
+      # client-credentials gateway token): client_id, client_secret, token_url,
+      # scope, cognito_domain, region, plus gateway_mcp_url for the MCP endpoint.
+      SecretString: !Sub
+        - |
+          {
+            "client_id": "${CognitoM2MClientId}",
+            "client_secret": "${CognitoM2MClientSecret}",
+            "token_url": "${CognitoTokenUrl}",
+            "scope": "${CognitoGatewayScope}",
+            "cognito_domain": "${CognitoDomainPrefix}",
+            "region": "${AWS::Region}",
+            "gateway_mcp_url": "${GatewayUrl}"
+          }
+        - GatewayUrl: !GetAtt AgentCoreGateway.GatewayUrl
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Project
+          Value: AgentCore
+
+  # --------------------------------------------------------------------------
+  # AGENTCORE RUNTIME — depends on Gateway, GatewayTarget, OAuthCallbackLambda
+  # --------------------------------------------------------------------------
+
+  AgentCoreRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    DependsOn:
+      - AgentCoreGateway
+      - GatewayTarget
+      - GatewaySecret
+    Properties:
+      # AgentRuntimeName pattern: ^[a-zA-Z][a-zA-Z0-9_]{0,47}$ — no hyphens, max 48 chars
+      # With suffix: dev_order_agent_runtime_202605051633 = 38 chars ✅
+      AgentRuntimeName: !Sub '${Environment}_order_agent_runtime_${DeploymentSuffix}'
+      Description: Order Agent - Strands-based AI agent with MCP Gateway integration and CloudWatch observability
+      RoleArn: !GetAtt RuntimeRole.Arn
+      NetworkConfiguration:
+        NetworkMode: PUBLIC
+      # Match reference account lifecycle configuration
+      LifecycleConfiguration:
+        IdleRuntimeSessionTimeout: 900
+        MaxLifetime: 28800
+      # Match reference account protocol configuration
+      ProtocolConfiguration: HTTP
+      AgentRuntimeArtifact:
+        CodeConfiguration:
+          Runtime: PYTHON_3_12
+          Code:
+            S3:
+              Bucket: !Ref S3Bucket
+              Prefix: lambda-code/order-agent.zip
+          EntryPoint:
+            - opentelemetry-instrument
+            - order_agent.py
+      # Environment variables matching reference account exactly
+      EnvironmentVariables:
+        AWS_REGION: !Ref AWS::Region
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        GATEWAY_SECRET_NAME: !Sub '${Environment}-gateway-secret-${DeploymentSuffix}'
+        GATEWAY_TOOLS_ENABLED: 'true'
+        LOG_LEVEL: !Ref LogLevel
+        OAUTH_CALLBACK_SERVER_URL: !Sub 'https://${AgentProxyApi}.execute-api.${AWS::Region}.amazonaws.com'
+        OAUTH_FORCE_AUTH: 'true'
+        OTEL_LOGS_EXPORTER: otlp
+        OTEL_METRICS_EXPORTER: otlp
+        OTEL_PROPAGATORS: tracecontext,baggage,xray
+        OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED: 'true'
+        OTEL_SERVICE_NAME: order-agent
+        OTEL_TRACES_EXPORTER: otlp
+      Tags:
+        Environment: !Ref Environment
+        ManagedBy: CloudFormation
+        Project: AgentCore
+
+  # --------------------------------------------------------------------------
+  # AGENT PROXY LAMBDA — depends on AgentCoreRuntime (via IAM policy + env var)
+  # --------------------------------------------------------------------------
+
+  # IAM role defined here (after AgentCoreRuntime) so the runtime ARN is available
+  AgentProxyLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-agent-proxy-lambda-role-${DeploymentSuffix}'
+      Description: Execution role for Agent Proxy Lambda function
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: InvokeAgentCoreRuntime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:InvokeAgentRuntime
+                # Wildcard covers the runtime ARN and all its endpoints (e.g. /runtime-endpoint/DEFAULT)
+                Resource: !Sub '${AgentCoreRuntime.AgentRuntimeArn}*'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Project
+          Value: AgentApp
+
+  AgentProxyLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-agent-proxy-${DeploymentSuffix}'
+      Description: Proxy Lambda for invoking AgentCore Runtime with CORS support
+      Runtime: python3.12
+      Handler: agent_proxy.handler
+      Role: !GetAtt AgentProxyLambdaRole.Arn
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: lambda-code/agent_proxy.zip
+      Environment:
+        Variables:
+          AGENT_RUNTIME_ARN: !GetAtt AgentCoreRuntime.AgentRuntimeArn
+          CORS_ALLOW_ORIGIN: !Ref AllowOrigin
+          LOG_LEVEL: !Ref LogLevel
+      Timeout: 300
+      MemorySize: 512
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Project
+          Value: AgentApp
+
+  # --------------------------------------------------------------------------
+  # HTTP API GATEWAY
+  # Fronts both Agent Proxy and OAuth Callback Lambdas.
+  # Using HTTP API (v2) with $default stage and auto-deploy — matches reference.
+  # Routes:
+  #   POST /invoke              → AgentProxyLambda
+  #   GET  /oauth2/callback     → OAuthCallbackLambda
+  #   POST /userIdentifier/token → OAuthCallbackLambda
+  # --------------------------------------------------------------------------
+
+  AgentProxyApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${Environment}-agentcore-proxy-api-${DeploymentSuffix}'
+      ProtocolType: HTTP
+      Description: HTTP API Gateway fronting Agent Proxy and OAuth Callback Lambdas
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowMethods:
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - content-type
+          - authorization
+          - x-amzn-bedrock-agentcore-runtime-session-id
+        MaxAge: 0
+
+  AgentProxyApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref AgentProxyApi
+      StageName: '$default'
+      AutoDeploy: true
+
+  # Integration: POST /invoke → AgentProxyLambda
+  AgentProxyIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref AgentProxyApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt AgentProxyLambda.Arn
+      PayloadFormatVersion: '2.0'
+
+  AgentProxyInvokeRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref AgentProxyApi
+      RouteKey: 'POST /invoke'
+      Target: !Sub 'integrations/${AgentProxyIntegration}'
+
+  # Permission for API Gateway to invoke Agent Proxy Lambda
+  AgentProxyApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AgentProxyLambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${AgentProxyApi}/*/*/invoke'
+
+# ============================================================================
+# OUTPUTS
+# ============================================================================
+Outputs:
+  GatewayId:
+    Description: AgentCore Gateway Identifier
+    Value: !GetAtt AgentCoreGateway.GatewayIdentifier
+    Export:
+      Name: !Sub '${AWS::StackName}-GatewayId'
+
+  GatewayUrl:
+    Description: AgentCore Gateway URL for MCP connections
+    Value: !GetAtt AgentCoreGateway.GatewayUrl
+    Export:
+      Name: !Sub '${AWS::StackName}-GatewayUrl'
+
+  GatewayRoleArn:
+    Description: IAM Role ARN for AgentCore Gateway
+    Value: !GetAtt GatewayRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-GatewayRoleArn'
+
+  CredentialProviderArn:
+    Description: OAuth2 Credential Provider ARN
+    Value: !GetAtt OAuth2CredentialProvider.CredentialProviderArn
+    Export:
+      Name: !Sub '${AWS::StackName}-CredentialProviderArn'
+
+  CallbackUrl:
+    Description: >-
+      AgentCore Identity OAuth2 Callback URL — register this as an allowed
+      callback URL on the Cognito M2M app client if 3-legged flows are used
+    Value: !GetAtt OAuth2CredentialProvider.CallbackUrl
+    Export:
+      Name: !Sub '${AWS::StackName}-CallbackUrl'
+
+  TargetId:
+    Description: Gateway Target Identifier
+    Value: !GetAtt GatewayTarget.TargetId
+    Export:
+      Name: !Sub '${AWS::StackName}-TargetId'
+
+  AgentRuntimeId:
+    Description: AgentCore Runtime Identifier
+    Value: !GetAtt AgentCoreRuntime.AgentRuntimeId
+    Export:
+      Name: !Sub '${AWS::StackName}-AgentRuntimeId'
+
+  AgentRuntimeArn:
+    Description: AgentCore Runtime ARN
+    Value: !GetAtt AgentCoreRuntime.AgentRuntimeArn
+    Export:
+      Name: !Sub '${AWS::StackName}-AgentRuntimeArn'
+
+  RuntimeRoleArn:
+    Description: IAM Role ARN for AgentCore Runtime
+    Value: !GetAtt RuntimeRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-RuntimeRoleArn'
+
+  AgentProxyFunctionArn:
+    Description: ARN of the Agent Proxy Lambda function
+    Value: !GetAtt AgentProxyLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-AgentProxyFunctionArn'
+
+  AgentProxyFunctionName:
+    Description: Name of the Agent Proxy Lambda function
+    Value: !Ref AgentProxyLambda
+    Export:
+      Name: !Sub '${AWS::StackName}-AgentProxyFunctionName'
+
+  AgentProxyUrl:
+    Description: HTTP API Gateway URL for the Agent Proxy (frontend calls POST /invoke on this)
+    Value: !Sub 'https://${AgentProxyApi}.execute-api.${AWS::Region}.amazonaws.com'
+    Export:
+      Name: !Sub '${AWS::StackName}-AgentProxyFunctionUrl'
+
+  OAuthCallbackFunctionArn:
+    Description: ARN of the OAuth Callback Lambda function
+    Value: !GetAtt OAuthCallbackLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-OAuthCallbackFunctionArn'
+
+  OAuthCallbackUrl:
+    Description: OAuth2 callback URL (GET /oauth2/callback on the API Gateway)
+    Value: !Sub 'https://${AgentProxyApi}.execute-api.${AWS::Region}.amazonaws.com/oauth2/callback'
+    Export:
+      Name: !Sub '${AWS::StackName}-OAuthCallbackUrl'
+
+  OAuthCallbackTableName:
+    Description: DynamoDB table name for OAuth callback token storage
+    Value: !Ref OAuthCallbackTable
+    Export:
+      Name: !Sub '${AWS::StackName}-OAuthCallbackTableName'

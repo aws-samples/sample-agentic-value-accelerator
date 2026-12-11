@@ -17,10 +17,10 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import boto3
 from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 
-from core.aws_paging import PageResult, paginate_bounded
+from core import aws_clients
+from core.aws_paging import PageResult, denial_note, paginate_bounded
 from core.security_utils import mask_account_id, mask_arn, mask_arn_in_text
 from core.ttl_cache import get_or_load
 from models.govern_security import (
@@ -111,10 +111,12 @@ def _floor_note(read: PageResult, label: str) -> str | None:
         # truncation - some findings, not all - when the usual cause is an AccessDenied that
         # returned NONE of them. The source is reported live=False in this case (see
         # _summarize), so this note explains a "—", not a number.
-        return (
-            f"{label} could not be read ({read.error or 'AWS list call failed'}); "
-            "this is a permissions or enablement failure, not a count of zero."
-        )
+        #
+        # `denial_note` names the refused action when AWS gave a code. The interpolated
+        # `read.error` this replaced was the raw botocore message, which both failed to
+        # distinguish a denial from an outage AND carried the AWS message tail - free text
+        # that routinely includes an ARN - into a user-visible response.
+        return denial_note(label, read)
     if read.timed_out:
         return f"{label} finding list stopped at its time budget; counts are a floor, not a total."
     if read.truncated:
@@ -167,7 +169,7 @@ class GovernSecurityService:
 
     def _guardduty(self) -> SecuritySourceSummary:
         try:
-            gd = boto3.client("guardduty", region_name=self.region)
+            gd = aws_clients.client("guardduty", self.region)
             detectors = gd.list_detectors().get("DetectorIds", [])
             if not detectors:
                 return SecuritySourceSummary(source="guardduty", label="GuardDuty", dimension="Threats",
@@ -200,7 +202,7 @@ class GovernSecurityService:
 
     def _macie(self) -> SecuritySourceSummary:
         try:
-            mc = boto3.client("macie2", region_name=self.region)
+            mc = aws_clients.client("macie2", self.region)
             # Same defect as GuardDuty above, same fix. Not in the original brief for this
             # sweep, but it is the identical shape in the same file: one capped page, sliced
             # to 200, counted as a total.
@@ -224,7 +226,7 @@ class GovernSecurityService:
 
     def _inspector(self) -> SecuritySourceSummary:
         try:
-            ins = boto3.client("inspector2", region_name=self.region)
+            ins = aws_clients.client("inspector2", self.region)
             # Already paged; the change is that hitting _MAX_PER_SOURCE is now disclosed. On a
             # busy account Inspector2 is the source most likely to exceed 200 findings, so
             # this is the total most likely to have been a floor presented as a count.
@@ -245,7 +247,7 @@ class GovernSecurityService:
 
     def _access_analyzer(self) -> SecuritySourceSummary:
         try:
-            aa = boto3.client("accessanalyzer", region_name=self.region)
+            aa = aws_clients.client("accessanalyzer", self.region)
             analyzers = aa.list_analyzers().get("analyzers", [])
             active = [a for a in analyzers if a.get("status") == "ACTIVE"]
             if not active:
@@ -285,7 +287,7 @@ class GovernSecurityService:
     def _detective(self) -> SecuritySourceSummary:
         """Fetch Amazon Detective investigations (requires behavior graph)."""
         try:
-            det = boto3.client("detective", region_name=self.region)
+            det = aws_clients.client("detective", self.region)
             graphs = det.list_graphs().get("GraphList", [])
             if not graphs:
                 return SecuritySourceSummary(source="detective", label="Detective",
@@ -332,15 +334,36 @@ class GovernSecurityService:
 
     def _fetch_posture(self) -> SecurityPostureResponse:
         # Parallelize the 5 AWS security service calls — cuts cold-load from ~6s to ~2s.
-        fetchers = [self._guardduty, self._macie, self._inspector, self._access_analyzer, self._detective]
+        #
+        # The label is carried BESIDE the callable rather than read off `fn.__name__`. A
+        # function's own name is the wrong source for a service name: it is an
+        # implementation detail of this class, and anything that wraps or replaces a
+        # fetcher (a decorator, a test double) silently renames the AWS service in a
+        # customer-visible note. This list is the service's own statement of what it
+        # attempted.
+        fetchers: list[tuple[str, object]] = [
+            ("GuardDuty", self._guardduty),
+            ("Macie", self._macie),
+            ("Inspector", self._inspector),
+            ("IAM Access Analyzer", self._access_analyzer),
+            ("Detective", self._detective),
+        ]
         sources: list[SecuritySourceSummary] = []
+        # A fetcher that RAISES never appends a summary, so it used to vanish from both
+        # `sources_live` AND `sources_total` - the same both-directions-at-once error the
+        # data-source census had, where a catalog omission deleted a source from the
+        # numerator and the denominator together, making 4-of-4 out of 4-of-5. The
+        # denominator here is the number of services ATTEMPTED, which is a constant of the
+        # code, so it is taken from `fetchers` and the crashers are named in the note.
+        crashed: list[str] = []
         with ThreadPoolExecutor(max_workers=5) as pool:
-            futures = {pool.submit(fn): fn.__name__ for fn in fetchers}
+            futures = {pool.submit(fn): label for label, fn in fetchers}
             for fut in as_completed(futures):
                 try:
                     sources.append(fut.result())
                 except Exception as e:
                     logger.warning("Security source %s failed: %s", futures[fut], e)
+                    crashed.append(futures[fut])
         live_sources = [s for s in sources if s.live]
         total = sum(s.total for s in live_sources)
         crit = sum(s.critical for s in live_sources)
@@ -351,20 +374,30 @@ class GovernSecurityService:
         # disclosed on a nested per-source note but not on the headline number is a caveat the
         # reader of the headline never sees.
         floored = sorted(s.label for s in live_sources if s.note and "floor" in s.note)
+        parts: list[str] = []
         if not live_sources:
-            note = "No security services returned findings — none enabled or access denied."
-        elif floored:
-            note = (
+            parts.append("No security services returned findings — none enabled or access denied.")
+        if floored:
+            parts.append(
                 f"{', '.join(floored)} scanned only the first {_MAX_PER_SOURCE} findings, so "
                 "total_findings is a floor, not a total."
             )
-        else:
-            note = None
+        if crashed:
+            parts.append(
+                f"{len(crashed)} of {len(fetchers)} services did not answer at all "
+                f"({', '.join(sorted(crashed))}), so these counts are a floor."
+            )
+        if live_sources and len(live_sources) < len(fetchers):
+            parts.append(
+                f"{len(live_sources)} of {len(fetchers)} AWS security services reported "
+                "live findings; the rest contributed nothing, which is not a zero."
+            )
+        note = " · ".join(parts) if parts else None
 
         return SecurityPostureResponse(
             sources=sources,
             total_findings=total, critical=crit, high=high,
-            sources_live=len(live_sources), sources_total=len(sources),
+            sources_live=len(live_sources), sources_total=len(fetchers),
             live=len(live_sources) > 0,
             source="aws-security-services",
             note=note,
@@ -410,11 +443,17 @@ class GovernSecurityService:
         except (KeyError, ValueError) as e:
             # Not paginable / unexpected model shape. Still a failed read, not a zero.
             logger.info("Inspector2 coverage unavailable: %s", e)
-            return PageResult(items=[], failed=True, error=str(e), op="list_coverage")
+            # No `error_code`: this is a model-shape problem in THIS process, not an AWS
+            # decision, and giving it a synthetic code would make it read as a denial.
+            # `service`/`api` are still set, so the note can name what was being asked for.
+            return PageResult(
+                items=[], failed=True, error=str(e), op="list_coverage",
+                service="inspector2", api="ListCoverage",
+            )
 
     def _fetch_vulnerabilities(self, max_findings: int) -> VulnerabilitiesResponse:
         try:
-            ins = boto3.client("inspector2", region_name=self.region)
+            ins = aws_clients.client("inspector2", self.region)
             # `max_findings` is the caller's display ceiling, so stopping on it is expected
             # rather than a defect. But `total` below is rendered as a total, so a walk that
             # stopped on the ceiling still has to say the number is a floor.
@@ -424,10 +463,22 @@ class GovernSecurityService:
                 filterCriteria={"findingStatus": [{"comparison": "EQUALS", "value": "ACTIVE"}]},
             )
             if read.failed:
-                logger.info("Inspector2 vulnerabilities unavailable: %s", read.error)
+                # Masked, which it was not before: an Inspector2 AccessDenied quotes the
+                # calling principal's ARN, and that reaches a log as surely as a response.
+                logger.info(
+                    "Inspector2 vulnerabilities unavailable (%s): %s",
+                    read.failure_reason,
+                    mask_account_id(mask_arn_in_text(read.error or "")),
+                )
+                # The old note listed all three possible causes and committed to none,
+                # which is what a call site does when it has thrown the evidence away.
+                # `denial_note` names the code AWS returned and the action it returned it
+                # on, and still refuses to assert a missing grant - several services
+                # report "not enabled" as a denial, so that distinction needs a second
+                # call, not a stronger sentence.
                 return VulnerabilitiesResponse(
                     live=False, source="unavailable-fallback",
-                    note="Inspector2 unreachable, not enabled, or inspector2:ListFindings not permitted.",
+                    note=denial_note("Inspector2 vulnerability findings", read),
                 )
             raw = read.items
 
@@ -472,6 +523,13 @@ class GovernSecurityService:
             if total == 0 and covered == 0 and cov_read.complete:
                 return VulnerabilitiesResponse(
                     live=False, source="inspector2",
+                    # A MEASURED zero, and it has to stay 0 rather than inherit the
+                    # model's None default: `cov_read.complete` is what makes this
+                    # branch reachable, so the read succeeded and returned nothing.
+                    # "Nothing is under scan" is the finding on this path.
+                    covered_resources=0,
+                    coverage_reads_measured=1,
+                    coverage_reads_attempted=1,
                     note="Inspector2 not enabled or has no scan coverage in this region.",
                 )
 
@@ -489,9 +547,13 @@ class GovernSecurityService:
             if read.note:
                 caveats.append(read.note)
             if cov_read.failed:
+                # Names the CODE, not just the call. `covered_resources` is now None on this
+                # path rather than 0, so the number no longer contradicts this sentence -
+                # the model field and the aggregating route's sum were both changed to carry
+                # the null (and a measured/attempted count alongside it).
                 caveats.append(
-                    "Scan coverage could not be read (inspector2:ListCoverage), so covered "
-                    "resources shows 0 rather than a measurement."
+                    f"Scan coverage could not be read ({cov_read.failure_reason}), so "
+                    "covered resources is unknown rather than zero."
                 )
             elif cov_read.note:
                 caveats.append(f"Covered resources is a floor: {cov_read.note}")
@@ -504,7 +566,12 @@ class GovernSecurityService:
                 medium=sev_counts.get("MEDIUM", 0),
                 low=sev_counts.get("LOW", 0),
                 by_type=dict(type_counts),
-                covered_resources=covered,
+                # EXCLUDED, not zeroed, when the walk failed. `covered` is still a floor
+                # when the walk merely hit a bound (disclosed above), which is a different
+                # and weaker caveat than "not measured at all".
+                covered_resources=None if cov_read.failed else covered,
+                coverage_reads_measured=0 if cov_read.failed else 1,
+                coverage_reads_attempted=1,
                 live=True,
                 source="inspector2",
                 note=" ".join(caveats) if caveats else None,

@@ -134,8 +134,16 @@ preflight_regions() {
       echo " Press Enter to use the control-plane region ($cp_region) - correct if your AI"
       echo " estate and AVA are in the same place."
       echo ""
-      echo " Or enter a region if the estate is elsewhere (e.g. us-east-1 while the control"
-      echo " plane is in us-east-2). A wrong value here does not error: AVA reads that"
+      # Corrected 2026-12-08: the example below read "(e.g. us-east-1 while the control
+      # plane is in us-east-2)". That asserted a control-plane region that is not the
+      # deployed one: the deployed control plane reads us-east-1 - measured 2026-12-07 from
+      # task definition ava-cp-dev-110193-task:28 (all 4 running tasks on that revision set
+      # AWS_REGION=us-east-1); not independently re-verified here - and both Terraform roots
+      # default aws_region to us-east-1. us-east-2 is the local-compose region only. The
+      # example is now region-neutral so it cannot be read as a statement of fact about
+      # this estate.
+      echo " Or enter a region if the estate is elsewhere (e.g. us-west-2 while the control"
+      echo " plane is in $cp_region). A wrong value here does not error: AVA reads that"
       echo " region's inventory instead and the estate renders as zero."
       echo ""
 
@@ -217,6 +225,14 @@ deploy_local() {
       echo ""
       echo "=== Building frontend ==="
       cd "$FRONTEND_DIR"
+      # NO VITE_COGNITO_* HERE, AND THAT ASYMMETRY WITH THE AWS PATH IS DELIBERATE.
+      # Local runs with USE_DEV_AUTH=true, where `.env`'s `local-dev` placeholder makes
+      # isCognitoConfigured() false, AuthContext takes its dev bypass, and the backend
+      # grants ADMIN to an unauthenticated caller. That combination is coherent: no
+      # Cognito, no token, no auth. Passing a real pool id here would demand a real login
+      # against a backend that is not checking one.
+      # The AWS path below MUST pass them -- see the long note there for what happens when
+      # it does not.
       VITE_API_URL="http://localhost:3000" npx vite build 2>&1 | tail -3
 
       echo ""
@@ -257,7 +273,17 @@ deploy_local() {
 # =============================================================================
 deploy_aws() {
   AWS_PROFILE="${AWS_PROFILE:-default}"
-  AWS_REGION="${AWS_REGION:-us-east-2}"
+  # Corrected 2026-12-08: this default was "us-east-2". This whole function is TIER 1 - it
+  # reads infrastructure/environments/dev Terraform outputs, pushes the control-plane images
+  # to "${ECR_ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com" and force-deploys the ECS
+  # services - so a us-east-2 default pushed images to the wrong region's ECR and targeted
+  # the wrong region's cluster. The deployed control plane is in us-east-1: measured
+  # 2026-12-07 from task definition ava-cp-dev-110193-task:28 (all 4 running tasks on that
+  # revision set AWS_REGION=us-east-1 and AWS_DEFAULT_REGION=us-east-1); not independently
+  # re-verified here. Both Terraform roots also default aws_region to us-east-1
+  # (infrastructure/variables.tf:4, environments/dev/variables.tf:59, read 2026-12-08).
+  # us-east-2 is the local-compose region only - this is the `aws` path, not `local`.
+  AWS_REGION="${AWS_REGION:-us-east-1}"
   ECS_CLUSTER="ava-litellm-test"
 
   echo ""
@@ -296,11 +322,64 @@ deploy_aws() {
     FRONTEND_URL="http://localhost:3000"
   fi
 
+  # ── COGNITO CONFIG MUST BE PASSED TO THE BUILD, OR THE APP SHIPS AUTH-BYPASSED ──
+  #
+  # THE DEFECT THIS FIXES, measured on the deployed demo 2026-11-19. This build passed
+  # VITE_API_URL and nothing else, so vite fell back to `frontend/.env`, which sets
+  # VITE_COGNITO_USER_POOL_ID=local-dev.
+  #
+  # `auth/cognitoConfigured.ts` requires an underscore (a real pool id is
+  # `<region>_<alnum>`), so it CORRECTLY reads `local-dev` as "Cognito is not configured"
+  # -- and `auth/AuthContext.tsx` then takes its DEV BYPASS: setIsAuthenticated(true)
+  # while writing NO auth_token.
+  #
+  # Against a backend running USE_DEV_AUTH=false that is the worst available combination:
+  # the app renders the full shell as though signed in, never shows SignIn, never obtains
+  # a token, and EVERY API call returns 401. Nothing looks broken -- the UI looks
+  # authenticated and is not -- so the symptom presented as "the data sources are all
+  # unknown" rather than as an auth failure.
+  #
+  # These are DERIVED from Terraform, not hardcoded: the same `terraform output` pattern
+  # used for frontend_endpoint above. So this works for any account the stack is deployed
+  # into, and a redeploy into a new account cannot drift. Neither value is a secret -- a
+  # user pool id and app client id ship inside every browser bundle by design.
+  cd "$CONTROL_PLANE_DIR/infrastructure/environments/dev"
+  COGNITO_POOL_ID=$(AWS_PROFILE="$AWS_PROFILE" terraform output -raw cognito_user_pool_id 2>/dev/null || echo "")
+  COGNITO_CLIENT_ID=$(AWS_PROFILE="$AWS_PROFILE" terraform output -raw cognito_user_pool_client_id 2>/dev/null || echo "")
+  if [[ -z "$COGNITO_POOL_ID" || -z "$COGNITO_CLIENT_ID" ]]; then
+    echo "ERROR: cognito_user_pool_id / cognito_user_pool_client_id not in Terraform state."
+    echo "       Refusing to build: without them the bundle falls back to .env's"
+    echo "       'local-dev' placeholder, which silently ships the AuthContext dev bypass"
+    echo "       (renders as signed-in, obtains no token, every API call 401s)."
+    echo "       Run 'terraform apply' first, or export COGNITO_POOL_ID/COGNITO_CLIENT_ID."
+    exit 1
+  fi
+  echo "Cognito pool resolved from Terraform: ${COGNITO_POOL_ID}"
+
   # Build frontend
   echo ""
   echo "=== Building frontend ==="
   cd "$FRONTEND_DIR"
-  VITE_API_URL="$FRONTEND_URL" npx vite build 2>&1 | tail -3
+  # VITE_API_URL is deliberately EMPTY. The client is
+  # `axios.create({ baseURL: import.meta.env.VITE_API_URL || "" })`, so empty means
+  # RELATIVE same-origin paths -- which is what the CloudFront /api/* behaviour serves.
+  # Baking an absolute URL in makes every call cross-origin and dependent on the backend
+  # CORS list for no benefit.
+  VITE_API_URL="" \
+  VITE_COGNITO_USER_POOL_ID="$COGNITO_POOL_ID" \
+  VITE_COGNITO_CLIENT_ID="$COGNITO_CLIENT_ID" \
+  VITE_COGNITO_REGION="$AWS_REGION" \
+    npx vite build 2>&1 | tail -3
+
+  # PROVE the real pool id is in the bundle. A build that silently fell back to the
+  # placeholder is indistinguishable from a good one by exit code, and the consequence
+  # (an auth-bypassed app) is invisible until an API call fails.
+  if ! grep -rq "$COGNITO_POOL_ID" dist/assets/ 2>/dev/null; then
+    echo "ERROR: the built bundle does not contain $COGNITO_POOL_ID."
+    echo "       The build fell back to a placeholder; refusing to publish it."
+    exit 1
+  fi
+  echo "Verified: the real Cognito pool id is present in dist/assets/."
 
   # Build and push frontend image
   echo ""
@@ -335,6 +414,41 @@ deploy_aws() {
   echo "=== AWS deployment triggered ==="
   echo "  Services will stabilize in ~90 seconds."
   echo "  Frontend: $FRONTEND_URL"
+
+  # ── POST-DEPLOY RECONCILE AND VERIFY, AUTOMATICALLY ──
+  #
+  # WHY A DEPLOY MUST END BY MEASURING ITSELF. On 2026-11-19 an overnight
+  # redeploy of the demo estate silently reverted every piece of configuration
+  # the pipeline owns, and the first anyone knew of it was a human noticing the
+  # Govern data sources had gone blank. Nothing in the deploy said a word,
+  # because a deploy that triggers successfully and a deploy that produces a
+  # working app are different claims.
+  #
+  # `reapply` knows the difference between three classes of fix and handles each
+  # correctly: it RE-APPLIES pipeline-owned configuration, VERIFIES account state,
+  # and for application-code regressions it reports BLOCKED rather than
+  # pretending it can patch them -- a patch applied to an image this very script
+  # rebuilds would lose on the next run.
+  #
+  # Non-blocking on purpose: a reconcile failure must not make a successful
+  # deployment look like a failed one, and the operator needs the exit code of
+  # the DEPLOY. It is loud instead. Run it directly for a gating exit code.
+  echo ""
+  echo "=== Post-deploy reconcile + verify ==="
+  echo "  Waiting 60s for services to stabilise before probing..."
+  sleep 60
+  if (cd "$SCRIPT_DIR" && PYTHONPATH=. python -m ava_demo_account.reapply \
+        --target-profile "${AWS_PROFILE:-default}" --apply); then
+    echo "  reconcile: all checks pass"
+  else
+    echo ""
+    echo "  ############################################################"
+    echo "  # POST-DEPLOY CHECKS DID NOT ALL PASS.                     #"
+    echo "  # The deployment itself succeeded; something it depends on  #"
+    echo "  # did not. Read the lines above -- a BLOCKED item needs a    #"
+    echo "  # code change upstream, not a configuration change.         #"
+    echo "  ############################################################"
+  fi
 }
 
 # =============================================================================

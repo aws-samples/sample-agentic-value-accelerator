@@ -1,9 +1,17 @@
 import axios from 'axios';
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_URL = import.meta.env.VITE_API_URL || '';
 const API_BASE = `${API_URL}/api/v1/llm-gateway`;
 
-const client = axios.create({ baseURL: API_BASE, headers: { 'Content-Type': 'application/json' } });
+const client = axios.create({
+  // axios has NO default timeout, so without this a hung socket never rejects and
+  // every .catch/honest-degrade branch downstream is unreachable - a page sits on a
+  // skeleton forever rather than showing its error state. 60s matches api/client.ts;
+  // several Govern reads legitimately take tens of seconds, so a tighter value would
+  // turn real slow reads into false failures.
+  timeout: 60_000,
+  baseURL: API_BASE, headers: { 'Content-Type': 'application/json' },
+});
 
 client.interceptors.request.use((config) => {
   const token = localStorage.getItem('auth_token');

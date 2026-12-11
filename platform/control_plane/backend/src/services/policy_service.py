@@ -11,8 +11,10 @@ from datetime import datetime
 from botocore.exceptions import BotoCoreError, ClientError
 
 from core.security_utils import mask_account_id
+from core import aws_clients
 from models.policy import (
     Policy,
+    PolicyHazard,
     PolicyCreate,
     PolicyUpdate,
     PolicyStatus,
@@ -69,10 +71,122 @@ def _rule_to_cedar_condition(rule: PolicyRule, gateway_arn: str) -> str:
             # Deny by tool name (e.g., tool_name == "bash_executor")
             return f'context has tool_name && context.tool_name == "{rule.target}"'
     elif rule.type == RuleType.REQUIRE:
-        # Require a context attribute to be present and true
+        # Require a context attribute to be present and true.
+        #
+        # FAIL-CLOSED, AND THAT IS THE INTENT - but read the consequence before changing
+        # it. `!(context has X)` is satisfied when the gateway does not supply X at all,
+        # so a REQUIRE rule on an attribute the gateway never sends denies EVERY request
+        # once enforced, including tools/list. That is the 9-tools-to-0 outcome measured
+        # on the reference deployment, and it is why `analyze_cedar_hazards` flags this
+        # exact shape and why `attach_gateway` now defaults to LOG_ONLY.
+        #
+        # Not changed to `context has X && context.X == false`, which would make the
+        # policy fail-OPEN: a missing attribute would stop denying, and an attacker or a
+        # misconfiguration that drops the attribute would silently disable the control.
+        # Fail-closed with a preflight that names the hazard is the safer pair.
         return f'!(context has {rule.target}) || context.{rule.target} == false'
     else:
         return f'context has {rule.target}'
+
+
+#: Matches a Cedar clause that is satisfied by an attribute being ABSENT, e.g.
+#: `!(context has guardrail_attached)`. Inside a `forbid ... when { ... }` this is the
+#: shape that denies every request lacking the attribute.
+_ABSENCE_CLAUSE = re.compile(r"!\s*\(\s*context\s+has\s+([A-Za-z0-9_]+)\s*\)")
+
+
+def analyze_cedar_hazards(
+    policy_id: str, statement: str, policy_name: Optional[str] = None
+) -> List["PolicyHazard"]:
+    """Statically detect Cedar that would deny everything once enforced.
+
+    THE ONE PATTERN THAT MATTERS, and why it is worth a dedicated analyzer:
+
+        forbid(principal, action, resource is AgentCore::Gateway)
+        when { !(context has guardrail_attached) || context.guardrail_attached == false };
+
+    If the gateway does not supply `guardrail_attached`, `!(context has ...)` is TRUE on
+    every request, the forbid fires unconditionally, and the gateway advertises zero
+    tools. That is exactly what happened on the reference deployment - 9 tools to 0.
+
+    CEDAR IS ATTACHED AND IN ENFORCE MODE. CORRECTED 2026-10-23.
+    ----------------------------------------------------------
+    This docstring used to end "...and it is why no gateway here has a policy engine
+    attached and Cedar enforces nothing." That is now FALSE, which matters here because
+    it promotes the hazard above from hypothetical to live. Measured:
+
+        GET /api/v1/policies/engines -> engine PolicyEngine_P1-y_2qsnuwtp, status ACTIVE,
+        attached to gateway ai-trust-platform-gateway-nb15y905zj, mode ENFORCE,
+        policy_count 2.
+
+    A CloudWatch read over the trailing 60 days shows real decisions, so the engine is
+    not merely attached: AuthorizeAction 1 allow / 5 deny, PartiallyAuthorizeActions
+    8 allow / 16 deny.
+
+    DO NOT ROUND THAT TO "CEDAR ENFORCES". It would be the same misstatement in the
+    opposite direction, and the caveats are the load-bearing part:
+
+      - 24 decisions in 60 days, on exactly TWO days, and both coincide with AVA's own
+        attach work. No production traffic traverses this engine. An enforcement control
+        that has never seen a real request is attached, not proven.
+      - The gateway's authorizerType is NONE - GET /govern/agentcore/gateways reports
+        authorization_type: null for this gateway - so there is no verified inbound
+        identity to author principal-scoped policy against.
+      - AVA NEVER CALLS IsAuthorized. Zero occurrences repo-wide (the only matches are a
+        reference-implementation API Gateway authorizer returning an `isAuthorized`
+        response shape, and prose). Every decision counted above was made by AWS inside
+        the gateway. AVA is a pure OBSERVER of a control it does not invoke, and must
+        never describe itself as the enforcing party.
+
+    Provenance note: the engine/gateway/mode facts are curl-verifiable against this
+    backend. The decision counts are NOT surfaced by any AVA endpoint and were read from
+    CloudWatch directly - so if they need re-checking, there is no route to call.
+
+    This is deliberately a NARROW, syntactic check rather than a Cedar parser. It reports
+    the one hazard whose consequence is a total outage and which is detectable without
+    knowing anything about the request context. It does NOT claim the attribute is
+    missing - only a LOG_ONLY observation can establish that - it claims that IF the
+    attribute is not supplied, the result is a total deny. That conditional is the
+    actionable part, because the operator currently has no way to find out except by
+    causing the outage.
+    """
+    from models.policy import HazardSeverity, PolicyHazard
+
+    hazards: List[PolicyHazard] = []
+    if not statement:
+        return hazards
+
+    collapsed = " ".join(statement.split())
+    if not collapsed.lstrip().startswith("forbid"):
+        # A permit whose condition depends on an absent attribute simply fails to permit;
+        # it cannot cause a deny-all, so it is out of scope here.
+        return hazards
+
+    for match in _ABSENCE_CLAUSE.finditer(collapsed):
+        attribute = match.group(1)
+        hazards.append(PolicyHazard(
+            policy_id=policy_id,
+            policy_name=policy_name,
+            severity=HazardSeverity.TOTAL_DENY,
+            attribute=attribute,
+            detail=(
+                f"This policy forbids whenever the request context has no "
+                f"`{attribute}`. If the gateway does not supply that attribute, the "
+                "condition is true for EVERY request and attaching this engine in "
+                "ENFORCE mode denies everything, including tools/list - the gateway will "
+                "advertise 0 tools. Measured precedent on this estate: attaching the "
+                "reference engine took a gateway from 9 advertised tools to 0."
+            ),
+            remediation=(
+                "Attach in LOG_ONLY first and read the decision context to find out "
+                "whether the gateway supplies "
+                f"`{attribute}`. If it does not, the policy is unsatisfiable as written "
+                "and the absence clause should be dropped; if it does and the value is "
+                "false, the policy is working as designed and the fix is to attach a "
+                "guardrail rather than to change the policy."
+            ),
+        ))
+    return hazards
 
 
 def rules_to_cedar(rules: List[PolicyRule], gateway_arn: str) -> str:
@@ -191,7 +305,7 @@ class PolicyService:
         self.gateway_arn = gateway_arn
 
         # AgentCore control plane client (Bedrock/AgentCore region)
-        self.agentcore = boto3.client("bedrock-agentcore-control", region_name=self.agentcore_region)
+        self.agentcore = aws_clients.client("bedrock-agentcore-control", self.agentcore_region)
 
         # DynamoDB for local metadata (audit events, rule configs, mapping) — control-plane region.
         # Built lazily. Eagerly calling .Table(table_name) here is what produced an ERROR on
@@ -237,7 +351,7 @@ class PolicyService:
         if self._table is None:
             try:
                 if self._dynamodb is None:
-                    self._dynamodb = boto3.resource("dynamodb", region_name=self.region)
+                    self._dynamodb = aws_clients.resource("dynamodb", self.region)
                 self._table = self._dynamodb.Table(self.table_name)
             except Exception as e:
                 logger.warning(

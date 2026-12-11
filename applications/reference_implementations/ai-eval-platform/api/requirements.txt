@@ -1,0 +1,6 @@
+fastapi==0.115.0
+mangum==0.19.0
+boto3==1.43.64
+pydantic==2.13.4
+requests==2.34.2
+langfuse==2.60.10

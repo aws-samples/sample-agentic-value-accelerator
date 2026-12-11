@@ -30,7 +30,12 @@ interface UseCaseAssessment {
   dimensionScores: number[];
   findings: number;
   goNoGo: string;
-  riskScore: number;
+  /**
+   * `null` when the use case carries no computed score. 0 is the LOWEST risk on this
+   * 0-100 scale, so a fabricated 0 reads as a measured all-clear — the same reason
+   * RiskDashboard filters on `risk_score != null` before averaging.
+   */
+  riskScore: number | null;
   useCaseStatus: string;
   isLive: boolean;
 }
@@ -48,7 +53,10 @@ export default function RiskAssessments() {
       .filter(uc => uc.scores?.risk_governance || uc.computed?.risk_score != null)
       .map(uc => {
         const rg = uc.scores?.risk_governance;
-        const riskScore = uc.computed?.risk_score ?? 0;
+        // `?? null`, not `?? 0`. The filter above admits every use case — `uc.scores`
+        // and `scores.risk_governance` are both REQUIRED, so its left operand is always
+        // truthy — so an unscored use case reaches here with `computed === null`.
+        const riskScore = uc.computed?.risk_score ?? null;
         const goNoGo = uc.computed?.go_no_go ?? 'N/A';
 
         // Determine assessment type based on use case status
@@ -233,13 +241,19 @@ export default function RiskAssessments() {
                 <div className="text-[9px] text-slate-500 uppercase">Dims</div>
               </div>
               <div className="p-2 bg-slate-50 rounded-lg">
-                <div className={`text-lg font-bold ${getRiskScoreTextColor(assessment.riskScore)}`}>{assessment.riskScore}</div>
+                {/* Em dash, not 0: an unscored use case has no risk score, and
+                    getRiskScoreTextColor(0) bands it emerald "Low". A measured 0 still
+                    prints 0 and still bands Low, which is then a real claim. */}
+                <div className={`text-lg font-bold ${assessment.riskScore == null ? 'text-slate-400' : getRiskScoreTextColor(assessment.riskScore)}`}>{assessment.riskScore ?? '—'}</div>
                 <div className="text-[9px] text-slate-500 uppercase">Score</div>
               </div>
               <div className="p-2 bg-slate-50 rounded-lg">
+                {/* 'N/A' is the no-decision case and must not share amber with a real
+                    CONDITIONAL GO. */}
                 <div className={`text-sm font-bold ${
                   assessment.goNoGo === 'GO' ? 'text-emerald-600' :
-                  assessment.goNoGo === 'NO GO' ? 'text-rose-600' : 'text-amber-600'
+                  assessment.goNoGo === 'NO GO' ? 'text-rose-600' :
+                  assessment.goNoGo === 'N/A' ? 'text-slate-400' : 'text-amber-600'
                 }`}>{assessment.goNoGo === 'CONDITIONAL GO' ? 'COND' : assessment.goNoGo}</div>
                 <div className="text-[9px] text-slate-500 uppercase">Decision</div>
               </div>
@@ -310,13 +324,14 @@ export default function RiskAssessments() {
             </div>
             <div className="p-3 bg-slate-50 rounded-lg">
               <div className="text-[10px] text-slate-400 uppercase">Risk Score</div>
-              <div className={`text-sm font-medium ${getRiskScoreTextColor(selectedData.riskScore)}`}>{selectedData.riskScore}/100</div>
+              <div className={`text-sm font-medium ${selectedData.riskScore == null ? 'text-slate-400' : getRiskScoreTextColor(selectedData.riskScore)}`}>{selectedData.riskScore == null ? '— / 100' : `${selectedData.riskScore}/100`}</div>
             </div>
             <div className="p-3 bg-slate-50 rounded-lg">
               <div className="text-[10px] text-slate-400 uppercase">GO / NO GO</div>
               <div className={`text-sm font-medium ${
                 selectedData.goNoGo === 'GO' ? 'text-emerald-600' :
-                selectedData.goNoGo === 'NO GO' ? 'text-rose-600' : 'text-amber-600'
+                selectedData.goNoGo === 'NO GO' ? 'text-rose-600' :
+                selectedData.goNoGo === 'N/A' ? 'text-slate-400' : 'text-amber-600'
               }`}>{selectedData.goNoGo}</div>
             </div>
             <div className="p-3 bg-slate-50 rounded-lg">

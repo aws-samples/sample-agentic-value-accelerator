@@ -28,11 +28,17 @@ import {
   MODELS,
 } from './mockData';
 import type { AgentRegistryEntry } from './mockData';
+import {
+  agentDrawerSubtitle,
+  isOwnerUnmeasured,
+  isVersionUnmeasured,
+} from './agentRegistryProvenance';
 import { AGENT_SCOPE_META } from './autonomyLadder';
 import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
 import type { AgentPolicySummary } from './useAgentPolicies';
 import { deriveAgentThreatProfile, CONTROLS } from './agentThreatProfile';
 import { getAgentReliability, getAgentDriftEvents } from './safety/agentSafetyControls';
+import AgentLineagePanel from './AgentLineagePanel';
 
 /**
  * A registry row as the Agent Registry assembles it. Declared structurally rather than
@@ -55,6 +61,14 @@ interface Props {
   policy?: AgentPolicySummary;
   /** Whether the policy service responded — distinguishes "no policy" from "offline". */
   policyLive?: boolean;
+  /**
+   * Open incidents for THIS agent, from the fleet service's join against the Operations
+   * store. `undefined` means unmeasured — the agent was absent from the server's map, or
+   * the incident source was unreadable. A measured zero is `0`. Do not coalesce the two:
+   * "no open incidents" and "nobody checked" are the distinction this whole panel exists
+   * to preserve.
+   */
+  openIncidents?: number | null;
 }
 
 function Stat({ label, value, tone }: { label: string; value: string; tone?: string }) {
@@ -90,7 +104,7 @@ function UnmeasuredNote({ children }: { children: React.ReactNode }) {
   );
 }
 
-export default function AgentDrawer({ agentId, agent, onClose, policy, policyLive }: Props) {
+export default function AgentDrawer({ agentId, agent, onClose, policy, policyLive, openIncidents }: Props) {
   // Only a row explicitly flagged isDemo=false is live. A row with the flag absent is
   // treated as seeded, so a caller that forgets to compute it cannot produce a live claim.
   const isLive = agent?.isDemo === false;
@@ -100,15 +114,41 @@ export default function AgentDrawer({ agentId, agent, onClose, policy, policyLiv
   // edges, guardrail binding) is a placeholder constant or an empty array for a live agent,
   // so the derived profile is not evidence about that agent. Skip it rather than render it.
   const threatProfile = agent && !isLive ? deriveAgentThreatProfile(agent) : null;
-  const reliability = agent ? getAgentReliability(agent.id) : undefined;
-  const driftEvents = agent ? getAgentDriftEvents(agent.id) : [];
+  // SAME GATE AS `threatProfile` ABOVE, AND FOR THE SAME REASON. These two read from
+  // `safety/agentSafetyControls.ts`, whose own header says "EVERY VALUE IN THIS FILE IS A
+  // FIXTURE. NOTHING HERE IS MEASURED." They were fetched unconditionally and the render
+  // guarded on PRESENCE only (`{reliability && (`), inside a drawer badged
+  // `LiveDataBadge source="Bedrock Agents / AgentCore discovery"`. So the only thing
+  // stopping a discovered agent from showing a fabricated 99.2% success rate under a Live
+  // badge was that the fixture keys on seeded ids (`agt-cust-svc`) while live rows are
+  // `live-<platform>-<id>` — id-space disjointness, i.e. luck, not a declared rule.
+  //
+  // THAT DISTINCTION MATTERS MORE HERE THAN USUAL because this is a reference
+  // implementation: a customer who seeds differently, renames an agent, or changes the id
+  // scheme inherits a Live-badged fabrication, and they will have copied it from us. A
+  // protection nobody wrote down is not a protection they can keep.
+  const reliability = agent && !isLive ? getAgentReliability(agent.id) : undefined;
+  const driftEvents = agent && !isLive ? getAgentDriftEvents(agent.id) : [];
+
+  // THE SUBTITLE IS BUILT FROM THE FIELDS THAT ARE MEASURED.
+  //
+  // It was `${agent.framework} · ${agent.version} · ${agent.owner}` — unconditional,
+  // outside the `isLive` branch twenty lines below that already suppresses three other
+  // fabrications, and directly under a badge stating that identity, framework, version
+  // and status are read live from AWS. For a discovered agent that rendered
+  // "Bedrock AgentCore · v1 · AWS Account" with two thirds of it invented, while this
+  // same drawer's body printed "Not recorded" for Product Owner 86 lines further down.
+  //
+  // `agentDrawerSubtitle` drops a placeholder owner and an unmeasured version; the body
+  // below states both absences in words, which is where an absence belongs.
+  const subtitle = agent ? agentDrawerSubtitle(agent) : (agentId ?? '');
 
   return (
     <Drawer
       open={!!agentId}
       onClose={onClose}
       title={agent?.name ?? 'Agent not found'}
-      subtitle={agent ? `${agent.framework} · ${agent.version} · ${agent.owner}` : (agentId ?? '')}
+      subtitle={subtitle}
       width="lg"
     >
       {agentId && !agent && (
@@ -194,7 +234,11 @@ export default function AgentDrawer({ agentId, agent, onClose, policy, policyLiv
           <div className="grid grid-cols-2 gap-3">
             <div className="bg-slate-50 rounded-lg p-3 border border-slate-100">
               <div className="text-[10px] text-slate-400 uppercase tracking-wide">Product Owner</div>
-              {isLive ? (
+              {/* `isOwnerUnmeasured` rather than `isLive`. The two are not the same test:
+                  a Build-registry or Frontier-catalog row is NOT `isLive` (no running
+                  runtime), yet its `productOwner` is the mapper's 'Platform' / 'AWS'
+                  placeholder just the same, and this branch rendered those as measured. */}
+              {isLive || isOwnerUnmeasured(agent.productOwner) ? (
                 <div
                   className="text-sm font-medium text-slate-400 mt-0.5"
                   title="No owner is recorded for this agent. AWS carries no owner attribute for an agent, and no owner tag was resolved - assigning one is an onboarding step."
@@ -380,15 +424,46 @@ export default function AgentDrawer({ agentId, agent, onClose, policy, policyLiv
 
           {/* Incidents. `{ count90d: 0, openCount: 0 }` is a mapper literal. "0 in last 90
               days" is the single most misleading string this panel produced for a live agent:
-              it reads as a verified clean record for an agent no incident source covers. */}
+              it reads as a verified clean record for an agent no incident source covers.
+
+              The fleet service NOW joins the Operations store per agent, so a live agent can
+              finally have a real count - but only the OPEN count, and only for agents the
+              server reported. Three distinct states, deliberately not collapsed to two:
+              a number (measured), 0 (measured none), and undefined (nobody checked). */}
           <div>
-            <div className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Incident History</div>
+            <div className="flex items-center justify-between mb-2">
+              <div className="text-xs font-semibold text-slate-500 uppercase tracking-wide">Incident History</div>
+              {isLive && openIncidents !== undefined && openIncidents !== null && (
+                <LiveDataBadge
+                  source="Fleet incident join"
+                  detail="Open incidents for this agent, joined from the Operations store by the fleet service. The 90-day history is still not available per agent."
+                />
+              )}
+            </div>
             {isLive ? (
-              <UnmeasuredNote>
-                Not measured. No incident source is joined to individual agent ids, so this panel
-                cannot report whether this agent has had incidents — a zero here would be an absence
-                of data, not a clean record.
-              </UnmeasuredNote>
+              openIncidents === undefined || openIncidents === null ? (
+                <UnmeasuredNote>
+                  Not measured. This agent was not covered by the incident join, so nothing can be
+                  reported either way — a zero here would be an absence of data, not a clean record.
+                </UnmeasuredNote>
+              ) : (
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-sm">
+                    {openIncidents > 0 ? (
+                      <span className="text-rose-600 font-medium">{openIncidents} open</span>
+                    ) : (
+                      <span className="text-emerald-600 font-medium">No open incidents</span>
+                    )}
+                  </div>
+                  {/* The open count is measured; the 90-day history is a different question
+                      and is still unanswerable per agent. Saying so stops the measured
+                      number from implying the unmeasured one. */}
+                  <div className="text-[11px] text-slate-500">
+                    Open incidents only. The 90-day incident history is not resolved per agent, so no
+                    trend or last-incident date is claimed.
+                  </div>
+                </div>
+              )
             ) : (
               <div className="flex items-center gap-4 text-sm">
                 <span className="text-slate-700">{agent.incidents.count90d} in last 90 days</span>
@@ -397,6 +472,14 @@ export default function AgentDrawer({ agentId, agent, onClose, policy, policyLiv
               </div>
             )}
           </div>
+
+          {/* Component lineage (HKMA Annex C(b)). Measured from GetAgentRuntime and the
+              gateway APIs, and it renders its own gaps - the model, which gateways this
+              agent actually calls, and outbound third-party services are never readable.
+              The panel handles a classic agent and an unparseable id itself, so it is
+              mounted unconditionally rather than behind `isLive`: a seeded row gets an
+              honest "no equivalent data" rather than silence. */}
+          <AgentLineagePanel agentId={agentId} />
 
           {/* Reliability, drift and threats for a live agent: all three sections were hidden
               entirely, which is the quiet version of the same problem the zeros above had. An
@@ -413,6 +496,24 @@ export default function AgentDrawer({ agentId, agent, onClose, policy, policyLiv
                 are unset above, so a derived profile would be an assessment of placeholder values
                 rather than of this agent.
               </UnmeasuredNote>
+            </div>
+          )}
+
+          {/* A live agent gets a STATED ABSENCE, not a missing section. Suppressing the
+              fixture block (see the gate on `reliability`) would otherwise leave a silent
+              gap, and a reader cannot distinguish "this agent has no reliability problems"
+              from "nobody measured it" — on these four metrics the fabricated value is the
+              flattering one, so silence reads as health. */}
+          {isLive && (
+            <div>
+              <div className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Reliability Metrics (30d)</div>
+              <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/60 p-3 text-[11px] text-slate-500">
+                Not measured for a discovered agent. Success rate, consistency, goal
+                adherence and run count have no per-agent AWS source on this surface —
+                CloudWatch publishes invocation and error counts per runtime, not goal
+                adherence — so nothing here is derived for live agents rather than being
+                filled in from the demo fixture.
+              </div>
             </div>
           )}
 
@@ -564,7 +665,16 @@ export default function AgentDrawer({ agentId, agent, onClose, policy, policyLiv
               {agent.versionHistory.map((v, i) => (
                 <div key={i} className="flex items-start gap-3">
                   <div className="flex flex-col items-center flex-shrink-0">
-                    <span className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded ${i === 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>{v.version}</span>
+                    {/* A sentinel version renders slate and says so, never as an emerald
+                        "v1" chip. The mapper writes it when AWS published no version. */}
+                    {isVersionUnmeasured(v.version) ? (
+                      <span
+                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-400"
+                        title="AWS publishes no version for this agent. The registry does not invent one."
+                      >not recorded</span>
+                    ) : (
+                      <span className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded ${i === 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>{v.version}</span>
+                    )}
                   </div>
                   <div className="flex-1 pb-2 border-b border-slate-100">
                     <div className="text-xs text-slate-700">{v.change}</div>

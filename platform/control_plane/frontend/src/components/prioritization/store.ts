@@ -47,6 +47,20 @@ function hydrate(req: UseCaseCreate, base?: UseCase): UseCase {
     scores,
     weights,
     computed,
+    // The four governance declarations. `?? null`, with NO plausible fallback - every
+    // field above falls back to a default ('Generative AI', 'Medium', 'Co-pilot') because
+    // each is a required enum with a real default, whereas these four are DECLARATIONS and
+    // the only honest value for an undeclared one is null. Supplying anything else here
+    // would make the offline path invent a governance fact the operator never stated, and
+    // the offline record is what the UI then renders.
+    //
+    // Note the asymmetry with the fields above on purpose: `req.x ?? base?.x ?? null`
+    // preserves an existing declaration through an update that does not mention it, which
+    // matches `PrioritizationService.update` dropping None server-side.
+    selected_model_id: req.selected_model_id ?? base?.selected_model_id ?? null,
+    deployment_regions: req.deployment_regions ?? base?.deployment_regions ?? null,
+    data_classifications: req.data_classifications ?? base?.data_classifications ?? null,
+    regulatory_frameworks: req.regulatory_frameworks ?? base?.regulatory_frameworks ?? null,
   };
 }
 
@@ -55,6 +69,22 @@ function hydrate(req: UseCaseCreate, base?: UseCase): UseCase {
  * Each method returns a `{ items, source }` tuple so the UI can show "offline" badges.
  */
 export type Source = 'api' | 'local';
+
+/**
+ * What one save produced: the id the record landed under, and WHICH STORE answered.
+ *
+ * BOTH FIELDS ARE LOAD-BEARING AND THE SECOND ONE IS THE HONESTY MECHANISM. `create` falls
+ * back to localStorage when the API does not answer, mints its own id and reports
+ * `source: 'local'` - so an id alone cannot tell a caller whether a server record exists.
+ * Anything that wants to attach a second server-side write to this save (the Score step's
+ * tier proposal is the first such caller) has to branch on `source`, or it will POST against
+ * an id the server has never seen and report the result as though the use case had been
+ * tiered.
+ */
+export interface UseCaseSaveResult {
+  use_case_id: string;
+  source: Source;
+}
 
 export const useCaseStore = {
   async list(): Promise<{ items: UseCase[]; source: Source }> {

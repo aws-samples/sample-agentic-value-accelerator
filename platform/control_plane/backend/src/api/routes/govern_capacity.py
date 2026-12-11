@@ -10,7 +10,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Query, Body
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.rbac import Role, require_role
 from models.govern_capacity import (
     AlertsResponse,
@@ -27,12 +27,9 @@ router = APIRouter(prefix="/govern/capacity", tags=["govern-capacity"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_capacity", region_scope.SINGLE_REGION, prefix="/govern/capacity")
 
-_svc: Optional[GovernCapacityService] = None
-
 
 def get_service() -> GovernCapacityService:
-    global _svc
-    if _svc is None:
+    def _build() -> GovernCapacityService:
         # No region argument, unlike the sibling govern routes: every quota read here is a
         # tier-2 governed-fleet read, so the service resolves GOVERN_AWS_REGION itself
         # (see its __init__ for the evidence). This used to pass settings.AWS_REGION - the
@@ -40,8 +37,9 @@ def get_service() -> GovernCapacityService:
         # surface, because it does not error on the wrong region: it answers with that
         # region's own inventory, so /quotas returned 57 real-looking quotas measured
         # against us-east-2 while the governed fleet runs in us-east-1.
-        _svc = GovernCapacityService()
-    return _svc
+        return GovernCapacityService()
+
+    return aws_clients.process_cached("govern_capacity:get_service", _build)
 
 
 def _increase_note(resp: QuotaIncreaseResponse) -> Optional[str]:
@@ -83,8 +81,12 @@ def _increase_note(resp: QuotaIncreaseResponse) -> Optional[str]:
     )
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/quotas", response_model=QuotasResponse)
-async def get_quotas(
+def get_quotas(
     _=Depends(require_role(Role.VIEWER)),
 ):
     """List AI-relevant service quotas with current usage.
@@ -99,7 +101,7 @@ async def get_quotas(
 
 
 @router.get("/alerts", response_model=AlertsResponse)
-async def get_alerts(
+def get_alerts(
     _=Depends(require_role(Role.VIEWER)),
 ):
     """Get quotas approaching their limits (>70% used).
@@ -111,7 +113,7 @@ async def get_alerts(
 
 
 @router.get("/history/{service}", response_model=UsageHistoryResponse)
-async def get_history(
+def get_history(
     service: str,
     days: int = Query(default=7, ge=1, le=30, description="Number of days of history"),
     _=Depends(require_role(Role.VIEWER)),
@@ -129,7 +131,7 @@ async def get_history(
 
 
 @router.post("/request-increase", response_model=QuotaIncreaseResponse)
-async def request_increase(
+def request_increase(
     request: QuotaIncreaseRequest = Body(...),
     _=Depends(require_role(Role.ADMIN)),
 ):

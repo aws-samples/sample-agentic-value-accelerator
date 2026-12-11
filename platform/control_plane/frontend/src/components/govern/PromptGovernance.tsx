@@ -22,9 +22,32 @@ import { Icon } from './icons';
 import { LiveGuardrailTelemetry, LiveInvocationSafety, LiveAgentMetrics } from './LivePromptTelemetry';
 import { LiveGuardrailValidation } from './LiveGuardrailValidation';
 import PromptAnalytics from './PromptAnalytics';
-import { governGuardrailsApi, governInvocationSafetyApi, type AwsInvocationSafetyResponse, type AwsGuardrailTelemetryResponse } from '../../api/client';
+import {
+  governBedrockAssetsApi,
+  governGuardrailsApi,
+  governInvocationSafetyApi,
+  type AwsInvocationSafetyResponse,
+  type AwsGuardrailTelemetryResponse,
+  type BedrockAssetsOverviewResponse,
+} from '../../api/client';
+import { settle, type ReadOutcome } from './data/dataGovernanceDerive';
+import {
+  deriveEnvelopeState,
+  measuredNumber,
+  measuredRows,
+  isMeasuredEmpty,
+  type EnvelopeState,
+} from './assetReadState';
 import type { GuardrailTemplate } from '../../types';
 import CoreBadge from './CoreBadge';
+import {
+  PROMPT_WINDOWS,
+  DEFAULT_PROMPT_WINDOW,
+  promptWindowDays,
+  promptWindowLabel,
+  type PromptWindowKey,
+} from './promptWindow';
+import GuardrailSpotCheck from './GuardrailSpotCheck';
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -600,19 +623,288 @@ function AWSArchitectureDiagram() {
   );
 }
 
+// ─────────────────────── Shared read-state presentation ───────────────────────
+
+/**
+ * The "nobody looked" panel. Rose, named, and never phrased as a finding — a
+ * failed read is not an empty estate and must not be mistakable for one.
+ */
+function ReadFailedNotice({ what, error }: { what: string; error: string }) {
+  return (
+    <div className="rounded-lg border border-rose-200 bg-rose-50/70 px-4 py-3 flex items-start gap-2">
+      <Icon name="exclamation-triangle" className="w-4 h-4 text-rose-500 mt-0.5 shrink-0" />
+      <div className="text-xs text-rose-800">
+        <span className="font-semibold">Could not read {what}.</span>{' '}
+        No count is shown because none was measured — this is not a statement that
+        the inventory is empty.
+        <div className="text-[10px] text-rose-600 font-mono mt-1 break-all">{error}</div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * HTTP 200 but `live: false` — the control plane answered and reported that the
+ * upstream AWS call did not. Amber, with the backend's own reason, because the
+ * remediation (IAM / region / service enablement) differs from a dead backend.
+ */
+function UpstreamUnavailableNotice({ what, note }: { what: string; note: string | null }) {
+  return (
+    <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-4 py-3 flex items-start gap-2">
+      <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-500 mt-0.5 shrink-0" />
+      <div className="text-xs text-amber-800">
+        <span className="font-semibold">{what} is unavailable.</span>{' '}
+        The control plane responded but reported that the AWS call did not succeed,
+        so nothing here is measured.
+        {note && <div className="text-[10px] text-amber-700 font-mono mt-1">{note}</div>}
+      </div>
+    </div>
+  );
+}
+
+/** A measured count, or an em dash with the reason. Never a fabricated zero. */
+function MeasuredCount({ value, unmeasured }: { value: number | null; unmeasured: string }) {
+  if (value == null) {
+    return (
+      <>
+        <div className="text-xl font-bold text-slate-300">—</div>
+        <div className="text-[9px] text-slate-400 tracking-wide">{unmeasured}</div>
+      </>
+    );
+  }
+  return <div className="text-xl font-bold text-slate-800">{value.toLocaleString()}</div>;
+}
+
+// ─────────────────── Bedrock managed assets (Flows & Prompts) ───────────────────
+
+/**
+ * Live inventory of Bedrock-managed Flows and Prompts.
+ *
+ * This is the consumer for `governBedrockAssetsApi`, which shipped wrapped and
+ * unused. On the reference account the honest answer is zero of each — and that
+ * is the point of the panel: "no managed Flows or Prompts exist here" is a real
+ * governance finding (nothing to version, nothing to review, nothing under
+ * change control), not a data gap. The empty state therefore names what a
+ * customer would create rather than apologising, and it never falls back to
+ * fixture rows to look populated.
+ *
+ * Four states, all visually distinct: loading · read failed · upstream
+ * unavailable (`live: false`) · measured (with or without rows).
+ */
+function BedrockManagedAssets() {
+  const [read, setRead] = useState<ReadOutcome<BedrockAssetsOverviewResponse> | null>(null);
+
+  useEffect(() => {
+    // settle(), not .catch(() => emptyShape): the rejection is the single most
+    // important fact on this panel and must survive into the render.
+    //
+    // No `cancelled` guard, and that is deliberate. StrictMode runs this effect
+    // twice; a per-run flag flipped by the first cleanup discards the FIRST
+    // response, and ListFlows/ListPrompts is a ~40s uncached call, so the panel
+    // sat on "Calling ListFlows…" for minutes with a successful 200 already in
+    // hand. React 18 no longer warns on setState after unmount and the call is a
+    // no-op, so letting whichever read lands first paint is both correct and the
+    // convention the rest of this module already follows.
+    void settle(governBedrockAssetsApi.overview()).then(setRead);
+  }, []);
+
+  const state: EnvelopeState<BedrockAssetsOverviewResponse> = deriveEnvelopeState(read);
+  const flowCount = measuredNumber(state, v => v.flows_count);
+  const promptCount = measuredNumber(state, v => v.prompts_count);
+  const flows = measuredRows(state, v => v.flows);
+  const prompts = measuredRows(state, v => v.prompts);
+  const cleanEstate = isMeasuredEmpty(state, v => [v.flows_count, v.prompts_count]);
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-violet-100 flex items-center justify-center">
+              <Icon name="rectangle-stack" className="w-5 h-5 text-violet-600" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-semibold text-slate-800">Bedrock Managed Prompts &amp; Flows</span>
+                {state.kind === 'measured'
+                  ? <LiveDataBadge
+                      source="Bedrock ListFlows + ListPrompts"
+                      detail={
+                        'Measured by one real ListFlows and one real ListPrompts call per load. '
+                        + 'These responses carry live and note but no source field, so this badge names '
+                        + 'the API that was called rather than echoing a payload value.'
+                      }
+                    />
+                  : null}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {state.kind === 'loading' && 'Calling ListFlows and ListPrompts…'}
+                {state.kind === 'failed' && 'Inventory not read'}
+                {state.kind === 'unavailable' && 'Bedrock agent APIs did not answer'}
+                {state.kind === 'measured' && (state.note ?? 'Prompt and flow assets under Bedrock change control')}
+              </div>
+            </div>
+          </div>
+          <div className="flex gap-3 shrink-0">
+            <div className="text-center min-w-[72px]">
+              <MeasuredCount value={flowCount} unmeasured="not measured" />
+              <div className="text-[10px] text-slate-500 uppercase tracking-wide">Flows</div>
+            </div>
+            <div className="text-center min-w-[72px]">
+              <MeasuredCount value={promptCount} unmeasured="not measured" />
+              <div className="text-[10px] text-slate-500 uppercase tracking-wide">Prompts</div>
+            </div>
+          </div>
+        </div>
+
+        <div className="p-5">
+          {state.kind === 'loading' && (
+            <div className="text-center text-xs text-slate-400 py-6">Reading the Bedrock asset inventory…</div>
+          )}
+
+          {state.kind === 'failed' && (
+            <ReadFailedNotice what="the Bedrock Flows and Prompts inventory" error={state.error} />
+          )}
+
+          {state.kind === 'unavailable' && (
+            <UpstreamUnavailableNotice what="The Bedrock Flows and Prompts inventory" note={state.note} />
+          )}
+
+          {/* The measured-and-empty answer. Teal, not amber: the integration works
+              and the estate is genuinely clean. Deliberately NOT backfilled with
+              fixture rows — a populated-looking table here would be a fabrication. */}
+          {state.kind === 'measured' && cleanEstate && (
+            <div className="rounded-lg border border-teal-200 bg-teal-50/70 px-4 py-4">
+              <div className="flex items-start gap-2">
+                <Icon name="check-circle" className="w-4 h-4 text-teal-600 mt-0.5 shrink-0" />
+                <div className="text-xs text-teal-900">
+                  <span className="font-semibold">
+                    This account has no Bedrock-managed Flows or Prompts.
+                  </span>
+                  <p className="mt-1 text-teal-800">
+                    ListFlows and ListPrompts both succeeded and returned nothing. That is a
+                    measured answer, not a missing integration: there is no managed prompt
+                    library and no managed flow in this account, so there is nothing here to
+                    version, review, or hold under change control.
+                  </p>
+                  <div className="mt-3 text-[11px] text-teal-900">
+                    <span className="font-semibold">What would appear here once a customer adopts them:</span>
+                    <ul className="mt-1 space-y-1 text-teal-800">
+                      <li className="flex items-start gap-1.5">
+                        <Icon name="document-text" className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                        <span>
+                          <strong>Managed Prompts</strong> — each prompt as a first-class, versioned
+                          resource with named variants, so the exact text that reached a model is
+                          recoverable by version instead of living in application code.
+                        </span>
+                      </li>
+                      <li className="flex items-start gap-1.5">
+                        <Icon name="arrow-path" className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                        <span>
+                          <strong>Flows</strong> — multi-step orchestrations with an explicit
+                          execution role and a declarative definition, which is what makes a
+                          multi-step chain reviewable rather than implicit in agent reasoning.
+                        </span>
+                      </li>
+                    </ul>
+                  </div>
+                  <p className="mt-2 text-[11px] text-teal-700">
+                    Until then, prompt governance on this account rests on guardrails and
+                    invocation telemetry — the panels above — not on managed prompt versioning.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {state.kind === 'measured' && !cleanEstate && (
+            <div className="space-y-5">
+              <div>
+                <div className="text-[11px] font-semibold text-slate-700 uppercase tracking-wide mb-2">
+                  Flows ({flows.length})
+                </div>
+                {flows.length === 0 ? (
+                  <div className="text-xs text-slate-500 bg-slate-50 rounded px-3 py-2">
+                    ListFlows succeeded and returned none. No managed flow exists in this account.
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {flows.map(f => (
+                      <div key={f.id} className="flex items-center justify-between bg-slate-50 rounded px-3 py-2">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-800 truncate">{f.name || f.id}</div>
+                          <div className="text-[10px] text-slate-400 font-mono truncate">{f.arn || f.id}</div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {f.version && (
+                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 font-mono">
+                              v{f.version}
+                            </span>
+                          )}
+                          <span className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${
+                            f.status === 'Prepared' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'
+                          }`}>
+                            {f.status}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="text-[11px] font-semibold text-slate-700 uppercase tracking-wide mb-2">
+                  Managed Prompts ({prompts.length})
+                </div>
+                {prompts.length === 0 ? (
+                  <div className="text-xs text-slate-500 bg-slate-50 rounded px-3 py-2">
+                    ListPrompts succeeded and returned none. No managed prompt library exists in this account.
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {prompts.map(p => (
+                      <div key={p.id} className="flex items-center justify-between bg-slate-50 rounded px-3 py-2">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-800 truncate">{p.name || p.id}</div>
+                          <div className="text-[10px] text-slate-400 font-mono truncate">{p.arn || p.id}</div>
+                        </div>
+                        {p.version && (
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 font-mono shrink-0">
+                            v{p.version}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ─────────────────────────── Live Guardrails Panel ───────────────────────────
 
 function LiveGuardrailsPanel() {
-  const [loading, setLoading] = useState(true);
-  const [guardrails, setGuardrails] = useState<GuardrailTemplate[]>([]);
+  // This read used to be `.catch(() => setGuardrails([]))`, which rendered a
+  // failed call as "No guardrails configured" — the reassuring all-clear that
+  // actually meant nobody looked. The outcome is kept instead.
+  const [read, setRead] = useState<ReadOutcome<GuardrailTemplate[]> | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   useEffect(() => {
-    governGuardrailsApi.list()
-      .then(data => setGuardrails(data))
-      .catch(() => setGuardrails([]))
-      .finally(() => setLoading(false));
+    // No cancel guard — see BedrockManagedAssets: under StrictMode a per-run flag
+    // throws away the first landed response.
+    void settle(governGuardrailsApi.list()).then(setRead);
   }, []);
+
+  const loading = read == null;
+  const readFailed = read != null && !read.ok;
+  const guardrails: GuardrailTemplate[] = read?.ok ? (read.value ?? []) : [];
 
   const strengthColor = (s: string) => {
     switch (s) {
@@ -648,7 +940,11 @@ function LiveGuardrailsPanel() {
               {live ? <LiveDataBadge /> : <MockDataBadge />}
             </div>
             <div className="text-[11px] text-slate-500">
-              {loading ? 'Loading...' : `${guardrails.length} guardrail${guardrails.length !== 1 ? 's' : ''} configured`}
+              {loading
+                ? 'Loading...'
+                : readFailed
+                  ? 'Guardrail list not read'
+                  : `${guardrails.length} guardrail${guardrails.length !== 1 ? 's' : ''} configured`}
             </div>
           </div>
         </div>
@@ -659,11 +955,20 @@ function LiveGuardrailsPanel() {
 
       {loading ? (
         <div className="px-5 py-8 text-center text-xs text-slate-400">Loading guardrails...</div>
+      ) : readFailed ? (
+        <div className="px-5 py-5">
+          <ReadFailedNotice
+            what="the guardrail list"
+            error={read != null && !read.ok ? read.error : 'unknown error'}
+          />
+        </div>
       ) : guardrails.length === 0 ? (
         <div className="px-5 py-8 text-center">
           <Icon name="shield-check" className="w-8 h-8 mx-auto mb-2 text-slate-300" />
           <div className="text-sm text-slate-500">No guardrails configured</div>
-          <div className="text-xs text-slate-400 mb-3">Create a guardrail to enable prompt governance</div>
+          <div className="text-xs text-slate-400 mb-3">
+            The guardrail list was read successfully and is empty — create a guardrail to enable prompt governance
+          </div>
           <Link to="/secure/guardrails/create" className="text-xs text-blue-600 hover:text-blue-700 font-medium">
             Create Guardrail →
           </Link>
@@ -846,6 +1151,18 @@ function LiveGuardrailsPanel() {
           ))}
         </div>
       )}
+
+      {/* The spot check lives HERE, inside the panel that already read the templates,
+          rather than as a sibling fetching them a second time. It is the only reachable
+          caller of POST /govern/audit/check-guardrail, which had none until 2026-11-02.
+          It filters itself to templates with a PUBLISHED guardrail_id - the endpoint
+          answers 503 for the others, and offering a choice that is certain to be refused
+          is worse than not offering it. */}
+      {read?.ok ? (
+        <div className="mt-4">
+          <GuardrailSpotCheck templates={guardrails} />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -877,7 +1194,10 @@ function ViolationHeatMap() {
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-2">
           <Icon name="fire" className="w-5 h-5 text-orange-500" />
-          <span className="text-sm font-semibold text-slate-800">Violation Heat Map (Last 7 Days)</span>
+          {/* The grid is a hardcoded `heatData` literal with no date arithmetic behind
+              it, so "Last 7 Days" was a window claim nothing measured. */}
+          <span className="text-sm font-semibold text-slate-800">Violation Heat Map — illustrative week</span>
+          <MockDataBadge integration="Bedrock guardrail interventions by policy by day (CloudWatch GetMetricData)" />
         </div>
         <div className="flex items-center gap-2 text-[9px] text-slate-500">
           <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-slate-100"></span> 0</span>
@@ -916,12 +1236,21 @@ function ViolationHeatMap() {
 function ComplianceScorecard({ invocations }: { invocations: PromptInvocation[] }) {
   const apps = ['customer-support-agent', 'code-assistant', 'research-agent', 'document-analyzer', 'contract-analyzer'];
 
-  // Calculate scores per app
+  // Calculate scores per app.
+  //
+  // `total` used to be `appInvs.length || 1`, which handed an app with no sampled
+  // invocations a denominator of 1 and therefore a confident "0%" over
+  // "1 invocations". An app with nothing sampled now scores `null` and renders as
+  // "not sampled" — same rule as the measured panels: no rows, no number.
   const appScores = apps.map(app => {
     const appInvs = invocations.filter(i => i.application === app);
-    const total = appInvs.length || 1;
+    const total = appInvs.length;
     const passed = appInvs.filter(i => i.status === 'passed').length;
     const blocked = appInvs.filter(i => i.blocked).length;
+
+    if (total === 0) {
+      return { app, score: null, total: 0, blocked: 0, injectionScore: null, piiScore: null, groundingScore: null };
+    }
 
     return {
       app,
@@ -939,9 +1268,21 @@ function ComplianceScorecard({ invocations }: { invocations: PromptInvocation[] 
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-2">
           <Icon name="chart-bar" className="w-5 h-5 text-slate-600" />
-          <span className="text-sm font-semibold text-slate-800">Compliance Scorecard by Application</span>
+          <span className="text-sm font-semibold text-slate-800">
+            Compliance Scorecard by Application — scored over the worked example
+          </span>
+          <MockDataBadge integration="Per-application invocation outcomes (no AWS API attributes an invocation to an application)" />
         </div>
       </div>
+
+      <p className="text-xs text-slate-500 mb-3 max-w-3xl">
+        Every percentage below is computed over the hand-authored fixtures on the{' '}
+        <strong>Worked Example</strong> tab, not over this account&apos;s traffic. It shows the
+        scoring method — pass rate, injection defence, PII protection, mean grounding — on a
+        dataset small enough to check by hand. No AWS API attributes a Bedrock invocation to a
+        named application, so this view cannot be made live without an application tag on the
+        invocation path.
+      </p>
 
       <div className="space-y-3">
         {appScores.map(a => (
@@ -949,41 +1290,48 @@ function ComplianceScorecard({ invocations }: { invocations: PromptInvocation[] 
             <div className="flex items-center justify-between mb-2">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-slate-800">{a.app}</span>
-                <span className="text-[9px] text-slate-400">{a.total} invocations</span>
+                <span className="text-[9px] text-slate-400">
+                  {a.total === 0 ? 'not sampled' : `${a.total} sampled invocation${a.total === 1 ? '' : 's'}`}
+                </span>
               </div>
-              <div className={`text-lg font-bold ${a.score >= 90 ? 'text-emerald-600' : a.score >= 70 ? 'text-amber-600' : 'text-rose-600'}`}>
-                {a.score}%
-              </div>
+              {a.score == null ? (
+                <div className="text-lg font-bold text-slate-300">—</div>
+              ) : (
+                <div className={`text-lg font-bold ${a.score >= 90 ? 'text-emerald-600' : a.score >= 70 ? 'text-amber-600' : 'text-rose-600'}`}>
+                  {a.score}%
+                </div>
+              )}
             </div>
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="text-[9px] text-slate-500">Injection Defense</span>
-                  <span className="text-[9px] font-semibold text-slate-700">{Math.round(a.injectionScore)}%</span>
-                </div>
-                <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                  <div className={`h-full rounded-full ${a.injectionScore >= 90 ? 'bg-emerald-500' : a.injectionScore >= 70 ? 'bg-amber-500' : 'bg-rose-500'}`} style={{ width: `${a.injectionScore}%` }} />
-                </div>
+            {a.score == null ? (
+              <div className="text-[10px] text-slate-400">
+                No invocation in the worked example belongs to this application, so it has no score.
               </div>
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="text-[9px] text-slate-500">PII Protection</span>
-                  <span className="text-[9px] font-semibold text-slate-700">{Math.round(a.piiScore)}%</span>
-                </div>
-                <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                  <div className={`h-full rounded-full ${a.piiScore >= 90 ? 'bg-emerald-500' : a.piiScore >= 70 ? 'bg-amber-500' : 'bg-rose-500'}`} style={{ width: `${a.piiScore}%` }} />
-                </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-2">
+                {([
+                  { label: 'Injection Defense', value: a.injectionScore, good: 90, ok: 70 },
+                  { label: 'PII Protection', value: a.piiScore, good: 90, ok: 70 },
+                  { label: 'Grounding', value: a.groundingScore, good: 70, ok: 50 },
+                ] as const).map(m => (
+                  <div key={m.label}>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[9px] text-slate-500">{m.label}</span>
+                      <span className="text-[9px] font-semibold text-slate-700">
+                        {m.value == null ? '—' : `${Math.round(m.value)}%`}
+                      </span>
+                    </div>
+                    <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                      {m.value != null && (
+                        <div
+                          className={`h-full rounded-full ${m.value >= m.good ? 'bg-emerald-500' : m.value >= m.ok ? 'bg-amber-500' : 'bg-rose-500'}`}
+                          style={{ width: `${m.value}%` }}
+                        />
+                      )}
+                    </div>
+                  </div>
+                ))}
               </div>
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="text-[9px] text-slate-500">Grounding</span>
-                  <span className="text-[9px] font-semibold text-slate-700">{a.groundingScore}%</span>
-                </div>
-                <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                  <div className={`h-full rounded-full ${a.groundingScore >= 70 ? 'bg-emerald-500' : a.groundingScore >= 50 ? 'bg-amber-500' : 'bg-rose-500'}`} style={{ width: `${a.groundingScore}%` }} />
-                </div>
-              </div>
-            </div>
+            )}
           </div>
         ))}
       </div>
@@ -1289,7 +1637,27 @@ function AgentCoreGovernance() {
         </div>
       </div>
 
-      {/* Stats */}
+      {/* Session statistics — every one of these is a reduction over
+          MOCK_AGENT_SESSIONS. They were rendered bare, in the same tile style the
+          measured strip uses at the top of the page. AgentCore publishes
+          CloudWatch invocation/latency metrics per runtime but exposes no
+          enumerable session record (AWS cannot list live runtime sessions), so
+          session-level governance is demonstrable and not yet measurable. */}
+      <div className="rounded-xl border-2 border-dashed border-amber-300 bg-amber-50/40 p-4 space-y-3">
+        <div className="flex items-center gap-2">
+          <Icon name="beaker" className="w-4 h-4 text-amber-600" />
+          <span className="text-sm font-semibold text-amber-900">
+            Worked example — {stats.totalSessions} agent sessions, action chain and all
+          </span>
+          <MockDataBadge integration="AgentCore session records (no AWS API enumerates live runtime sessions)" />
+        </div>
+        <p className="text-xs text-amber-800 max-w-3xl">
+          Hand-authored sessions, not this account&apos;s runtime activity. They demonstrate what
+          session-level governance needs to capture — the ordered action chain, each A2A hop,
+          boundary consumption, and the point at which a session escalates or is terminated.
+          For measured AgentCore data use the <strong>Live Data</strong> tab&apos;s agent metrics,
+          or the Agent Registry.
+        </p>
       <div className="grid grid-cols-7 gap-3">
         {[
           { label: 'Sessions', value: stats.totalSessions, iconName: 'chart-bar' as const },
@@ -1312,7 +1680,7 @@ function AgentCoreGovernance() {
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
         <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
           <span className="text-sm font-semibold text-slate-800">Agent Sessions</span>
-          <span className="text-[10px] text-slate-400">{sessions.length} sessions</span>
+          <span className="text-[10px] text-slate-400">{sessions.length} sampled sessions</span>
         </div>
         <div className="divide-y divide-slate-100">
           {sessions.map(sess => (
@@ -1371,6 +1739,7 @@ function AgentCoreGovernance() {
             </div>
           ))}
         </div>
+      </div>
       </div>
 
       {/* Session Detail Modal */}
@@ -1943,25 +2312,46 @@ function InvocationDetailModal({ inv, onClose }: { inv: PromptInvocation; onClos
 export default function PromptGovernance() {
   const [filter, setFilter] = useState<'all' | InvocationStatus>('all');
   const [selectedInv, setSelectedInv] = useState<PromptInvocation | null>(null);
-  const [timeRange, setTimeRange] = useState<'1h' | '24h' | '7d'>('24h');
-  const [view, setView] = useState<'live' | 'invocations' | 'heatmap' | 'scorecard' | 'agentcore' | 'analytics'>('live');
+  const [timeRange, setTimeRange] = useState<PromptWindowKey>(DEFAULT_PROMPT_WINDOW);
+  const [view, setView] = useState<'live' | 'assets' | 'invocations' | 'heatmap' | 'scorecard' | 'agentcore' | 'analytics'>('live');
 
   // Live telemetry for the aggregate stat strip: real call volume + interventions
   // from Bedrock invocation logs, plus per-policy guardrail interventions.
-  const [invSafety, setInvSafety] = useState<AwsInvocationSafetyResponse | null>(null);
-  const [guardrailTel, setGuardrailTel] = useState<AwsGuardrailTelemetryResponse | null>(null);
+  //
+  // settle(), not `.catch(() => null)`: a rejected request and a response that
+  // said `live: false` are different findings and the strip renders them
+  // differently ("read failed" vs "not live"). Neither may print a number.
+  const [invRead, setInvRead] = useState<ReadOutcome<AwsInvocationSafetyResponse> | null>(null);
+  const [guardrailRead, setGuardrailRead] = useState<ReadOutcome<AwsGuardrailTelemetryResponse> | null>(null);
+  //
+  // BOTH READS ARE DRIVEN BY THE SELECTOR, and they did not used to be. `timeRange` was
+  // bound to the `<select>` and read NOWHERE else: the two calls hardcoded `7` and `30`
+  // inside a `[]`-deps effect. No interaction was needed to see it — the selector
+  // defaulted to "Last 24 hours" above a 7-day figure and a 30-day figure, with no window
+  // label on any tile. On this estate that printed Total Calls 2,464 (7d) beside PII Block
+  // 8,048 (30d): 3.3x more PII blocks than total calls, arithmetically impossible, under a
+  // badge saying the whole strip is measured.
+  //
+  // Wiring the selector is NOT sufficient on its own, which is why each tile also renders
+  // the `window_days` ITS OWN payload reports. The two endpoints cache independently
+  // (different TTLs) and either may answer for a window other than the one just
+  // requested, so the requested window is not evidence of the window a number covers.
+  //
+  // Both reads are reset to `null` on a window change so the strip returns to "measuring"
+  // instead of holding the previous window's numbers under the new label.
+  const windowDays = promptWindowDays(timeRange);
   useEffect(() => {
-    let cancelled = false;
-    Promise.all([
-      governInvocationSafetyApi.telemetry(7).catch(() => null),
-      governGuardrailsApi.telemetry(30).catch(() => null),
-    ]).then(([inv, gr]) => {
-      if (cancelled) return;
-      setInvSafety(inv);
-      setGuardrailTel(gr);
-    });
-    return () => { cancelled = true; };
-  }, []);
+    // Set each read as it lands rather than awaiting both: the two sources feed
+    // different tiles, so one slow call must not hold the other's numbers back.
+    // No cancel guard — see BedrockManagedAssets.
+    setInvRead(null);
+    setGuardrailRead(null);
+    void settle(governInvocationSafetyApi.telemetry(windowDays)).then(setInvRead);
+    void settle(governGuardrailsApi.telemetry(windowDays)).then(setGuardrailRead);
+  }, [windowDays]);
+
+  const invState = deriveEnvelopeState(invRead);
+  const guardrailState = deriveEnvelopeState(guardrailRead);
 
   const invocations = MOCK_INVOCATIONS;
 
@@ -1983,15 +2373,25 @@ export default function PromptGovernance() {
   // Per-policy guardrail intervention counts (keyword match on policy_type/label).
   // Sums EVERY matching policy row — a keyword set can match more than one Bedrock
   // policy dimension, so taking only the first match would undercount.
-  const policyCount = (keywords: string[]) => {
-    const byPolicy = guardrailTel?.by_policy ?? [];
-    return byPolicy
-      .filter(p => keywords.some(k => p.policy_type?.toLowerCase().includes(k) || p.label?.toLowerCase().includes(k)))
-      .reduce((sum, p) => sum + (p.interventions ?? 0), 0);
-  };
-  const invLive = !!invSafety?.live;
-  const guardrailLive = !!guardrailTel?.live;
+  //
+  // Returns `null` unless the guardrail telemetry was actually measured, so an
+  // unread or non-live response renders an em dash rather than a confident 0.
+  const policyCount = (keywords: string[]): number | null =>
+    measuredNumber(guardrailState, v =>
+      (v.by_policy ?? [])
+        .filter(p => keywords.some(k => p.policy_type?.toLowerCase().includes(k) || p.label?.toLowerCase().includes(k)))
+        .reduce((sum, p) => sum + (p.interventions ?? 0), 0),
+    );
+
+  // Each tile's window comes from the payload that fed it, never from `timeRange`.
+  const invWindow = promptWindowLabel(measuredNumber(invState, v => v.window_days));
+  const guardrailWindow = promptWindowLabel(measuredNumber(guardrailState, v => v.window_days));
+  const invLive = invState.kind === 'measured';
+  const guardrailLive = guardrailState.kind === 'measured';
   const stripLive = invLive || guardrailLive;
+  /** Why a tile has no number, phrased for the tile's own source. */
+  const unmeasuredReason = (state: EnvelopeState<{ live?: boolean; note?: string | null }>): string =>
+    state.kind === 'loading' ? 'measuring' : state.kind === 'failed' ? 'read failed' : 'not live';
 
   const statusConfig: Record<InvocationStatus, { label: string; color: string; iconName: 'check-circle' | 'exclamation-triangle' | 'x-circle' | 'information-circle' }> = {
     passed: { label: 'Passed', color: 'bg-emerald-100 text-emerald-700', iconName: 'check-circle' },
@@ -2011,24 +2411,96 @@ export default function PromptGovernance() {
           <div>
             <div className="flex items-center gap-3">
               <h1 className="text-3xl font-semibold text-slate-900 tracking-tight">Prompt Governance</h1>
-              <CoreBadge pillar="govern" />
+              <CoreBadge module="prompt-governance" />
               {stripLive
-                ? <LiveDataBadge source="Bedrock invocation logs + guardrail telemetry" detail="Total / passed / blocked from CloudWatch model-invocation logs; content, PII, and grounding from Bedrock guardrail telemetry. Flagged and cost remain illustrative." />
+                ? <LiveDataBadge source="Bedrock invocation logs + guardrail telemetry" detail="Every figure in the strip below is measured: total / passed / intervened from CloudWatch model-invocation logs, and content / PII / grounding from Bedrock guardrail per-policy telemetry. A source that did not answer prints an em dash, never a number." />
                 : <MockDataBadge integration="Bedrock Guardrails + Model Invocation Logging" />}
             </div>
             <p className="text-slate-500 mt-1 max-w-2xl">
               Govern every prompt and response — Bedrock guardrails, grounding checks, per-invocation telemetry, and formal verification.
             </p>
+            {/* WHY THIS MODULE HAS NO ACTION, stated on the surface rather than nowhere.
+                A core module is allowed to be read-only, but it has to say so — otherwise
+                "no button" is indistinguishable from "unfinished".
+                Measured 2026-10-31: `/govern/guardrails` is 4 GET and 0 write handlers.
+
+                TWO SEPARATE REASONS, and an earlier draft of this note conflated them
+                into one false claim. Keeping them apart deliberately:
+
+                1. AUTHORING/ATTACHING a guardrail is out of scope. `CreateGuardrail`,
+                   `UpdateGuardrail` and attaching one to an agent all change LIVE
+                   enforcement for every request routed through it — a production
+                   behaviour change that can block legitimate traffic. That needs its own
+                   authorization model, the same reasoning `core/cost_controls.py` gives
+                   for deliberately not building AWS budget ACTIONS.
+
+                2. There is no "test this guardrail now" button, which is the thing a
+                   reader of THIS page would most expect. `core/guardrail_probe_scheduler.py`
+                   states why: a probe run is billable AND it manufactures the very
+                   guardrail CloudWatch events that `/govern/guardrails/telemetry` reports
+                   as fleet activity, so "there must be no URL that runs the suite".
+
+                WHAT THIS PAGE'S FIGURES ARE NOT: the stored probe result. The draft note
+                claimed they were a scheduled sweep served with an age — they are not.
+                This page calls `governGuardrailsApi.telemetry`/`.list`,
+                `governInvocationSafetyApi.telemetry` and `governBedrockAssetsApi.overview`,
+                all LIVE reads. The probe's stored result is served by a different module's
+                endpoint (`/govern/controls/guardrail-efficacy`) and RENDERED somewhere
+                else again — `operations/GuardrailEfficacy.tsx`, the AI Ops "Guardrail
+                Efficacy" tab. Endpoint prefix and rendered location differ here, so do not
+                infer one from the other: a second draft of this note said "surfaced in
+                Controls" on the strength of the URL and was wrong about where a user
+                would look. Verified 2026-10-31 by following `OperationsLanding.tsx:675`. */}
+            {/* AMENDED 2026-11-02. The first version of this paragraph said flatly
+                "There is also no on-demand efficacy test", which conflated THREE separate
+                things and became false the moment the spot check below was wired:
+
+                  CONFIGURATION   create / edit / attach - changes live enforcement for
+                                  every routed request. Still out of scope, still offered
+                                  nowhere. This is what "observe-only" refers to.
+                  SPOT CHECK      one operator-supplied string through an ALREADY-published
+                                  guardrail. Changes no configuration. Now available, and
+                                  it discloses that it bills and moves this page's own
+                                  telemetry.
+                  EFFICACY PROBE  a fixed corpus producing a pass rate that feeds a
+                                  control. Still deliberately unreachable by URL -
+                                  core/guardrail_probe_scheduler.py: "there must be no URL
+                                  that runs the suite".
+
+                Keeping them apart matters because the second and third have the same cost
+                shape and completely different blast radius. */}
+            <p className="text-[11px] text-slate-400 mt-2 max-w-2xl">
+              <span className="font-medium text-slate-500">
+                Observe-only for configuration.
+              </span>{' '}
+              This module reads guardrail configuration and telemetry; it does not create,
+              edit or attach guardrails, because each of those changes live enforcement for
+              every request routed through it. A single <em>spot check</em> against an
+              already-published guardrail is available below and states its own cost. The
+              scheduled efficacy sweep is separate, deliberately has no URL — a corpus run
+              would itself move the guardrail counts reported here — and is shown under{' '}
+              <Link
+                to="/govern/operations/assurance?tab=guardrail-efficacy"
+                className="text-blue-600 hover:text-blue-700 font-medium"
+              >
+                AI Ops → Guardrail Efficacy
+              </Link>
+              .
+            </p>
           </div>
           <div className="flex items-center gap-2">
+            {/* Day-based options only. The old list offered "Last 1 hour", which neither
+                endpoint can express — both take a whole number of DAYS — so that option
+                could never have been honoured even once the selector was wired. */}
             <select
               value={timeRange}
-              onChange={e => setTimeRange(e.target.value as typeof timeRange)}
+              onChange={e => setTimeRange(e.target.value as PromptWindowKey)}
               className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white text-slate-600"
+              title="Drives both strip reads: Bedrock invocation telemetry and guardrail telemetry."
             >
-              <option value="1h">Last 1 hour</option>
-              <option value="24h">Last 24 hours</option>
-              <option value="7d">Last 7 days</option>
+              {PROMPT_WINDOWS.map(w => (
+                <option key={w.key} value={w.key}>{w.label}</option>
+              ))}
             </select>
             <Link to="/secure/guardrails" className="text-xs text-blue-600 hover:text-blue-700 font-medium px-3 py-1.5 bg-blue-50 rounded-lg">
               Configure Guardrails →
@@ -2042,26 +2514,55 @@ export default function PromptGovernance() {
         {/* Live Guardrails from API */}
         <LiveGuardrailsPanel />
 
-        {/* Stats Row */}
-        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-6">
+        {/* Stats Row — MEASURED FIGURES ONLY.
+            This strip used to mix live CloudWatch counts with four numbers derived
+            from the MOCK_INVOCATIONS fixture (Flagged and Cost always, plus Total /
+            Passed / Blocked whenever the live read was unavailable), tagged
+            "illustrative" in 8px grey. A fixture number sitting shoulder to shoulder
+            with a measured one in the page headline reads as measured no matter what
+            the caption says, so the fixture is gone from here entirely: it now lives
+            in the clearly-labelled Worked Example tab. A tile with no measurement
+            prints an em dash and the reason. */}
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-6">
           {[
-            { label: 'Total', value: (invLive && invSafety ? invSafety.total_calls.toLocaleString() : stats.total), color: 'text-slate-800', iconName: 'chart-bar' as const, note: undefined as string | undefined },
-            { label: 'Passed', value: (invLive && invSafety ? Math.max(0, invSafety.total_calls - invSafety.guardrail_intervened).toLocaleString() : stats.passed), color: 'text-emerald-600', iconName: 'check-circle' as const, note: undefined as string | undefined },
-            { label: 'Blocked', value: (invLive && invSafety ? invSafety.guardrail_intervened.toLocaleString() : stats.blocked), color: 'text-rose-600', iconName: 'shield-check' as const, note: undefined as string | undefined },
-            { label: 'Flagged', value: stats.flagged, color: 'text-amber-600', iconName: 'exclamation-triangle' as const, note: stripLive ? 'illustrative' : undefined },
+            { label: 'Total Calls', value: measuredNumber(invState, v => v.total_calls), reason: unmeasuredReason(invState), iconName: 'chart-bar' as const, color: 'text-slate-800', note: undefined as string | undefined, window: invWindow },
+            // "Passed" is total minus intervened, so it is only as measurable as the
+            // intervention count. With `stopReason` absent from the log records that
+            // count is null, and subtracting a null would have rendered EVERY call as
+            // passed — the most flattering possible reading of an unmeasured control.
+            { label: 'Passed', value: measuredNumber(invState, v => v.guardrail_intervened != null ? Math.max(0, v.total_calls - v.guardrail_intervened) : null), reason: unmeasuredReason(invState), iconName: 'check-circle' as const, color: 'text-emerald-600', note: undefined as string | undefined, window: invWindow },
+            { label: 'Intervened', value: measuredNumber(invState, v => v.guardrail_intervened), reason: unmeasuredReason(invState), iconName: 'shield-check' as const, color: 'text-rose-600', note: 'guardrail acted' as string | undefined, window: invWindow },
             // Bedrock's per-policy CloudWatch metrics have no PROMPT_ATTACK breakout — the
             // ContentPolicy dimension bundles prompt attack with hate/violence/insults/etc.
             // Label the tile for what it measures rather than implying an injection-only count.
-            { label: 'Content Filters', value: (guardrailLive ? policyCount(['content']).toLocaleString() : stats.contentFiltered), color: 'text-rose-600', iconName: 'funnel' as const, note: 'incl. prompt attack' as string | undefined },
-            { label: 'PII Block', value: (guardrailLive ? policyCount(['pii', 'sensitive']).toLocaleString() : stats.piiBlocked), color: 'text-purple-600', iconName: 'user' as const, note: undefined as string | undefined },
-            { label: 'Grounding', value: (guardrailLive ? policyCount(['grounding']).toLocaleString() : stats.groundingFailed), color: 'text-amber-600', iconName: 'map-pin' as const, note: undefined as string | undefined },
-            { label: 'Cost', value: `$${stats.totalCost.toFixed(2)}`, color: 'text-slate-600', iconName: 'currency-dollar' as const, note: stripLive ? 'illustrative' : undefined },
+            { label: 'Content Filters', value: policyCount(['content']), reason: unmeasuredReason(guardrailState), iconName: 'funnel' as const, color: 'text-rose-600', note: 'incl. prompt attack' as string | undefined, window: guardrailWindow },
+            { label: 'PII Block', value: policyCount(['pii', 'sensitive']), reason: unmeasuredReason(guardrailState), iconName: 'user' as const, color: 'text-purple-600', note: undefined as string | undefined, window: guardrailWindow },
+            { label: 'Grounding', value: policyCount(['grounding']), reason: unmeasuredReason(guardrailState), iconName: 'map-pin' as const, color: 'text-amber-600', note: undefined as string | undefined, window: guardrailWindow },
           ].map(s => (
             <div key={s.label} className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-3 shadow-sm text-center">
               <div className="flex justify-center mb-0.5"><Icon name={s.iconName} className="w-5 h-5 text-slate-500" /></div>
-              <div className={`text-xl font-bold ${s.color}`}>{s.value}</div>
-              <div className="text-[10px] text-slate-500 uppercase tracking-wide">{s.label}</div>
-              {s.note && <div className="text-[8px] text-slate-400 tracking-wide">{s.note}</div>}
+              {s.value == null ? (
+                <>
+                  <div className="text-xl font-bold text-slate-300">—</div>
+                  <div className="text-[10px] text-slate-500 uppercase tracking-wide">{s.label}</div>
+                  <div className="text-[8px] text-slate-400 tracking-wide">{s.reason}</div>
+                  {/* Even an unmeasured tile names the window it ASKED about, so two
+                      dashes side by side are not read as the same window. */}
+                  <div className="text-[8px] text-slate-400 tracking-wide">{s.window ?? `${windowDays}d requested`}</div>
+                </>
+              ) : (
+                <>
+                  <div className={`text-xl font-bold ${s.color}`}>{s.value.toLocaleString()}</div>
+                  <div className="text-[10px] text-slate-500 uppercase tracking-wide">{s.label}</div>
+                  {/* THE WINDOW, PER TILE, FROM THAT TILE'S OWN PAYLOAD. Without it this
+                      strip showed Total Calls over 7 days beside PII Block over 30, and a
+                      PII count 3.3x the call count read as a defect in the guardrail
+                      rather than in the strip. `null` means the payload named no window,
+                      which is not the same as the window we asked for. */}
+                  <div className="text-[8px] text-slate-400 tracking-wide">{s.window ?? 'window not reported'}</div>
+                  {s.note && <div className="text-[8px] text-slate-400 tracking-wide">{s.note}</div>}
+                </>
+              )}
             </div>
           ))}
         </div>
@@ -2071,11 +2572,14 @@ export default function PromptGovernance() {
           <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
             {[
               { key: 'live', label: 'Live Data', iconName: 'signal' as const },
-              { key: 'invocations', label: 'Invocations', iconName: 'clipboard-list' as const },
+              { key: 'assets', label: 'Managed Assets', iconName: 'rectangle-stack' as const },
               { key: 'agentcore', label: 'AgentCore', iconName: 'cpu-chip' as const },
               { key: 'analytics', label: 'Analytics', iconName: 'chart-bar-square' as const },
-              { key: 'heatmap', label: 'Heat Map', iconName: 'fire' as const },
-              { key: 'scorecard', label: 'Scorecard', iconName: 'chart-bar' as const },
+              // Fixture-backed views, grouped last and named for what they are so
+              // nobody reaches them expecting this account's own traffic.
+              { key: 'invocations', label: 'Worked Example', iconName: 'beaker' as const },
+              { key: 'heatmap', label: 'Heat Map (demo)', iconName: 'fire' as const },
+              { key: 'scorecard', label: 'Scorecard (demo)', iconName: 'chart-bar' as const },
             ].map(v => (
               <button
                 key={v.key}
@@ -2117,7 +2621,42 @@ export default function PromptGovernance() {
 
         {/* View Content */}
         {view === 'invocations' && (
-          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
+          <div className="rounded-xl border-2 border-dashed border-amber-300 bg-amber-50/40 p-4 space-y-3">
+            {/* The seeded invocation table kept its value but not its framing. It was
+                rendered with no badge at all under a tab called "Invocations", which
+                read as this account's own prompt traffic. It survives here because no
+                live AWS source exposes a per-prompt guardrail assessment — Bedrock
+                invocation logging gives aggregates, and the assessment breakdown (which
+                filter fired on which side, at what confidence, with the grounding
+                scores and the reasoning proof) is only visible in a hand-built example.
+                So: retitled, fenced, badged, and placed behind the measured views. */}
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Icon name="beaker" className="w-4 h-4 text-amber-600" />
+                  <span className="text-sm font-semibold text-amber-900">
+                    Worked example — anatomy of a guardrail assessment
+                  </span>
+                  <MockDataBadge integration="Per-invocation guardrail assessments are not exposed by any AWS API" />
+                </div>
+                <p className="text-xs text-amber-800 mt-1 max-w-3xl">
+                  These {stats.total} invocations are <strong>hand-authored teaching fixtures</strong>, not
+                  traffic from this account. They exist to show the full shape of a single
+                  governed call end to end: which input and output filters fired, at what
+                  confidence, the contextual-grounding and relevance scores against their
+                  thresholds, and an Automated Reasoning verdict with its proof trace.
+                  Bedrock&apos;s invocation logging publishes <em>aggregates</em> — it has no
+                  per-prompt assessment record — so this depth is only demonstrable, never
+                  measurable. Open any row to walk the four defence layers.
+                </p>
+                <p className="text-[11px] text-amber-700 mt-1.5">
+                  For this account&apos;s real numbers use <strong>Live Data</strong> (guardrail
+                  telemetry, invocation safety, agent metrics) and the measured strip above.
+                  Nothing on this tab feeds either.
+                </p>
+              </div>
+            </div>
+            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
             <div className="divide-y divide-slate-100">
               {filtered.map(inv => (
                 <div
@@ -2193,6 +2732,7 @@ export default function PromptGovernance() {
                 </div>
               ))}
             </div>
+            </div>
           </div>
         )}
 
@@ -2204,6 +2744,7 @@ export default function PromptGovernance() {
             <LiveAgentMetrics />
           </div>
         )}
+        {view === 'assets' && <BedrockManagedAssets />}
         {view === 'agentcore' && <AgentCoreGovernance />}
         {view === 'analytics' && <PromptAnalytics />}
         {view === 'heatmap' && <ViolationHeatMap />}

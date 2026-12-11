@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aievaldemorunner-fsi"
+version = "0.1.0"
+description = "Evaluation orchestrator for the FSI agent evaluation sample — runs all 7 phases"
+requires-python = ">=3.11"
+# NOTE: the reproducible build installs from requirements.lock (full pinned
+# transitive tree captured from the tested container). These direct deps are
+# pinned to the same validated versions for clarity; requirements.lock is the
+# source of truth for the Docker build.
+dependencies = [
+    # AgentCore + Strands
+    "bedrock-agentcore == 1.20.0",
+    "botocore[crt] == 1.43.64",
+    "strands-agents == 1.50.2",
+    "mcp == 1.29.0",
+    "aws-opentelemetry-distro == 0.19.0",
+
+    # Eval engine core
+    # Matches requirements.lock, which is what the container build installs.
+    "pydantic == 2.13.5",
+    "pyyaml == 6.0.3",
+    "jsonlines == 4.0.0",
+    "pandas == 3.0.5",
+
+    # Metrics (BLEU, ROUGE, F1)
+    "nltk == 3.10.2",
+    "rouge-score == 0.1.2",
+
+    # Safety (toxicity scoring)
+    "detoxify == 0.5.2",
+    "torch == 2.13.0",
+
+    # RAG evaluation (RAGAS)
+    "ragas == 0.4.3",
+    # Pinned to the 0.3 line because RAGAS 0.4.3 top-level-imports
+    # langchain_community.chat_models.vertexai, which langchain-community 0.4.x
+    # removed. See the comment block in requirements.lock before changing this.
+    "langchain-aws == 0.2.27",
+    "langchain-community == 0.3.27",
+    "datasets == 5.0.1",
+
+    # DeepEval (LLM-as-Judge framework)
+    "deepeval == 2.9.3",
+
+    # Telemetry
+    "opentelemetry-sdk == 1.44.0",
+    "opentelemetry-exporter-otlp-proto-http == 1.44.0",
+
+    # Observability (Langfuse)
+    "langfuse == 2.60.10",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]

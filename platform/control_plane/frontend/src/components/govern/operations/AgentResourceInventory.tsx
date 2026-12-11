@@ -18,7 +18,6 @@ import { useState, useMemo, useEffect } from 'react';
 import { Icon } from '../icons';
 import StatCard from '../StatCard';
 import { MockDataBadge, LiveDataBadge } from '../DataSourceIndicator';
-import CoreBadge from '../CoreBadge';
 import Drawer from '../Drawer';
 import { useAgentResourceData, type AgentResourceSummary } from './useReportsLiveData';
 
@@ -248,7 +247,13 @@ interface InventoryAgent {
   vpcEnabled?: boolean;
   modelLabel?: string;
   complianceScore?: number;
-  totalControls: number;
+  /**
+   * Sum of the control dimensions this row actually reported. `undefined` when NONE of the
+   * four answered — which is the normal case for a live-discovered row, where only
+   * `guardrailCount` is retrieved (see AgentResourceSummary in useReportsLiveData).
+   * Optional for the same reason the four dimensions are: 0 would assert "no controls".
+   */
+  totalControls?: number;
   invocations24h?: number;
   interventionRate?: number;
   isLive: boolean;
@@ -284,6 +289,11 @@ function mockProfileToInventory(p: AgentResourceProfile): InventoryAgent {
 }
 
 function liveSummaryToInventory(s: AgentResourceSummary): InventoryAgent {
+  // Only the dimensions this row actually reported. For a live-discovered agent that is
+  // `guardrailCount` alone: policyCount / knowledgeBaseCount / actionGroupCount are set to
+  // `undefined` by the mapper because no discovery call reports them per agent.
+  const retrievedControls = [s.policyCount, s.guardrailCount, s.knowledgeBaseCount, s.actionGroupCount]
+    .filter((n): n is number => n != null);
   return {
     agentId: s.agentId,
     agentName: s.agentName,
@@ -300,9 +310,13 @@ function liveSummaryToInventory(s: AgentResourceSummary): InventoryAgent {
     knowledgeBaseCount: s.knowledgeBaseCount,
     actionGroupCount: s.actionGroupCount,
     modelLabel: s.framework,
-    // Sum only the counts that were actually retrieved. Treating an unretrieved count as 0
-    // silently understated the control total for every live agent.
-    totalControls: (s.policyCount ?? 0) + (s.guardrailCount ?? 0) + (s.knowledgeBaseCount ?? 0) + (s.actionGroupCount ?? 0),
+    // Sum only the counts that were actually retrieved, and stay `undefined` when none of
+    // the four did. The old `?? 0` on all four arms made this a complete-looking census of
+    // a row where three dimensions had never been read, and the "Total Controls" tile
+    // published that sum. A measured 0 on a dimension that DID answer still counts as 0.
+    totalControls: retrievedControls.length > 0
+      ? retrievedControls.reduce((acc, n) => acc + n, 0)
+      : undefined,
     invocations24h: s.invocations24h,
     interventionRate: s.interventionRate,
     // Carried from the summary, not hardcoded. `AgentResourceSummary.isLive` now reflects the
@@ -1708,7 +1722,7 @@ function LiveAgentDetail({ agent }: { agent: InventoryAgent }) {
           <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-700">
             {agent.statusLabel}
           </span>
-          <LiveDataBadge source="Bedrock / AgentCore" />
+          <LiveDataBadge source="Bedrock / AgentCore" live={agent.isLive} />
         </div>
         <h2 className="text-lg font-semibold text-slate-900">{agent.agentName}</h2>
         <p className="text-xs text-slate-500">{agent.description}</p>
@@ -1799,7 +1813,6 @@ export default function AgentResourceInventory() {
   );
 
   const aggregateStats = useMemo(() => {
-    const total = selectedAgents.reduce((acc, a) => acc + a.totalControls, 0);
     const scored = selectedAgents.filter(a => a.complianceScore != null);
     const avgCompliance = scored.length > 0
       ? Math.round(scored.reduce((acc, a) => acc + (a.complianceScore ?? 0), 0) / scored.length)
@@ -1815,6 +1828,10 @@ export default function AgentResourceInventory() {
     const kbs = sumKnown(a => a.knowledgeBaseCount);
     const actionGroups = sumKnown(a => a.actionGroupCount);
     const totalGuardrails = sumKnown(a => a.guardrailCount);
+    // "Total Controls" goes through the same coverage-carrying sum as its three
+    // neighbours. It used to be a bare `reduce` over `a.totalControls` with every
+    // unretrieved dimension counted as 0, so it alone published a complete census.
+    const total = sumKnown(a => a.totalControls);
 
     return {
       total,
@@ -1838,9 +1855,8 @@ export default function AgentResourceInventory() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <CoreBadge pillar="govern" compact />
           {useLive ? (
-            <LiveDataBadge source="Bedrock / AgentCore + Guardrails + Deployments" />
+            <LiveDataBadge source="Bedrock / AgentCore + Guardrails + Deployments" live={useLive} />
           ) : (
             <MockDataBadge integration="Connect to Bedrock APIs for live agent inventory" />
           )}
@@ -1854,7 +1870,15 @@ export default function AgentResourceInventory() {
       {/* Stats */}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-4">
         <StatCard label="Selected Agents" value={selectedAgents.length.toString()} sub={`of ${inventoryAgents.length}`} />
-        <StatCard label="Total Controls" value={aggregateStats.total.toString()} sub="across selected" />
+        {/* Same coverage disclosure as the three per-dimension tiles below. */}
+        <StatCard
+          label="Total Controls"
+          value={aggregateStats.total.known === 0 ? '—' : aggregateStats.total.value.toString()}
+          sub={aggregateStats.total.known === aggregateStats.selectedCount
+            ? 'across selected'
+            : `${aggregateStats.total.known} of ${aggregateStats.selectedCount} reported`}
+          variant={aggregateStats.total.known === 0 ? 'muted' : 'default'}
+        />
         <StatCard
           label="Avg Compliance"
           value={aggregateStats.hasCompliance ? `${aggregateStats.avgCompliance}%` : '—'}
@@ -1933,7 +1957,7 @@ export default function AgentResourceInventory() {
                           {riskConfig.label}
                         </span>
                         <span className="text-[10px] text-slate-400">{agent.agentId}</span>
-                        {agent.isLive && <LiveDataBadge source="Bedrock / AgentCore" />}
+                        {agent.isLive && <LiveDataBadge source="Bedrock / AgentCore" live={agent.isLive} />}
                       </div>
                       <h3 className="text-base font-semibold text-slate-900">{agent.agentName}</h3>
                       <p className="text-xs text-slate-500">{agent.description}</p>

@@ -6,9 +6,17 @@ import axios from 'axios';
 // well-known catalog exists yet). Each row previews what a `SKILL`
 // record in AWS Agent Registry will hold once the backend wrappers land.
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_BASE = import.meta.env.VITE_API_URL || '';
 
-const httpClient = axios.create({ baseURL: API_BASE, headers: { 'Content-Type': 'application/json' } });
+const httpClient = axios.create({
+  // axios has NO default timeout, so without this a hung socket never rejects and
+  // every .catch/honest-degrade branch downstream is unreachable - a page sits on a
+  // skeleton forever rather than showing its error state. 60s matches api/client.ts;
+  // several Govern reads legitimately take tens of seconds, so a tighter value would
+  // turn real slow reads into false failures.
+  timeout: 60_000,
+  baseURL: API_BASE, headers: { 'Content-Type': 'application/json' },
+});
 httpClient.interceptors.request.use((c) => {
   const t = localStorage.getItem('auth_token');
   if (t) c.headers.Authorization = `Bearer ${t}`;

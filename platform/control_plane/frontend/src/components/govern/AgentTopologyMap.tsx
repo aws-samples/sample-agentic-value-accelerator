@@ -1113,7 +1113,20 @@ export default function AgentTopologyMap({ className }: AgentTopologyMapProps) {
           {/* Stats */}
           <div className="border-t border-slate-200 p-4 bg-white">
             <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wide mb-2">Topology Stats</div>
-            <div className="grid grid-cols-2 gap-2 text-center">
+            {/* Three tiles, not four.
+             *
+             * There was an "Errors" tile here, `layoutedNodes.filter(n => n.status
+             * === 'error').length`, which rendered "1 Errors" off a single MOCK_NODES
+             * row whose `status` literal is 'error'. The other three tiles describe
+             * the SHAPE of the graph on screen — how many agents, tools, and A2A
+             * edges this view is drawing — and are true of it whatever its source.
+             * An error count is a different kind of claim: it asserts something is
+             * currently broken in the customer's fleet. The page's Demo badge covers
+             * the former honestly and cannot cover the latter, because a fabricated
+             * operational alarm is read as an alarm, not as a sample. No topology
+             * source here reports agent health, so there is nothing to put back
+             * until one does. */}
+            <div className="grid grid-cols-3 gap-2 text-center">
               <div className="p-2 bg-slate-50 rounded-lg">
                 <div className="text-lg font-bold text-slate-900">{layoutedNodes.filter(n => n.type === 'agent').length}</div>
                 <div className="text-[10px] text-slate-500">Agents</div>
@@ -1125,10 +1138,6 @@ export default function AgentTopologyMap({ className }: AgentTopologyMapProps) {
               <div className="p-2 bg-slate-50 rounded-lg">
                 <div className="text-lg font-bold text-slate-900">{filteredEdges.filter(e => e.type === 'trusts').length}</div>
                 <div className="text-[10px] text-slate-500">A2A Links</div>
-              </div>
-              <div className="p-2 bg-slate-50 rounded-lg">
-                <div className="text-lg font-bold text-slate-900">{layoutedNodes.filter(n => n.status === 'error').length}</div>
-                <div className="text-[10px] text-slate-500">Errors</div>
               </div>
             </div>
           </div>

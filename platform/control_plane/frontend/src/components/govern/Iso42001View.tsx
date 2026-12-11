@@ -18,6 +18,7 @@ import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 import { governConformanceApi, type ConformanceRecord } from '../../api/client';
 import { COMPLIANCE_CENTER_FRAMEWORKS } from './mockData';
+import { checklistCompletenessPct } from './controlBasis';
 import { Icon, type IconName } from './icons';
 import { ComplianceGapGuidanceCompact } from './compliance/ComplianceGapGuidance';
 
@@ -264,21 +265,36 @@ export default function Iso42001View({ embedded = false, onNavigateToProgram }: 
     return { completed, inProgress, notStarted, total, pct: Math.round(weightedProgress) };
   }, []);
 
-  // Compute stats from the framework controls
+  // Compute stats from the framework controls.
+  //
+  // Only `conformancePct` here is derived from CONTROL STATUSES. `certReadinessStats.pct`
+  // above and `certProgress.pct` below are computed from certification STEPS, which are
+  // authored as a fixed list and therefore always have a denominator — they stay plain
+  // numbers deliberately.
   const stats = useMemo(() => {
-    if (!isoFramework) return { total: 0, passed: 0, inProgress: 0, failed: 0, conformancePct: 0 };
+    // `conformancePct: null`, not 0, on the no-framework path too. A framework this view
+    // cannot find is an unanswered question, not an estate that scored zero.
+    if (!isoFramework) return { total: 0, passed: 0, inProgress: 0, failed: 0, conformancePct: null };
     const allControls = isoFramework.categories.flatMap(c => c.controls);
     const total = allControls.length;
     const passed = allControls.filter(c => c.status === 'pass').length;
     const inProgress = allControls.filter(c => c.status === 'in-progress').length;
     const failed = allControls.filter(c => c.status === 'fail').length;
     const notStarted = allControls.filter(c => c.status === 'not-started').length;
-    const applicable = total - notStarted;
-    const conformancePct = applicable > 0 ? Math.round((passed / applicable) * 100) : 0;
+    // NULLABLE via the shared helper, which returns null when nothing was assessed. The
+    // inline `applicable > 0 ? ... : 0` this replaced put a confident 0% on the tile for a
+    // catalog nobody had looked at — indistinguishable from "every assessed control
+    // failed", the strongest failure claim available. Since the seeded statuses all became
+    // `'not-started'` the null arm is the COMMON case on this fallback path.
+    const conformancePct = checklistCompletenessPct(passed, total, notStarted);
     return { total, passed, inProgress, failed, conformancePct };
   }, [isoFramework]);
 
   // Prefer the live conformance record's server-computed figures when present.
+  //
+  // Only the SEEDED arm can go null. `computed.conformance_pct` is a real measurement over
+  // controls the backend holds verdicts for, so a 0 from it is a measured 0 and keeps its
+  // value — the dash belongs to the arm with no denominator, not to a low score.
   const computed = liveConformance?.computed;
   const displayStats = computed
     ? { total: computed.total_controls, passed: computed.passed, inProgress: computed.in_progress, conformancePct: computed.conformance_pct }
@@ -362,7 +378,33 @@ export default function Iso42001View({ embedded = false, onNavigateToProgram }: 
         <StatCard label="Clause Requirements" value={displayStats.total} />
         <StatCard label="Compliant" value={displayStats.passed} variant="success" />
         <StatCard label="In Progress" value={displayStats.inProgress} variant="warning" />
-        <StatCard label="Conformance" value={`${displayStats.conformancePct}%`} variant="info" sub={computed ? 'server-computed, excl. N/A' : 'excl. not started'} />
+        {/* `=== null` FIRST, before any numeric branch. `null` is not a small number here:
+            `${null}%` prints the literal "null%", and the `: 0` fallback this replaced
+            printed a confident blue 0%. A measured 0 — including a server-computed 0 —
+            still prints `0%` in the info variant; only the unmeasured case becomes a dash.
+            Cert Progress beside it is unaffected: its denominator is the authored step
+            list, so it always has one. */}
+        <StatCard
+          label="Conformance"
+          value={
+            displayStats.conformancePct === null
+              ? (
+                <span
+                  className="text-slate-400"
+                  title={`0 of ${displayStats.total} controls assessed — nothing to score. Not assessed is not the same as failing.`}
+                >
+                  —
+                </span>
+              )
+              : `${displayStats.conformancePct}%`
+          }
+          variant={displayStats.conformancePct === null ? 'muted' : 'info'}
+          sub={
+            displayStats.conformancePct === null
+              ? `0 of ${displayStats.total} assessed`
+              : computed ? 'server-computed, excl. N/A' : 'excl. not started'
+          }
+        />
         <StatCard label="Cert Progress" value={`${certProgress.pct}%`} variant="info" sub={`${certProgress.complete}/${certProgress.total} steps`} />
       </div>
 

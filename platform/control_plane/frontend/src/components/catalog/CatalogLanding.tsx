@@ -2,12 +2,18 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import axios from 'axios';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_BASE = import.meta.env.VITE_API_URL || '';
 
 // Local axios instance that mirrors the request interceptor in src/api/client.ts.
 // Raw fetch() bypasses auth headers and returns 401 against the RBAC-protected
 // backend. See harness/api.ts for the same fix.
 const httpClient = axios.create({
+  // axios has NO default timeout, so without this a hung socket never rejects and
+  // every .catch/honest-degrade branch downstream is unreachable - a page sits on a
+  // skeleton forever rather than showing its error state. 60s matches api/client.ts;
+  // several Govern reads legitimately take tens of seconds, so a tighter value would
+  // turn real slow reads into false failures.
+  timeout: 60_000,
   baseURL: API_BASE,
   headers: { 'Content-Type': 'application/json' },
 });

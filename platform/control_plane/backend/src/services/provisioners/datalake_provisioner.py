@@ -12,7 +12,12 @@ import time
 import boto3
 from botocore.exceptions import ClientError
 
+from typing import Optional
+
+from core.aws_paging import paginate_bounded
 from core.config import settings
+from core import aws_clients
+from core.use_case_scope import scope_tags
 from services.knowledge_service import KnowledgeService
 
 logger = logging.getLogger(__name__)
@@ -25,10 +30,10 @@ class DataLakeProvisioner:
 
     def __init__(self, knowledge_svc: KnowledgeService):
         self.svc = knowledge_svc
-        self.iam = boto3.client("iam", region_name=settings.AWS_REGION)
-        self.lf = boto3.client("lakeformation", region_name=settings.AWS_REGION)
-        self.agentcore = boto3.client("bedrock-agentcore-control", region_name=settings.AWS_REGION)
-        self.sts = boto3.client("sts", region_name=settings.AWS_REGION)
+        self.iam = aws_clients.client("iam", settings.AWS_REGION)
+        self.lf = aws_clients.client("lakeformation", settings.AWS_REGION)
+        self.agentcore = aws_clients.client("bedrock-agentcore-control", settings.AWS_REGION)
+        self.sts = aws_clients.client("sts", settings.AWS_REGION)
         self.account_id = self.sts.get_caller_identity()["Account"]
 
     def _resource_name(self, registration_id: str) -> str:
@@ -59,7 +64,10 @@ class DataLakeProvisioner:
 
             # Step 3: AgentCore Runtime
             logger.info(f"[{registration_id}] Step 3: Ensuring AgentCore Runtime")
-            runtime_id, runtime_arn = self._ensure_runtime(name, role_arn, databases, athena_workgroup)
+            runtime_id, runtime_arn = self._ensure_runtime(
+                name, role_arn, databases, athena_workgroup,
+                scope_use_case_id=config.get("scope_use_case_id"),
+            )
             self.svc.update_status(registration_id, "PROVISIONING", runtime_id=runtime_id)
 
             # Wait for Runtime to become READY
@@ -286,10 +294,16 @@ class DataLakeProvisioner:
     # Step 3: AgentCore Runtime
     # -------------------------------------------------------------------------
 
-    def _ensure_runtime(self, name: str, role_arn: str, databases: list[str], workgroup: str) -> tuple[str, str]:
+    def _ensure_runtime(self, name: str, role_arn: str, databases: list[str], workgroup: str,
+                        scope_use_case_id: Optional[str] = None) -> tuple[str, str]:
         """Create Runtime. Returns (runtime_id, runtime_arn)."""
         # AgentCore names: alphanumeric + underscores only
         runtime_name = name.replace("-", "_") + "_runtime"
+
+        # Scope attribution AT CREATION - see the matching comment in kb_provisioner.
+        # Empty map when the registration declared no use case; the API rejects
+        # `tags={}`, so the splat is conditional rather than unconditional.
+        tags = scope_tags(scope_use_case_id)
 
         try:
             resp = self.agentcore.create_agent_runtime(
@@ -308,20 +322,46 @@ class DataLakeProvisioner:
                     "GLUE_DATABASES": ",".join(databases),
                     "ATHENA_WORKGROUP": workgroup,
                 },
+                **({"tags": tags} if tags else {}),
             )
             return resp["agentRuntimeId"], resp["agentRuntimeArn"]
         except ClientError as e:
             if "ConflictException" in str(e) or "already exists" in str(e).lower():
-                # Already exists — list and find it
-                resp = self.agentcore.list_agent_runtimes()
-                for rt in resp.get("agentRuntimes", []):
+                # Already exists — page the list and find it. See the identical fix and
+                # reasoning in `kb_provisioner._ensure_runtime`: the replaced bare
+                # `list_agent_runtimes()` read one default-size page (**10** against this
+                # account on 2026-11-12, true count **31**), so a runtime past page one
+                # failed the provision with a message asserting it was absent when AWS had
+                # just said it exists.
+                page = paginate_bounded(
+                    self.agentcore, "list_agent_runtimes", "agentRuntimes"
+                )
+                for rt in page.items:
                     if rt.get("agentRuntimeName") == runtime_name:
                         return rt["agentRuntimeId"], rt["agentRuntimeArn"]
-                raise RuntimeError(f"Runtime {runtime_name} exists but not found in list")
+                if page.failed or page.truncated or page.timed_out:
+                    raise RuntimeError(
+                        f"Runtime {runtime_name} exists per AWS, but the runtime list could not be "
+                        f"read completely (failed={page.failed} truncated={page.truncated} "
+                        f"timed_out={page.timed_out}, {len(page.items)} seen): {page.error or 'bounded walk'}"
+                    )
+                raise RuntimeError(
+                    f"Runtime {runtime_name} exists per AWS, but was absent from a complete "
+                    f"list of {len(page.items)} runtimes"
+                )
             raise
 
-    def _wait_for_runtime(self, runtime_id: str, timeout: int = 120) -> None:
-        """Poll until runtime status is READY."""
+    def _wait_for_runtime(self, runtime_id: str, timeout: int = 600) -> None:
+        """Poll until runtime status is READY.
+
+        AgentCore Runtime first-pull cold start measured at ~3m against this account on
+        2026-12-10 (b24ffc6b: 183s, 38372510: 183s, c4691683: 198s). 120s was failing the
+        provision on every retry despite the runtime ultimately reaching READY. 600s gives
+        3x headroom over the observed p100 - three datapoints from one deploy do not pin
+        variance, so a cold ECR pull or busy fleet host could push a minute further. The
+        caller runs on a background thread (routes/knowledge.py), so an extra few minutes
+        of patience costs nothing; a missed READY re-fails the record.
+        """
         start = time.time()
         while time.time() - start < timeout:
             resp = self.agentcore.get_agent_runtime(agentRuntimeId=runtime_id)

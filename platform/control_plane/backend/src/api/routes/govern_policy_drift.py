@@ -11,7 +11,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.rbac import Role, require_role
 from models.govern_policy_drift import (
     DriftAnalysisResponse,
@@ -31,19 +31,47 @@ router = APIRouter(prefix="/govern/policy-drift", tags=["govern-policy-drift"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_policy_drift", region_scope.SINGLE_REGION, prefix="/govern/policy-drift")
 
-_svc: Optional[GovernPolicyDriftService] = None
-
 
 def get_service() -> GovernPolicyDriftService:
-    global _svc
-    if _svc is None:
-        _svc = GovernPolicyDriftService()
-    return _svc
+    def _build() -> GovernPolicyDriftService:
+        return GovernPolicyDriftService()
+
+    return aws_clients.process_cached("govern_policy_drift:get_service", _build)
 
 
+#: Default analysis window, in hours. ONE constant for every route here, because three
+#: routes previously carried the literal `24` and a default that drifts between sibling
+#: endpoints is how two surfaces come to disagree about the same question.
+#:
+#: WHY 6 AND NOT 24, measured against the live demo account 2026-11-19:
+#:
+#:     window   live   elapsed   events   outcome
+#:        3h    True     13.3s     1688   fully measured
+#:        6h    True     26.3s     2528   fully measured
+#:       24h   False     61.5s        -   UNMEASURED, 6400 events DISCARDED
+#:
+#: At 24h, `bedrock.amazonaws.com` exhausts both the 120-page bound AND the 60s budget,
+#: so the service correctly refuses to analyse a partial window and the whole surface
+#: reports `live: false`. That is honest and useless: four routes return nothing.
+#:
+#: RAISING THE BOUND DOES NOT FIX IT. The complete walk runs at ~2.44 pages/s, so the
+#: >120 pages this account needs would take over two minutes -- longer than any sync
+#: handler should hold a threadpool token, and this account is 3x busier than the one the
+#: bound was originally measured against (38 pages / 1859 events for 24h).
+#:
+#: So the choice is between a measured 6h window and an unmeasured 24h one, and a
+#: completely-measured short window is worth more than a long window nobody can trust.
+#: 24h remains REACHABLE -- `?hours=24` still works and still degrades honestly -- it is
+#: simply no longer the default that decides whether the surface has anything to say.
+_DEFAULT_WINDOW_H = 6
+
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/analyze", response_model=DriftAnalysisResponse)
-async def analyze_drift(
-    hours: int = Query(24, ge=1, le=168, description="Hours of activity to analyze"),
+def analyze_drift(
+    hours: int = Query(_DEFAULT_WINDOW_H, ge=1, le=168, description="Hours of activity to analyze"),
     _=Depends(require_role(Role.VIEWER)),
 ):
     """Analyze policy-reality drift.
@@ -62,8 +90,8 @@ async def analyze_drift(
 
 
 @router.get("/summary", response_model=DriftSummaryResponse)
-async def get_drift_summary(
-    hours: int = Query(24, ge=1, le=168, description="Hours of activity to summarize"),
+def get_drift_summary(
+    hours: int = Query(_DEFAULT_WINDOW_H, ge=1, le=168, description="Hours of activity to summarize"),
     _=Depends(require_role(Role.VIEWER)),
 ):
     """Get aggregated drift statistics.
@@ -81,7 +109,7 @@ async def get_drift_summary(
 
 
 @router.get("/findings", response_model=DriftFindingsListResponse)
-async def list_findings(
+def list_findings(
     drift_type: Optional[DriftType] = Query(None, description="Filter by drift type"),
     severity: Optional[DriftSeverity] = Query(None, description="Filter by severity"),
     resolved: Optional[bool] = Query(None, description="Filter by resolved status"),
@@ -103,7 +131,7 @@ async def list_findings(
 
 
 @router.post("/findings/{finding_id}/resolve", response_model=PolicyDriftFinding)
-async def resolve_finding(
+def resolve_finding(
     finding_id: str,
     request: Optional[ResolveFindingRequest] = None,
     _=Depends(require_role(Role.OPERATOR)),
@@ -129,8 +157,8 @@ async def resolve_finding(
 
 
 @router.get("/offenders", response_model=WorstOffendersResponse)
-async def get_worst_offenders(
-    hours: int = Query(24, ge=1, le=168, description="Hours of activity to analyze"),
+def get_worst_offenders(
+    hours: int = Query(_DEFAULT_WINDOW_H, ge=1, le=168, description="Hours of activity to analyze"),
     limit: int = Query(10, ge=1, le=50, description="Maximum offenders to return"),
     _=Depends(require_role(Role.VIEWER)),
 ):

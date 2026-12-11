@@ -16,6 +16,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from core.ttl_cache import get_or_load
 from core.security_utils import mask_account_id
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ class GovernSecurityLakeService:
 
     def _get_client(self):
         if self._client is None:
-            self._client = boto3.client("securitylake", region_name=self.region)
+            self._client = aws_clients.client("securitylake", self.region)
         return self._client
 
     def list_data_lakes(self) -> dict[str, Any]:

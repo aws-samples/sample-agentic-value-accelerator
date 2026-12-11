@@ -93,17 +93,17 @@ Environment:
 **Severity:** MEDIUM (but P0 because it blocks portability for public repo)  
 **Pillar:** Operational Excellence  
 **File(s):** `deploy/pipeline/template-cfn.yaml:47`, `deploy/own-backend/runtime-template.yaml`  
-**What's wrong:** Account ID `548509140218` is hardcoded, making templates non-portable and leaking internal information.  
+**What's wrong:** Account ID `<DEMO_ACCOUNT_ID>` is hardcoded, making templates non-portable and leaking internal information.  
 **Fix:**  
-Search all YAML/JSON files for `548509140218` and replace with `!Ref AWS::AccountId` (in CFN) or `${AWS::AccountId}` (in !Sub strings):
+Search all YAML/JSON files for `<DEMO_ACCOUNT_ID>` and replace with `!Ref AWS::AccountId` (in CFN) or `${AWS::AccountId}` (in !Sub strings):
 ```yaml
 # Before:
-Resource: 'arn:aws:s3:::kyc-demo-548509140218-*'
+Resource: 'arn:aws:s3:::kyc-demo-<DEMO_ACCOUNT_ID>-*'
 # After:
 Resource: !Sub 'arn:aws:s3:::kyc-demo-${AWS::AccountId}-*'
 ```
 For non-CFN files (scripts, configs), use environment variables or SSM parameters.  
-**Validation:** `grep -r "548509140218" deploy/` returns zero matches. Deploy successfully to a different account.  
+**Validation:** `grep -r "<DEMO_ACCOUNT_ID>" deploy/` returns zero matches. Deploy successfully to a different account.  
 **Effort:** Low
 
 ---
@@ -960,7 +960,7 @@ Optimal execution order to minimize context switches and batch related changes.
 ### Session 1: Security & Compliance Sweep (Files: CFN templates)
 **Time estimate:** 1.5 hours
 
-1. **OPS-MRI-1** — Find/replace `548509140218` → `${AWS::AccountId}` across all templates
+1. **OPS-MRI-1** — Find/replace `<DEMO_ACCOUNT_ID>` → `${AWS::AccountId}` across all templates
 2. **SEC-MRI-3** — Replace email in `billing-alarm.yaml` with CFN parameter
 3. **SEC-HRI-4** — Scope CodeBuild IAM in `pipeline/template-cfn.yaml`
 4. **SEC-MRI-2** — Remove `DeleteItem` from HITL audit table policy in `hitl/template-cfn.yaml`

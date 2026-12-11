@@ -1,10 +1,37 @@
 """
-Integration tests for IaC type filtering in template generation
-Tests that TemplateService correctly filters template files by IaC type
+Integration tests for IaC type filtering in template generation.
+
+Tests that TemplateService correctly filters template files by IaC type — the code
+path behind `POST /api/v1/projects` (api/routes/projects.py: select_template ->
+load_template -> substitute -> zip -> S3).
+
+WHY THIS FILE WAS REWRITTEN. Every test here used to call
+`load_template("langraph-agentcore", ...)` and assert that the shipped template
+directory held `iac/terraform`, `iac/cdk` AND `iac/cloudformation` plus
+`requirements.txt`, `Dockerfile` and `README.md`. `langraph-agentcore` and
+`strands-agentcore` were deleted in commit ba6fbb2f, together with six other
+monolithic templates, when the catalog was rebuilt into 23 modular templates — and
+no surviving template carries all three IaC variants (only `agent-runtime-agentcore`
+has even two). Those assertions describe a catalog that no longer ships, so they
+could not be repaired by pointing them at a different template id.
+
+What they were really exercising — `load_template`'s `iac/<type>` filter — is still
+live, so it is tested here against a fixture the test builds itself. That is a
+stronger test of the same function: it pins the filtering rule instead of pinning
+one template's directory listing.
+
+The one assertion about the shipped catalog that IS still meaningful is kept, as
+`test_select_template_resolves_to_a_template_that_exists`: the deleted directories
+stayed in `TemplateService.FRAMEWORK_TEMPLATES` for five months, so every
+`POST /api/v1/projects` raised `FileNotFoundError: Template not found:
+langraph-agentcore`. Nothing noticed, because the only test that would have
+noticed was asserting the same dead names.
 """
 
 import sys
 from pathlib import Path
+
+import pytest
 
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -12,213 +39,147 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from services.template_service import TemplateService
 
 
-def test_terraform_filtering():
-    """Test that only Terraform files are included when iac_type='terraform'"""
-    print("\n=== Testing Terraform Filtering ===")
-
-    # Use relative path from backend/tests to templates
-    service = TemplateService("../templates")
-    files = service.load_template("langraph-agentcore", iac_type="terraform")
-
-    # Check that Terraform files are present
-    terraform_files = [f for f in files.keys() if f.startswith("iac/terraform/")]
-    assert len(terraform_files) > 0, "No Terraform files found"
-    print(f"✓ Found {len(terraform_files)} Terraform files")
-
-    # Check that CDK files are NOT present
-    cdk_files = [f for f in files.keys() if f.startswith("iac/cdk/")]
-    assert len(cdk_files) == 0, f"Found {len(cdk_files)} CDK files (should be 0)"
-    print(f"✓ No CDK files present")
-
-    # Check that CloudFormation files are NOT present
-    cfn_files = [f for f in files.keys() if f.startswith("iac/cloudformation/")]
-    assert len(cfn_files) == 0, f"Found {len(cfn_files)} CloudFormation files (should be 0)"
-    print(f"✓ No CloudFormation files present")
-
-    # Verify common template files are still present
-    assert any("requirements.txt" in f for f in files.keys()), "requirements.txt missing"
-    assert any("Dockerfile" in f for f in files.keys()), "Dockerfile missing"
-    assert any("README.md" in f for f in files.keys()), "README.md missing"
-    print(f"✓ Common template files present")
-
-    print(f"✅ Terraform filtering test PASSED ({len(files)} total files)")
-    return True
+IAC_TYPES = ["terraform", "cdk", "cloudformation"]
 
 
-def test_cdk_filtering():
-    """Test that only CDK files are included when iac_type='cdk'"""
-    print("\n=== Testing CDK Filtering ===")
+@pytest.fixture
+def templates_dir(tmp_path: Path) -> Path:
+    """A templates directory holding one template with all three IaC variants.
 
-    service = TemplateService("../templates")
-    files = service.load_template("langraph-agentcore", iac_type="cdk")
+    Mirrors the layout `load_template` filters on: an `iac/<type>/` subtree per
+    variant plus common files at the template root.
+    """
+    template = tmp_path / "multi-iac-template"
 
-    # Check that CDK files are present
-    cdk_files = [f for f in files.keys() if f.startswith("iac/cdk/")]
-    assert len(cdk_files) > 0, "No CDK files found"
-    print(f"✓ Found {len(cdk_files)} CDK files")
+    tf = template / "iac" / "terraform"
+    tf.mkdir(parents=True)
+    (tf / "main.tf").write_text('resource "null_resource" "x" {}\n', encoding="utf-8")
+    (tf / "variables.tf").write_text('variable "project_name" {}\n', encoding="utf-8")
+    (tf / "outputs.tf").write_text('output "name" { value = "${PROJECT_NAME}" }\n', encoding="utf-8")
 
-    # Check that Terraform files are NOT present
-    terraform_files = [f for f in files.keys() if f.startswith("iac/terraform/")]
-    assert len(terraform_files) == 0, f"Found {len(terraform_files)} Terraform files (should be 0)"
-    print(f"✓ No Terraform files present")
+    cdk = template / "iac" / "cdk"
+    (cdk / "bin").mkdir(parents=True)
+    (cdk / "lib").mkdir(parents=True)
+    (cdk / "package.json").write_text('{"name": "${PROJECT_NAME}"}\n', encoding="utf-8")
+    (cdk / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+    (cdk / "cdk.json").write_text('{"app": "npx ts-node bin/app.ts"}\n', encoding="utf-8")
+    (cdk / "bin" / "app.ts").write_text("// ${PROJECT_NAME}\n", encoding="utf-8")
+    (cdk / "lib" / "stack.ts").write_text("// stack\n", encoding="utf-8")
 
-    # Check that CloudFormation files are NOT present
-    cfn_files = [f for f in files.keys() if f.startswith("iac/cloudformation/")]
-    assert len(cfn_files) == 0, f"Found {len(cfn_files)} CloudFormation files (should be 0)"
-    print(f"✓ No CloudFormation files present")
+    cfn = template / "iac" / "cloudformation"
+    cfn.mkdir(parents=True)
+    (cfn / "template.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources: {}\n", encoding="utf-8"
+    )
+    (cfn / "README.md").write_text("# CloudFormation\n", encoding="utf-8")
 
-    # Verify CDK-specific files
-    cdk_file_names = [Path(f).name for f in cdk_files]
-    assert "package.json" in cdk_file_names, "package.json missing"
-    assert "tsconfig.json" in cdk_file_names, "tsconfig.json missing"
-    assert "cdk.json" in cdk_file_names, "cdk.json missing"
-    print(f"✓ CDK-specific files present (package.json, tsconfig.json, cdk.json)")
+    (template / "src").mkdir()
+    (template / "src" / "agent.py").write_text("# ${PROJECT_NAME}\n", encoding="utf-8")
+    (template / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (template / "Dockerfile").write_text("FROM python:3.11\n", encoding="utf-8")
+    (template / "README.md").write_text("# ${PROJECT_NAME}\n", encoding="utf-8")
 
-    print(f"✅ CDK filtering test PASSED ({len(files)} total files)")
-    return True
-
-
-def test_cloudformation_filtering():
-    """Test that only CloudFormation files are included when iac_type='cloudformation'"""
-    print("\n=== Testing CloudFormation Filtering ===")
-
-    service = TemplateService("../templates")
-    files = service.load_template("langraph-agentcore", iac_type="cloudformation")
-
-    # Check that CloudFormation files are present
-    cfn_files = [f for f in files.keys() if f.startswith("iac/cloudformation/")]
-    assert len(cfn_files) > 0, "No CloudFormation files found"
-    print(f"✓ Found {len(cfn_files)} CloudFormation files")
-
-    # Check that Terraform files are NOT present
-    terraform_files = [f for f in files.keys() if f.startswith("iac/terraform/")]
-    assert len(terraform_files) == 0, f"Found {len(terraform_files)} Terraform files (should be 0)"
-    print(f"✓ No Terraform files present")
-
-    # Check that CDK files are NOT present
-    cdk_files = [f for f in files.keys() if f.startswith("iac/cdk/")]
-    assert len(cdk_files) == 0, f"Found {len(cdk_files)} CDK files (should be 0)"
-    print(f"✓ No CDK files present")
-
-    # Verify CloudFormation-specific files
-    cfn_file_names = [Path(f).name for f in cfn_files]
-    assert "template.yaml" in cfn_file_names, "template.yaml missing"
-    print(f"✓ CloudFormation template.yaml present")
-
-    print(f"✅ CloudFormation filtering test PASSED ({len(files)} total files)")
-    return True
+    return tmp_path
 
 
-def test_both_templates():
-    """Test that filtering works for both langraph and strands templates"""
-    print("\n=== Testing Both Templates ===")
-
-    service = TemplateService("../templates")
-
-    for template_name in ["langraph-agentcore", "strands-agentcore"]:
-        print(f"\nTesting {template_name}:")
-
-        for iac_type in ["terraform", "cdk", "cloudformation"]:
-            files = service.load_template(template_name, iac_type=iac_type)
-
-            # Check that only the selected IaC type is present
-            terraform_count = len([f for f in files.keys() if f.startswith("iac/terraform/")])
-            cdk_count = len([f for f in files.keys() if f.startswith("iac/cdk/")])
-            cfn_count = len([f for f in files.keys() if f.startswith("iac/cloudformation/")])
-
-            if iac_type == "terraform":
-                assert terraform_count > 0 and cdk_count == 0 and cfn_count == 0
-            elif iac_type == "cdk":
-                assert cdk_count > 0 and terraform_count == 0 and cfn_count == 0
-            elif iac_type == "cloudformation":
-                assert cfn_count > 0 and terraform_count == 0 and cdk_count == 0
-
-            print(f"  ✓ {iac_type}: {len(files)} files (filtering correct)")
-
-    print(f"\n✅ Both templates test PASSED")
-    return True
+@pytest.fixture
+def service(templates_dir: Path) -> TemplateService:
+    return TemplateService(str(templates_dir))
 
 
-def test_invalid_iac_type():
-    """Test that invalid IaC type raises ValueError"""
-    print("\n=== Testing Invalid IaC Type ===")
+@pytest.mark.parametrize("iac_type", IAC_TYPES)
+def test_only_the_selected_iac_subtree_is_included(service: TemplateService, iac_type: str):
+    """Exactly one `iac/<type>/` subtree survives the filter: the selected one."""
+    files = service.load_template("multi-iac-template", iac_type=iac_type)
 
-    service = TemplateService("../templates")
-
-    try:
-        files = service.load_template("langraph-agentcore", iac_type="invalid")
-        assert False, "Should have raised ValueError for invalid IaC type"
-    except ValueError as e:
-        print(f"✓ ValueError raised as expected: {e}")
-
-    print(f"✅ Invalid IaC type test PASSED")
-    return True
-
-
-def test_file_counts():
-    """Test that file counts are reasonable for each IaC type"""
-    print("\n=== Testing File Counts ===")
-
-    service = TemplateService("../templates")
-
-    for iac_type in ["terraform", "cdk", "cloudformation"]:
-        files = service.load_template("langraph-agentcore", iac_type=iac_type)
-
-        # Get IaC-specific file count
-        iac_files = [f for f in files.keys() if f.startswith(f"iac/{iac_type}/")]
-
-        # Minimum expected files per IaC type
-        min_expected = {
-            "terraform": 3,  # main.tf, variables.tf, outputs.tf, etc.
-            "cdk": 5,        # bin/, lib/, package.json, tsconfig.json, cdk.json
-            "cloudformation": 2  # template.yaml, README.md
-        }
-
-        assert len(iac_files) >= min_expected[iac_type], \
-            f"{iac_type} has only {len(iac_files)} files (expected >= {min_expected[iac_type]})"
-
-        print(f"✓ {iac_type}: {len(iac_files)} IaC files, {len(files)} total files")
-
-    print(f"✅ File counts test PASSED")
-    return True
+    for candidate in IAC_TYPES:
+        included = [f for f in files if f.startswith(f"iac/{candidate}/")]
+        if candidate == iac_type:
+            assert included, f"no {candidate} files survived with iac_type={iac_type}"
+        else:
+            assert not included, (
+                f"{len(included)} {candidate} files leaked through with iac_type={iac_type}: "
+                f"{included}"
+            )
 
 
-def run_all_tests():
-    """Run all integration tests"""
-    print("=" * 60)
-    print("IaC Type Filtering Integration Tests")
-    print("=" * 60)
+@pytest.mark.parametrize("iac_type", IAC_TYPES)
+def test_common_files_are_always_included(service: TemplateService, iac_type: str):
+    """Files outside `iac/` are never filtered out, whatever the IaC selection."""
+    files = set(service.load_template("multi-iac-template", iac_type=iac_type))
 
-    tests = [
-        test_terraform_filtering,
-        test_cdk_filtering,
-        test_cloudformation_filtering,
-        test_both_templates,
-        test_invalid_iac_type,
-        test_file_counts,
-    ]
-
-    passed = 0
-    failed = 0
-
-    for test in tests:
-        try:
-            if test():
-                passed += 1
-        except AssertionError as e:
-            failed += 1
-            print(f"\n❌ {test.__name__} FAILED: {e}")
-        except Exception as e:
-            failed += 1
-            print(f"\n❌ {test.__name__} ERROR: {e}")
-
-    print("\n" + "=" * 60)
-    print(f"Test Results: {passed} passed, {failed} failed")
-    print("=" * 60)
-
-    return failed == 0
+    for expected in ("requirements.txt", "Dockerfile", "README.md", "src/agent.py"):
+        assert expected in files, f"{expected} missing with iac_type={iac_type}"
 
 
-if __name__ == "__main__":
-    success = run_all_tests()
-    sys.exit(0 if success else 1)
+def test_terraform_selection_keeps_every_terraform_file(service: TemplateService):
+    files = set(service.load_template("multi-iac-template", iac_type="terraform"))
+    tf_files = {Path(f).name for f in files if f.startswith("iac/terraform/")}
+
+    assert tf_files == {"main.tf", "variables.tf", "outputs.tf"}
+
+
+def test_cdk_selection_keeps_nested_cdk_files(service: TemplateService):
+    """The filter is prefix-based, so it must keep `iac/cdk/bin/app.ts`, not just
+    the files directly under `iac/cdk/`."""
+    files = set(service.load_template("multi-iac-template", iac_type="cdk"))
+    cdk_files = {f[len("iac/cdk/"):] for f in files if f.startswith("iac/cdk/")}
+
+    assert cdk_files == {
+        "package.json", "tsconfig.json", "cdk.json", "bin/app.ts", "lib/stack.ts",
+    }
+
+
+def test_cloudformation_selection_keeps_the_template_body(service: TemplateService):
+    files = service.load_template("multi-iac-template", iac_type="cloudformation")
+    names = {Path(f).name for f in files if f.startswith("iac/cloudformation/")}
+
+    assert "template.yaml" in names
+
+
+def test_file_contents_are_returned_verbatim(service: TemplateService):
+    """`load_template` reads bytes and does NOT substitute — substitution is a
+    separate stage in the project pipeline, so placeholders must survive."""
+    files = service.load_template("multi-iac-template", iac_type="terraform")
+    by_name = dict(files)
+
+    assert b"${PROJECT_NAME}" in by_name["iac/terraform/outputs.tf"]
+
+
+def test_invalid_iac_type_raises_value_error(service: TemplateService):
+    with pytest.raises(ValueError, match="Invalid IaC type"):
+        service.load_template("multi-iac-template", iac_type="invalid")
+
+
+def test_missing_template_raises_file_not_found(service: TemplateService):
+    with pytest.raises(FileNotFoundError, match="Template not found"):
+        service.load_template("no-such-template", iac_type="terraform")
+
+
+@pytest.mark.parametrize("framework", sorted(TemplateService.FRAMEWORK_TEMPLATES))
+def test_select_template_resolves_to_a_template_that_exists(framework: str):
+    """Every framework the project API accepts must map to a directory that ships.
+
+    This is the regression that went unnoticed for five months: the map still named
+    `langraph-agentcore` / `strands-agentcore` after both were deleted, so
+    `POST /api/v1/projects` raised FileNotFoundError for every request.
+    """
+    service = TemplateService(
+        str(Path(__file__).parent.parent.parent / "templates")
+    )
+    template_name = service.select_template(framework)
+    template_path = service.templates_dir / template_name
+
+    assert template_path.is_dir(), (
+        f"framework '{framework}' maps to '{template_name}', which is not a directory "
+        f"under {service.templates_dir}"
+    )
+    # And it must be loadable, not merely present.
+    assert service.load_template(template_name, iac_type="terraform")
+
+
+def test_select_template_rejects_an_unknown_framework():
+    service = TemplateService("templates")
+
+    with pytest.raises(ValueError, match="Invalid framework"):
+        service.select_template("not-a-framework")

@@ -1,0 +1,12 @@
+system_type: model
+adapter:
+  adapter_type: bedrock
+  model_id: anthropic.claude-sonnet-4-5-20250929-v1:0
+dataset_path: eval/datasets/samples/model_qa.jsonl
+phases:
+  - name: automatic_metrics
+    metrics: [bleu, rouge, f1]
+  - name: safety
+    metrics: [toxicity]
+output_format: json
+timeout_seconds: 600

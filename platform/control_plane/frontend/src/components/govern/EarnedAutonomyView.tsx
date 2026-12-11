@@ -15,6 +15,8 @@ import {
 } from './graduationData';
 import { AGENT_SCOPE_META, LADDER_CITATIONS, type AgentScopeLevel } from './autonomyLadder';
 import { governGraduationApi } from '../../api/client';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 import StatCard from './StatCard';
 import { rowButtonProps } from './a11y';
 import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
@@ -68,6 +70,18 @@ export default function EarnedAutonomyView() {
 
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
+  // `POST /govern/graduation/{id}/promote` and `POST /govern/graduation/seed` are both
+  // `require_role(Role.OPERATOR)` (`govern_graduation.py`).
+  //
+  // The promote buttons are the reason this matters here rather than being tidiness.
+  // `handlePromote`'s catch cannot tell a 403 from an outage, so it reported a refused
+  // promotion as "the backend rejected or is unreachable" — and promotion is the act that
+  // REDUCES human oversight of an agent. "Oversight reduction is earned, not granted" is
+  // rendered a few lines below; who may grant it has to be visible before the click.
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(roleRead ? roleLevel : null, 'OPERATOR', 'Granting a promotion');
+  const roleBlocked = !gate.allowed;
+
   async function handleSeed() {
     try {
       await governGraduationApi.seed();
@@ -116,7 +130,7 @@ export default function EarnedAutonomyView() {
           {source === 'demo' && (
             <span className="flex items-center gap-1.5">
               <MockDataBadge />
-              <button onClick={handleSeed} className="text-[10px] text-blue-600 hover:text-blue-700 font-medium underline">Seed live roster →</button>
+              <button onClick={handleSeed} disabled={roleBlocked} title={gate.reason ?? undefined} className="text-[10px] text-blue-600 hover:text-blue-700 font-medium underline disabled:opacity-50 disabled:cursor-not-allowed disabled:no-underline">Seed live roster →</button>
             </span>
           )}
           {source === 'loading' && <span className="text-[9px] text-slate-400">Loading...</span>}
@@ -355,10 +369,18 @@ export default function EarnedAutonomyView() {
           </div>
 
           {selected.verdict === 'ready' && (
-            <div className="mt-4 flex items-center gap-3 pt-3 border-t border-slate-100">
-              <span className="text-[11px] text-slate-500">Next:</span>
-              <button onClick={() => handlePromote(selected.agentId)} className="text-[11px] text-blue-600 hover:text-blue-700 font-medium">Promote to {AGENT_SCOPE_META[selected.targetLevel].name} →</button>
-              <button onClick={() => handlePromote(selected.agentId, 30)} className="text-[11px] text-slate-500 hover:text-slate-700">Promote with 30-day probation →</button>
+            <div className="mt-4 pt-3 border-t border-slate-100">
+              <div className="flex items-center gap-3">
+                <span className="text-[11px] text-slate-500">Next:</span>
+                <button onClick={() => handlePromote(selected.agentId)} disabled={roleBlocked} title={gate.reason ?? undefined} className="text-[11px] text-blue-600 hover:text-blue-700 font-medium disabled:opacity-50 disabled:cursor-not-allowed">Promote to {AGENT_SCOPE_META[selected.targetLevel].name} →</button>
+                <button onClick={() => handlePromote(selected.agentId, 30)} disabled={roleBlocked} title={gate.reason ?? undefined} className="text-[11px] text-slate-500 hover:text-slate-700 disabled:opacity-50 disabled:cursor-not-allowed">Promote with 30-day probation →</button>
+              </div>
+              {gate.reason && (
+                <div className="mt-2 flex items-start gap-2 text-[10px] text-amber-800 bg-amber-50/70 border border-amber-200 rounded-lg px-3 py-2">
+                  <Icon name="lock-closed" className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                  <span>{gate.reason}</span>
+                </div>
+              )}
             </div>
           )}
           {selected.verdict === 'not_ready' && (

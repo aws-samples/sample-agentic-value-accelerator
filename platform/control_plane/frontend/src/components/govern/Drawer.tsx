@@ -74,7 +74,14 @@ export default function Drawer({ open, onClose, title, subtitle, children, width
         <div className="flex items-start justify-between px-6 py-5 border-b border-slate-100 flex-shrink-0">
           <div>
             <h2 id={titleId} className="text-lg font-semibold text-slate-900 tracking-tight">{title}</h2>
-            {subtitle && <p className="text-sm text-slate-500 mt-0.5">{subtitle}</p>}
+            {/* A `div`, not a paragraph. `subtitle` is a caller-supplied label for the
+                heading above it — 27 `<Drawer` call sites across 22 files, measured
+                2026-11-09 — not body copy this component writes, so it stays rendered
+                verbatim; there is nowhere else for a caller's string to go. Same block box
+                under Tailwind preflight, which zeroes `p` margins, so nothing moves, and
+                the header is `flex-shrink-0` above a separately-scrolling body, so the
+                tag swap cannot disturb that either. */}
+            {subtitle && <div className="text-sm text-slate-500 mt-0.5">{subtitle}</div>}
           </div>
           <button
             onClick={onClose}

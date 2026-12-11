@@ -74,8 +74,16 @@ export const PROVIDERS: Record<ProviderCategory, ProviderInfo> = {
 
 /** Overall health summary */
 export interface DataSourceHealth {
-  /** Overall status based on critical sources */
-  overall: 'healthy' | 'degraded' | 'offline';
+  /**
+   * Overall status based on critical sources.
+   *
+   * `pending` is the fourth value and the important one: all 11 DEFAULT_SOURCES start at
+   * `unknown`, so before any of them reports there is no health to summarise. Without it
+   * the reducer fell to `degraded` (because `criticalLive === 0` before anything lands)
+   * and every Govern page opened with "Degraded Mode (0/11)" — an alarm raised by the
+   * absence of an answer rather than by any answer.
+   */
+  overall: 'healthy' | 'degraded' | 'offline' | 'pending';
   /** Count by status */
   counts: Record<DataSourceStatus, number>;
   /** Sources with errors */
@@ -197,11 +205,22 @@ export function DataSourceProvider({ children }: { children: ReactNode }) {
     const critical = all.filter(s => s.critical);
     const criticalErrors = critical.filter(s => s.status === 'error').length;
     const criticalLive = critical.filter(s => s.status === 'live').length;
+    // "Nobody has reported yet" is not a health verdict. Every critical source still
+    // sitting at its `unknown` default means no request has resolved, which is distinct
+    // from a source that answered badly.
+    const criticalReported = critical.filter(s => s.status !== 'unknown').length;
 
-    let overall: 'healthy' | 'degraded' | 'offline' = 'healthy';
-    if (criticalErrors > 0 || criticalLive === 0) {
+    let overall: DataSourceHealth['overall'] = 'healthy';
+    if (critical.length > 0 && criticalReported === 0) {
+      overall = 'pending';
+    } else if (criticalErrors > 0 || criticalLive === 0) {
       overall = critical.length > 0 && criticalErrors === critical.length ? 'offline' : 'degraded';
-    } else if (errors.length > 0 || cached.length > 0) {
+    } else if (errors.length > 0 || cached.length > 0 || counts.demo > 0 || counts.unknown > 0) {
+      // `counts.demo` and `counts.unknown` are new terms here. Without them the reducer
+      // called the estate healthy while sources were explicitly seeded or had never
+      // answered, which is how the chip came to read "All Systems Live (7/11)" — a label
+      // contradicted by its own fraction, because the other 4 were demo or unknown and
+      // neither excluded the healthy verdict.
       overall = 'degraded';
     }
 

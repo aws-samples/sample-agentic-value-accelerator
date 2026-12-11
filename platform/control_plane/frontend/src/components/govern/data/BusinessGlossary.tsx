@@ -8,6 +8,7 @@ import { Link } from 'react-router-dom';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts';
 import { useDataGovernance } from './useDataGovernance';
 import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
+import { NOT_MEASURED, NotMeasuredChip } from '../KpiProvenance';
 import { tooltipStyle } from './dataGovernanceData';
 import StatCard from '../StatCard';
 import { Icon } from '../icons';
@@ -21,7 +22,25 @@ interface GlossaryTerm {
   examples?: string[];
 }
 
-const SAMPLE_TERMS: GlossaryTerm[] = [
+/**
+ * Illustrative reference terms — NOT a read of any system of record.
+ *
+ * AVA has no glossary store and no glossary route: there is no endpoint under
+ * `backend/src/api/routes/` matching glossary / taxonomy / ontology / datazone /
+ * lakeformation, so there is nothing to fetch and nothing "coming".
+ *
+ * The one adjacent real source, `GET /api/v1/govern/data-catalog/domains`, was
+ * evaluated as a seed for this list and rejected: its `description` field is
+ * synthesised by the backend as `db.get("Description","") or f"Database: {db_name}"`
+ * (govern_data_catalog_service.py:148). On this account every Glue description is
+ * empty, so that endpoint returns `"Database: aws:cloudtrail"` — the database name
+ * restated. Seeding terms from it would manufacture a "business term" whose
+ * "authoritative definition" is its own name, which is worse than an honest literal.
+ *
+ * So these stay literals, every number derived from them is badged Demo, and the
+ * page says so in the header.
+ */
+const REFERENCE_TERMS: GlossaryTerm[] = [
   {
     term: 'Customer',
     definition: 'An individual or organization that has purchased or is actively evaluating our products or services. Distinct from Prospect (no purchase history) and Lead (initial contact only).',
@@ -70,30 +89,24 @@ export default function BusinessGlossary() {
   const [search, setSearch] = useState('');
   const [selectedDomain, setSelectedDomain] = useState('All');
   const [selectedTerm, setSelectedTerm] = useState<GlossaryTerm | null>(null);
-  const [showAddForm, setShowAddForm] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
-
-  const flashToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 2800);
-  };
 
   const dg = useDataGovernance();
 
-  // Glossary structure metrics derived from SAMPLE_TERMS
-  const totalTerms = SAMPLE_TERMS.length;
-  const totalSynonyms = SAMPLE_TERMS.reduce((acc, t) => acc + t.synonyms.length, 0);
-  const uniqueDomains = new Set(SAMPLE_TERMS.map(t => t.domain)).size;
-  const uniqueOwners = new Set(SAMPLE_TERMS.map(t => t.owner)).size;
+  // Every metric below is derived from REFERENCE_TERMS, i.e. from literals. They are
+  // permanently 5 / 9 / 4 / 5 and are badged Demo at the row heading, not left bare.
+  const totalTerms = REFERENCE_TERMS.length;
+  const totalSynonyms = REFERENCE_TERMS.reduce((acc, t) => acc + t.synonyms.length, 0);
+  const uniqueDomains = new Set(REFERENCE_TERMS.map(t => t.domain)).size;
+  const uniqueOwners = new Set(REFERENCE_TERMS.map(t => t.owner)).size;
   const termsByDomain = Object.values(
-    SAMPLE_TERMS.reduce<Record<string, { name: string; value: number }>>((acc, t) => {
+    REFERENCE_TERMS.reduce<Record<string, { name: string; value: number }>>((acc, t) => {
       acc[t.domain] = acc[t.domain] ?? { name: t.domain, value: 0 };
       acc[t.domain].value += 1;
       return acc;
     }, {}),
   );
 
-  const filteredTerms = SAMPLE_TERMS.filter(t => {
+  const filteredTerms = REFERENCE_TERMS.filter(t => {
     const matchesSearch = search === '' ||
       t.term.toLowerCase().includes(search.toLowerCase()) ||
       t.definition.toLowerCase().includes(search.toLowerCase()) ||
@@ -121,45 +134,118 @@ export default function BusinessGlossary() {
           </div>
         </div>
 
-        {/* Live AVA Stats */}
-        {!dg.loading && (
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
-              <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Terms Defined</div>
-              <div className="text-2xl font-semibold mt-1 text-blue-600">{SAMPLE_TERMS.length}</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">In glossary</div>
+        {/* No backing store. Stated once, at the top, before any number is shown —
+            the page used to open straight into a stat row whose first tile was a
+            literal, which let the reader infer a glossary existed somewhere. */}
+        <div className="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-2.5">
+          <Icon name="information-circle" className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+          <div className="text-xs text-amber-900">
+            <strong>This glossary is not backed by a store.</strong> AVA has no glossary table and no glossary
+            API — the {REFERENCE_TERMS.length} terms below are an illustrative reference set written into this
+            page, not definitions read from a system of record. Nothing here reflects your organisation's
+            terminology, and terms cannot be added or edited from this screen.
+            <div className="mt-1.5 text-amber-800">
+              A real business glossary belongs in <strong>Amazon DataZone</strong>, which owns glossary terms and
+              can attach them to <strong>AWS Glue</strong> table and column metadata. Neither is wired to this
+              page today.
             </div>
+          </div>
+        </div>
+
+        {/* Platform context — measured counts of AVA's own records.
+            The "Terms Defined" tile that used to sit FIRST in this row was a hardcoded
+            literal flush against three real measurements, with no badge anywhere: the
+            placement alone made it read as live. It now lives in the clearly Demo-badged
+            reference-structure row below, and this row carries an explicit Live badge.
+            The row also used to render on `!dg.loading` alone, so a failed load showed
+            three zeros indistinguishable from a measured empty estate. */}
+        {dg.error && (
+          <div className="mb-6 p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2">
+            <Icon name="exclamation-triangle" className="w-4 h-4 text-rose-600 flex-shrink-0 mt-0.5" />
+            <p className="text-xs text-rose-800">
+              <strong>Platform context unavailable.</strong> {dg.error} — use-case, agent and guardrail counts are
+              omitted rather than shown as zero.
+            </p>
+          </div>
+        )}
+        {!dg.loading && !dg.error && (
+          <>
+          <div className="flex items-center gap-2 mb-2">
+            <h3 className="text-sm font-semibold text-slate-900">Platform Context</h3>
+            {/* The badge names only what it can attest. It used to list guardrail records
+                unconditionally, which read as a measurement of the Guardrails tile below
+                even when the store behind it was never read. */}
+            <LiveDataBadge source={`AVA prioritization + deployments${
+              dg.templateStore.state === 'measured' ? ' + guardrail records' : ''
+            }`} />
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-6">
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
+              {/* Sub-labels here used to read "Using terminology" / "With context" /
+                  "Using terms" — three claims that this glossary is in use. Nothing
+                  measures that, and it cannot be true of a glossary with no store. They
+                  now describe what the number actually counts. */}
               <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Use Cases</div>
               <div className="text-2xl font-semibold mt-1 text-emerald-600">{dg.useCaseRequirements.length}</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">Using terminology</div>
+              <div className="text-[11px] text-slate-400 mt-0.5">Registered in AVA</div>
             </div>
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
               <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Agents</div>
               <div className="text-2xl font-semibold mt-1 text-violet-600">{dg.summary.totalAgents}</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">With context</div>
+              <div className="text-[11px] text-slate-400 mt-0.5">Deployed</div>
             </div>
+            {/* GATED ON THE TEMPLATE STORE, not on the count. `GET /guardrails` answers
+                `[]` for an empty table and for a table it could not read, so this tile
+                published a confident 0 over a store nothing had reached. A measured 0
+                still prints — it is a real finding — and `{null}` would have rendered as
+                an empty space, which reads as a layout bug rather than as a withheld
+                measurement. */}
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
               <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Guardrails</div>
-              <div className="text-2xl font-semibold mt-1 text-amber-600">{dg.summary.activeGuardrails}</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">Using terms</div>
+              <div className={`text-2xl font-semibold mt-1 ${
+                typeof dg.summary.activeGuardrails === 'number' ? 'text-amber-600' : 'text-slate-400'
+              }`}>
+                {typeof dg.summary.activeGuardrails === 'number'
+                  ? dg.summary.activeGuardrails
+                  : NOT_MEASURED}
+              </div>
+              {typeof dg.summary.activeGuardrails === 'number' ? (
+                <div className="text-[11px] text-slate-400 mt-0.5">Active policies</div>
+              ) : (
+                <div className="mt-1">
+                  {/* The backend's own sentence, verbatim: it names the table and the
+                      region it searched. The fallback names no cause. */}
+                  <NotMeasuredChip
+                    title={dg.templateStore.note
+                      ?? 'The guardrail template read has not answered, so there is no count to report.'}
+                  />
+                </div>
+              )}
             </div>
           </div>
+          </>
         )}
 
-        {/* Glossary Structure KPIs (from defined terms) */}
+        {/* Reference-set structure. All four tiles are derived from the literals in
+            REFERENCE_TERMS and are therefore permanently 5 / 9 / 4 / 5. They carried no
+            badge at all while the chart immediately below them did; the row now owns its
+            provenance, and "Terms Defined" sits here rather than in the live row. */}
+        <div className="flex items-center gap-2 mb-2">
+          <h3 className="text-sm font-semibold text-slate-900">Reference Set Structure</h3>
+          <MockDataBadge integration="Amazon DataZone business glossary — AVA has no glossary store or API" />
+        </div>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
-          <StatCard label="Terms Defined" value={totalTerms} variant="info" sub="authoritative definitions" />
-          <StatCard label="Synonyms & Aliases" value={totalSynonyms} variant="success" sub="term relationships" />
-          <StatCard label="Domains Covered" value={uniqueDomains} variant="default" sub="business areas" />
-          <StatCard label="Term Owners" value={uniqueOwners} variant="muted" sub="accountable teams" />
+          <StatCard label="Terms Defined" value={totalTerms} variant="muted" sub="illustrative, not measured" />
+          <StatCard label="Synonyms & Aliases" value={totalSynonyms} variant="muted" sub="illustrative, not measured" />
+          <StatCard label="Domains Covered" value={uniqueDomains} variant="muted" sub="illustrative, not measured" />
+          <StatCard label="Term Owners" value={uniqueOwners} variant="muted" sub="illustrative, not measured" />
         </div>
 
         {/* Terms by Domain Distribution */}
         <div className="bg-white rounded-xl border border-slate-200 p-5 mb-6">
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-sm font-semibold text-slate-900">Terms by Business Domain</h3>
-            <MockDataBadge />
+            <MockDataBadge integration="Amazon DataZone business glossary" />
           </div>
           <ResponsiveContainer width="100%" height={220}>
             <PieChart>
@@ -239,7 +325,7 @@ export default function BusinessGlossary() {
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50 flex items-center justify-between">
               <div className="text-sm font-semibold text-slate-900">Terms ({filteredTerms.length})</div>
-              <MockDataBadge />
+              <MockDataBadge integration="Amazon DataZone business glossary" />
             </div>
             <div className="divide-y divide-slate-100 max-h-[400px] overflow-y-auto">
               {filteredTerms.map(term => (
@@ -310,11 +396,17 @@ export default function BusinessGlossary() {
                     </div>
                   )}
 
-                  <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200">
-                    <div className="text-[10px] font-semibold text-emerald-800 mb-1">AI Agent Usage</div>
+                  {/* Was an emerald "AI Agent Usage" panel asserting in the present
+                      tense that agents already consume this definition. No agent reads
+                      this page's terms, so it is stated conditionally and in slate
+                      rather than in the colour this app uses for live/healthy. */}
+                  <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
+                    <div className="text-[10px] font-semibold text-slate-700 mb-1">Intended Agent Usage (not wired)</div>
                     <p className="text-[11px] text-slate-600">
-                      When an agent encounters "{selectedTerm.term}" in a query, it uses this definition to understand context
-                      and can expand searches to include synonyms: {selectedTerm.synonyms.join(', ')}.
+                      Once a glossary is connected, an agent encountering "{selectedTerm.term}" would use this
+                      definition for context and could expand searches across its synonyms
+                      {selectedTerm.synonyms.length > 0 ? `: ${selectedTerm.synonyms.join(', ')}` : ''}. No agent
+                      reads these terms today.
                     </p>
                   </div>
                 </div>
@@ -400,32 +492,44 @@ export default function BusinessGlossary() {
           </div>
         </div>
 
-        {/* AVA Integration */}
+        {/* Reference architecture, not a description of shipped behaviour.
+            This panel was headed "How AVA Uses Your Glossary" and stated in the present
+            tense that AVA "uses glossary definitions to understand intent" and
+            "automatically injects relevant definitions into system prompts". With no
+            glossary store and no glossary route, none of that code exists — the claims
+            were about capability rather than about a number, but they are the same
+            defect. Rewritten as what a connected glossary would enable, and marked
+            Not implemented. */}
         <div className="bg-gradient-to-br from-violet-50 to-indigo-50 rounded-xl border border-violet-200/60 p-5 mb-6">
           <div className="flex items-center gap-2 mb-3">
-            <span className="text-sm font-semibold text-violet-900">How AVA Uses Your Glossary</span>
-            <span className="text-[9px] px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-medium">AVA Platform</span>
+            <span className="text-sm font-semibold text-violet-900">What a Connected Glossary Would Enable</span>
+            <span
+              className="text-[9px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-medium cursor-help"
+              title="Not implemented. AVA stores no glossary terms and no component reads them, so none of the three behaviours below currently run."
+            >
+              Not implemented
+            </span>
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             <div className="p-3 bg-white rounded-lg border border-violet-200">
               <div className="text-xs font-semibold text-violet-800 mb-1">Query Understanding</div>
               <p className="text-[11px] text-slate-600">
-                When users ask agents about "ARR" or "churn", AVA uses glossary definitions to understand
-                intent and expand queries to include synonyms.
+                A connected glossary would let agents resolve "ARR" or "churn" to an agreed definition and expand
+                queries across its synonyms.
               </p>
             </div>
             <div className="p-3 bg-white rounded-lg border border-violet-200">
               <div className="text-xs font-semibold text-violet-800 mb-1">Response Grounding</div>
               <p className="text-[11px] text-slate-600">
-                Agents cite glossary definitions when explaining terms, reducing hallucination and ensuring
-                responses align with official business terminology.
+                Agents could cite an authoritative definition when explaining a term, instead of restating it from
+                model priors.
               </p>
             </div>
             <div className="p-3 bg-white rounded-lg border border-violet-200">
               <div className="text-xs font-semibold text-violet-800 mb-1">Prompt Engineering</div>
               <p className="text-[11px] text-slate-600">
-                AVA automatically injects relevant definitions into system prompts, giving agents
-                domain context without manual prompt tuning.
+                Relevant definitions could be injected into system prompts, giving agents domain context without
+                manual prompt tuning.
               </p>
             </div>
           </div>
@@ -467,22 +571,27 @@ export default function BusinessGlossary() {
               <div className="text-xs text-slate-500">Define authoritative terms for your AI agents</div>
             </div>
           </div>
+          {/* Two buttons are gone from this row: "Add Term", which toggled a
+              `showAddForm` flag that no JSX ever read and then showed a "coming soon"
+              toast, and "Import from DataZone", whose entire action was a toast saying
+              the import "will connect to your AWS environment". There is no glossary
+              store to write to and no DataZone route to call, so both claimed an
+              integration and performed nothing. The links below go to surfaces that
+              exist; the DataZone link is marked as leaving AVA. */}
+          <p className="text-xs text-slate-600 mb-4">
+            Terms cannot be authored or imported here — AVA has no glossary store and no DataZone integration.
+            Author terms in Amazon DataZone's own business glossary, then attach them to Glue table and column
+            metadata so they travel with the data.
+          </p>
           <div className="flex flex-wrap gap-2">
-            <button
-              onClick={() => {
-                setShowAddForm(!showAddForm);
-                if (!showAddForm) flashToast('Add Term form opened — feature coming soon');
-              }}
-              className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors"
-            >
-              Add Term
-            </button>
-            <button
-              onClick={() => flashToast('DataZone import will connect to your AWS environment')}
+            <a
+              href="https://docs.aws.amazon.com/datazone/latest/userguide/create-glossary.html"
+              target="_blank"
+              rel="noopener noreferrer"
               className="px-3 py-1.5 bg-white border border-slate-300 hover:border-slate-400 text-slate-700 text-xs font-medium rounded-lg transition-colors"
             >
-              Import from DataZone
-            </button>
+              Create a glossary in DataZone ↗
+            </a>
             <Link
               to="/use-cases"
               className="px-3 py-1.5 bg-white border border-slate-300 hover:border-slate-400 text-slate-700 text-xs font-medium rounded-lg transition-colors"
@@ -497,12 +606,6 @@ export default function BusinessGlossary() {
             </Link>
           </div>
         </div>
-
-        {toast && (
-          <div className="fixed bottom-6 right-6 px-4 py-3 rounded-lg shadow-lg text-sm font-medium z-50 bg-slate-800 text-white">
-            {toast}
-          </div>
-        )}
       </div>
     </div>
   );

@@ -32,6 +32,31 @@ provider "aws" {
 
 data "aws_caller_identity" "current" {}
 
+# ============================================================================
+# Account-level service-linked roles
+# ============================================================================
+#
+# Bedrock AgentCore requires a service-linked role to exist in the account
+# BEFORE the first CreateAgentRuntime call. The service's precondition check
+# does not call iam:CreateServiceLinkedRole on behalf of the caller - it only
+# looks up whether the SLR exists, and returns "Failed creating service linked
+# role" if it does not. So Knowledge Register Data Lake, Harness provisioning,
+# and FSI Foundry foundry UC deploys all require this to be pre-created.
+#
+# Pattern matches foundation-stack/iac/terraform/modules/langfuse/main.tf
+# which creates SLRs for RDS/ElastiCache/Lambda@Edge the same way:
+# null_resource + local-exec + `|| true` for idempotency. No description is
+# set to sidestep IAM's Latin-1-only character restriction on the field.
+#
+# This is the one-time bootstrap that lets a fresh account use AgentCore at
+# all - previously it only worked because CodeBuild foundry deploys in the
+# live account happened to create the SLR first, which hid the requirement.
+resource "null_resource" "bedrock_agentcore_slr" {
+  provisioner "local-exec" {
+    command = "aws iam create-service-linked-role --aws-service-name bedrock-agentcore.amazonaws.com 2>/dev/null || true"
+  }
+}
+
 locals {
   account_id_short = substr(data.aws_caller_identity.current.account_id, -6, 6)
   name_prefix      = "${var.project_name}-cp-${var.environment}-${local.account_id_short}"
@@ -570,6 +595,19 @@ module "cloudfront" {
   # lives outside this state) that also need OAC access to the frontend
   # bucket. Without this, terraform's bucket policy would lock them out.
   extra_distribution_arns = var.frontend_extra_cloudfront_arns
+
+  # ── THE BACKEND, ON THE FRONTEND'S OWN HOSTNAME ──
+  # The SPA's API client uses RELATIVE paths, so without an /api/* behaviour on
+  # this distribution every `/api/v1/...` call is answered by the S3 origin's SPA
+  # fallback -- index.html with status 200 -- and the UI reports every data source
+  # as unmeasured. Derived from the api_gateway module rather than hardcoded, so
+  # a deploy into any account wires itself correctly.
+  #
+  # The stage IS `var.environment` (see aws_apigatewayv2_stage.main.name), and
+  # CloudFront appends the viewer path to origin_path, so the backend receives
+  # `/<env>/api/v1/...` and strips the prefix via its ROOT_PATH setting.
+  api_origin_domain_name = "${module.api_gateway.api_id}.execute-api.${var.aws_region}.amazonaws.com"
+  api_origin_path        = "/${var.environment}"
 
   # WAF Bot Control ACL — see modules/waf/. Attaching the ACL to the
   # distribution is the only place Bot Control actually runs.

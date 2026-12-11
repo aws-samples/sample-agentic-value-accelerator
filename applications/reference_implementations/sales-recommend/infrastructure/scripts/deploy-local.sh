@@ -149,7 +149,7 @@ npm install --silent 2>/dev/null || npm install
 cd "$INFRA_DIR"
 
 log "  → Building UI..."
-podman build --platform linux/arm64 -t "${PROJECT}-ui" "$ROOT_DIR/ui/"
+podman build --pull=always --no-cache --platform linux/arm64 -t "${PROJECT}-ui" "$ROOT_DIR/ui/"
 podman tag "${PROJECT}-ui:latest" "${UI_REPO}:latest"
 log "  → Pushing UI..."
 podman push "${UI_REPO}:latest"

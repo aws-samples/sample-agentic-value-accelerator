@@ -18,9 +18,11 @@ from concurrent.futures import ThreadPoolExecutor
 import boto3
 from botocore.config import Config
 
+from core.aws_paging import paginate_bounded
 from core.region_config import get_governed_regions
 from core.config import settings
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_regions import RegionDiscoveryResponse, RegionSignal
 
 logger = logging.getLogger(__name__)
@@ -46,7 +48,7 @@ class GovernRegionDiscoveryService:
 
     def _enabled_regions(self) -> list[str]:
         try:
-            ec2 = boto3.client("ec2", region_name=self.control_region, config=self._cfg)
+            ec2 = aws_clients.client("ec2", self.control_region, config=self._cfg)
             resp = ec2.describe_regions()
             regions = [
                 r["RegionName"]
@@ -58,14 +60,51 @@ class GovernRegionDiscoveryService:
             logger.info("describe_regions unavailable (%s); using fallback region list", e)
             return _FALLBACK_REGIONS
 
-    def _count(self, fn, *keys) -> int:
-        """Run a list call and return the length of the first present list key."""
-        resp = fn()
-        for k in keys:
-            v = resp.get(k)
-            if isinstance(v, list):
-                return len(v)
-        return 0
+    def _count(self, client, op_name: str, result_key: str, region: str) -> int:
+        """Page a list call to completion within a bound and return the true count.
+
+        THIS WAS ONE PAGE UNTIL 2026-11-12, AND IT PUBLISHED A WRONG NUMBER ON SCREEN.
+        The previous implementation was `resp = fn(); return len(resp.get(k))` -- a single
+        call with no `maxResults` and no token threading, so it returned the service's
+        default page and called it a total. Measured against this account on 2026-11-12:
+        `list_agent_runtimes()` unpaginated returns **10**, the paginated truth is **31**.
+        `RegionDiscoveryPrompt.tsx:24` renders `agent_runtimes` verbatim, so the surface
+        was telling an operator there were 10 agents in a region holding 31. All five
+        operations this helper serves are `can_paginate() is True` (verified per client on
+        2026-11-12: bedrock.list_guardrails, bedrock-agent.list_knowledge_bases, and
+        bedrock-agentcore-control's list_agent_runtimes / list_workload_identities /
+        list_gateways), so none of them needed the manual-token variant.
+
+        FAILURE MUST STILL RAISE, and this is the subtle part of the change.
+        `paginate_bounded` returns `failed=True` instead of raising, but every caller here
+        sits in a `try/except Exception: pass` that leaves `probed_ok` False so the region
+        is reported `reachable=False`. Swallowing the failure would set `probed_ok = True`
+        and publish an UNREACHABLE region as reachable with a measured-looking 0 -- a
+        failed read turned into a negative finding, on an inverted metric where 0 is the
+        most flattering answer available. So a failed walk is re-raised to preserve the
+        existing reachability semantics exactly.
+
+        The budget is deliberately tighter than the module default (5000 items / 25 s):
+        this runs once per operation per enabled region, so a generous per-call budget
+        multiplies across the whole scan.
+        """
+        res = paginate_bounded(
+            client, op_name, result_key, max_items=2000, budget_s=8.0
+        )
+        if res.failed:
+            raise RuntimeError(f"{op_name} failed in {region}: {res.error}")
+        if res.truncated or res.timed_out:
+            # KNOWN DISCLOSURE GAP, recorded rather than silently accepted: the count
+            # below is a FLOOR and the response has nowhere honest to say so.
+            # `RegionSignal.note` exists but `RegionDiscoveryPrompt.tsx` renders only the
+            # counts, so writing to `note` would be a second unread field rather than a
+            # disclosure. Surfacing it needs that component, which is owned elsewhere.
+            logger.warning(
+                "region discovery: %s in %s is a FLOOR (truncated=%s timed_out=%s, %d collected) — "
+                "the rendered count understates the region",
+                op_name, region, res.truncated, res.timed_out, len(res.items),
+            )
+        return len(res.items)
 
     def _probe(self, region: str) -> RegionSignal:
         sig = RegionSignal(region=region)
@@ -73,33 +112,37 @@ class GovernRegionDiscoveryService:
 
         # Bedrock guardrails
         try:
-            bedrock = boto3.client("bedrock", region_name=region, config=self._cfg)
-            sig.guardrails = self._count(bedrock.list_guardrails, "guardrails")
+            bedrock = aws_clients.client("bedrock", region, config=self._cfg)
+            sig.guardrails = self._count(bedrock, "list_guardrails", "guardrails", region)
             probed_ok = True
         except Exception:
             pass
 
         # AgentCore runtimes / identities / gateways
         try:
-            ac = boto3.client("bedrock-agentcore-control", region_name=region, config=self._cfg)
-            sig.agent_runtimes = self._count(ac.list_agent_runtimes, "agentRuntimes")
-            sig.workload_identities = self._count(ac.list_workload_identities, "workloadIdentities")
-            sig.gateways = self._count(ac.list_gateways, "items", "gateways")
+            ac = aws_clients.client("bedrock-agentcore-control", region, config=self._cfg)
+            sig.agent_runtimes = self._count(ac, "list_agent_runtimes", "agentRuntimes", region)
+            sig.workload_identities = self._count(ac, "list_workload_identities", "workloadIdentities", region)
+            # `list_gateways` returns its page under `items` — verified against this
+            # account on 2026-11-12, where the response keys are exactly `['items']`. The
+            # replaced call passed `"items", "gateways"` and took the first list-valued
+            # key present; `gateways` was never the key, so that alternative was dead.
+            sig.gateways = self._count(ac, "list_gateways", "items", region)
             probed_ok = True
         except Exception:
             pass
 
         # Bedrock knowledge bases
         try:
-            agent = boto3.client("bedrock-agent", region_name=region, config=self._cfg)
-            sig.knowledge_bases = self._count(agent.list_knowledge_bases, "knowledgeBaseSummaries")
+            agent = aws_clients.client("bedrock-agent", region, config=self._cfg)
+            sig.knowledge_bases = self._count(agent, "list_knowledge_bases", "knowledgeBaseSummaries", region)
             probed_ok = True
         except Exception:
             pass
 
         # Bedrock invocation activity (cheap presence check)
         try:
-            cw = boto3.client("cloudwatch", region_name=region, config=self._cfg)
+            cw = aws_clients.client("cloudwatch", region, config=self._cfg)
             metrics = cw.list_metrics(Namespace="AWS/Bedrock", MetricName="Invocations")
             sig.has_bedrock_activity = len(metrics.get("Metrics", [])) > 0
             probed_ok = True

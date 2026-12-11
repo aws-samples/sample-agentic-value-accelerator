@@ -1,7 +1,7 @@
 """FSI Foundry application deployment API routes"""
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, Dict, Any, List
 import logging
 import os
@@ -10,7 +10,9 @@ import zipfile
 from pathlib import Path
 import boto3
 
-from models.deployment import DeploymentCreate, DeploymentResponse, DeploymentStatus
+from models.deployment import (
+    DeploymentCreate, DeploymentResponse, DeploymentStatus, normalize_scope_use_case_id,
+)
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
 from services.pipeline_inputs import FoundryPipelineInput
@@ -18,6 +20,7 @@ from services.foundry_catalog import FoundryCatalog
 from services.s3_delivery_service import S3DeliveryService
 from services.langfuse_provisioning import LangfuseProvisioningService
 from services.llm_gateway_provisioning import LLMGatewayProvisioningService
+from core import aws_clients
 from core.config import settings
 from fastapi import Depends as RBACDepends
 from core.rbac import Role, require_role
@@ -26,14 +29,24 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/applications", tags=["applications"])
 
 _foundry_catalog = None
-_deploy_svc = None
-_pipeline_svc = None
-_s3_svc = None
 
 
 def _repo_root() -> str:
-    """Resolve the repo root from the templates dir (backend/../..)"""
-    return str(os.path.abspath(os.path.join(settings.TEMPLATES_DIR, "..", "..", "..")))
+    """Resolve the repo root.
+
+    Derived from this file's location, NOT from settings.TEMPLATES_DIR. It used to be
+    `TEMPLATES_DIR/../../..`, which was only ever correct for one particular value of a
+    configurable setting and was already wrong for the one in force: TEMPLATES_DIR
+    resolved to `backend/templates`, three levels above which is `platform/`, not the repo
+    root. Now that the setting correctly resolves to `platform/control_plane/templates`
+    the same arithmetic would land one level ABOVE the repo. A path that moves when an
+    unrelated setting is retargeted is not a derivation, so this reads the layout it
+    actually depends on.
+
+    This helper currently has no callers; it is kept correct rather than left as a trap.
+    """
+    # routes -> api -> src -> backend -> control_plane -> platform -> repo root
+    return str(Path(__file__).resolve().parents[5])
 
 
 def get_foundry_catalog():
@@ -44,24 +57,38 @@ def get_foundry_catalog():
 
 
 def get_deploy_svc():
-    global _deploy_svc
-    if _deploy_svc is None:
-        _deploy_svc = DeploymentService(table_name=settings.DEPLOYMENTS_TABLE_NAME, region=settings.AWS_REGION)
-    return _deploy_svc
+    def _build():
+        return DeploymentService(table_name=settings.DEPLOYMENTS_TABLE_NAME, region=settings.AWS_REGION)
+
+    return aws_clients.process_cached("applications:get_deploy_svc", _build)
 
 
 def get_pipeline_svc():
-    global _pipeline_svc
-    if _pipeline_svc is None:
-        _pipeline_svc = PipelineService(state_machine_arn=settings.STATE_MACHINE_ARN, region=settings.AWS_REGION)
-    return _pipeline_svc
+    def _build():
+        return PipelineService(state_machine_arn=settings.STATE_MACHINE_ARN, region=settings.AWS_REGION)
+
+    return aws_clients.process_cached("applications:get_pipeline_svc", _build)
 
 
 def get_s3_svc():
-    global _s3_svc
-    if _s3_svc is None:
-        _s3_svc = S3DeliveryService(region=settings.AWS_REGION)
-    return _s3_svc
+    def _build():
+        return S3DeliveryService(region=settings.AWS_REGION)
+
+    return aws_clients.process_cached("applications:get_s3_svc", _build)
+
+
+# `use_case_name` on both request models below is a FOUNDRY SLUG (e.g. "kyc_banking") — a
+# design-time catalog token. `scope_use_case_id` is a different thing: the id of a
+# registered use case (uc-<10 hex>) that this deployment's cost and risk should roll up to.
+# The two are not derivable from one another here, and this module deliberately does not
+# try: mapping a slug to a use case is the resolver's job, it can legitimately find zero or
+# two claimants, and picking one would silently attribute spend to the wrong initiative.
+# Absent from the request means absent from the record.
+_SCOPE_FIELD_DESCRIPTION = (
+    "Optional registered use case id (uc-<10 hex>) to attribute this deployment to. "
+    "Omitted means the deployment carries no scope anchor; it is never inferred from "
+    "use_case_name."
+)
 
 
 class FoundryDeployRequest(BaseModel):
@@ -73,6 +100,15 @@ class FoundryDeployRequest(BaseModel):
     guardrail_id: Optional[str] = None
     guardrail_version: Optional[str] = None
     parameters: Dict[str, Any] = Field(default_factory=dict)
+    scope_use_case_id: Optional[str] = Field(default=None, description=_SCOPE_FIELD_DESCRIPTION)
+
+    # Validated on the request body, not only on DeploymentCreate: DeploymentCreate is
+    # built inside the handler, so a malformed anchor would surface there as an unhandled
+    # ValidationError (500) instead of a 422 naming the offending field.
+    @field_validator("scope_use_case_id", mode="before")
+    @classmethod
+    def _validate_scope_use_case_id(cls, v: Any) -> Optional[str]:
+        return normalize_scope_use_case_id(v)
 
 
 class FoundryDeployFromGitRequest(BaseModel):
@@ -86,6 +122,12 @@ class FoundryDeployFromGitRequest(BaseModel):
     guardrail_id: Optional[str] = None
     guardrail_version: Optional[str] = None
     parameters: Dict[str, Any] = Field(default_factory=dict)
+    scope_use_case_id: Optional[str] = Field(default=None, description=_SCOPE_FIELD_DESCRIPTION)
+
+    @field_validator("scope_use_case_id", mode="before")
+    @classmethod
+    def _validate_scope_use_case_id(cls, v: Any) -> Optional[str]:
+        return normalize_scope_use_case_id(v)
 
 
 class FoundryUseCaseResponse(BaseModel):
@@ -98,8 +140,12 @@ class FoundryUseCaseResponse(BaseModel):
     agents: List[dict]
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/foundry/use-cases", response_model=List[FoundryUseCaseResponse])
-async def list_foundry_use_cases(_=RBACDepends(require_role(Role.VIEWER))):
+def list_foundry_use_cases(_=RBACDepends(require_role(Role.VIEWER))):
     catalog = get_foundry_catalog()
     return [
         FoundryUseCaseResponse(
@@ -112,7 +158,7 @@ async def list_foundry_use_cases(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.post("/foundry/deploy", status_code=201, response_model=DeploymentResponse)
-async def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(require_role(Role.OPERATOR))):
     catalog = get_foundry_catalog()
     use_case = catalog.get_use_case(req.use_case_name)
     if not use_case:
@@ -229,6 +275,10 @@ async def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(requi
         framework_id=req.framework,
         aws_region=req.aws_region,
         parameters=merged_params,
+        # Typed scope anchor, ADDED alongside the existing slug plumbing. merged_params
+        # still carries USE_CASE_ID=<slug> above, untouched, because that is what feeds
+        # the LiteLLM virtual-key metadata attribution chain downstream.
+        scope_use_case_id=req.scope_use_case_id,
     )
 
     svc = get_deploy_svc()
@@ -237,7 +287,7 @@ async def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(requi
     # Package the use case IaC + app source to S3
     try:
         import zipfile, io
-        s3_client = boto3.client("s3", region_name=settings.AWS_REGION)
+        s3_client = aws_clients.client("s3", settings.AWS_REGION)
 
         # IaC from the actual foundations directory (e.g., foundations/iac/agentcore/)
         iac_dir = os.path.join(settings.FOUNDRY_IAC_PATH, req.deployment_pattern)
@@ -338,7 +388,7 @@ async def deploy_foundry_use_case(req: FoundryDeployRequest, _=RBACDepends(requi
 
 
 @router.post("/foundry/deploy-from-git", status_code=201, response_model=DeploymentResponse)
-async def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepends(require_role(Role.OPERATOR))):
     """Deploy an FSI Foundry use case from a pre-seeded CodeCommit repository.
 
     Skips S3 packaging entirely. CodeBuild clones from CodeCommit directly.
@@ -356,7 +406,7 @@ async def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepend
 
     # Verify the CodeCommit repo actually exists before creating a deployment record
     try:
-        cc_client = boto3.client("codecommit", region_name=settings.AWS_REGION)
+        cc_client = aws_clients.client("codecommit", settings.AWS_REGION)
         cc_client.get_repository(repositoryName=req.codecommit_repo)
     except cc_client.exceptions.RepositoryDoesNotExistException:
         raise HTTPException(status_code=404, detail=f"CodeCommit repo not found: {req.codecommit_repo}")
@@ -418,6 +468,8 @@ async def deploy_foundry_from_git(req: FoundryDeployFromGitRequest, _=RBACDepend
         framework_id=req.framework,
         aws_region=req.aws_region,
         parameters=git_params,
+        # See the Quick Deploy path: additive only, git_params["USE_CASE_ID"] unchanged.
+        scope_use_case_id=req.scope_use_case_id,
     )
 
     svc = get_deploy_svc()

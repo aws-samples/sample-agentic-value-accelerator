@@ -551,11 +551,24 @@ The Use Case Prioritization tool helps teams evaluate and rank candidate agent u
 ## Workflow
 
 1. Enter candidate use cases (or import from the FSI Foundry catalog)
-2. Score each across the three dimensions
+2. Score each across the scoring model's **six dimensions and 26 sub-criteria** (the three headings above are how they read on the matrix, not the shape of the form)
 3. Review the prioritization matrix — high-value, low-risk use cases surface to the top
 4. Export the ranked list for stakeholder alignment
 
-The tool integrates with the FSI Foundry catalog so you can link a prioritized use case directly to an existing implementation.`,
+The tool integrates with the FSI Foundry catalog so you can link a prioritized use case directly to an existing implementation.
+
+## The Score step also scores the governance risk tier, and it is a separate model
+
+The Score step carries a second scoring panel beside the prioritization sliders: the **ten risk factors** of your governance tiering methodology. The two are deliberately not the same form and not the same number.
+
+- The prioritization sliders run **1-5 where 5 is good**, and a weighted mean produces the 1-25 composite that ranks one use case against another. They answer **which use case first**.
+- The ten tier factors run **1-3 where 3 is high risk**, and the tier is the **highest** factor, not the average — plus a Tier 4 qualifying predicate that cannot be reached by scoring at all. They answer **which control set, which approver, which revalidation cadence**.
+
+Because the two run in opposite directions, nothing converts between them, and the platform never derives a tier from the prioritization score.
+
+**What the Score step records is a proposal, not an assignment.** Submitting the ten factors writes an **unsigned tier proposal**: the scores, the derived tier, and the date, attributed to whoever scored it as the **proposer**. It structurally cannot carry an approver — that is what makes it a proposal, and it is why Govern's approval gate reports a complete proposal as *tier proposed, not signed* rather than as a pass. Signing is a separate act in Govern's tier panel, which pre-fills from the proposal so the approver signs the scores somebody else assessed rather than reassessing them. The separation is **procedural, not a permission boundary**: the platform has three roles (viewer, operator, admin), so the same operator can do both; what is guaranteed is that scoring alone can never produce evidence of an approval.
+
+A partial scoring is recorded and reported as partial rather than refused, with the unscored factors **named**. Because the rule is a maximum, a partly scored tier is a **floor** — finishing the scoring can only raise it — so it is worth finishing before asking anyone to sign.`,
       },
       {
         id: 'plan-business-cases',
@@ -656,6 +669,54 @@ Each registered source gets its own Model Context Protocol (MCP) server running 
 ## Polling
 
 The UI polls every 8 seconds while any registration is in PROVISIONING state. You can leave the page and return — status persists in DynamoDB.`,
+      },
+      {
+        id: 'capabilities-context',
+        title: 'Context',
+        content: `# Context — AWS Context knowledge graph
+
+Navigate to \`/capabilities/knowledge\` and pick **Context** in the Register Knowledge wizard. Available in the AWS Context gated preview only.
+
+## What it is
+
+A Context source wraps an AWS Context knowledge graph over one or more already-registered Data Lakes + Knowledge Bases. Agents reach the graph via four MCP tools:
+
+| Tool | Purpose |
+|---|---|
+| \`SearchContextGraph\` | Keyword / semantic / blended search |
+| \`TraverseContextGraph\` | Multi-hop walk from a known node |
+| \`AgenticRetrieve\` | Service-managed loop (plan + search + traverse); only on the context-mcp endpoint |
+| \`CreateChangeSet\` | Propose a graph write (v1 supports dedupe only) |
+
+## Register flow (3 steps)
+
+1. **Type** — pick *Context* in the wizard.
+2. **Configure** — name, description, pick an ontology (Data default when Glue is attached, otherwise Enterprise), toggle *Agentic-retrieval feedback*.
+3. **Attach sources** — multi-select from already-registered Data Lakes + managed Knowledge Bases. For each KB choose *Standard* (metadata + key terms) or *Deep* (full entity extraction) depth. Context ingests from the AVA-registered sources; it does not re-discover Glue or Bedrock on its own.
+
+## Detail view tabs
+
+- **Overview** — status, graph id, attached-source table (with Attach / Detach — V2), KPI strip, attach-after-ingest banner when a KB is attached with prior-sync history.
+- **Agent Integration** — context-mcp endpoint, signing service, region, and the MCP-client JSON + IAM policy snippet.
+- **Interact** — chat-style call against the graph (routes to the backend task role; not the Cognito user's IAM).
+- **Curation** — list pending change sets with Approve / Reject (Admin + Operator).
+- **Graph Explorer / Policies / Ontology / Trace Feed** — V3 surfaces.
+- **Settings** — rename, toggle feedback, delete (guarded against pending change sets unless force-delete is set).
+
+## RBAC
+
+| Role | Can |
+|---|---|
+| ADMIN / OPERATOR | Register, delete, approve / reject change sets, mutate attached sources, edit settings |
+| VIEWER | See the card, open the detail page, read Overview / Agent Integration / Curation, run read-only Interact queries |
+
+## Preview constraints
+
+- Account must be entitled for the AWS Context preview; unentitled accounts see the registration transition straight to FAILED with a readable reason.
+- Region: us-east-1 only in V1.
+- Data lakes must be Glue (Iceberg / Hive Parquet / CSV); Lake Formation resource links aren't supported.
+- Knowledge Bases must be Bedrock *managed* KBs.
+- Caller identity collapses to the ECS task role on the context-mcp path — a known V1 governance gap.`,
       },
       {
         id: 'capabilities-tools',
@@ -1182,7 +1243,7 @@ The assessment maps to 11 regulatory frameworks:
 | NIST AI RMF | US/Global | All | No |
 | EU AI Act | EU/EEA | All | Yes (2026) |
 | SR 26-2 | US | Banking/FSI | Yes |
-| SR 11-7 | US | Banking/FSI | Yes |
+| SR 11-7 (superseded by SR 26-2) | US | Banking/FSI | No — superseded 17 Apr 2026 |
 | ISO 42001 | Global | All | No |
 | CRI FS AI RMF | Global | FSI | No |
 | OSFI E-23 | Canada | FSI | Yes |
@@ -1190,6 +1251,12 @@ The assessment maps to 11 regulatory frameworks:
 | MAS FEAT | Singapore | FSI | No |
 | SG AI Framework | Singapore | All | No |
 | APRA CPG 235 | Australia | FSI | Yes |
+
+SR 11-7 previously read \`Yes\` in the Mandatory column, sitting directly beneath the letter that
+replaces it. The Federal Reserve, OCC and FDIC superseded SR 11-7 (2011) and SR 21-8 (2021) in full
+on 17 April 2026, so SR 11-7 binds nothing and must not be presented as a current obligation. It
+stays in the list only so a stored assessment scoped to it still renders — the wizard's own catalog
+already carries it as \`mandatory: false\` (\`govern/assessment/governanceAssessmentFramework.ts\`).
 
 ### Stakeholder Views
 
@@ -1241,41 +1308,105 @@ Assessment results integrate throughout the Govern module:
 
 ## Govern Core: See It, Govern It, Show It
 
-Nine foundational modules organized into three pillars. The Compliance Center tracks **14 frameworks and 281 controls** in total; what share of each framework the module covers is estimated below, not measured.
+Ten foundational modules organized into three pillars, counted from the product's own core-module registry on 2026-11-24. The Compliance Center tracks **15 frameworks and 826 controls** in total, of which **42 are assessed and 784 are not**. The per-framework breakdown below is counted from the control catalog and the live attestation store — it is not an estimate of how much of each framework the module covers, a figure that is not derivable and is no longer published.
 
 | Pillar | Question | Core Modules |
 |--------|----------|--------------|
 | **See It** | What AI do we have? What's it doing? What's it costing? | Command Center, Agent Registry, Agentic Fleet, Model Management, Cost & FinOps |
-| **Govern It** | Who can do what? What rules are enforced? | Compliance Center, Prompt Governance |
+| **Govern It** | Who can do what? What rules are enforced? What may advance? | Compliance Center, Prompt Governance, Use Case Portfolio |
 | **Show It** | What happened? Can we demonstrate compliance? | Audit & Incidents, Data Governance |
+
+The Use Case Portfolio sits under **Govern It** rather than See It for a reason worth stating: a See It surface reports what your estate **is**, while the portfolio decides what may **advance** and withholds the advance until a gate passes.
 
 Core modules are marked with a star badge in the UI. Use the "Core Only" filter on the landing page to focus on foundational capabilities.
 
 ## Regulatory Frameworks Supported
 
-| Framework | Coverage | Description |
-|---|---|---|
-| **OWASP LLM Top 10** | ~80% | LLM security risks (prompt injection, info disclosure, etc.) |
-| **FINOS AIR** | ~75% | FSI GenAI governance (operational, security, regulatory) |
-| **CRI FS AI RMF** | ~75% | Comprehensive FSI AI risk management |
-| **OSFI E-23** | ~75% | Canadian model risk management guideline |
-| **SR 26-2** | Full | Federal Reserve AI/ML model risk guidance |
-| **NIST AI RMF** | Full | NIST AI Risk Management Framework |
-| **ISO 42001** | ~75% | AI Management Systems standard |
-| **EU AI Act** | ~80% | Risk classification, conformity requirements, GPAI Model Cards |
-| **MITRE ATLAS** | ~65% | Adversarial AI threat tactics |
-| **NAIC AI** | ~70% | Insurance AI model bulletin, Unfair Discrimination Testing |
-| **Data Sensitivity** | Not estimated | PII / PHI / PCI controls required before production deployment |
-| **AWS RAI Lens** | Not estimated | AWS Well-Architected Responsible AI Lens |
-| **Colorado AI Act** | Not estimated | Consumer-notice regime for consequential automated decisions (SB 26-189) |
-| **NIST GenAI Profile** | Not estimated | NIST AI 600-1 Generative AI Profile |
+Both numeric columns below are **counted, not estimated**. \`Controls\` is read from the generated
+control catalog (\`backend/src/data/compliance_catalog.json\`, which a drift test pins to the
+checklist). \`Assessed\` is read live from \`GET /govern/compliance/posture\`, which joins stored
+attestations against that catalog. Neither is a pass rate and neither is a percentage of the
+instrument — see the three notes under the table.
 
-**The Coverage column is an estimate of how much of each framework the module maps — it is not a measurement, and it is not a pass rate.** For what has actually been assessed against these controls, see **Compliance Center → How much of that is actually assessed**: 24 of the 281 controls are assessed today, all of them by automated existence probes.
+| Framework | Controls (AVA) | Assessed | Description |
+|---|---|---|---|
+| **OWASP LLM Top 10** | 22 | 8 | LLM security risks (prompt injection, info disclosure, etc.) |
+| **FINOS AIR** | 46 | 11 | FSI GenAI governance (operational, security, regulatory) |
+| **CRI FS AI RMF** | 274 | 0 | CRI Financial Services AI Risk Management Framework, launched 12 February 2026 by the Cyber Risk Institute with the FSSCC. Voluntary industry guidance — it has no effective or compliance date. CRI publishes **230** Control Objectives; the 274 here are AVA's decomposition, so do not quote 274 as CRI's figure. Reconciled id-for-id against CRI's published Risk and Control Matrix v1.0 on 2026-10-24, the 274 splits into exactly **230 published CRI control objectives + 44 AVA extension rows** (AVA's own MD/VT/DM/TP/CP families, which match no CRI Function — CRI has four: GV, MP, MS, MG). Those 230 rows also carry CRI's published Control Objective **names verbatim** as of 2026-10-24, parsed from the matrix — they previously carried AVA-authored restatements that described a neighbouring control objective. The per-row evidence text is still AVA's seeded illustration and was authored against the old labels. The 0 is measured: the attestation store was read and no row joined. |
+| **OSFI E-23** | 26 | 0 | OSFI Guideline E-23 — Model Risk Management (2027), published 11 September 2025, effective 1 May 2027 for all Canadian FRFIs. Pension plans are excluded. AI/ML is in scope by the guideline's own definition of "model"; the 26-control decomposition is AVA's. The 0 is measured, not unknown. |
+| **SR 26-2** | 36 | 2 | Interagency (Federal Reserve, OCC and FDIC) Revised Guidance on Model Risk Management, issued 17 April 2026. Footnote 3 of the attached guidance places **generative AI and agentic AI expressly outside its scope**, and applies its principles to traditional statistical and quantitative models and to non-generative, non-agentic AI models. Scoring autonomous agents against it is AVA's extension **past that carve-out** — not an inference from a silent instrument, and not the letter's scope. |
+| **NIST AI RMF** | 62 | 3 | NIST AI Risk Management Framework |
+| **ISO 42001** | 61 | 0 | AI Management Systems standard |
+| **EU AI Act** | 65 | 0 | Risk classification, conformity requirements, GPAI Model Cards |
+| **MITRE ATLAS** | 74 | 0 | Adversarial AI threat tactics |
+| **NAIC AI** | 74 | 0 | Insurance AI model bulletin, Unfair Discrimination Testing |
+| **HKMA ART** | 20 | 6 | HKMA Framework for Responsible Adoption of AI (Circular B1/15C). **The one framework whose control count is the instrument's own**, not AVA's: 16 binding Principles plus 4 non-binding Annex C items = 20. |
+| **Data Sensitivity** | 13 | 0 | PII / PHI / PCI controls required before production deployment. Not an external instrument — AVA's own pre-production gate. |
+| **AWS RAI Lens** | 35 | 12 | AWS Well-Architected Responsible AI Lens, published 19 November 2025. Vendor guidance, not a regulation — it has no effective or compliance date. The lens publishes questions and best practices (\`RAISP02-BP10\` shape), not a numbered control set, so the 35 are AVA's selection. |
+| **Colorado AI Act** | 6 | 0 | Consumer-notice regime for consequential automated decisions (SB 26-189) |
+| **NIST GenAI Profile** | 12 | 0 | NIST AI 600-1 Generative AI Profile |
+| **Total** | **826** | **42** | 42 assessed + 784 not assessed = 826. Measured 2026-10-24. |
+
+**1. \`Controls\` is AVA's decomposition, not a published control count — with exactly one exception.**
+**HKMA ART** has a verified control-level map to its instrument (16 binding Principles + 4
+Annex C = 20), and **CRI FS AI RMF** is now reconciled id-for-id against its published Risk and
+Control Matrix: its 274 is 230 published CRI control objectives plus 44 AVA extension rows, so the
+gap between AVA's figure and CRI's is explained rather than merely disclosed. For the other
+thirteen the number is how AVA chose to break the instrument down, and it does not line up with
+the instrument's own enumeration where one exists — OSFI E-23 and SR 26-2 publish no numbered
+control set at all. Never read this column as "how much of the framework is covered".
+
+**2. \`Assessed\` is live and will move; a 0 in it is a measurement, not a blank.** 42 of the 826
+controls have an attestation that joins to a real control. The other 784 are **not assessed**, which
+is not the same as failing. A \`0\` in the Assessed column means the store was read and nothing
+joined — nine of the fifteen frameworks are in that state. The figures here were measured on
+2026-10-24; \`GET /govern/compliance/posture\` and
+\`GET /govern/compliance/catalog/reconciliation\` are the live source, and the latter also names
+every orphaned row.
+
+**3. There used to be a third column, \`Coverage\`, and it was fabricated.** Eight frameworks
+carried a value in it: OWASP LLM Top 10, FINOS AIR, CRI FS AI RMF, ISO 42001, EU AI Act, MITRE
+ATLAS and NAIC AI each had a tilde-prefixed percentage somewhere in the sixties to eighties, and
+NIST AI RMF read \`Full\`. None of the eight had a source anywhere in the platform. The specific
+figures are deliberately not reproduced here — a plausible-looking percentage anchors a reader's
+expectation whether it appears in a table cell or in a paragraph explaining that it was invented,
+and a tilde does not make an invented number honest; it makes it look considered.
+
+The column was not re-estimated, because the quantity it named is not derivable: a "share of the
+framework covered" needs a denominator from the instrument, and for fourteen of the fifteen
+frameworks AVA's control set is its own decomposition rather than a subset of a published
+enumeration. Deleting the column was the fix, so there is no slot left for a placeholder to
+reappear in. The two measured columns replace it.
+
+SR 26-2 and OSFI E-23 reached \`Not estimated\` in that column ahead of this change, for the same
+reason. SR 26-2 previously read \`Full\` and was described as "Federal Reserve AI/ML model risk
+guidance"; both claims were wrong. The letter is interagency — Federal Reserve, OCC and FDIC — and
+it is a model risk management letter, not AI guidance. The same unsourced \`Full\` was already
+removed from the coverage table in \`platform/docs/architecture/govern-module.md\`. Existence is
+not coverage.
+
+**A correction that runs against AVA's own interest, recorded because the first version of this
+page got it wrong.** This section used to state that SR 26-2 "never mentions AI, artificial
+intelligence, machine learning or ML". That was read off \`sr2602.htm\`, which is a **cover note** —
+the guidance is the attached PDF, and the attachment was never fetched. Footnote 3 of
+\`SR2602a1.pdf\` does mention AI, and mentions it in order to **exclude** it: generative AI and
+agentic AI models "are not within the scope of this guidance", with the guidance's principles
+applying to traditional statistical and quantitative models and to non-generative, non-agentic AI
+models. So AVA's agent framing is not a reasonable reading of a silent instrument — it is an
+**extension past an express carve-out**, which is a materially weaker position to take into a
+customer conversation and is now disclosed as such on every surface that names the framework. The
+verbatim footnote lives in exactly one place,
+\`frontend/src/components/govern/sr26Provenance.ts\`, and is imported rather than restated.
+
+The generalisable lesson is about the shape of the source, not this letter: **an SR letter's web
+page is a cover note and the guidance is an attached PDF.** Checking the \`.htm\` and stopping
+produces confident, well-sourced, wrong answers.
 
 ## All Modules
 
 | Module | Route | Pillar |
 |--------|-------|--------|
+| Use Case Portfolio | \`/govern/use-case-portfolio\` | Govern It (Core) |
 | Command Center | \`/govern/command-center\` | See It (Core) |
 | Agent Registry | \`/govern/agents\` | See It (Core) |
 | Agentic Fleet | \`/govern/fleet\` | See It (Core) |
@@ -1312,7 +1443,11 @@ See **How to Read the Numbers** for the full data-honesty contract, what changed
 
 ## Recent Hardening & Fixes (this wave)
 
-- **cost/by-model 422 fix** — \`useLiveMetrics\` and \`useLiveKPIs\` called \`governCostApi.byModel(30)\`, but the endpoint caps \`months\` at 12, returning a 422 that surfaced on the Command Center. Both callers now request \`byModel(12)\`.
+- **cost/by-model 422 fix** — \`useLiveMetrics\` and \`useLiveKPIs\` called \`governCostApi.byModel(30)\`, but the endpoint caps \`months\` at 12, returning a 422 that surfaced on the Command Center. Both callers now request \`byModel(12)\`. **Superseded by "One cost window on the Command Center" below** — that fix removed the 422 but left three different cost windows rendering on one page.
+- **Per-deployment guardrail binding in data lineage AND agent profiles** — the data-lineage graph and the per-agent data profiles each attached EVERY active guardrail to EVERY deployment, so each flow showed an identical guardrail chain, each agent card showed an identical account-wide PII total, and a deployment counted as guardrailed as soon as ONE guardrail existed anywhere in the account. The join now matches the deployment's own \`GUARDRAIL_ID\` parameter against the guardrail's \`guardrail_id\` — the same binding the Build module's deployment views already render Protected / Unprotected from — and the PII / regex / content-filter sets are scoped to the bound guardrail instead of pooled across the account. A deployment with no \`GUARDRAIL_ID\` gets no guardrail node and a measured-absent protection state; a \`GUARDRAIL_ID\` that matches no known guardrail is shown as a **dangling reference** with its protection state left UNMEASURED, because something is attached in AWS that the platform cannot describe. Both surfaces call one shared resolver, so a future correction cannot land on only one of them — which is exactly what happened when the lineage copy was fixed a wave before the profiles copy. The Data Governance surfaces that were badged Demo purely because of this fabrication (Agent Data Profiles, the ontology's "Agents Using Ontology", and the landing page's Guardrail Coverage tile) are now badged Live; the landing page's **PII Detection** tile stays Demo because its denominator is still a hardcoded coverage target rather than a measured set of expected PII types.
+- **Chargeback attributed nothing while claiming to attribute** — the computed chargeback path joined a REGISTERED use case id (\`uc-<10hex>\`) against the FOUNDRY SLUG a spend row was billed under. Those are two different namespaces, so every dollar fell into "Unattributed" while the view was still labelled Computed. The frontend was also dropping the four scope fields the backend already emits; it now joins on the server-resolved \`scope_use_case_id\` and states the attribution rate, the unattributed amount, and the server's own reason for each unresolved row.
+- **A billing token was linked into the Agent Registry** — each row of "Cost per Deployed Use Case" linked to \`/govern/agents?agent=<slug>\`, but the registry resolves that parameter against prefixed agent ids, so the link could never match and always landed on "No agent in the registry matches …". It is removed rather than repointed: no route resolves either identifier on that row, and a link to a page that cannot focus the row is the same false promise at a different URL.
+- **One cost window on the Command Center** — the page rendered three cost windows at once (3 months, 12 months, 12 months), a roughly 4x discrepancy between numbers on one screen, all badged Live. Every cost figure on the page now uses one shared window of **3 calendar months** — the window the page's own backend aggregator already used — and each total states the period it covers. Where cost is divided by invocations (a 7-day CloudWatch count) the windows still differ by design, so both operands are reduced to a daily rate first, the cost span is read from the response instead of a hardcoded 365, and the metric is left illustrative rather than published if that span cannot be determined.
 - **Canonical Bedrock model names in by-model cost** — the Cost Explorer USAGE_TYPE parser emitted two naming styles for one family (\`Claude4.5Opus\` alongside \`Claude Opus 4.8\`), splitting a family across rows and letting metered-unit suffixes such as \`-1h\` / \`-token-count\` surface as a model name. \`GovernCostService._model_from_usage_type\` now strips the metered unit whole and normalizes BOTH formats to Bedrock's catalog display name (\`<Family> <Tier> <Version>\`, e.g. \`Claude Opus 4.5\`, \`Nova Pro\`). Because that is the same string the Bedrock catalog uses, Model Inventory's "Cost (3mo)" column now joins CloudWatch model ids to real spend instead of showing \`—\` (verified live: 4 of 10 in-use models joined before, 9 of 10 after — the tenth has genuinely zero spend). Distinct SKUs stay distinct rows and the cache / token-direction split is unchanged, since \`token-costs\` classifies it from the raw usage type.
 - **Account-ID masking hardening** — the shared \`mask_account_id\` helper (\`core/security_utils.py\`) used a \`\\b\` word boundary that missed 12-digit account IDs adjacent to \`_\` (e.g. inside resource names / ARNs). It now uses digit lookarounds (\`(?<!\\d)(\\d{12})(?!\\d)\`), and masking was extended to the IAM vendor-access ARNs and \`resource_scope\` and to the Bedrock inference-profile / prompt-router ARNs. All Govern live endpoints were verified leak-clean.`,
       },
@@ -1450,6 +1585,10 @@ A deep audit of the Govern module found metrics that were being presented as mea
 | **Risk** — page header badge | The header no longer claims "live" and "seeded" at the same time; it badges only the two tabs its data actually covers | The header rendered a Live badge derived from use-case risk scores next to an unconditional Mock badge, and both applied to all eleven tabs. The risk scores back the Dashboard and Register only, so the live claim was wrong on nine tabs and the seeded claim was wrong on two. Each tab now reports its own source, which is the only place the source is known. |
 | **Operations** — Availability tab | The "Fleet Availability" tile is now **Fleet Health**, reports \`—\` when nothing was measured, and no longer carries a measurement window | Three claims on one tile were wrong. The number is a snapshot share of agents reporting healthy, not uptime — nothing in the platform samples health over time, so the "30-day measurement window" caption described a window the figure never covered. And when every agent's health resolves to UNKNOWN, which is the current state, the underlying ratio is a hard \`0.0\`: the tile rendered a green **0.00% availability** for a fleet whose health was never actually determined. The backend now sends \`null\` for unmeasured, the same treatment MTTD and SLA compliance already had. |
 | **Operations** — SLA detail | A seeded SLA definition no longer serves its detail view under a Live badge | \`GET /operations/sla/{id}\` reported \`live=true\` unconditionally, including when the SLA came from the in-memory seed rather than DynamoDB — which is every SLA today, since no SLA targets are stored. Detail now reads provenance from the same loader the list does, so the two can no longer disagree about where an SLA came from. |
+| **Operations** — SLA values and bars | Each SLA reads in its target's **own declared unit** (\`ms\`, \`s\`, a rate, or \`%\` for availability), the header shows the **share of graded targets that are compliant**, and the compliance bar takes its colour from the evaluator's verdict | One missing field produced four wrong numbers. The compliance response published \`current_value\` and \`target_value\` with nothing saying what unit they were in, so the page treated every row as a percentage: a 201,826.9ms p99 rendered as **201826.90%**, and the header published the arithmetic mean of three millisecond values as **Overall Compliance 98147.13%** under a Live badge. The bar was worse than wrong — its width was \`min(value, 100)%\` and its colour \`value >= 99.5 ? green\`, and since any millisecond figure clears both, **every breached latency target drew a full-width green bar beside a "Breached" badge**. The response now carries \`metric_type\` and \`target_unit\`; the bar's length is the ratio to target and its colour is the status the evaluator assigned, so it can no longer disagree with the badge next to it. |
+| **Operations** — SLA agent list | Each SLA names the runtimes it covers instead of saying **No agent assigned** | The row rendered that phrase for every target while every target named agents — the compliance response carried no agent field, so the card had nothing to read and asserted absence rather than reporting it as unknown. The names are now shown (truncated past three, full list on hover), because "2 agents assigned" does not tell an operator which runtime a breach is about. Read the list as **declared scope, not measured coverage**: a target naming five runtimes where two have published a metric series is graded on those two and still lists five. |
+| **Operations** — compliance report card | Overall compliance and the met/missed split are read from the response instead of showing **not measured**, the denominator is **graded** targets, and "Breaches" is now **Breach Records** | The card hardcoded both figures to "not measured" under a comment saying they derived from measurements that did not exist — true when written, false once the evaluator started grading. The response carried \`overall_compliance_pct: 33.3\` over three graded targets and the card showed a dash for both. This is the honesty rule running backwards: the usual defect is a fabricated number under a Live badge, and discarding a measured one misstates provenance the same way while looking like caution. The denominator is graded targets because an ungraded one is not a missed one, and the excluded count is stated in the caption rather than left to a tooltip. **Breach Records** was renamed because it counts breach *events* in the store, which was reading **0** beside two targets marked breached — both true, since nothing writes a breach record yet. |
+| **Operations** — SLA templates | The latency tiers are **15s / 30s / 45s / 60s** instead of 50ms / 200ms / 500ms / 1000ms, and a target can be authored in seconds | The templates were web-service numbers applied to multi-turn LLM work. Measured across the reference fleet's runtimes with real p99 data, **every one of the four old ceilings passed zero runtimes** — including the Dev/Test tier at 1000ms against a fastest agent of 9.4 *seconds* — so a correctly behaving fleet read BREACHED on all four. A tier nothing can meet and a tier everything meets are equally uninformative. Two authoring bugs went with it: a target entered in seconds was stored as milliseconds with the number unchanged (a 1000× misstatement on the figure a breach is read from), and **throughput could not be created at all**, because its unit is a time denominator and nothing mapped to one. |
 | **Operations** — on-call card | A live rotation with nobody on call now reads **No one on call** in red, instead of showing a staffed shift | The card gated on live data correctly and then, inside that branch, filled each empty field from the demo roster. The on-call source reports "live" with no one assigned in two real situations — the pager service saying the rotation is empty, and stored shifts existing but none covering right now — and both rendered a named primary, a backup, and a shift end time next to the pulsing green live dot. Someone reading it would page a person who is not on the rotation, and the actual gap was invisible. |
 | **Operations** — capacity runway | Projected Runway reads \`—\` when no growth history exists, quotas with no published limit read **NO LIMIT**, and Avg Headroom no longer shows \`NaN%\` | Live AWS Service Quotas report a current value and a limit but no usage history, and the growth rate was recorded as 0 rather than as unknown. Because a zero growth rate makes the runway calculation unbounded, every live quota dropped out of it and the tile fell back to a hardcoded **90 days** — shown for every account regardless of usage, and unable to ever turn amber or red. Fixing that exposed two more: AWS returns \`0 / 0\` for quotas whose limit is not published, which produced a literal **\`NaN%\`** headroom figure under the live badge, and was also read as "already at limit", pulling the whole-account runway to **0 days in red**. |
 | **Operations** — agent risk tier | Discovered agents show **Not assessed** instead of a guessed tier | An agent's governance risk tier was inferred by looking for words in its **name** — "trading" meant critical, "customer" meant high — and anything that matched nothing was labelled **Low**, the most permissive tier in the scheme. A production agent nobody had reviewed appeared as assessed-low-risk next to a live-data badge. The name matching is gone; an unassessed tier is now shown in dimmer grey than Low, because an absent assessment must not read as a passing one. |
@@ -1465,6 +1604,25 @@ A deep audit of the Govern module found metrics that were being presented as mea
 | **Operations** — fleet size | The whole governed fleet — **36 agents** in the reference account (7 Bedrock, 29 AgentCore) — where it previously showed **1** | The Operations Hub looked for the governed fleet in the region holding this platform's own tables, not the region the fleet is in. **A wrong region does not fail.** The AWS call succeeds and returns that region's inventory, which is smaller or empty, so a one-agent fleet rendered under a \`Live\` badge with nothing to contradict it. Region resolution is now split by what the data is — this platform's tables, the governed estate, and account-wide endpoints each resolve separately. See "Which regions a number covers". |
 | **Operations** — Incidents tab | Live, and empty on purpose: \`0\` incidents under a \`Live\` badge with "No incidents recorded in the Operations store." | The tab read a table name that had never been provisioned in any region, so it could only ever serve illustrative rows. It now reads a real control-plane table. A measured empty list from a reachable store **is** live data — the honest reading is \`0\`, not \`—\`. |
 | **Compliance** — attestations surviving a restart | Attestations persist | The attestation table name and region were hardcoded in the route and pointed at a table that existed in neither region. The existence check failed once, cached its answer, and every attestation write went to a process-level dictionary instead — returning \`200\` and disappearing on the next restart. Both the name and the region are now settings resolved the same way as every other control-plane table. |
+| **Use Case Portfolio** — a new surface at \`/govern/use-case-portfolio\` | The governed lifecycle of every registered use case across 14 stages, with the owner's declared status and the governed stage in adjacent columns | Nothing in Govern showed where a use case had reached. Plan's status field is a flat six-value list (Concept, Active, Pilot, Production, Paused, Archived) with no transition rules, no history, no required reason and no audit event — any value can be set from any other, so Concept straight to Production is accepted. It records a **disposition**, not a position. That field is untouched; the governed stage is added beside it. The two disagree legitimately, and the disagreement is the finding. |
+| **Use Case Portfolio** — risk column and card chip | **"not assessed"** rather than a number, for every use case in the reference account | Measured 2026-11-24: all **10** use cases still carry the model's default on every one of their **26** sub-criteria, so each computes a risk of **9 of 25** and a verdict of **CONDITIONAL GO** — arithmetic on an untouched form. 9 is mid-scale, so the source platform's layout, which puts a Critical/High/Medium/Low chip on every card, would have read a confident "High" ten times over. The check compares every stored sub-score against the field default rather than guessing from the computed 9, so a genuinely scored use case is not mislabelled either. Scores that cannot be read at all are a third state and read \`—\`. |
+| **Use Case Portfolio** — stage funnel | Three numbers per stage — **now**, **ever reached**, **entered directly** — and **no drop-off at all** | A stage-to-stage drop-off was built and removed the same day, because it produced **−1** on real data. A stage count says where use cases are now, not how a cohort flowed, so adjacent counts have no subtraction relationship, and the arithmetic goes negative as soon as a use case enters the lifecycle late — which is a supported operation here, since a use case already in production when governance started is recorded at Deployed rather than walked through eleven transitions that never happened. Recomputing it from "ever reached" does not fix it either. A negative drop-off drawn as a funnel is worse than no funnel. |
+| **Use Case Portfolio** — the innovation funnel, and submitting an idea | A **Submit an idea** button on the funnel, a form asking for **one required field**, and a count of any use case that is in the portfolio but in **none** of the funnel's columns | Eight of the ten use cases in the reference account sat in Ideation, Prototype or Prove Value — the three stages **before** governance begins — and appeared on no surface at all. The approval gate table starts at Submitted, correctly, because a prototype has nothing to attest; so each of them rendered "no gate applies" and was otherwise invisible. That is a **reporting** gap, not a governance gap, and the funnel tab closes it. But the funnel shipped **read-only**, and the missing button turned out to be the symptom rather than the defect: creating a use case wrote **no lifecycle stage**, so a newly created use case reported no stage at all and was silently dropped from every column. The only code that could set a stage was the promote-a-use-case endpoint, reachable from two Govern screens. **Nothing could enter the funnel by any route.** Creating a use case now enters it at **Ideation** — always Ideation, and deliberately **never** derived from the status the submitter claimed, because a record created a moment ago has no governance history anybody attested, and mapping a claimed "Production" onto a late stage would let anyone skip the entire funnel by choosing a dropdown value. A later stage requires an explicit promotion, which records who decided it and why. The submit form is deliberately **not** the scoring form: that one asks for eleven fields and twenty-six sliders and ends in a go/no-go verdict, which is an **evaluation**, and demanding it in order to write down an idea is why ideas do not get written down. One field is required — what the idea is. Everything else, including what kind of AI it is, can be answered later or left absent, and "not decided yet" is stored as **absent** rather than guessed. The card then reads **"not scored"**, which is accurate for an idea nobody has assessed rather than a gap to be filled. Recording an idea needs the **operator** role, the lowest role that may write anything: broad capture is the entire point of a funnel, and the record created carries no score, no governance and no gate. If your role cannot be read, the write is **refused** rather than allowed — an identity check that failed is not permission. Two things a row can be absent from a column for are now counted **separately**, because they are opposite findings: a use case that has **moved past** the funnel into governance is the funnel working and is stated in the header, while one with **no stage recorded** is a gap in the record and says so in amber. That second count is also the safety net for the one failure this design tolerates on purpose: if the stage write fails, the idea is still recorded — losing somebody's idea because a second table was briefly unavailable is a worse outcome than an idea with no stage — and rather than vanishing, it appears in that count. **THIS PARAGRAPH DESCRIBED A GAP THAT IS NOW CLOSED, and its load-bearing numbers were also wrong — corrected 2026-12-02.** It read: *“promoting a use case checks only that the move is between adjacent stages … nothing consults the readiness verdict at promotion time, so an unscored, unowned idea can reach Submitted in three clicks. Enforcing it cannot simply be switched on, because six of the thirty-one requirements have no signal AVA can read and sit across four of the eight gates.”* Measured from source: **two** of the 31 requirements have no signal AVA can read — REQ-15 and REQ-31 — across **two** of the eight gate-source stages, Evaluated and Deployed. Re-derived two independent ways that agree (requirements whose signal is the none-marker, and requirements carrying an explicit unmeasurable reason), and the count fell from four to two because REQ-07 and REQ-09 were wired — so **the fix made its own justification obsolete**, which is the kind of drift a documentation gate exists to catch. The readiness verdict **is** consulted now: the entry gate to governance, Submitted, refuses a **measured** failure, which is satisfiable precisely because all six of its requirements are wired, so no override path is needed — and an override used every time is not a control. The permanent no-signal class stays permitted on purpose, because denying it would make the two gates carrying it impassable rather than strict. The seven other gates remain advisory, and turning any of them on is a **policy** edit rather than a code change. |
+| **Use Case Portfolio** — approvals tab, policy-evidence census | **60.7%** of the approval history approved with **no evidence any policy was consulted**, and a gap-type breakdown that reads **not measured** rather than 0% | An approved row that no policy decided is not an approval — it is an absence wearing one, and the store already carried the evidence to tell them apart with nothing aggregating it. Measured against the deployed store, 89 rows with complete pagination: 54 carry neither a policy id nor a verdict snapshot and **all 54 are approved**, while 35 carry both. Two signals are published and deliberately **not merged**, because a **wiring** gap (the policy engine was never consulted on that path) and a **policy** gap (consulted, and no rule mentions this resource kind) have different fixes and collapsing them would undo a distinction the writer already makes. The rates are deliberately asymmetrical: the evidence rate is a real measurement, while the gap-type rate is **null** because no stored row carries the fields it derives from — and null renders as “not measured” **with the reason**, never as 0%. Rendering 0% there would tell you there are no governance gaps over a signal that has measured nothing at all. A failed read says **unknown rather than empty** and publishes no census; before the read answers the panel renders nothing rather than a zeroed one. |
+| **Use Case Portfolio** — who turned a gate on | Every stage publishes its enforcement mode **and the name, reason and date of whoever chose it** | The promotion dial was real and its authorship was not: who set the entry gate to refuse, and why, lived in version history and a code comment — genuine provenance, but not on the object and visible on no screen. The fields are now **mandatory with no defaults**, which is the mechanism rather than a nicety: a new override cannot be created without an author and a reason, so the next person to turn a gate on has to say who they are and why. A default of “unknown” would have made the field decorative — present, rendered everywhere, naming nobody — and blank is refused as well as absent, because a minimum length of one accepts a space. The reason carries a minimum word count, because the complaint was that the *reasoning* was not a field, and “deny unmet” would pass a non-blank check while telling a reviewer exactly what they could already read off the table. A stage with no override of its own publishes **nulls**: it inherits the defaults, so there is no stage-specific decision to attribute, and inventing an author there would be fabrication. The mode is **derived** from the policy rather than restated beside it — an earlier design hardcoded “advisory” at the call site, so setting a refusal rendered “would block” and refused nothing. |
+| **Use Case Portfolio** — time in stage | \`—\` until the lifecycle store has history, and no portfolio-wide average at all | Time in stage is computed only from recorded stage changes, and in the reference account the store answered with **no records** on 2026-11-24, so there is nothing to compute from. The predecessor is still in the tree and worth naming: the cross-module governance aggregator carries an **average time to production of 18 days as a literal**, in a block no component renders. A real blank is the honest predecessor to a real number. |
+| **Use Case Portfolio** — agent counts | \`—\` and **Not Measured** until you switch the fleet join on, then a count marked \`+\` if any tag was unreadable | The AWS fleet read is around 66 seconds cold, so the board does not pay for it by default — and a \`0\` in that state would be an unasked question rendered as a count of none. When it is on, an agent whose tag read was **denied or errored** is never folded in with agents that genuinely carry no tag: the first is a permissions problem and the second is an attribution problem, and collapsing them would publish an IAM gap as an ungoverned fleet. Any unreadable tag makes the count a floor. Measured in the governed region on **2026-11-29**, by paginating \`ListAgentRuntimes\` and calling \`ListTagsForResource\` on every runtime: **55 runtimes, 0 carrying the \`ava:use-case-id\` tag, and 0 tag reads denied or errored.** That last figure is what makes this a measured zero rather than a gap in the read, so these counts are **not** a floor — every tag was legible and none was there. **This cell used to read "Measured 2026-11-24, two independent ways that agree: 30 of 38 agents in the governed region carry the \`ava:use-case-id\` tag (23 of 31 AgentCore runtimes, 7 of 7 classic Bedrock agents)."** It is quoted rather than deleted because that sentence reached several rendered strings and a reader who finds it without its retraction restates it. It was a real reading and it is **not reproducible in us-east-1 today**: the runtimes were recreated between the two reads. |
+| **Use Case Portfolio** — approval gates | Each of the 31 requirements reads **met**, **not met**, or **not measurable** — and a use case is only "ready" when nothing is unmeasurable | The gate table was ported from a platform where the verdict is a boolean and **nine checks had no code path that could return false**, and the split is **4 + 4 + 1** rather than the 4 + 5 it is often restated as: four were a bare \`passed = True\` — each with a comment beside it saying so, not two of them — four proved the requirement by asserting that the use case had reached the stage whose gate they guard, and one read a real field and published a different fact than the one it read. A gate that passes by assumption is worse than no gate, because it occupies the place a real control would have gone and reports a green. Seven of the nine are wired to real signals here; the remaining two report not-measurable with the reason on the row. Not-measurable is rendered in slate and never in red, because unlike "not met" it names evidence this platform cannot produce rather than work somebody has left undone. |
+| **Use Case Portfolio** — risk tier | **"not tiered"** rather than Tier 1, the tier **beside** the risk score rather than replacing it, and the **"risk tier assigned" gate reading the tier store** rather than the Plan sliders | Two numbers sit on one row and they are not the same number. The risk score is Plan's 1-25 arithmetic over 26 sub-scores and reads **9** for every use case here because nothing has been scored; the risk tier is Govern's 1-4 assignment under your own methodology — the highest of ten factors for Tiers 1 to 3, and a qualifying predicate (acts on money, credit or accounts · hard to undo · no approval per action) for Tier 4 — and it exists only when somebody **recorded** one. Rendering them as two views of one judgement is wrong; rendering "risk 9 / Tier 1" is wrong twice, because the 9 is a default and the Tier 1 would be invented. An untiered use case is never shown as Tier 1: an unassessed system is not a low-risk one, and defaulting it would hand it the lightest control set on the strength of an empty form. An **unreadable** tier store is a third state and says so, because an outage and an untiered portfolio otherwise look identical. **The gate that asks "is a risk tier assigned" was reading the wrong one of these two numbers, and that is fixed here.** It read the Plan sliders, so it reported **met** for every use case — including ones with no tier record at all, meaning no ten factor scores, no approver and no date. It now reads the tier store and nothing else, and no conversion between the two models was built, because they run in opposite directions: Plan's five risk sub-criteria are 1-5 where **5 is good**, the tier's ten factors are 1-3 where **3 is high risk**, and the tier is the **highest** factor rather than an average. Arithmetic across that boundary would invert risk silently, which is worse than having no bridge. Scoring the ten factors now records an **unsigned proposal** — the scores and a date, and structurally no approver — and the gate reports that as its own distinct state: not a pass, and not the same finding as nobody having scored anything. The person who scored it is published as the **proposer** and never as an approver. |
+| **Use Case Portfolio** — who signs a transition | The **more senior** of two approvers, with both published and a sentence saying which won | Two approver maps exist on different axes. The ported gate table names one per transition — Security Team signs a threat model because they are the people who can read one. Your tiering methodology names one per tier — a Tier 4 system that moves money needs the committee and the CRO. Replace the stage's with the tier's and Security Team stops signing threat models; keep the stage's and a Tier 4 payment agent is signed off by Platform Engineering at Onboarding, because that is what the ported table happened to say. So the effective approver is the more senior on a stated, calibratable ladder, both are shown, and the reason is on the row so you can dispute it. A body absent from the ladder is **not** treated as junior — both are named and neither is chosen, because a renamed committee quietly outranked by "Business owner" would run the escalation backwards. And an escalation that rests on a **computed** tier is marked advisory: the platform may suggest a more senior sign-off, but it must not manufacture an obligation from a form nobody filled in. |
+| **Use Case Portfolio** — control posture | **"6% of this tier's 16 controls can be observed at all"** as the headline, with the in-place score second and smaller — and **no overall posture percentage at all** | Your methodology has two kinds of control dimension and they do not share a denominator. Policies and testing **accumulate**: a Tier 4 use case owes sixteen separate items. Approver, oversight and revalidation **replace**: it owes exactly one of each. Add sixteen and three, divide by anything, and the number means nothing — the platform this methodology came from did precisely that and published a security percentage that reached **300%**. So the two are counted separately and never summed, and there is deliberately no single figure to quote. Within each block, a control AVA cannot observe is excluded from **both** sides of the fraction rather than counted as a failure, because a platform gap is not your use case's failure. That is honest and it has a sharp edge: the in-place score reads **100%** off a denominator of one out of sixteen, so the coverage figure is shown first and larger — "every control we can see is in place, and we can see 6% of them" is the sentence, and "100%" on its own would be the most misleading thing on the page. Three of nineteen obligations are observable today; the other sixteen each say why, and eleven say what would make them observable. Five say plainly that nothing in AWS would answer them, because they are organisational — a rota is not an API. |
+| **Use Case Portfolio** — revalidation | **overdue** / **due** / **unknown** against the cadence that use case's own tier sets, never one global interval | Your methodology sets the cadence per tier — annually at Tiers 1 to 3, six-monthly at Tier 4 — so two use cases deployed on the same day are in different states, which is the whole point of taking it from the tier. The clock is anchored on the most recent entry into Revalidated, or the **first** entry into Deployed if there has never been one: Deployed and Revalidated form a cycle, and anchoring on a later Deployed entry would silently grant a fresh full interval. Months are calendar months, not 30-day blocks — a 30-day month puts an annual review five days early every year and makes a use case read overdue before it is. Nothing ever defaults to **current**: an untiered use case, one that has never been deployed, and an unreadable history are three different unknowns with three different reasons, because a dashboard reporting a portfolio as up to date on the strength of a failed read is worse than one reporting nothing. |
+| **Use Case Portfolio** — joins that cannot be made | **"not scoped to a use case"** with a reason, rather than \`0\` | Every scope-carrying field in this platform is sparse — omitted when absent, never written as empty — so an empty join result means either "nothing was done for it" or "the work exists and was never attributed", and the row cannot tell those apart. Deployments carry the field and **a screen can now set it** (the deploy wizard's use-case picker, since \`b47695a6\`), while the table held **0 rows when it was last measured on 2026-11-24** and has not been re-measured since — so that zero is a dated reading rather than a statement of current state. Business cases carry it, the backend can write it, and **a screen writes it too** (the business-case drawer, since \`65470b9a\`): measured live after that landed, **7 business cases with exactly 1 attributed**, the anchor confirmed by re-reading it rather than inferred from the create response. Maturity assessments, operating models and organization designs have **no use-case field at all**, because they describe an organisation rather than a use case. **This cell used to read "Deployments carry the field, no screen can set it, and the table holds 0 rows; business cases carry it, the backend can write it, no screen does, and 8 of 8 rows are unattributed."** Both "no screen" halves are now false and the business-case count was superseded; the sentence is quoted rather than deleted because it is the one a later reader would otherwise restate. Rendering "0 assessments" for the last group would imply the question is meaningful and the answer is none. |
+| **Use Case Portfolio** — governance artefacts | **"recorded" / "not recorded" / "unknown"** per artefact, with the strength of the evidence beside it and a sentence saying what the record does **not** prove | Four of the ported requirements — threat model completed, architecture documented, dependencies mapped, drift baseline set — had no store behind them at all, so the **Threat Modeled** gate blocked a use case with nothing anybody could act on. There is a store now and **all four requirements read it**, which was the last stage with nothing wired to it — every one of the eight gates now carries at least one requirement an operator can act on. What a tick on those four grades is an **attestation, not an inspection**: it says a named person stated on a dated record that the artefact exists, and it is **not** a statement that anybody verified, validated, checked or measured the artefact itself. The design question the store answers is therefore not "does an artefact exist" but **how strongly do we know**. Recording a document NAME is an assertion with no locator; recording a link is a locator **AVA does not open** — the link can 404 and the page can be a stub; pasting the text is the only case AVA holds the artefact, and only then is there a digest. All three are published as distinct strengths, and **none of them means verified**: nothing here claims the artefact is adequate, follows the lens it names, was reviewed, or describes what is actually deployed. The method and the reviewer are recorded because somebody typed them, and are labelled as declared. On a **threat model** specifically, the recorded method is the **lens** it was produced under, and REQ-10 publishes it on the verdict — because which lens was used determines what the model can be expected to have found: MAESTRO and STRIDE are agent- and application-level lenses, while an AWS or CSA control framework (CCMv4 / Lightning Lane, NIST 800-53, CIS, ISO 27001) finds different things entirely. The lens is **free text with suggestions, not a closed list**, so a customer's in-house methodology keeps its own identity rather than arriving as "other", and a second field records **where that lens is published** so somebody can go and read the standard rather than just its name. That requirement was called "MAESTRO/STRIDE threat model completed" until 2026-11-30 and **nothing checked either methodology** — it is now called "Threat model recorded", which is what it proves. Two limits follow and both are stated on the verdict itself. **Naming a lens is provenance, never coverage**: nothing reads the referenced standard, extracts its objectives, or confirms the threat model addresses them, so a lens beside a tick must not be read as the model having been checked against it. And a **missing** lens is reported as a gap in the record, **not** as no standard having been followed — the verdict stays met, because downgrading it would punish a blank field by regressing records written before the field was asked for, and making a lens mandatory is a policy decision (plausibly one that varies by risk tier) rather than something to smuggle in as a side effect of reporting. The digest is a real SHA-256 over the stored text and says **only** that the text has not changed since it was recorded — it is **not** tamper-evidence, because it travels in the same unsigned document as the content it covers, and this platform once published a random number under the label "Integrity Hash (SHA-256)" with the claim "this document is tamper-evident". Re-recording an artefact **supersedes** rather than replaces: the old record keeps its author, date and digest, the gate reads the current one alone, and there is deliberately no way to retract — walking a governance verdict backwards with no audit of why is worse than a visible mistake. Age is shown and never graded, because "a threat model older than N months no longer counts" is a policy with a number in it and that number is yours. An **unreadable** store is the third verdict and is drawn in slate, never amber: an outage is not a missing threat model — **not recorded** is graded as a measured absence somebody has to close, **unknown** is graded as not measurable, and the two are never collapsed, because collapsing them would report a use case as having no threat model every time the store could not be read. Two limits are worth stating in full because a green tick invites the opposite reading. The architecture record is never compared against the deployed fleet: AVA can see that fleet by resource tag and this record by its own store, and **nothing joins them**, so a record beside five running agents is not a claim that those five are the ones documented. And a recorded **drift baseline is not drift detection**: whether live behaviour has actually deviated from it is a separate requirement that this platform does **not** compute and that still reads not measurable, because a baseline is an input to a control rather than the control. |
+| **Use Case Portfolio** — approval conditions | **"no conditions recorded"** and, separately, **"all conditions verified: no verdict"** — two answers off one fact, never one | A use case with no recorded conditions has not satisfied "all conditions verified"; there is nothing for the claim to be true of. The platform this was ported from asked exactly that question as \`all(...) if conditions else True\`, so an empty list **passed** — and the companion check passed every Low or Medium use case on "conditions documented" with nothing documented. Here the absence is a **finding** for the first question (somebody can record the conditions) and has **no verdict** for the second, and the response object refuses to be built in the state the original shipped, so the mistake cannot be re-made by a later reader writing the obvious one-liner. An unreadable store is a third answer again: both questions go unknown and the empty list is never rendered as a clean sheet. |
+| **Use Case Portfolio** — approval decisions attributed to a use case | A zero **never appears without the number of decisions that carry no attribution at all** | The attribution field is sparse, so an unattributed approval decision could be about any use case, and "0 decisions for this use case" over a store holding one of those is a floor rather than a measurement — the same rule that governs incident counts here. So the per-use-case figure travels with the store-wide unattributed count, the count of audit-only auto-approvals, and whether the read reached the end of the table. A short read is the sharp case: it **lowers** the attributed count, which reads as "nobody approved this", so it withdraws the verdict rather than publishing a smaller number. There is also a coverage view that answers the question behind all of this — is the field actually populated, or merely declared? — and it keeps three zeros apart: unreadable, empty store, and rows present with none attributed, which is the only one of the three that is a wiring gap. |
+| **Use Case Portfolio** — who reviewed it | The **body** that decided is recorded, not just that something was decided | Two of the ported requirements are "MRM committee review completed" and "approval decision recorded", and they sit on different stages with different named approvers. A signal that can only say "some approval exists" answers both of them identically — which is the defect the requirement table already calls out one row earlier, where two consecutive rows ask the same question. So a request records which committee reviews it, free text because committee names are yours rather than ours, and only decisions a person actually recorded contribute a body: an auto-approval names nobody who decided anything. |
+| **Use Case Portfolio** — following a use case from Plan, and whether a business case is attached | Two answers per row on Plan's prioritised use-case list: **where that use case has reached in the governed lifecycle**, and **whether a business case is attached to it** — the second graded as **not needed yet**, **needed before it can advance**, **attached**, **missing on something that already advanced past the point it was asked for**, **not applicable**, or **unknown**, with a sentence on every row saying why it reads that way | The list in Plan carried the owner's own **status** and nothing at all about governance — not one column, chip or tooltip named the governed stage, and nothing anywhere in Plan mentioned a business case. So an idea recorded on the funnel vanished from the screen it was recorded on the moment anybody asked where it had got to, and nothing said whether a business case was attached or even needed. Both answers now sit **beside** Plan's own columns rather than replacing them. **The status and the stage are two different things and they are meant to disagree.** Status is a flat six-value field the owner sets at will; the stage is the position the platform recorded, and it moves only when somebody promotes the use case. A use case whose owner calls it Production may never have entered governance at all, and publishing one number for both would turn two true answers into one wrong one. Neither is calculated from the other, in either direction. **"No business case" on an idea is correct, not a gap.** The requirement that asks for documented business justification sits on the step **out of Submitted** — the moment a use case crosses from the idea funnel into governance. Before that, nothing is expected: an idea without a business case is an idea. Reporting it as missing would teach people to write business cases for ideas nobody has evaluated, which is the opposite of what a funnel is for. At Submitted it reads **needed before this can advance**, which is work in flight rather than a failure. Past that point, nothing attached reads **missing**, and that one is a real finding rather than a status. **That last state is reachable only because moving a use case forward does not check whether it is ready.** A promotion checks that the two stages are adjacent and nothing else; the platform computes a full readiness verdict for every gate and nothing consults it at promotion time, so a use case genuinely can reach Deployed without the justification its gate asked for. If readiness is ever enforced at that crossing, the state should stop appearing for anything promoted afterwards — and if it still appears, that is worth investigating rather than ignoring. **Retired use cases are left alone.** Suspended and decommissioned ones read **not applicable** rather than missing: something that is not advancing has no gate for a business case to be needed for, and listing them would fill the findings with work nobody is going to act on. **Three pairs of answers look identical on screen and are kept apart on purpose.** A use case with **no governed record** — nobody has entered it into the lifecycle, which is the normal state for anything created before the stage was set at creation time — is not the same as one whose **stage could not be read**: the first is an absence somebody can close, the second is an outage, and showing the second as the first invents a governance finding out of a database error. **No business case names this use case** is likewise not the same as **the business-case store could not be read**. And a store that **answered and holds nothing** is not the same as one that **did not answer** — an empty answer is a measurement, a failed read is not, so the number of rows read is deliberately left blank rather than shown as zero when the read failed. The stage also lives in a different store from the use-case list and is joined by the use case's own identifier, which is why one of the two can be unavailable while every other column keeps working. **What none of it means.** A stage is a position, not a judgement: nothing here says a use case is good, safe or ready. **Attached** says a business case exists and names this use case — not that anybody read it, and not that its justification is adequate. **Not attached** does not mean nobody wrote a business case: the link is recorded on each business case, so one that names no use case is invisible to every row, and when the store holds business cases and none of them names a use case the screen says exactly that — a **wiring** gap — rather than letting the column read as absent justification. And the list of use cases is the same list Plan already shows, read the same way, so it inherits Plan's limits: one unpaginated page, and a table that is absent or in the wrong region reading like an empty one. |
 
 ## What each unmeasured metric would need
 
@@ -1481,6 +1639,14 @@ Nothing below is a promise of a future release. It is a list of the signals that
 | Masking and redaction attributed to one guardrail | A per-guardrail sensitive-data metric from AWS. CloudWatch publishes this account-wide only, so the figure is shown account-wide rather than split across guardrails by guesswork. |
 | Fleet availability, in the uptime sense | Health samples taken over time — a Synthetics canary or an Application Signals SLO per agent. The platform reads health only as a point-in-time check, so it can report the share of agents healthy *now* but has no history to compute uptime against. Today even the snapshot is unmeasured: no agent returns a health datapoint, so the tile reads \`—\` rather than 0%. |
 | Resources in a governed region that cannot be reached | Nothing on your side, usually — a region that fails or times out is named in the response, and the merged total is reported as a floor. Panels that read a single region are marked as such rather than implying wider coverage. |
+| Use-case cycle time and average time to production | Recorded stage changes. Time in stage is computed only from the lifecycle history, and in the reference account the store answered with no records on 2026-11-24. Move a use case through a stage and the clock starts; nothing is extrapolated before that. |
+| A use case's risk tier | Somebody scoring the **ten risk factors**, and then the approver the methodology names for the resulting tier signing them. Both halves are now possible and neither has happened: no use case in the reference account carries a tier record, because until the Score step could score those ten factors there was no surface that could produce one. **This row used to answer "somebody scoring it" and then describe the 26 prioritisation sub-criteria**, which is a different model answering a different question — the sliders are a *prioritisation* input and the tier is a *control* input, and running them together is the conflation that let the "risk tier assigned" gate report met off an untouched form. The 26 sub-criteria claim is still true in its own right and is stated earlier on this page, on the risk-tier row of the defect table, where it belongs. |
+| A use case's risk tier, once it has been **proposed** | The signature. Scoring the ten factors records an **unsigned proposal**: it carries the scores and the date and deliberately cannot carry an approver, which is two of the three parts the evidence taxonomy asks for. The gate reports that state as its own verdict — tier proposed, not signed — rather than as either a pass or an absence, and the person who scored it is published as the **proposer**, never as an approver. The separation is procedural rather than enforced by permissions: the platform has three roles (viewer, operator, admin), so the same operator can do both, and what the platform guarantees is that scoring alone can never produce evidence of an approval. |
+| ~~Model evaluation score, safety result, bias result and test-case count, per use case~~ — **SUPERSEDED 2026-11-29** | **The join exists and is read back.** \`EvalRun.scope_use_case_id\` is declared on the RUN (\`backend/src/models/evaluations.py:229\`), the write boundary is \`RunCreateRequest.scope_use_case_id\` (\`:289\`), and \`EvaluationStore.runs_for_use_case\` (\`backend/src/services/evaluation_service.py:370\`) reads it back behind a \`UseCaseEvalCoverage\` that publishes the unattributed remainder, so a per-use-case zero reports as a **floor** rather than as a measurement. The attribution is recorded on the run **deliberately not hopped through a deployment**, because one deployment can serve several use cases and the hop would attribute all of them to one. **This row used to read "A link from an evaluation run to a use case. Evaluation runs are keyed on a deployment, and the one hop that could bridge them — the deployment's use-case field — is validated but never populated: no screen can set it and the deployments table holds 0 rows. All four figures exist in the platform and none is addressable from a use case."** Every load-bearing clause of that is now false: the runs are not keyed on a deployment for this purpose, the deployment hop is not the bridge, a screen can set the deployment field, and all four figures ARE addressable from a use case. What is still missing is narrower and is stated where it belongs — a collector in the evidence service that calls this join, which is why \`EV-OVS-03\` reads *join not wired* rather than *not collectable*. |
+| ~~Committee approval~~ and ~~approval conditions~~, per use case — **SUPERSEDED 2026-11-25** | **Both now have a store and a join, and both have a screen that writes them.** An approval request carries the use case it is about, an already-decided request can be attributed after the fact (which matters, because most queue rows are written by the registry and deploy paths, which have no use case to offer), and approval conditions are recorded against the use case with who set each one, who verified it and when. **The gate wiring has since landed too**, re-derived from the gate table on 2026-11-25: all four requirements these answer now read a real signal, so the sentence that used to end this row — "nothing yet reads these in the gate table, so the four requirements they answer still publish not-measurable until that wiring lands" — is no longer true. |
+| Service approval and evidence package, per use case | A use-case field on each of those records. Service approvals are keyed on a service slug; the evidence store is keyed on (framework, control) rather than on a use case, so counting the account's whole corpus against a per-use-case threshold would let one use case's package be satisfied by another's artefacts. Each is reported as not measurable with its own reason, because they need different fixes — a wiring gap in a feature that exists is not the same finding as a missing store. **This row used to list the threat model as a third item; it was removed on 2026-11-25**, because the threat model now has a per-use-case store and the requirement reads it — as a recorded attestation, which is a weaker claim than a measured one and is labelled as such on the screen. |
+| Whether an approval decision was taken by **a person** | Nothing on your side. It is readable now, and it was not before: the queue writes an audit-only row with a status of "approved" and a synthetic decision entry whose author is the requester, and one of those rows can carry the stored comment *"AUTO-APPROVED WITHOUT CONSULTING THE APPROVAL POLICY ENGINE"*. By shape that is identical to a decision an approver recorded. Each decision now records which of the two it is, so an audit-only auto-approval is counted and shown but can never satisfy "approval decision recorded". Rows written before this was added read **unknown** rather than being guessed either way. |
+| Agents built for a use case | A deliberate operator decision for each agent, and as of the **2026-11-29** read that means every one of them: **55 runtimes, 0 carrying the \`ava:use-case-id\` tag, 0 tag reads denied or errored**, so the whole estate is honestly unattributed rather than partially read. Nothing infers a binding from a name similarity: an untagged agent is a true finding, and a wrongly-tagged one is a false clean bill. **This row used to read "Agents built for a use case, beyond the 30 of 38 already tagged" and continued "The eight untagged runtimes are unattributable rather than pending — four are test and evaluation harnesses or telemetry probes, and four have no corresponding registered use case."** That reading was real on 2026-11-24 and does not reproduce: the runtimes were recreated between the two reads, so there is no longer an estate of 38 in which eight are the remainder. The *principle* in the old sentence survives and is kept above; only its arithmetic is withdrawn. |
 
 ## When numbers legitimately move
 
@@ -1488,6 +1654,191 @@ Two more things that are expected behaviour, not defects:
 
 - **Month-to-date figures are partial.** The current month on a spend chart covers only the days elapsed so far and is flagged as month-to-date. It will look low next to completed months, and it will keep rising until the month closes.
 - **Coverage-based scores rise as your tagging improves.** Fleet maturity pillars are now ratios over your real AI estate. Tag more resources with an owner, a project, and an access scope and the scores go up on their own. That is the point: a score that cannot move is not a measurement.`,
+      },
+      {
+        id: 'govern-use-case-portfolio',
+        title: 'Use Case Portfolio',
+        content: `# Use Case Portfolio
+
+Navigate to \`/govern/use-case-portfolio\`. **Core — Govern It**
+
+The governed lifecycle of every registered AI use case, from idea to retirement, across **14 stages in three bands**. Each row shows what the owner declared in Plan and where governance has actually taken it, joins what was planned and what was built onto the use case, and **names the joins it cannot make** instead of drawing them as zeros.
+
+## Two axes, side by side, and they are meant to disagree
+
+Plan already carries a use-case **status** — a flat six-value field the owner sets, with no transition rules and no history. That field is untouched here and is read-only to this module. What Govern adds beside it is a **governed stage**: where the use case has actually reached in a lifecycle with transition rules, a recorded actor on every move, and a required reason for the moves that end it.
+
+They disagree legitimately. A use case an owner has marked **Production** may never have entered governance at all, and that gap is the single most useful thing on this screen. Publishing one number for both would hide exactly what the portfolio exists to show, so both columns are rendered and both are labelled.
+
+## Tabs
+
+| Tab | What it answers |
+|-----|-----------------|
+| **Pipeline** (default) | Where is everything? A stage board, one column per pipeline stage, drag a card to move it |
+| **Approvals** | What can I move today, and what is stopping the rest? |
+| **Portfolio** | What is the shape of the book? The stage funnel plus the per-use-case table |
+
+## The stage axis, and what a card is allowed to do
+
+| Band | Stages | Movement |
+|------|--------|----------|
+| **Pre-governance** | Ideation, Prototype, Prove Value | Freely, in **both** directions |
+| **Governance** | Submitted, Risk Assessed, Threat Modeled, Evaluated, Reviewed, Approved, Onboarding, Deployed, Revalidated | **One gate forward only, never backward** |
+| **Terminal** | Suspended, Decommissioned | Reachable from **every** live stage, with **no way back out** |
+
+The asymmetry is the design, not an inconsistency: an idea is cheap to move and a governance record is not.
+
+- **Ideas move freely because nothing has been attested about them.** No gate has been passed and nobody has signed anything, so reclassifying an idea is ordinary work rather than a governance event being reversed.
+- **A governance stage never moves backward, because a passed gate is an attestation** — and an attestation must not be undoable by dragging a card. A use case that needs to go back is **suspended at the stage it failed**, which preserves the fact that it once got further. Walking it forward again from an earlier stage would erase that.
+- **Promotion is the one legal jump.** Any pre-governance stage can go straight to **Submitted**, so an idea captured at Ideation is not marched through two stages it never occupied. The promotion is recorded as one, and only when the use case genuinely came from an idea: a use case governed from the start entered at Submitted and was never promoted, which is a different history.
+- **Terminal stages are outcomes, not steps.** They carry no funnel position, they get a tray under the board rather than a column of their own, and they require a reason. Nothing comes back out, so an abandoned use case stays in the portfolio's denominator instead of quietly leaving the count.
+- **Revalidated returns to Deployed.** Revalidation is a cycle, not an end. Without that edge the last stage of the pipeline would be a trap and "how many are in production" would eventually read zero.
+- **Entering the lifecycle late is supported on purpose.** A use case already in production when governance started is recorded **at Deployed**, not walked through eleven transitions that never happened. Its history shows the entry with no prior stage.
+
+The board never works any of this out for itself. The server publishes the legal moves per stage from the same table the write path validates against, and a column highlights as a drop target only if it is on that list — so the screen cannot offer a move the store will refuse.
+
+## Reading the board: the detail opens over it, next steps on the flow, narrow empty lanes
+
+Three behaviours make the Pipeline answer "track this one **through**" rather than only "where is everything now".
+
+**Clicking a card opens its detail in a panel over the board.** The full use-case detail surface opens in the platform's shared drawer, with its name as the heading and its id beneath. **There is no route change** — the per-use-case page still exists and the drawer links to it as **open full page**, but opening the drawer never navigates, so coming back is one Escape keypress rather than a round trip. One at a time, because the drawer is a single panel.
+
+**It replaced a panel below the board, and the reason is arithmetic rather than taste.** Measured in Chrome at 1440 by 900 against the live backend on **2026-12-03**: the inline panel opened **765px** down with a height of **578px**, so **443px of it was below the fold**, and the browser's scroll-into-view call did nothing about that because it is satisfied the moment the panel's top edge is visible. The chrome above the board came to 400px and the board itself is 352px, so deleting every removable piece of that chrome — 195px of it — would still have left about 250px of the panel off screen. A vertical stack cannot show the flow and one use case's detail together on a 900px screen. The honest choices were to cover the board or to navigate away from it, and covering it keeps the board one keypress behind.
+
+**The drawer is modal, so the board behind it is dimmed and blurred.** That is not a side effect to be talked around: the stage lanes and their **next** badges are genuinely unreadable while the drawer is open, which is why the next steps are carried **into** it (see below) rather than left on the lanes. What the shared drawer brings that the hand-rolled panel did not is the whole reason for the move: a dialog role, a modal announcement, a heading the dialog is labelled by, an Escape handler, a Tab focus trap, focus moved into the panel on open and **restored to the card you clicked** on close, a click-outside to dismiss, and a page scroll lock. Six of those nine the old panel had no answer for. The detail surface itself is unchanged and uncapped — it renders about **10,750px** and scrolls inside the drawer, where the old panel had to cap itself at 60 percent of the viewport to keep the board visible above it.
+
+**The next steps come with it.** The top of the drawer carries a strip reading left to right: the use case's current stage, then the stages it may legally move to next. Driven on **2026-12-03** against the live board, a use case at **Ideation** opened with **Prototype, Prove Value, Submitted** — the same three lanes the board marks, from the same list, so the two cannot disagree. Three states are told apart rather than collapsed: a use case with no recorded stage says **entering is legal at any stage**, which is the real rule and not an absence of options; a stage the server publishes no onward move for **says so**, because an empty strip reads as a rendering failure and no legal move is a finding; and a use case that has dropped out of the board's response says its onward moves **could not be read**, which is a third thing again.
+
+**The next steps are marked on the flow.** Selecting a use case lights every stage it may legally move into with a **next** badge on that lane's header, so the moves read left to right along the same axis as the lifecycle — the question and the picture have the same shape. The set comes from the **server's legal-moves table**, the same one the write path validates against, and never from a local "one stage forward" rule. That rule is wrong by construction, because the real graph is not a line: Ideation reaches Prototype, Prove Value **and** Submitted. Measured by driving the board on **2026-12-02** — selecting a use case sitting at Ideation lit exactly those three lanes and nothing else. Suspended and Decommissioned are deliberately left out: they are legal from every live stage, so including them would light the same two targets for every selection and say nothing about this particular use case, and they are not lanes on the board anyway — they are the tray beneath it. The board stays quiet until asked, with nothing highlighted until something is selected. And while a card is being dragged, **the drag highlight wins outright**: a lane in that moment must answer the live question "can I drop here" rather than show reference information, and two highlight systems competing mid-drag would make neither readable.
+
+**An empty lane renders narrow, in place, so the whole lifecycle fits on screen.** Every stage is still a lane in the same horizontal sequence and still in its lifecycle position — no side rail, no second row, no wrap, no rotated text — but a lane holding no use cases renders at **72px** instead of **187px**.
+
+Measured on **2026-12-02** by driving the board at 1440 by 900 and reading the rendered widths: with every lane at full width the board held **2306px** of content inside a **1226px** scroller, so **1080px sat offscreen**, only **6 of the 12** stages were fully visible, and three stage names were clipped mid-word. A lane whose name you cannot read is not carrying its stage. One lane was occupied at the time and the other eleven were empty, so half the board's lanes were not fully legible in order to reserve full width for stages holding nothing. Narrowing the empty ones brings that same board to **1039px**, which fits the scroller with about 187px spare, and all twelve stage names become legible.
+
+Two things qualify that number. The widths are **90 percent of the documented Tailwind sizes**, because the app runs a 14.4px root font — that basis is what reconciles twelve lanes and eleven gaps with the 2306px actually measured, where the default 16px basis would predict 2562px and five visible lanes, matching neither reading. And **the board will scroll again as more stages fill**, because the width tracks the content rather than hiding it: three occupied lanes already compute past the scroller. "It fits on screen" is a statement about the portfolio as it stands today, not a property of the board.
+
+A narrow lane is still a lane. It carries its stage name, truncated on one line with the full name on hover; its own count, shown as **0**; the **next** badge whenever it is a legal next step for the selected use case; and an explicit **none at this stage** rather than blank space, because the zero is a finding and blank space reads as a rendering failure. It is still a drop target. The width is decided by the lane's own use-case count and by **nothing else** — not the selection, not the drag — because a lane that resized when a card was selected would reflow the whole board on every click, which is worse than a clipped label.
+
+**It is also short now, which is a size change and not a content removal.** An empty lane's body was built to the same 101px floor as an occupied one, so eleven of them said "none at this stage" over eleven boxes each taller than the words needed. The floor is now applied only where cards are actually listed; an empty lane's body is **40px** (measured 2026-12-03, down from 101px), which takes the whole lane from 142px to 82px. The zero and the words both stay. Note what this does **not** do: the board's height is set by its tallest lane, which is an occupied one, so the board is still 352px — what this reclaims is the band of emptiness the eye has to cross to read the flow, not vertical budget.
+
+An earlier attempt at the same problem was reverted, and it is worth recording because it looks similar and is not: it moved empty stages out of the sequence into a side rail of 61px strips with their names rotated vertically, which made them legible to the markup and not to a person, and destroyed the left-to-right progression the board exists to show.
+
+**The after-state is now confirmed in a browser, and this paragraph used to say the opposite.** It read that the backend was down as of 2026-12-03 and that the after figures were arithmetic over a server-side render. Both halves are superseded: the backend is up, and the board was re-driven at 1440 by 900 against it the same day. Measured on the real page: twelve lanes at **187px and eleven times 72px**, **7px of slack** rather than anything offscreen, **12 of 12** stage names fully visible, the board **352px** tall, and every empty lane carrying its **0** and its notice. The computed figure and the measured one agree, which is the point of having computed it.
+
+**Opening the detail is true of every card, including the ones above the board.** The intake tray that holds use cases with no recorded stage draws the same cards as the lanes, and for one release an ungoverned use case's name did **nothing at all** — the tray mounted the card without a handler, while the card's title had just changed from a link into a button, so there was no expand and no navigation and the board offered **no route to that use case's detail by any path**. The handler is a required input now, so a card without one does not compile. The card's title also announces what it opens: it declares that it **opens a dialog**, which it did not when the detail expanded in place — it declared a collapsible region instead, and that became the wrong promise the moment the detail moved into a modal. The terminal tray **below** the board is different on purpose: it is a list of outcomes rather than a row of cards, and its names **navigate** to the full page rather than opening the drawer — which it now states, instead of leaving a reader to discover that two things that look alike behave differently.
+
+## What the board states once, and when it says nothing at all
+
+A line above the lanes carries the facts that hold for **every** card on the board — one shared declared status, nothing tiered, and none of them still carrying the model default on every sub-score — stated once there rather than printed on fourteen cards. Four rules bound it, and each one closed a defect found by review on **2026-12-03**.
+
+**One screen, one vocabulary, which that last clause used to break.** The board's line said "all 14 scored" while the figure 150px above it said "none of the 14 still carries the default on every sub-score". Both describe the **same flag**, and all that flag measures is whether every one of the 26 sub-scores is still the model default of 3 — which is evidence somebody touched the form, never evidence that an assessment happened. "Scored" is the word a reader believes, so the board's line was reworded to the precise one. Verified live the same day: that flag is false on all 14 rows, so the reworded clause is what renders in production.
+
+**The four figures above the board are one line, not four tiles.** They cost 111px as tiles — the largest removable block on a page whose board started 402px down — and three of their four numbers are already drawn on the board twenty pixels below: the registered count is its card count, the governed count is the sum of its lane counts, and the scoring fact is in the line above. As a strip they cost **29px**, measured, and every fact survives: each figure still renders an em dash rather than a zero while its read is in flight, the never-scored caption keeps its full precise sentence **visible** rather than on hover, and **agents attributed** keeps its em dash with the reason beside it — the fleet is not read unless you ask for it, so a zero there would be an unasked question published as a measurement.
+
+**A fact is published only when it is both universal and measured.** When the risk-tier store cannot be read, the backend returns a null tier on **every** row and says so in its own response, in as many words: this is not an untiered portfolio, do not render it as not tiered. The old line read only the nulls, so an outage rendered as the measured claim **none tiered** — and, worse, that claim then **suppressed** the per-card tier chip, deleting the single element that distinguished a tier-store outage from a portfolio nobody has tiered. The two states produced identical output. The line now requires the read to have **succeeded** before it will speak, so in an outage it stays quiet and every card keeps its own **tier unknown** chip.
+
+**A partial count never appears there**, because the line introduces itself as true of every card. Three of fourteen unscored is a fact about three cards, and it stays on those three, each of which already carries its own **not assessed** chip.
+
+**A count is reported over the rows that were actually read**, never over the whole board. Whether a use case has been scored is a three-state answer — scored, still entirely on defaults, or **unreadable** — and counting only the second state folded every unreadable row in with the scored ones, so a failed score read on every row published **all scored** while every card beside it said **risk unknown**. The denominator is the measured subset, which is the same correction the backend made for the same figure.
+
+**A null declared status is an absence of a declaration, not a declaration.** Coalescing it to a label and then reporting that label as unanimous produced the sentence "all 14 declared no declared status", which reports an unset or unread field as something somebody decided.
+
+**And the line can now be absent.** If nothing is both universal and measured, it renders nothing at all. That was unreachable until these fixes landed, because the scoring arm always had something to say — so the board could not fall silent even when it had nothing to report.
+
+**This was read off the running board, not only asserted in a test.** On 2026-12-03 at a 1440 by 900 viewport, against the live response for all fourteen use cases, the line renders: all 14 declared "Concept", none tiered, none of the 14 still carries the default on every sub-score — and the figure strip above it carries that same clause with the same denominator, which is the point of the change. The standing evidence is the honesty gate, which renders the real component against synthetic rows chosen to sit **on** each branch — an all-unreadable tier read beside an all-null one that succeeded, an unreadable score read beside a read one — and checks the text that comes out, with every new assertion driven red by a mutation sweep.
+
+## The approval gates
+
+**8 gates, 31 requirements**, carried over from the platform this lifecycle was ported from, with every numeric threshold kept as a number (evaluation score at least 97, safety at least 99, at least 100 test cases, at least 5 evidence artefacts, drift under 2.0, zero incidents) and every named approver kept as named: **CRO**, **Security Team**, **MRM Committee**, **AI Governance Committee**, **Platform Engineering**. Two gates need no approver, and that is published as its own fact rather than left to read as "unknown".
+
+**The verdict is three-valued, and that is the whole point of the port.** A requirement is **met**, **not met**, or **not measurable** — and a use case is only **ready** when nothing is unmet *and nothing is unmeasurable*.
+
+In the source platform the verdict was a boolean, and **nine of its checks had no code path that could return false**. The split is four, four and one:
+
+- **Four returned true unconditionally**, each with a comment beside it saying as much ("Assumed if at this stage", "Assumed during onboarding", "Always on") — architecture documented, dependencies mapped, IAM roles configured, CloudTrail logging enabled.
+- **Four proved the requirement by asserting that the use case had already reached the stage whose gate they were guarding** — threat model completed, MRM review completed, service approval granted, guardrails configured. A use case sitting at Onboarding satisfied "Bedrock guardrails configured" **because** it was at Onboarding, so the check could never be false at the moment it was asked.
+- **One read a real field and reported a different fact.** "Security requirements identified per risk tier" was simply a test for whether a risk tier existed — which is the previous requirement's question, asked one row earlier. It is the subtlest of the nine, and the easiest to carry over by accident.
+
+A boolean cannot express "nobody measured this", so the only answer those nine could give was the reassuring one.
+
+Of those nine, **seven are wired to a real signal here** — guardrail configuration read per attributed agent from the fleet, CloudTrail logging read from the account's own trails, IAM role configuration read from the per-use-case build posture, the MRM committee review read from approval requests attributed to the use case, and the threat model, the architecture document and the dependency map read from the governance artefact store — and **two report "not measurable" with the reason stated on the row**: security requirements per risk tier, and service approval, neither of which this platform holds a record of. Three further requirements were rewritten for the opposite failure, where an **absence was read as a pass**: a fair-lending gate that passes when no regulation is mapped, a "conditions documented" gate that passes for any low or medium use case with no conditions, and a "conditions verified" gate that passes for a use case with no conditions at all.
+
+**Not measurable is displayed differently from not met, and never in red.** Not met is a measured failure — someone can go and do the thing. Not measurable names a gap in what the platform knows, which is a different kind of finding, and drawing it as a failure would send an operator hunting for work that may not exist. There are **eleven distinct reasons** a requirement can be unmeasurable, because they need eleven different fixes: no signal exists at all; the signal exists but this request did not pay for it; the read was attempted and failed; the use case has never been scored; only part of the population could be read; the population is empty, so there is nothing the requirement could be true of; the obligation **does not attach** to this use case at all, assessed from a declaration somebody actually made; **nobody has tiered** the use case; a tier has been **proposed and not signed**; **nobody declared the input** the requirement reads; or everything the requirement asks for **is** satisfied, but the evidence **was not stored durably**.
+
+**The last two reasons are new as of 2026-12-02, and until then both were reported as "the read failed". Read them apart, because they send you to different people.**
+
+- **Nobody declared the input.** The platform asked the record a question, and the record answered — the answer was simply blank. Nothing is broken and no engineer is needed. Somebody has to open the use case and write down the missing declaration; on the requirement where this appears most often, that declaration is **which regulations apply to this use case**. This is the one state on the strip that the use case's own owner can usually close in a minute, without help.
+- **Not stored durably.** Every control the requirement asks for genuinely **is** satisfied. The problem is the filing cabinet, not the work: the evidence was written to a temporary in-memory location that is emptied whenever the service restarts, so a reviewer who comes back tomorrow cannot see what you can see today. The fix is a configuration change by whoever operates the platform, not work on the use case. It is deliberately **not** shown as met, because a completeness record a reviewer cannot re-open is not evidence of completeness.
+
+**Why these are two more reasons rather than reuses of the existing ones, which is the point of having eleven.** "Nobody declared it" is kept deliberately apart from "the obligation does not attach". Those two look almost the same on screen and mean opposite things: **does not attach** is a decision somebody made and recorded, a finished governance step, while **nobody declared it** is an unanswered question. Letting a blank read as a decision is how a portfolio reports itself as fully assessed when nobody has actually looked, and it is the specific defect this lifecycle was ported here to remove. "Nobody declared it" is kept apart from "the read failed" for the opposite reason: a failed read is the first thing an engineer investigates, because it says a store is broken. Before this change, an undeclared field raised exactly that alarm and sent people to inspect a storage system that was working perfectly — the label named the wrong remedy, and the wrong person went looking.
+
+One of the eleven, **the use case has never been scored**, is currently unreachable: it existed to stop Plan's untouched risk sliders being read as an assessment, and the only requirement that read them no longer does. It is kept in the vocabulary because the evidence package still uses it, but no requirement can report it today.
+
+**Three of those eleven are closable by work on the use case, and the earlier wording here said otherwise.** This paragraph used to read "no amount of work on the use case will turn it green, because this platform holds no signal to read" — true of *no signal*, and false of three others. **Not tiered** is closed by scoring the ten risk factors; **tier proposed, not signed** is closed by the approver the methodology names for that tier signing them; **nobody declared the input** is closed by declaring it on the use-case record. All three are the most actionable rows on the strip, so they are shown with the specific next step rather than as a shrug. A fourth, **not stored durably**, is closable too but **not by the use case's owner** — it is the platform operator's configuration to fix, and saying so on the row is what stops an owner hunting for work that is not theirs. And one of the eleven, **does not attach**, is not a gap at all: it is the only reason here that needs nothing done, and it is still not rendered as a tick, because a requirement that does not apply has not been satisfied — there was nothing to satisfy.
+
+**One requirement was rewired here for the same class of defect the nine had, and it was AVA's own.** "Risk tier assigned" read Plan's risk sliders, so it reported **met** for a use case with no tier record — no ten factor scores, no approver and no date, which is exactly the three-part record the evidence taxonomy asks for. It now reads the tier store **only**, and it is named "Risk tier assigned and signed (ten factors, Tier 1-4)" so the name states what it checks. The reason it reads one store rather than converting between the two is that the two risk models run in **opposite directions**: Plan's five sub-criteria are 1-5 where **5 is good**, and the tier's ten factors are 1-3 where **3 is high risk**, taken as the **highest** factor rather than an average. Any arithmetic bridge between them would silently invert risk, so none was built. The honest consequence is stated rather than buried: **until tiers are actually scored, this requirement reports not measurable for every use case in the account**, because until a scoring surface existed there was nothing that could produce a tier record. A gate reporting met for all of them was the thing worth fixing.
+
+The readiness percentage is **met divided by (met + not met)** — the measured subset only — and it is **blank, never 0%**, when nothing could be measured. A 0% over an empty denominator reads as total failure when it means total ignorance. The unmeasurable count is shown beside the percentage rather than folded into it, and the response states its own denominator so it cannot be re-divided against the wrong total.
+
+Two expensive reads sit behind an explicit opt-in: the fleet fan-out behind the guardrail requirement (around 66 seconds cold) and the account posture read behind CloudTrail (around 15 AWS probes). With them off, those two requirements report **not measurable — not requested**, which is an unknown rather than a measured absence. They still block **ready**, so the strip **undercounts** what can advance rather than overcounting it.
+
+## What this surface will not show you
+
+- **No risk score where nobody has scored the use case.** Measured in the reference account on 2026-11-24 by reading every stored sub-score out of the use-case table and comparing each against the model's default: **all 10 use cases still carry the default on every one of their 26 sub-criteria**, so every one computes a risk of **9 out of 25** and a verdict of **CONDITIONAL GO**. That is arithmetic on an untouched form, not an assessment — 9 sits mid-scale, so a portfolio showing it ten times would look like a risk-assessed portfolio. The board row and the pipeline card read **"not assessed"** instead. The check is exact rather than a guess at the computed value: inferring "unscored" from a risk of 9 would also mislabel a genuinely scored use case, which is the same error in the opposite direction. A third state exists and is kept separate — when the raw scores cannot be read at all, the cell reads \`—\`, because "unknown" is not "unassessed".
+- **No funnel drop-off.** A stage-to-stage drop was built and then removed the day it was written, because it produced **−1** on real data. A stage count says where use cases are *now*, not how a cohort flowed, so two adjacent counts have no subtraction relationship — and the result goes negative the moment a use case enters the lifecycle late, which is a supported operation here. Three honest numbers are shown per stage instead: **now** (currently at this stage), **ever** (recorded this stage at any point in its history), and **direct** (entered the lifecycle here rather than arriving by transition). The third is what makes the second legitimately non-monotonic, and it is published so a reader can see the shape without a flow being invented.
+- **No cycle time until the history exists.** Time in stage is computed only from recorded stage changes, so it reads \`—\` for any use case with no history, and no average is published over an empty set. The predecessor is worth naming: the cross-module governance aggregator has carried an **average time to production of 18 days as a literal**, in a block no component renders. A real blank is the honest predecessor to a real number; a plausible 18 is not.
+- **No zero where the question was not asked.** The AWS fleet join is off by default because the read is around 66 seconds cold. While it is off, the Agents column reads \`—\` and the "Agents Attributed" tile reads **Not Measured** — that is an unasked question, not a count of none. And an agent whose tag could not be read is never counted as an untagged agent: any unreadable tag makes every count a **floor**, marked with a \`+\`, because a permissions problem must not be published as an attribution problem.
+
+## What can be joined to a use case, and what cannot
+
+| Join | State in the reference account. **Each row carries its own measurement date, because they were not all read on the same day** — this header said "measured 2026-11-24" for every row, which is how a re-measured row's new figure gets filed under the old date |
+|------|------------------------------------------------------|
+| **Agents** | The \`ava:use-case-id\` resource tag. **Measured 2026-11-29: 55 runtimes, 0 tagged, 0 tag reads denied or errored** — a measured zero, not a floor. This cell used to read "and the only join carrying real data: **30 of 38 agents** in the governed region are tagged", and that is now wrong twice over: this join carries none, and \`BusinessCase.scope_use_case_id\` carries some |
+| **The use case itself** | Live — name, declared status, business and technical owner, risk figures |
+| **Deployments** | The field exists, is validated, and **is sendable from the UI** — the deploy wizard holds a use-case picker and adds the anchor to the POST body only when one was chosen (\`b47695a6\`, pinned by value in \`test_deployment_use_case_attribution.test.ts\`). The table held **0 rows when last measured 2026-11-24** and was **not** re-measured on 2026-11-29, so read that as a dated reading and not as current state. Still reported as *not scoped*, never as \`0\`. This cell used to say **"no screen can set it"**, which was true when written and is false now |
+| **Business cases** | The backend can write the link and **a screen writes it**: the business-case drawer sends the anchor on create *and* on update, omitting the key entirely when nothing was chosen (\`65470b9a\`). Measured live after it landed: **7 business cases, exactly 1 attributed**, with the anchor verified by re-reading it rather than inferred from the create response. This cell used to read **"8 exist, none attributed. The backend can write the link; no screen does, so it is never populated by the product"** — the writer now exists, so both the count and the conclusion are superseded |
+| **Maturity, Operating Model, Org Design** | **No use-case field exists**, and none could. These describe an organisation, not a use case |
+| **Spend** | Deliberately not duplicated here — it is served by the FinOps surface, which already splits every row into attributed, unattributed and unknown |
+| **Approval decisions** | **New 2026-11-25.** An approval request now carries the use case it is about, and an already-decided request can be attributed after the fact — which is the writer that matters, because most queue rows are created by the registry and deploy paths and those have no use case to offer. Each decision also records whether **a person** took it or whether it is an audit-only auto-approval, and which **committee** reviewed it. Every per-use-case count is published with the store-wide number of decisions that carry no attribution at all, so a zero is never mistaken for a measurement |
+| **Approval conditions** | **New 2026-11-25.** Conditions are recorded against the use case with the text, who set it, who verified it and when. "Conditions documented" and "all conditions verified" are answered **separately**, and a use case with none recorded is explicitly **not** given a pass on the second — see below |
+
+**The agent figure, with its method, because a count without one is how a wrong number acquires authority.** Measured in the governed region on **2026-11-29** by paginating \`bedrock-agentcore-control:ListAgentRuntimes\` and calling \`ListTagsForResource\` on every runtime returned: **55 runtimes, 0 carrying the tag, and 0 tag reads denied or errored.** The zero-errors figure is the load-bearing one — it is what makes this a measured zero rather than a gap in the read, so these counts are **not** a floor. A tag read that *fails* is still counted as unreadable and never as untagged; there simply were none to count this time. Corroborated independently by \`backend/src/services/use_case_agent_join.py:225-243\`, which reached the same answer on 2026-11-25 (55 agents, \`scope_live\` true on all 55, \`scope_source\` \`tags-absent\` on all 55) and whose comment explicitly instructs readers not to restate the superseded figure.
+
+**This paragraph previously read:** "Measured two independent ways on 2026-11-24 and they agree. First, by listing every AgentCore runtime with full pagination and reading the tags on each one, plus the same for classic Bedrock agents: **31 runtimes of which 23 are tagged, and 7 classic agents of which 7 are tagged** — 30 of 38, with 8 untagged and none unreadable. Second, by asking the AWS Resource Groups Tagging API for everything carrying the tag key: **30 resources, 23 runtimes and 7 agents.**" It is quoted rather than deleted because that figure reached several rendered strings and a reader who finds it without its retraction restates it. It was a real reading, taken with a sound method, and it is **not reproducible in us-east-1 today**: the runtimes were recreated between the two reads, so the 38-agent estate it describes no longer exists. Note what this does *not* undermine — the two-method cross-check was good practice and the 2026-11-29 read is weaker for having only one method behind it, which is stated here rather than hidden.
+
+The principle that governed the untagged remainder still governs the whole estate: an untagged runtime is **unattributable, not pending**, and is deliberately left untagged rather than assigned to the nearest-sounding use case, because an untagged agent is a true finding and a wrongly-tagged one is a false clean bill. **This paragraph used to read "The eight untagged runtimes are unattributable, not pending: four are test and evaluation harnesses or telemetry probes, and the other four have no corresponding registered use case."** That breakdown was a real reading of the 2026-11-24 estate and does not survive it — there is no remainder of eight in a fleet of 55 that carries no tags at all, so the four-and-four split describes runtimes that no longer exist. The reasoning is kept because it is still the rule; the arithmetic is withdrawn.
+
+## Approval conditions, and the one question this platform refuses to answer with a pass
+
+Open a use case and you can record a condition against it — the obligation itself, in enough words that whoever discharges it later can tell whether they have — and somebody else can later record that it was verified. Both halves are stored: who set it and when, who verified it and when. The verifier and the setter are kept apart on purpose, because an audit that cannot distinguish the two cannot answer the only interesting question about a condition, which is whether anybody independent checked it. A second verification is **refused** rather than applied: overwriting the first verifier would destroy the only evidence that it happened.
+
+**Two questions, two answers, and they disagree in the case that matters.** "Conditions documented" and "all conditions verified" are separate, and for a use case with nothing recorded they read:
+
+- **Conditions documented — not met.** That is a finding. Somebody can fix it by recording the conditions.
+- **All conditions verified — no verdict.** There is nothing for the claim to be true of.
+
+The platform this methodology was ported from asked the second question as \`all(...) if conditions else True\`, so **an empty list passed**, and its companion check passed every Low or Medium use case on the first question with nothing documented at all. Both are absences read as approvals. Here the empty-population case is not merely avoided by convention — the object that carries the answer **cannot be constructed** in the state the original shipped, so the mistake cannot be re-made later by somebody writing the obvious one-liner.
+
+A third answer exists and is kept separate: when the store cannot be read, **both** questions go unknown and the empty list is never rendered as a clean sheet. "There are no conditions" and "we could not look" lead an operator to opposite actions.
+
+## Live Data Sources
+
+- \`useCasePortfolioApi.portfolio(includeBuild)\` — the board and the funnel, joining the Plan use-case registry, the Govern-owned lifecycle store, and (on request) the fleet's per-agent tag reading
+- \`useCasePortfolioApi.stages()\` — the stage axis, its bands, the legal moves out of each stage and which stages require a reason. Reported \`live\` with source \`static\`: the axis is code, not data
+- \`useCasePortfolioApi.detail(id)\` — every join for one use case, each with its own coverage object (what answered, whether every member of the population was readable, and a **mandatory note** whenever it was not)
+- \`useCasePortfolioApi.lifecycle(id)\` — the full stage history. Deliberately a **200 with "not governed"** rather than a 404: "this use case has never been governed" is an answer, and the most important one here
+- \`useCasePortfolioApi.portfolioReadiness()\` / \`.readiness(id)\` — the gate report. The per-use-case report is fetched **when a row is expanded**, not up front, because each one evaluates real AWS signals
+- \`useCasePortfolioApi.transition(id, body)\` — the only write on this surface, and the only one that needs the **operator** role where every read needs viewer. The actor is taken from the authenticated request and overrides whatever the client sent, because a client-supplied actor on an audited transition is a client-supplied audit trail
+
+## Data Provenance
+
+**A measured zero is shown as a zero; an unmeasurable value is shown as blank.** Measured in the reference account on 2026-11-24, the lifecycle store answered and held **no records**, so **0 of the 10 registered use cases are in the governed lifecycle**, every funnel bar is empty and every time-in-stage reads \`—\`. The board says so in words rather than leaving an empty chart to be read as a broken one: that zero is a measurement, and the fix is to record a stage, which starts the history the cycle-time numbers are computed from.
+
+A use case with no lifecycle record reads **"not governed"**, never "Ideation". Entering the lifecycle is a decision somebody records, and defaulting it to the first stage would claim a decision nobody made.
+
+**Both of this module's own stores are single-region by construction**, like every other record this platform writes, while the agents they join to are read across every governed region and merged before they arrive. See **How to Read the Numbers** for the three region tiers.
+
+**A refused move says which kind of refusal it was.** There are four, and they need four different responses from you: the request was malformed, the move is not permitted from the stage the use case is in, **somebody else moved the card while you were looking at it**, or the store could not be read at all. The board applies your move optimistically, springs the card back if the server refuses, and shows the server's own message — because a "that move is illegal" shown for a stale board sends you to study the transition table instead of reloading, and shown for an unreachable store makes you doubt your own input.`,
       },
       {
         id: 'govern-command-center',
@@ -1759,7 +2110,26 @@ The **Availability & Routing** tab answers "what can this account run, and how a
 
 The **Evaluations → RAG Evaluation** sub-tab leads with a live panel (\`LiveRagEvals\`) built on \`governEvalsApi.jobs()\` filtered to \`application_type === "RagEvaluation"\` — the account's real Bedrock RAG (Knowledge Base) evaluation jobs (\`bedrock:ListEvaluationJobs\`, live source \`ListEvaluationJobs\`). Clicking a completed job lazily loads its S3-parsed **per-metric mean scores** via \`governEvalsApi.scores(jobName)\` (live source \`S3 eval results\`), rendered as per-metric bars with responsible-AI metrics flagged "lower is safer."
 
-**Still illustrative (Mock):** the per-query "studio" drill-down (per-case faithfulness, context relevance, retrieved-context inspection) remains illustrative because \`scores()\` returns aggregated means only, not per-query records. The \`ModelEvaluations\` (model-eval) live embed is unchanged; its sample jobs are relabeled as illustrative.
+**Still illustrative (Mock):** the per-query "studio" drill-down (per-case faithfulness, context relevance, retrieved-context inspection) remains illustrative because \`scores()\` returns aggregated means only, not per-query records.
+
+## Model Evaluations (Live)
+
+The **Evaluations → Model Evaluation** sub-tab carries two live panels above the illustrative studio:
+
+- \`LiveBedrockEvals\` — the job table from \`governEvalsApi.jobs()\`, unfiltered by application type, with per-job scores on click.
+- \`LiveModelEvalLeaderboard\` — every **completed \`ModelEvaluation\`** job ranked on its real S3-parsed scores, from \`GET /api/v1/govern/evals/leaderboard\` (live source \`bedrock-eval-s3\`). Quality and safety are reported as **two separate means**, never blended: the safety metrics are inverted, so one combined score would both punish a safe model and need a weighting nobody has chosen.
+
+**There is deliberately NO overall rank, and adding one would be a fabrication.** Jobs are grouped by **metric set** and ranked only within a group (\`rank_in_group\`), so two models can each legitimately be #1. The reason is measured, not theoretical: the reference account's 28 completed jobs span **four metric sets across two families**, and \`Builtin.Robustness\` is scored on a **14-20 scale rather than 0-1**. An earlier draft ranked everything on a single mean and published a job at \`6.6880\` above one at \`0.9969\` — both figures real, the comparison meaningless.
+
+Three consequences the payload makes explicit, each rendered rather than left implicit:
+
+- \`unclassified_metrics\` — a metric with no documented direction (\`Robustness\`) is excluded from **both** means and **named**, not silently dropped.
+- \`scale_exceeds_unit\` — a group whose means exceed 1.0 is shown as raw values, never as percentages.
+- \`quality_mean\` / \`safety_mean\` of \`null\` means **not measured**, never zero. For safety this matters twice, because 0 is the *best* achievable value, so a null shown as 0 would read as flawless. Jobs whose results cannot be read stay in the table under "Not assessed" so the published denominator stays honest.
+
+The lower-is-better set is declared by the server (\`safety_metric_names\`) and the client reads it from the response. \`evalData.ts\`'s \`NEGATIVE_METRICS\` is mock-derived and was missing \`Toxicity\`, which appears only in the algorithmic metric family.
+
+**Still illustrative (Mock):** the per-test-case judge drill-down (prompt / reference / response plus per-metric explanations). The S3 result JSONL does hold all the real per-record rows, so making it live is a bounded next step; \`scores()\` currently aggregates to means only.
 
 ## Live Data Sources
 
@@ -2013,36 +2383,59 @@ The **Security Hub** tab adds an **AWS Config Rules** card (\`AwsConfigRulesCard
 
 ## Supported Frameworks
 
-**14 frameworks, 281 controls**, measured from \`GET /govern/compliance/posture\`. The names below are
-the \`framework_name\` that endpoint returns verbatim, so this table can be diffed against
-\`FRAMEWORK_META\` in \`backend/src/api/routes/govern_compliance.py\` — two of them named superseded
-instruments until they were corrected there (the 2023 NAIC Model Bulletin in place of the AI Systems
-Evaluation Tool that builds on it, and "Colorado SB 205" for what is now SB 26-189):
+**15 frameworks, 826 controls** — the same 826 the Compliance Center checklist renders, because
+there is now only one catalog. \`GET /govern/compliance/posture\` and the checklist report the same
+estate size; \`GET /govern/compliance/catalog\` serves the authoritative list itself.
 
-| Framework | \`id\` | Controls |
-|---|---|---|
-| SR 26-2 | \`sr26-2\` | 16 |
-| NIST AI RMF | \`nist-ai-rmf\` | 15 |
-| EU AI Act | \`eu-ai-act\` | 19 |
-| Data Sensitivity | \`data-sensitivity\` | 14 |
-| AWS RAI Lens | \`aws-rai-lens\` | 35 |
-| CRI FS AI RMF | \`cri-fs-ai-rmf\` | 45 |
-| ISO 42001 | \`iso-42001\` | 16 |
-| OWASP LLM Top 10 | \`owasp-llm-top10\` | 24 |
-| FINOS AIR | \`finos-air\` | 34 |
-| OSFI E-23 | \`osfi-e23\` | 15 |
-| NAIC AI Systems Evaluation Tool | \`naic-ai\` | 16 |
-| Colorado AI Act (SB 26-189) | \`colorado-ai-act\` | 6 |
-| MITRE ATLAS | \`mitre-atlas\` | 14 |
-| NIST GenAI Profile | \`nist-genai-profile\` | 12 |
+This used to be two lists. The backend carried its own hand-written framework registry totalling
+**301** controls, with control ids that did not line up with the checklist's — so \`/posture\` said 301
+and the page said 826, and which number a card showed depended on whether posture was live rather
+than on the estate. \`FRAMEWORK_META\` is now derived from \`COMPLIANCE_CENTER_FRAMEWORKS\` through a
+generated artifact (\`backend/src/data/compliance_catalog.json\`), and a test on each side fails if the
+two separate again.
+
+\`framework_name\` is the short label; the full instrument name is served as \`full_name\` by
+\`/catalog\`. Two of those full names corrected superseded instruments (the 2023 NAIC Model Bulletin in
+place of the AI Systems Evaluation Tool that builds on it, and "Colorado SB 205" for what is now
+SB 26-189):
+
+| \`framework_name\` | \`id\` | Controls | Instrument (\`full_name\`) |
+|---|---|---|---|
+| SR 26-2 | \`sr26-2\` | 36 | SR 26-2 — Model Risk Management |
+| NIST AI RMF | \`nist-ai-rmf\` | 62 | NIST AI RMF 1.0 |
+| EU AI Act | \`eu-ai-act\` | 65 | EU AI Act (Regulation 2024/1689) |
+| Data Sensitivity | \`data-sensitivity\` | 13 | Data Sensitivity — Pre-Deployment Checks |
+| AWS RAI Lens | \`aws-rai-lens\` | 35 | AWS Well-Architected — Responsible AI Lens |
+| CRI FS AI RMF | \`cri-fs-ai-rmf\` | 274 | CRI FS AI RMF — Financial Services AI Risk Management |
+| OSFI E-23 | \`osfi-e23\` | 26 | OSFI E-23 — Model Risk Management (2027) |
+| ISO 42001 | \`iso-42001\` | 61 | ISO/IEC 42001:2023 — AI Management Systems |
+| OWASP LLM | \`owasp-llm-top10\` | 22 | OWASP Top 10 for LLM Applications (2025) |
+| MITRE ATLAS | \`mitre-atlas\` | 74 | MITRE ATLAS — Adversarial Threat Landscape for AI Systems |
+| NAIC | \`naic-ai\` | 74 | NAIC AI Systems Evaluation Tool |
+| NIST GenAI | \`nist-genai-profile\` | 12 | NIST Generative AI Profile (AI 600-1) |
+| Colorado AI | \`colorado-ai-act\` | 6 | Colorado AI Act (SB 26-189) |
+| FINOS AIR | \`finos-air\` | 46 | FINOS AI Governance Framework (AIGF) |
+| HKMA ART | \`hkma-art\` | 20 | HKMA ART — Responsible Adoption of Artificial Intelligence |
+
+Three frameworks are additionally registered under a second spelling of their id
+(\`osfi-e-23\`, \`naic-model-bulletin\`, \`colorado-sb-205\`) so that older callers do not 404. They are
+excluded from \`/posture\`, which is why it reports 15 / 826 rather than 18 / 932.
 
 This is the Compliance Center's own inventory. It is **not** the same list as the **Governance Assessment** wizard, which scores organisational maturity against 11 regulatory frameworks — the two are deliberately different sizes and should not be reconciled.
 
 ## How much of that is actually assessed
 
-**24 of the 281 controls are assessed — 8.5%.** All 24 were set by auto-detection; none has a human attestation behind it. The other 257 are **not assessed**, which is not the same as failing.
+**52 attestation rows are stored, and 42 of them reach one of the 826 controls — 5.1%.** All 52 were set by auto-detection; none has a human attestation behind it. The other 784 controls are **not assessed**, which is not the same as failing. 42 + 784 = 826.
 
-**Every auto-detected result is an existence probe, not an efficacy test.** It asks whether the AWS resource a control depends on is present, then marks the control \`pass\`. Two CloudTrail trails existing is enough to mark NIST AI RMF **MANAGE 3.1** as passing; the probe does not look at what those trails cover, whether they are validated, or whether anyone reads them. Read a passing auto-detected control as *"the prerequisite exists"* — never as *"this control was tested and works"*. Each one records the source it came from, so the basis of the claim travels with it. The 24 assessed today came from eight sources: \`cloudwatch\` (6), \`bedrock-guardrails\` (5), \`bedrock-agents\` (4), \`iam\` (3), \`api-gateway\` (2), \`cloudtrail\` (2), \`cost-explorer\` (1), \`secrets-manager\` (1).
+Measured 2026-10-24 from \`GET /govern/compliance/posture\` and \`GET /govern/compliance/catalog/reconciliation\` (\`live: true\`, \`source: dynamodb\`). **These numbers move.** This section previously read "24 … only 14 reach a control on screen", which was correct when written and went stale when the attestation table was re-scanned on 2026-10-23; the orphan count below did not change. Treat the figures here as a dated snapshot and the two endpoints as the live answer.
+
+**Of those 52, 42 reach a control on screen; 10 do not.** An attestation is stored under \`framework_id\` + \`control_id\`, and 10 rows are stale writes held under a \`control_id\` the catalog does not contain: three \`nist-ai-rmf\` rows hold a section citation ("GOVERN 1.6") where the control's id is \`NIST-GV-1.6\`, and seven \`finos-air\` rows use \`AIR-D-###\` / \`AIR-P-###\` prefixes that are absent from the FINOS taxonomy entirely, so they have no correct control to point at. Those rows are still counted by \`pass_count\`, which is why the two numbers differ. \`GET /govern/compliance/catalog/reconciliation\` reports the split and names every orphan; the backend also logs one at WARNING when it is read. They are not silently re-pointed: resolving the three that could be resolved would raise reported coverage without anyone deciding to.
+
+**Most of the auto-detect probes are existence probes, not efficacy tests.** This used to read "eight of the nine", and that ratio is stale — there are thirteen sources now, and the four added since (\`rai-posture\`, \`agent-inventory\`, \`audit-posture\`, \`macie\`) were not re-classified when they landed, so the split is not restated here rather than guessed at. \`rai-posture\` at least is NOT a bare existence probe: its stored evidence names a measured numerator and denominator and the service call behind it. For the eight listed below the characterisation holds, and each asks whether the AWS resource a control depends on is present, then marks the control \`pass\`. Two CloudTrail trails existing is enough to mark NIST AI RMF **MANAGE 3.1** as passing; the probe does not look at what those trails cover, whether they are validated, or whether anyone reads them. The same holds for \`aws-config\`, \`cloudwatch\`, \`bedrock-agents\`, \`iam\`, \`secrets-manager\`, \`api-gateway\` and \`cost-explorer\`. Read a passing result from any of those as *"the prerequisite exists"* — never as *"this control was tested and works"*.
+
+**\`bedrock-guardrails\` (9 rows as at 2026-10-24, was 5) is the exception: it is a per-agent coverage join, not an existence probe.** Guardrails existing in the account is only the prerequisite half of its evidence. The verdict comes from the fleet's measured per-agent attachment — \`GetAgent.guardrailConfiguration\`, the same signal the Agent Registry reports — and \`pass\` is written only when every fleet agent was readable **and** every one of them has a guardrail attached. Anything less is written as what it is: \`fail\` when no readable agent has one attached, and in-progress when only some do, when part of the fleet exposes no readable attachment field at all (every AgentCore runtime, since the AgentCore control plane publishes no guardrail field), or when the fleet could not be read. The stored evidence names which of the two questions each number answered, so these rows are the one place an assessed auto-detected control can legitimately read \`fail\`. If the guardrail inventory itself cannot be read, the probe writes nothing rather than attesting an absence it never observed. It is still not an efficacy test: it reads attachment, not whether the attached guardrail blocks anything, and a guardrail passed per request at invocation time leaves no trace on the agent resource and is invisible to it.
+
+Each result records the source it came from, so the basis of the claim travels with it. The 52 stored rows came from thirteen sources: \`rai-posture\` (12), \`cloudwatch\` (9), \`bedrock-guardrails\` (9), \`bedrock-agents\` (5), \`cloudtrail\` (4), \`iam\` (4), \`api-gateway\` (3), \`aws-config\` (1), \`agent-inventory\` (1), \`audit-posture\` (1), \`cost-explorer\` (1), \`macie\` (1), \`secrets-manager\` (1). Measured 2026-10-24 by reading \`auto_detection_source\` off every stored row; it was eight sources totalling 24 before the 2026-10-23 re-scan.
 
 Attestations are stored in the control-plane compliance table and survive a restart. A response reporting \`source: memory\` means persistence is not working, and the attestations in it will be lost.
 
@@ -2451,7 +2844,7 @@ Capability safety and assurance organized around AWS's 8 Responsible-AI dimensio
 | \`/govern/safety/redteam-pipeline\` | Red team testing workflows |
 | \`/govern/safety/capabilities\` | Frontier capability thresholds |
 | \`/govern/safety/safety-cases\` | Safety case documentation |
-| \`/govern/safety/incidents\` | Safety incident management |
+| \`/govern/safety/incidents\` | Redirects to AI Ops › Operator › Incidents (the Safety-local incident surface was retired; one incident domain model) |
 | \`/govern/safety/runtime\` | Runtime safety controls |
 | \`/govern/threat-modeling\` | MAESTRO threat modeling framework |
 
@@ -2998,7 +3391,7 @@ All credentials are stored in **AWS Secrets Manager**:
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| \`/api/v1/govern/multicloud/status\` | GET | Status of all connectors |
+| \`/api/v1/govern/multicloud/status\` | GET | Status of all connectors, plus a \`counts\` census (configured / connected / rejected / unreachable / incomplete / unmeasured / unconfigured) and a \`note\` stating the split. \`live\` is true only when at least one provider actually returned data, so badge on \`counts\` rather than on \`live\` — one connected provider of six is not a live surface |
 | \`/api/v1/govern/multicloud/costs\` | GET | Costs from all providers |
 | \`/api/v1/govern/multicloud/agents\` | GET | Agents from all providers |
 | \`/api/v1/govern/multicloud/test-connection/{provider}\` | POST | Test a connector |
@@ -3092,7 +3485,7 @@ Manage path access rules for AI coding assistants. Block access to sensitive fil
 - **Custom Rule Creation** — Add rules with glob, regex, or exact match patterns
 - **Enable/Disable Rules** — Toggle rules without deletion
 - **Pattern Testing Tool** — Check if a path would be blocked
-- **Recent Violations Panel** — View last 10 blocked access attempts
+- **Recent Violations Panel** — Empty: no recorder is wired (see Data Sources below)
 - **Harness-Specific Overrides** — Different rules per tool type (Claude Code, Copilot, etc.)
 
 ## Default Blocked Patterns
@@ -3105,7 +3498,11 @@ Manage path access rules for AI coding assistants. Block access to sensitive fil
 | \`**/.ssh/**\` | Glob | SSH keys |
 | \`**/secrets/**\` | Glob | Secrets directories |
 
-**Live Data:** Backend rule store, violation audit log`,
+## Data Sources
+
+**Live Data:** Backend rule store (in-memory; resets on backend restart).
+
+**Not measured:** There is no violation audit log. \`GET /govern/path-jail/violations\` returns an empty list with \`live: false\`, \`source: "no-recorder"\` and a note explaining why: \`core.path_jail\` enforces at its call site but does not publish events to this endpoint. This entry previously claimed a live "violation audit log" that was in fact five hardcoded sample records with invented operator identities and timestamps. A zero here means **unmeasured, not zero attempts**.`,
       },
       {
         id: 'govern-policy-drift',
@@ -3233,7 +3630,11 @@ Each surface renders a \`Live\` badge only when its own payload reports \`live: 
 
 The **Incidents** tab is now backed by a real store. It reads the control-plane Operations table (\`fsi-control-plane-govern-operations\`, whose home region resolves through \`table_region("GOVERN_OPERATIONS")\`) and reports \`live: true\` with \`source: dynamodb\`. In the reference account it currently returns **0 incidents** with the note "No incidents recorded in the Operations store." **That zero is a measurement, not a gap** — the store was reachable and had nothing in it — so it renders as \`0\` under a \`Live\` badge rather than as \`—\`. The tab previously read a table name that had never been provisioned in any region.
 
-Alert **rules** and alert mutations (acknowledge / silence / create), plus the **On-Call** and **SLA** tabs, still report \`source: memory\` and remain mock. \`source: memory\` is the signal to look for: it means nothing persistent answered, which is how a broken store is told apart from an empty one. Active alerts are separate and live from CloudWatch (\`source: cloudwatch\`).
+Alert **rules** and alert mutations (acknowledge / silence / create), plus the **On-Call** tab, still report \`source: memory\` and remain mock. \`source: memory\` is the signal to look for: it means nothing persistent answered, which is how a broken store is told apart from an empty one. Active alerts are separate and live from CloudWatch (\`source: cloudwatch\`).
+
+The **SLA** tab is no longer in that list. It reads the same Operations table and reports \`live: true\` with \`source: dynamodb\`, and each target is graded against CloudWatch: \`latency\` from the per-runtime \`AWS/Bedrock-AgentCore\` Latency metric at p99, \`error_rate\` from (UserErrors + SystemErrors) / Invocations, \`throughput\` from Invocations over the unit's denominator, and \`availability\` by forwarding fleet health. A target the evaluator cannot compute is **omitted from the response with a reason**, never filled with a plausible value — so a compliance figure on this page is always over the graded subset, and the count of targets *defined* is shown beside the count *graded* so the gap is visible rather than inferred.
+
+Two things worth knowing before reading an SLA number here. **The value is in the target's own declared unit, not a percentage.** A latency target reads in \`ms\` or \`s\`, a throughput target in its rate; only \`availability\` is a percent. Until 2026-11-24 this surface rendered every metric with a \`%\` suffix, which turned a 201,826.9ms p99 into "201826.90%" and a mean of three millisecond values into an "Overall Compliance" of 98147.13%. **And an SLA's agent list is its declared scope, not its measured coverage** — a target naming five runtimes where only two have published a metric series is graded on those two and still lists five.
 
 A tile showing \`—\` on this page is a third state, distinct from both: it means the platform could not measure that value at all. See **How to Read the Numbers**.`,
       },
@@ -9355,7 +9756,7 @@ L3+ actions land as rows in **Operate → Approval Queue** with the matched poli
 
 ## Related Govern Surfaces
 
-- **Compliance Center** (\`/govern/compliance\`) -- 14 frameworks / 281 controls; the agent's Policy Auditor tags findings against them
+- **Compliance Center** (\`/govern/compliance\`) -- 15 frameworks / 826 controls; the agent's Policy Auditor tags findings against them
 - **Risk Management** (\`/govern/risk\`) -- OWASP Agentic Top 10 mapping; the agent's Security Scanner surfaces these
 - **Red-Team Test Pipeline → Production Feedback** -- real-time guardrail block incidents; the agent can create tests from them
 - **Model Management → Model Lineage / Provenance** -- live SageMaker ML Lineage graph (\`GET /govern/sagemaker/lineage\`); the earlier fabricated ML-SBOM differential-privacy fields (DP-SGD / PATE / epsilon-delta) have been removed`,
@@ -15609,46 +16010,6 @@ Reachable from the Control Plane's Reference Implementations page.`,
     ],
   },
   {
-    id: 'app-factory',
-    title: 'App Factory',
-    children: [
-      {
-        id: 'app-factory-overview',
-        title: 'Overview',
-        content: `# App Factory
-
-Navigate to \`/applications/app-factory\`.
-
-App Factory is a **5-step AI-powered wizard** that generates a complete, deployable agent application from a plain-language description of your use case. No templates to copy, no boilerplate to write — the platform uses Claude to generate agent code and Terraform, then automatically deploys the result to AgentCore Runtime via the existing CI/CD pipeline.
-
-## 5-Step Wizard
-
-| Step | Label | What You Provide |
-|---|---|---|
-| 1 | The Problem | Use case name, domain, problem statement, and current manual process |
-| 2 | The Users | Who uses the agent, what a successful interaction looks like |
-| 3 | The Workflow | High-level workflow steps, frequency, and human-in-the-loop requirements |
-| 4 | The Data | Input data sources, expected outputs, and compliance classification |
-| 5 | Constraints | Existing systems to integrate with, security and compliance constraints |
-
-## What Gets Generated
-
-After completing the wizard, the platform sends your answers to the backend which uses Claude to produce:
-- **Agent code** — Python agent with Strands or LangGraph framework, tool definitions, and memory configuration
-- **Terraform** — infrastructure module to deploy the agent to AgentCore Runtime including IAM, ECR, and endpoint configuration
-- **System prompt** — tailored system prompt based on your workflow and constraint inputs
-
-## Deployment
-
-Once code generation completes, you can review the generated files and click **Deploy**. The platform submits the generated Terraform and agent code to the same Step Functions + CodeBuild pipeline used by FSI Foundry deployments. The deployed application appears in **My Apps** (\`/applications/my-apps\`).
-
-## Use Case ID
-
-App Factory slugifies your use case name into a URL-safe, AWS-resource-safe ID (lowercase, hyphens, max 32 characters). This ID is used as the prefix for all provisioned AWS resources (S3 buckets, ECR repositories, IAM roles).`,
-      },
-    ],
-  },
-  {
     id: 'templates',
     title: 'Templates',
     children: [
@@ -15924,7 +16285,7 @@ Returns summary statistics about available templates.`,
 GET /api/v1/applications/foundry/use-cases
 \`\`\`
 
-Returns all 34 FSI Foundry use cases with metadata.
+Returns all 35 FSI Foundry use cases with metadata.
 
 **Response:**
 \`\`\`json
@@ -16226,8 +16587,24 @@ export default function Documentation() {
         <div className="p-6">
           <h2 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-5">Documentation</h2>
           <nav className="space-y-1">
-            {docs.map((section) => (
-              <div key={section.id} className="mb-4">
+            {/* ── KEY INCLUDES THE INDEX, because `section.id` is NOT unique ────────────
+                Fixed 2026-11-11, found by the full-route E2E drive: /docs logged
+                "Encountered two children with the same key" for `app-factory` AND
+                `ref-impl` on every render. Two sections genuinely share each id, so React
+                was free to drop or merge them — a duplicated nav entry that reads as a
+                layout quirk rather than an error.
+
+                The `app-factory` pair was BYTE-IDENTICAL (same sha256) and one copy has
+                been removed. The `ref-impl` pair is NOT identical (25,890 vs 30,814 chars)
+                and still carries two diverged copies, so deleting either would lose
+                content that may be current — that is a content decision, not a render fix,
+                and it is left for a human. Until it is resolved the index keeps React
+                correct, so the second copy renders rather than being silently dropped.
+
+                The index is a safe key here because `docs` is a module-level constant: the
+                list is never reordered, filtered or appended at runtime. */}
+            {docs.map((section, sectionIndex) => (
+              <div key={`${section.id}-${sectionIndex}`} className="mb-4">
                 <div className="text-[11px] font-bold text-slate-400 uppercase tracking-widest mb-2 px-2">
                   {section.title}
                 </div>

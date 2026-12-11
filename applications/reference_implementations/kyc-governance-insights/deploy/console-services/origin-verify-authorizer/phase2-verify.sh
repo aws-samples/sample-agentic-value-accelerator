@@ -8,12 +8,21 @@
 # Env:
 #   CF_DOMAIN   CloudFront domain to test through (default TEST d3r8o92vlqvocy.cloudfront.net)
 #   CF_AUTH     basic-auth "user:pass" for PROD (omit for open TEST)
-#   OLD_KEY     the publicly-known key (default FsiDemo2026-ProxyAuth)
+#   OLD_KEY     the publicly-known key this phase is proving is now REJECTED.
+#               REQUIRED - no default, so the key stays out of version control.
 set -uo pipefail
 export AWS_PAGER=""
 export AWS_DEFAULT_REGION="${REGION:-us-east-1}"
 CF_DOMAIN="${CF_DOMAIN:-d3r8o92vlqvocy.cloudfront.net}"
-OLD_KEY="${OLD_KEY:-FsiDemo2026-ProxyAuth}"
+OLD_KEY="${OLD_KEY:-}"
+if [[ -z "$OLD_KEY" ]]; then
+  # Without this the checks below send an empty x-api-key and every call 403s, which
+  # looks exactly like the pass condition this script is testing for. Fail loudly instead.
+  echo "ERROR: OLD_KEY is required. An empty key 403s for the wrong reason and would" >&2
+  echo "       report a false PASS. Example:" >&2
+  echo "       asm-exec -- env OLD_KEY='{{resolve:secretsmanager:kyc-demo/proxy-api-key}}' $0" >&2
+  exit 2
+fi
 GW="${GW:-46md2r9izf}"
 REGION="${REGION:-us-east-1}"
 AUTHZ="${CF_AUTH:+-u $CF_AUTH}"

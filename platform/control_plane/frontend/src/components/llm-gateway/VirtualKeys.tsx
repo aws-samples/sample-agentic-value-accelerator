@@ -200,7 +200,11 @@ export default function VirtualKeys({ instance }: { instance: GatewayInstance })
             {keys.map((k, i) => (
               <div key={i} className="flex items-center justify-between px-3 py-2 bg-slate-50 rounded-lg border border-slate-200 text-sm">
                 <span className="font-mono text-slate-700">{String(k.key_alias || k.token || 'key-' + i)}</span>
-                <span className="text-xs text-slate-500">{String(k.max_budget ?? '∞')} USD · {String(k.spend ?? 0)} spent</span>
+                {/* `keys` is an untyped LiteLLM payload, so `spend` can simply be absent.
+                    `?? 0` published "0 spent" for a key whose spend was never reported —
+                    a dollar figure asserted from a field that did not come back. Matches the
+                    `max_budget ?? '∞'` treatment beside it; a reported 0 still prints "0". */}
+                <span className="text-xs text-slate-500">{String(k.max_budget ?? '∞')} USD · {String(k.spend ?? '—')} spent</span>
               </div>
             ))}
           </div>

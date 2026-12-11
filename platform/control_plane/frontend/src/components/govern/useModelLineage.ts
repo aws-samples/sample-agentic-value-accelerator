@@ -41,7 +41,12 @@ export interface LineageNode {
   licenseSpdx?: string;
   /** License URL */
   licenseUrl?: string;
-  /** SHA-256 hash of the artifact for integrity */
+  /** Artifact digest. A value may ONLY come from a real digest computed
+   *  server-side over the stored artifact. It flows into the CycloneDX
+   *  `component.hashes` field of the exported ML-SBOM, an artifact auditors
+   *  consume, so seeding or hand-typing it would publish a fabricated digest
+   *  into that artifact. Nothing assigns it today; leave it unset until the
+   *  backend supplies one. */
   hash?: string;
   /** Supplier information */
   supplier?: {

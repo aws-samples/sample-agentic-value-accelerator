@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# load_policies.sh â€” Load the .cedar files in ./policies into the AgentCore
+# load_policies.sh — Load the .cedar files in ./policies into the AgentCore
 # Gateway's Amazon Verified Permissions (AVP) policy store as STATIC policies.
 #
 # WHY (policy-as-data): the 19 Cedar policy bodies are today ALSO baked inline
 # into template-cfn.yaml (the deployed source of truth). This loader lets the
-# .cedar files on disk be loaded/refreshed into AVP directly â€” the first step
+# .cedar files on disk be loaded/refreshed into AVP directly — the first step
 # toward making policy versioned, business-configurable DATA instead of
 # SDLC-locked CloudFormation.
 #
@@ -41,7 +41,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# â”€â”€ Resolve store id: --store-id  â†’  SSM parameter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Resolve store id: --store-id  →  SSM parameter ──────────────────────────
 if [[ -z "$STORE_ID" ]]; then
   STORE_ID="$(aws ssm get-parameter \
     --name "/agentcore/${ENVIRONMENT}/gateway-cedar-policy-store-id" \
@@ -50,12 +50,12 @@ fi
 if [[ -z "$STORE_ID" || "$STORE_ID" == "None" ]]; then
   echo "ERROR: no policy store id. Pass --store-id <id> or ensure SSM" >&2
   echo "       /agentcore/${ENVIRONMENT}/gateway-cedar-policy-store-id exists" >&2
-  echo "       (deploy template-cfn.yaml first â€” it creates the store + schema)." >&2
+  echo "       (deploy template-cfn.yaml first — it creates the store + schema)." >&2
   exit 1
 fi
 echo "[INFO] Target AVP policy store: $STORE_ID (region $REGION)"
 
-# â”€â”€ SCHEMA PRE-CHECK â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── SCHEMA PRE-CHECK ────────────────────────────────────────────────────────
 # STRICT stores reject any policy referencing entity types / actions absent from
 # the schema. Fail fast BEFORE creating anything, so we never leave a partial or
 # inconsistent policy set.
@@ -132,7 +132,7 @@ for f in "${POLICY_DIR}"/*.cedar; do
 done
 
 echo "============================================================"
-echo "  LOAD COMPLETE â€” created: $created  failed: $failed"
+echo "  LOAD COMPLETE — created: $created  failed: $failed"
 echo "  Store: $STORE_ID"
 echo "============================================================"
 echo "Verify:"
@@ -141,7 +141,7 @@ echo "    --query \"policies[].{Id:policyId,Desc:definition.static.description}\
 echo
 echo "NOTE (deliberate, NOT done here): the same 19 policies are still defined"
 echo "inline in template-cfn.yaml. Removing them there (so the .cedar files become"
-echo "the sole source of truth) is a separate, deploy-verified change â€” do NOT"
+echo "the sole source of truth) is a separate, deploy-verified change — do NOT"
 echo "remove the inline policies until a loaded store has been confirmed to"
 echo "enforce correctly."
 

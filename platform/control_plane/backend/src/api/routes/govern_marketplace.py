@@ -10,11 +10,11 @@ Provides:
 
 import logging
 from datetime import datetime
-from typing import List, Optional
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from core.auth import get_current_user
@@ -54,8 +54,6 @@ router = APIRouter(prefix="/govern/marketplace", tags=["govern-marketplace"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_marketplace", region_scope.CONTROL_PLANE, prefix="/govern/marketplace")
 
-_svc: Optional[GovernMarketplaceService] = None
-
 
 def _check_subscription_access(sub: Subscription, user, user_role: Role) -> None:
     """Check if user can access a subscription.
@@ -83,13 +81,13 @@ def _check_subscription_access(sub: Subscription, user, user_role: Role) -> None
 
 
 def get_service() -> GovernMarketplaceService:
-    global _svc
-    if _svc is None:
-        _svc = GovernMarketplaceService(
+    def _build() -> GovernMarketplaceService:
+        return GovernMarketplaceService(
             table_name=settings.GOVERN_MARKETPLACE_TABLE_NAME,
             region=settings.AWS_REGION,
         )
-    return _svc
+
+    return aws_clients.process_cached("govern_marketplace:get_service", _build)
 
 
 # =============================================================================
@@ -97,8 +95,12 @@ def get_service() -> GovernMarketplaceService:
 # =============================================================================
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("/listings", response_model=Listing, status_code=201)
-async def create_listing(
+def create_listing(
     req: ListingCreate,
     user=Depends(get_current_user),
     _=Depends(require_role(Role.ADMIN)),
@@ -108,7 +110,7 @@ async def create_listing(
 
 
 @router.get("/listings", response_model=ListingsResponse)
-async def list_listings(
+def list_listings(
     status: Optional[ListingStatus] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
@@ -119,7 +121,7 @@ async def list_listings(
 
 
 @router.get("/listings/{listing_id}", response_model=ListingResponse)
-async def get_listing(listing_id: str, _=Depends(require_role(Role.VIEWER))):
+def get_listing(listing_id: str, _=Depends(require_role(Role.VIEWER))):
     """Get a listing by ID."""
     listing = get_service().get_listing(listing_id)
     if not listing:
@@ -128,7 +130,7 @@ async def get_listing(listing_id: str, _=Depends(require_role(Role.VIEWER))):
 
 
 @router.put("/listings/{listing_id}", response_model=Listing)
-async def update_listing(
+def update_listing(
     listing_id: str,
     req: ListingUpdate,
     _=Depends(require_role(Role.ADMIN)),
@@ -141,7 +143,7 @@ async def update_listing(
 
 
 @router.delete("/listings/{listing_id}", response_model=Listing)
-async def delete_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
+def delete_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
     """Delete a marketplace listing."""
     listing = get_service().delete_listing(listing_id)
     if not listing:
@@ -150,7 +152,7 @@ async def delete_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
 
 
 @router.post("/listings/{listing_id}/publish", response_model=Listing)
-async def publish_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
+def publish_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
     """Publish a listing to make it visible in the catalog."""
     listing = get_service().publish_listing(listing_id)
     if not listing:
@@ -159,7 +161,7 @@ async def publish_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
 
 
 @router.post("/listings/{listing_id}/unpublish", response_model=Listing)
-async def unpublish_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
+def unpublish_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
     """Unpublish a listing (set to draft)."""
     listing = get_service().unpublish_listing(listing_id)
     if not listing:
@@ -168,7 +170,7 @@ async def unpublish_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))
 
 
 @router.post("/listings/{listing_id}/deprecate", response_model=Listing)
-async def deprecate_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
+def deprecate_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))):
     """Mark a listing as deprecated."""
     listing = get_service().deprecate_listing(listing_id)
     if not listing:
@@ -182,7 +184,7 @@ async def deprecate_listing(listing_id: str, _=Depends(require_role(Role.ADMIN))
 
 
 @router.get("/catalog", response_model=CatalogResponse)
-async def browse_catalog(
+def browse_catalog(
     resource_type: Optional[ResourceType] = None,
     category: Optional[str] = None,
     search: Optional[str] = None,
@@ -206,7 +208,7 @@ async def browse_catalog(
 
 
 @router.get("/catalog/{listing_id}", response_model=CatalogItemDetailResponse)
-async def get_catalog_item(
+def get_catalog_item(
     listing_id: str,
     user=Depends(get_current_user),
     _=Depends(require_role(Role.VIEWER)),
@@ -225,10 +227,18 @@ async def get_catalog_item(
 
 
 @router.post("/subscriptions", response_model=SubscriptionResponse, status_code=201)
-async def request_subscription(
+def request_subscription(
     req: SubscriptionRequest,
     user=Depends(get_current_user),
-    _=Depends(require_role(Role.VIEWER)),
+    # OPERATOR, raised from VIEWER 2026-11-11. `require_role(Role.VIEWER)` is
+    # `user_role < 0`, which is never true -- so it authenticates and then draws no line
+    # between read-only, operator and admin, on an endpoint that CREATES a subscription.
+    # A read-only user could take an entitlement action. (It was never open to an
+    # unauthenticated caller: `_extract_role` 401s first. Wording corrected 2026-11-12 --
+    # the earlier "refuses nobody" overstated it in the alarming direction.)
+    # OPERATOR matches this module's existing precedent for a reversible action that
+    # incurs cost: POST /govern/evals/jobs, which spends Bedrock inference, is OPERATOR.
+    _=Depends(require_role(Role.OPERATOR)),
 ):
     """Request a subscription to a resource."""
     # Override user_id and email from auth token
@@ -244,7 +254,7 @@ async def request_subscription(
 
 
 @router.get("/subscriptions/mine", response_model=MySubscriptionsResponse)
-async def get_my_subscriptions(
+def get_my_subscriptions(
     user=Depends(get_current_user),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -254,7 +264,7 @@ async def get_my_subscriptions(
 
 
 @router.get("/subscriptions/pending", response_model=PendingApprovalsResponse)
-async def get_pending_approvals(
+def get_pending_approvals(
     user=Depends(get_current_user),
     _=Depends(require_role(Role.OPERATOR)),
 ):
@@ -264,7 +274,7 @@ async def get_pending_approvals(
 
 
 @router.get("/subscriptions/admin", response_model=AdminSubscriptionsResponse)
-async def get_admin_subscriptions(
+def get_admin_subscriptions(
     status: Optional[SubscriptionStatus] = Query(None, description="Filter by subscription status"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(100, ge=1, le=500, description="Items per page"),
@@ -276,7 +286,7 @@ async def get_admin_subscriptions(
 
 
 @router.get("/subscriptions/{subscription_id}", response_model=SubscriptionResponse)
-async def get_subscription(
+def get_subscription(
     subscription_id: str,
     user=Depends(get_current_user),
     user_role: Role = Depends(require_role(Role.VIEWER)),
@@ -291,7 +301,7 @@ async def get_subscription(
 
 
 @router.post("/subscriptions/{subscription_id}/approve", response_model=Subscription)
-async def approve_subscription(
+def approve_subscription(
     subscription_id: str,
     approval: SubscriptionApproval,
     _=Depends(require_role(Role.OPERATOR)),
@@ -307,7 +317,7 @@ async def approve_subscription(
 
 
 @router.post("/subscriptions/{subscription_id}/deny", response_model=Subscription)
-async def deny_subscription(
+def deny_subscription(
     subscription_id: str,
     denial: SubscriptionDenial,
     _=Depends(require_role(Role.OPERATOR)),
@@ -323,7 +333,7 @@ async def deny_subscription(
 
 
 @router.post("/subscriptions/{subscription_id}/revoke", response_model=Subscription)
-async def revoke_subscription(
+def revoke_subscription(
     subscription_id: str,
     reason: str = "",
     user=Depends(get_current_user),
@@ -341,10 +351,13 @@ async def revoke_subscription(
 
 
 @router.delete("/subscriptions/{subscription_id}")
-async def unsubscribe(
+def unsubscribe(
     subscription_id: str,
     user=Depends(get_current_user),
-    _=Depends(require_role(Role.VIEWER)),
+    # OPERATOR, raised from VIEWER 2026-11-11 -- see `request_subscription`. A DELETE that
+    # a read-only role could issue is the sharper half of that defect: a viewer could
+    # remove another user's entitlement.
+    _=Depends(require_role(Role.OPERATOR)),
 ):
     """Unsubscribe from a resource (user action)."""
     user_id = user.get("sub") if user else "anonymous"
@@ -363,7 +376,7 @@ async def unsubscribe(
 
 
 @router.post("/entitlement/check", response_model=EntitlementResult)
-async def check_entitlement(
+def check_entitlement(
     check: EntitlementCheck,
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -377,7 +390,7 @@ async def check_entitlement(
 
 
 @router.get("/analytics/usage", response_model=UsageAnalyticsResponse)
-async def get_usage_analytics(
+def get_usage_analytics(
     days: int = Query(30, ge=1, le=90),
     _=Depends(require_role(Role.OPERATOR)),
 ):
@@ -396,7 +409,7 @@ async def get_usage_analytics(
 
 
 @router.post("/subscriptions/{subscription_id}/usage")
-async def record_usage(
+def record_usage(
     subscription_id: str,
     invocations: int = 0,
     tokens: int = 0,
@@ -416,7 +429,7 @@ async def record_usage(
 
 
 @router.post("/subscriptions/{subscription_id}/approve-step")
-async def approve_step(
+def approve_step(
     subscription_id: str,
     step_order: int = Query(..., ge=1),
     notes: str = "",
@@ -435,7 +448,7 @@ async def approve_step(
 
 
 @router.post("/subscriptions/{subscription_id}/deny-step")
-async def deny_step(
+def deny_step(
     subscription_id: str,
     step_order: int = Query(..., ge=1),
     reason: str = Query(..., min_length=1),
@@ -454,7 +467,7 @@ async def deny_step(
 
 
 @router.get("/subscriptions/{subscription_id}/approval-status")
-async def get_approval_status(
+def get_approval_status(
     subscription_id: str,
     user=Depends(get_current_user),
     user_role: Role = Depends(require_role(Role.VIEWER)),
@@ -481,10 +494,17 @@ async def get_approval_status(
 
 
 @router.post("/subscriptions/{subscription_id}/accept-attestation")
-async def accept_attestation(
+def accept_attestation(
     subscription_id: str,
     user=Depends(get_current_user),
-    _=Depends(require_role(Role.VIEWER)),
+    # ADMIN, raised from VIEWER 2026-11-11, and deliberately ONE STEP ABOVE the two
+    # subscription endpoints beside it. Accepting an attestation is a legal commitment
+    # recorded against the organisation, not a reversible operational action -- so it
+    # follows the precedent of POST /govern/enforcement/model-deny-apply (ADMIN, because
+    # it writes a governed account's identity layer) rather than the eval-submit one.
+    # Operator-level work can still request and remove a subscription; only accepting
+    # terms on the organisation's behalf needs an admin.
+    _=Depends(require_role(Role.ADMIN)),
 ):
     """Accept the attestation/terms for a subscription."""
     user_id = user.get("sub") if user else "anonymous"
@@ -498,7 +518,7 @@ async def accept_attestation(
 
 
 @router.get("/subscriptions/{subscription_id}/attestation")
-async def get_attestation(
+def get_attestation(
     subscription_id: str,
     user=Depends(get_current_user),
     user_role: Role = Depends(require_role(Role.VIEWER)),
@@ -527,7 +547,7 @@ async def get_attestation(
 
 
 @router.get("/audit-log", response_model=AuditLogResponse)
-async def get_audit_log(
+def get_audit_log(
     listing_id: Optional[str] = None,
     subscription_id: Optional[str] = None,
     action: Optional[AuditAction] = None,
@@ -550,7 +570,7 @@ async def get_audit_log(
 
 
 @router.get("/subscriptions/{subscription_id}/audit-log", response_model=AuditLogResponse)
-async def get_subscription_audit_log(
+def get_subscription_audit_log(
     subscription_id: str,
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
@@ -571,7 +591,7 @@ async def get_subscription_audit_log(
 
 
 @router.put("/subscriptions/{subscription_id}/budget")
-async def set_budget(
+def set_budget(
     subscription_id: str,
     budget_limit: float = Query(..., ge=0),
     alert_threshold: float = Query(0.8, ge=0, le=1),
@@ -585,7 +605,7 @@ async def set_budget(
 
 
 @router.get("/subscriptions/{subscription_id}/budget-status")
-async def get_budget_status(
+def get_budget_status(
     subscription_id: str,
     user=Depends(get_current_user),
     user_role: Role = Depends(require_role(Role.VIEWER)),
@@ -611,7 +631,7 @@ async def get_budget_status(
 
 
 @router.get("/listings/{listing_id}/governance")
-async def get_listing_governance(
+def get_listing_governance(
     listing_id: str,
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -644,7 +664,7 @@ async def get_listing_governance(
 
 
 @router.get("/approvals/pending/by-type/{approver_type}")
-async def get_pending_by_approver_type(
+def get_pending_by_approver_type(
     approver_type: str,
     user=Depends(get_current_user),
     _=Depends(require_role(Role.OPERATOR)),

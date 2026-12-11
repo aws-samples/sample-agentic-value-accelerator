@@ -13,6 +13,22 @@ from services.template_validator import TemplateValidator
 logger = logging.getLogger(__name__)
 
 
+class TemplateDirectoryNotFound(FileNotFoundError):
+    """A configured template directory does not exist.
+
+    RAISED RATHER THAN LOGGED, ON PURPOSE. This used to be a `logger.warning` and a
+    `continue`, which turned a misconfigured path into an empty catalog — and an empty
+    catalog is indistinguishable from a catalog that genuinely holds no templates. The
+    misconfiguration was real and durable: `settings.TEMPLATES_DIR` defaulted to
+    `backend/templates`, a directory that has never existed in this repo, so every host
+    checkout served 0 templates and only the container worked (its Dockerfile sets
+    TEMPLATES_PATH). Nothing surfaced, because the symptom was silence.
+
+    A measured zero and an unmeasured zero must not look alike, so the unmeasured one
+    raises.
+    """
+
+
 class TemplateCatalog:
     """Service for managing the template catalog"""
 
@@ -23,6 +39,9 @@ class TemplateCatalog:
         Args:
             templates_dir: Path to templates directory
             extra_dirs: Additional directories to scan for templates
+
+        Raises:
+            TemplateDirectoryNotFound: if a configured directory does not exist
         """
         self.templates_dir = Path(templates_dir)
         if not self.templates_dir.is_absolute():
@@ -40,14 +59,25 @@ class TemplateCatalog:
         self._load_templates()
 
     def _load_templates(self):
-        """Load all templates from directories"""
+        """Load all templates from directories.
+
+        Raises:
+            TemplateDirectoryNotFound: if a configured directory does not exist. See the
+            exception's docstring for why this is not a warning.
+        """
         dirs_to_scan = [self.templates_dir] + self.extra_dirs
 
-        for scan_dir in dirs_to_scan:
-            if not scan_dir.exists():
-                logger.warning(f"Templates directory not found: {scan_dir}")
-                continue
+        missing = [d for d in dirs_to_scan if not d.is_dir()]
+        if missing:
+            raise TemplateDirectoryNotFound(
+                "Configured template directories do not exist: "
+                + ", ".join(d.as_posix() for d in missing)
+                + ". Set TEMPLATES_PATH and REFERENCE_IMPLEMENTATIONS_DIR, or correct "
+                "them; an empty catalog would otherwise be reported as if the product "
+                "shipped no templates."
+            )
 
+        for scan_dir in dirs_to_scan:
             logger.info(f"Loading templates from: {scan_dir}")
 
             for template_dir in scan_dir.iterdir():
@@ -80,7 +110,7 @@ class TemplateCatalog:
             return None
 
         try:
-            with open(metadata_path, "r") as f:
+            with open(metadata_path, "r", encoding="utf-8") as f:
                 metadata_dict = json.load(f)
 
             metadata = TemplateMetadata(**metadata_dict)
@@ -94,17 +124,32 @@ class TemplateCatalog:
         tier: Optional[str] = None,
         category: Optional[str] = None,
         framework: Optional[str] = None,
+        pattern_type: Optional[str] = None,
+        deployment_pattern: Optional[str] = None,
+        template_type: Optional[str] = None,
     ) -> List[Template]:
         """
         List templates with optional filtering
 
         Args:
-            tier: Filter by tier (module, starter)
+            tier: Filter by tier (infrastructure, starter, code). A template that
+                declares no tier — every reference implementation — matches no value of
+                this filter, which is the honest outcome: it never asserted one.
             category: Filter by category (compute, api, auth, etc.)
             framework: Filter by framework (strands, langgraph)
+            pattern_type: Filter by architectural pattern type (single_agent, rag, ...)
+            deployment_pattern: Filter by deployment pattern / IaC option id
+            template_type: Filter by template type (foundation, usecase, reference)
 
         Returns:
             List of matching templates
+
+        Both filter vocabularies are honoured because both are in use: the modular
+        catalog is organised by `tier`/`category`, the reference implementations by
+        `pattern_type`/`deployment_patterns`. `GET /api/v1/templates` and the frontend
+        client (`getTemplates(patternType, framework, deploymentPattern)`) both send
+        the second set; before this they were accepted by FastAPI and silently
+        ignored, so a filtered request came back unfiltered.
         """
         templates = list(self._templates.values())
 
@@ -114,10 +159,24 @@ class TemplateCatalog:
         if category:
             templates = [t for t in templates if t.metadata.category == category]
 
-        if framework:
-            templates = [t for t in templates if framework in t.metadata.frameworks_list]
+        if pattern_type:
+            templates = [t for t in templates if t.metadata.pattern_type == pattern_type]
 
-        # Sort: starters first, then alphabetically
+        if template_type:
+            templates = [t for t in templates if t.metadata.type == template_type]
+
+        # supports_framework / supports_deployment_pattern read BOTH the flat
+        # (frameworks_list / iac_options) and the structured (frameworks[] /
+        # deployment_patterns[]) declaration, so a template is not invisible to a
+        # filter just because it uses the other generation's spelling.
+        if framework:
+            templates = [t for t in templates if t.supports_framework(framework)]
+
+        if deployment_pattern:
+            templates = [t for t in templates if t.supports_deployment_pattern(deployment_pattern)]
+
+        # Sort: starters first, then alphabetically. None-safe by construction — a
+        # tier-less template sorts with the non-starters rather than being claimed as one.
         templates.sort(key=lambda t: (t.metadata.tier != "starter", t.metadata.name))
 
         return templates
@@ -148,11 +207,12 @@ class TemplateCatalog:
         results = []
 
         for template in self._templates.values():
-            # Search in name, description, tags
+            # Search in name, description, tags, example use cases
             searchable = [
                 template.metadata.name.lower(),
                 template.metadata.description.lower(),
                 *[tag.lower() for tag in template.metadata.tags],
+                *[uc.lower() for uc in template.metadata.example_use_cases],
             ]
 
             if any(query_lower in text for text in searchable):
@@ -181,16 +241,20 @@ class TemplateCatalog:
             return {
                 "valid": False,
                 "errors": [f"Template not found: {template_id}"],
-                "warnings": []
+                "warnings": [],
+                "unchecked": [],
             }
 
         validator = TemplateValidator()
         result = validator.validate_template(Path(template.path))
 
+        # `unchecked` is part of the contract, not a debug extra: a requirement that was
+        # never evaluated must not be indistinguishable from one that passed.
         return {
             "valid": result.valid,
             "errors": result.errors,
-            "warnings": result.warnings
+            "warnings": result.warnings,
+            "unchecked": result.unchecked,
         }
 
     def reload(self):
@@ -207,11 +271,20 @@ class TemplateCatalog:
         """
         templates = list(self._templates.values())
 
-        # Count by tier
+        # Count by tier. THREE BUCKETS: the 9 reference implementations declare no tier,
+        # and they are counted in `tiers_undeclared` rather than under a key of their own
+        # in `tiers`. Without the guard, `None` became a dict key that json.dumps renders
+        # as the string "null", so the API grew a phantom "null" tier facet; before that,
+        # TemplateMetadata.tier defaulted to "module" and they were published under a tier
+        # no template declares. measured + undeclared == total_templates.
         tiers = {}
+        tiers_undeclared = 0
         for t in templates:
             tier = t.metadata.tier
-            tiers[tier] = tiers.get(tier, 0) + 1
+            if tier:
+                tiers[tier] = tiers.get(tier, 0) + 1
+            else:
+                tiers_undeclared += 1
 
         # Count by category
         categories = {}
@@ -220,22 +293,38 @@ class TemplateCatalog:
             if cat:
                 categories[cat] = categories.get(cat, 0) + 1
 
-        # Collect all frameworks
-        frameworks = set()
+        # Count by architectural pattern type. A template that declares no
+        # pattern_type is simply absent from this breakdown — it is not counted
+        # under a guessed pattern, and the counts therefore do not have to sum to
+        # total_templates.
+        pattern_types = {}
         for t in templates:
-            for fw in t.metadata.frameworks_list:
-                frameworks.add(fw)
+            pt = t.metadata.pattern_type
+            if pt:
+                pattern_types[pt] = pattern_types.get(pt, 0) + 1
 
-        # Collect all IaC options
+        # Collect all frameworks and all deployment patterns from BOTH the flat and
+        # the structured declaration. Reading only `frameworks_list` / `iac_options`
+        # left the 9 reference implementations, which declare neither, out of these
+        # facets entirely.
+        frameworks = set()
+        deployment_patterns = set()
         iac_options = set()
         for t in templates:
-            for iac in t.metadata.iac_options:
-                iac_options.add(iac)
+            frameworks.update(t.metadata.frameworks_list)
+            frameworks.update(f.id for f in t.metadata.frameworks)
+            iac_options.update(t.metadata.iac_options)
+            iac_options.update(p.id for p in t.metadata.deployment_patterns)
+            deployment_patterns.update(p.id for p in t.metadata.deployment_patterns)
+            deployment_patterns.update(t.metadata.iac_options)
 
         return {
             "total_templates": len(templates),
             "tiers": tiers,
+            "tiers_undeclared": tiers_undeclared,
             "categories": categories,
+            "pattern_types": pattern_types,
             "frameworks": sorted(list(frameworks)),
             "iac_options": sorted(list(iac_options)),
+            "deployment_patterns": sorted(list(deployment_patterns)),
         }

@@ -42,9 +42,11 @@ from api.routes.govern_conformance import router as govern_conformance_router
 from api.routes.govern_graduation import router as govern_graduation_router
 from api.routes.govern_sr26 import router as govern_sr26_router
 from api.routes.govern_enforcement import router as govern_enforcement_router
+from api.routes.govern_model_enforcement import router as govern_model_enforcement_router
 from api.routes.govern_a2a_trust import router as govern_a2a_trust_router
 from api.routes.govern_cost import router as govern_cost_router
 from api.routes.govern_models import router as govern_models_router
+from api.routes.govern_model_gate_policy import router as govern_model_gate_policy_router
 from api.routes.govern_posture import router as govern_posture_router
 from api.routes.govern_evals import router as govern_evals_router
 from api.routes.evaluations import router as evaluations_router
@@ -62,6 +64,8 @@ from api.routes.govern_compliance import router as govern_compliance_router
 from api.routes.govern_sagemaker import router as govern_sagemaker_router
 from api.routes.govern_controls import router as govern_controls_router
 from api.routes.govern_developer_ai import router as govern_developer_ai_router
+from api.routes.govern_euc import router as govern_euc_router
+from api.routes.govern_pagerduty import router as govern_pagerduty_router
 from api.routes.govern_guardduty_ai import router as govern_guardduty_ai_router
 from api.routes.govern_aidlc import router as govern_aidlc_router
 from api.routes.govern_harness_audit import router as govern_harness_audit_router
@@ -71,10 +75,12 @@ from api.routes.govern_policy_drift import router as govern_policy_drift_router
 from api.routes.govern_posture_score import router as govern_posture_score_router
 from api.routes.govern_compliance_evidence import router as govern_compliance_evidence_router
 from api.routes.govern_llm_quality import router as govern_llm_quality_router
+from api.routes.govern_agent_killswitch import router as govern_agent_killswitch_router
 from api.routes.govern_path_jail import router as govern_path_jail_router
 from api.routes.govern_capacity import router as govern_capacity_router
 from api.routes.govern_iam import router as govern_iam_router
 from api.routes.govern_operations import router as govern_operations_router
+from api.routes.govern_use_case_portfolio import router as govern_use_case_portfolio_router
 from api.routes.govern_marketplace import router as govern_marketplace_router
 from api.routes.govern_command_center import router as govern_command_center_router
 from api.routes.govern_knowledge_bases import router as govern_knowledge_bases_router
@@ -86,6 +92,8 @@ from api.routes.govern_audit_manager import router as govern_audit_manager_route
 from api.routes.govern_governance import router as govern_governance_router
 from api.routes.govern_ctlake import router as govern_ctlake_router
 from api.routes.govern_macie import router as govern_macie_router
+from api.routes.govern_pii_posture import router as govern_pii_posture_router
+from api.routes.govern_inventory_gate import router as govern_inventory_gate_router
 from api.routes.govern_cost_resource import router as govern_cost_resource_router
 from api.routes.govern_invocations import router as govern_invocations_router
 from api.routes.govern_resource_tags import router as govern_resource_tags_router
@@ -93,6 +101,7 @@ from api.routes.govern_trusted_advisor import router as govern_trusted_advisor_r
 from api.routes.govern_service_quotas import router as govern_service_quotas_router
 from api.routes.govern_compute_optimizer import router as govern_compute_optimizer_router
 from api.routes.govern_verified_permissions import router as govern_verified_permissions_router
+from api.routes.govern_continuum import router as govern_continuum_router
 from api.routes.govern_health import router as govern_health_router
 
 __all__ = [
@@ -135,9 +144,11 @@ __all__ = [
     "govern_graduation_router",
     "govern_sr26_router",
     "govern_enforcement_router",
+    "govern_model_enforcement_router",
     "govern_a2a_trust_router",
     "govern_cost_router",
     "govern_models_router",
+    "govern_model_gate_policy_router",
     "govern_posture_router",
     "govern_evals_router",
     "evaluations_router",
@@ -155,6 +166,8 @@ __all__ = [
     "govern_sagemaker_router",
     "govern_controls_router",
     "govern_developer_ai_router",
+    "govern_euc_router",
+    "govern_pagerduty_router",
     "govern_guardduty_ai_router",
     "govern_aidlc_router",
     "govern_harness_audit_router",
@@ -164,10 +177,12 @@ __all__ = [
     "govern_posture_score_router",
     "govern_compliance_evidence_router",
     "govern_llm_quality_router",
+    "govern_agent_killswitch_router",
     "govern_path_jail_router",
     "govern_capacity_router",
     "govern_iam_router",
     "govern_operations_router",
+    "govern_use_case_portfolio_router",
     "govern_marketplace_router",
     "govern_command_center_router",
     "govern_knowledge_bases_router",
@@ -178,6 +193,8 @@ __all__ = [
     "govern_governance_router",
     "govern_ctlake_router",
     "govern_macie_router",
+    "govern_pii_posture_router",
+    "govern_inventory_gate_router",
     "govern_cost_resource_router",
     "govern_invocations_router",
     "govern_resource_tags_router",
@@ -185,6 +202,7 @@ __all__ = [
     "govern_service_quotas_router",
     "govern_compute_optimizer_router",
     "govern_verified_permissions_router",
+    "govern_continuum_router",
     "govern_health_router",
     "multicloud_router",
 ]

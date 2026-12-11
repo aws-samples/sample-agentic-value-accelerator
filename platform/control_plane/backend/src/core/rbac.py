@@ -360,6 +360,101 @@ def _extract_role(request: Request) -> Role:
     return Role.VIEWER
 
 
+def authenticated_principal(request: Request) -> Optional[str]:
+    """The caller's identity from the VERIFIED token, or None.
+
+    WHY THIS EXISTS, AND WHAT IT IS FOR
+    -----------------------------------
+    Roughly thirty route modules populate an audit field - `created_by`, `actor`,
+    `disabled_by`, `requested_by` - from `request.headers.get("x-user-email")`. That
+    header is honoured by `_extract_role` ONLY when `_is_dev_auth_allowed()`. In
+    production the role comes from the verified JWT and the header is ignored for
+    authorization, so a route that still reads it for ATTRIBUTION is recording a value
+    any caller who can reach the endpoint may set to anything. The authorization is
+    sound; the audit trail naming who did it is not.
+
+    Several of those docstrings reason that the header is "the same header core/rbac.py
+    reads to authorize the call". That is true in dev and false in production, which is
+    exactly where an audit record matters.
+
+    This returns the token's `email` claim, and falls back to the header ONLY when the
+    dev bypass is active - and then marks it `(unverified)`, so a dev-captured value can
+    never be mistaken for an authenticated one in a stored record.
+
+    None, not a placeholder, when no identity can be established. A plausible-looking
+    value in an audit field is worse than a blank: nobody goes looking for a missing
+    identity that reads like a real person. That is the same reasoning
+    api/routes/users.py already applies to its own `email` resolution.
+
+    ADOPTION IS NOW ESSENTIALLY COMPLETE, and this paragraph used to say the opposite.
+    It was written when only the two emergency-control paths were wired (the agent kill
+    switch and the harness kill-switch toggle) and it went stale inside the same branch
+    that wrote it, while still reading as current. Measured 2026-10-29:
+
+        27 of 101 route modules call audit_actor() or authenticated_principal()
+        29 route modules reference x-user-email
+        of those 29, exactly TWO do not use these helpers: litellm.py, users.py
+
+    Detector, so the next reader can re-measure instead of trusting the number:
+        grep -rlE "audit_actor\\(|authenticated_principal\\(" --include=*.py src/api/routes
+        grep -rliE "x-user-email" --include=*.py src/api/routes
+
+    users.py is deliberate - it resolves its own `email` for a different purpose, as the
+    paragraph above notes. litellm.py is the one genuine remaining migration.
+    """
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        try:
+            email = _decode_jwt(auth.split(" ", 1)[1]).get("email")
+            if email:
+                return str(email)
+        except Exception:
+            # Whatever a bad token means for this request, _extract_role already decided
+            # it. All this adds is that no identity could be established from it.
+            pass
+
+    if _is_dev_auth_allowed():
+        header = request.headers.get("x-user-email")
+        return f"{header} (dev-auth, unverified)" if header else "dev-auth (unverified)"
+    return None
+
+
+def audit_actor(
+    request: Request, header_value: Optional[str] = None, default: str = "unknown"
+) -> str:
+    """The actor to store on an audit field: verified identity first, header second.
+
+    THE MIGRATION-SAFE FORM of `authenticated_principal`, for the ~29 route modules that
+    record `created_by` / `actor` / `acknowledged_by` from an `x-user-email` Header
+    parameter. Resolution order:
+
+      1. the `email` claim of the VERIFIED bearer token
+      2. `header_value` exactly as passed, unchanged
+      3. `default` ("unknown")
+
+    Step 2 is why this exists alongside `authenticated_principal`. That function suffixes
+    a dev-sourced value with "(dev-auth, unverified)", which is right for a brand-new
+    field but would rewrite the actor string on every existing record across 29 modules
+    the moment the dev bypass is active - a visible change to demo data for no gain. Here
+    the dev path is byte-identical to today's behaviour, so the ONLY behavioural change is
+    in production, where the stored actor stops being a spoofable header and starts being
+    the authenticated caller. A migration that cannot change anything an operator
+    currently sees is one that can be applied across 29 files at once.
+
+    Callers keep their Header parameter and pass it in; they do not drop it. The header
+    still carries a usable identity in dev, and `_extract_role` still reads it there.
+    """
+    verified = None
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        try:
+            claim = _decode_jwt(auth.split(" ", 1)[1]).get("email")
+            verified = str(claim) if claim else None
+        except Exception:
+            verified = None
+    return verified or header_value or default
+
+
 def require_role(min_role: Role):
     async def checker(request: Request):
         # _extract_role does blocking work - a JWKS fetch on a cold cache, then an

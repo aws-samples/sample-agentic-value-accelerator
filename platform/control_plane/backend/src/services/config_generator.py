@@ -12,9 +12,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-import boto3
 import jsonschema
 import yaml
+
+from core import aws_clients
+from core.region_config import control_region
 
 logger = logging.getLogger(__name__)
 
@@ -268,16 +270,26 @@ class ConfigGenerator:
 
     @property
     def s3_client(self):
-        """Lazily create S3 client if not injected."""
+        """Lazily create S3 client if not injected.
+
+        Tier 1, the control plane. Neither of these two clients carried an explicit
+        region, so the tier was established from the resources they address rather than
+        guessed: the targets are AVA's OWN LiteLLM gateway infrastructure - the
+        `ava-litellm-config` bucket and the `ava-control-plane` ECS cluster running the
+        `ava-litellm` service (see the module constants). The sole caller,
+        api/routes/litellm.py, injects no clients and its sibling AWS reads resolve
+        through `_aws_region()`, which is `settings.AWS_REGION`. `control_region()` is the
+        same value, so this states the tier without changing the region.
+        """
         if self._s3_client is None:
-            self._s3_client = boto3.client("s3")
+            self._s3_client = aws_clients.client("s3", control_region())
         return self._s3_client
 
     @property
     def ecs_client(self):
-        """Lazily create ECS client if not injected."""
+        """Lazily create ECS client if not injected. Tier 1 - see `s3_client`."""
         if self._ecs_client is None:
-            self._ecs_client = boto3.client("ecs")
+            self._ecs_client = aws_clients.client("ecs", control_region())
         return self._ecs_client
 
     def generate(self, model_catalog: List[ModelCatalogEntry]) -> str:

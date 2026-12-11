@@ -15,10 +15,33 @@ RUN pip install --no-cache-dir --user -r requirements.txt
 # Runtime stage
 FROM python:3.11-slim
 
+# BUILD PROVENANCE. Measured 2026-12-09: the running image carried NO sha tag, NO labels and
+# no build id, so "which commit is the backend running" had no answer from AWS at all - while
+# a fresh push timestamp and a completed CloudFront invalidation both read as "current" over
+# code that was ~12 days old.
+#
+# This label is the answer that travels WITH the image, so it survives a tag being moved
+# (the ECR repo is MUTABLE) and survives `latest` being repointed. Pass it at build time:
+#   docker build --build-arg AVA_BUILD_COMMIT="$(git rev-parse HEAD)" ...
+# `scripts/verify_deployed_provenance.py` reads exactly this label.
+#
+# DELIBERATELY NOT SURFACED ON `/health`. That endpoint is unauthenticated and reachable
+# directly on the API Gateway origin, OUTSIDE the WAF - a plain curl gets 200 - so a commit
+# sha there would tell any caller precisely which code to target. Reading provenance already
+# requires AWS credentials (ECR, S3), and that is the right bar for it. If a UI needs to show
+# the build, put it behind an authenticated route, not here.
+#
+# An UNSET value stays empty on purpose. An absent stamp must read as absent; a default like
+# "unknown-but-probably-main" or a reused APP_VERSION is worse than nothing, because it reads
+# as provenance while carrying none - which is the exact defect this whole change exists to
+# remove.
+ARG AVA_BUILD_COMMIT=""
+LABEL org.opencontainers.image.revision="${AVA_BUILD_COMMIT}"
+
 WORKDIR /app
 
 # Install runtime dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     curl \
     jq \
     unzip \
@@ -100,6 +123,39 @@ ENV FOUNDRY_REGISTRY_PATH=/app/fsi_foundry/data/registry/offerings.json
 # Set templates path environment variable
 ENV TEMPLATES_PATH=/app/templates
 ENV REFERENCE_IMPLEMENTATIONS_DIR=/app/reference_implementations
+
+# Arm CPython's faulthandler so a NATIVE crash leaves a readable trace.
+#
+# WHAT IT BUYS: handlers for the fatal signals only (SIGSEGV, SIGFPE, SIGABRT, SIGBUS,
+# SIGILL). When one fires, CPython dumps a Python traceback for EVERY thread to stderr -
+# i.e. into `docker logs` - before dying. Without it the process is replaced by a bare
+# exit 139 and nothing else, which is exactly what happened on three deaths of the
+# host-run backend on 2026-12-03/04 before a fourth finally captured a trace. That trace
+# is the only hard evidence anyone has: faulting thread in `ssl.do_handshake`, reached
+# through `urllib3.util.ssl_.ssl_wrap_socket` from `botocore.httpsession.send`. 36 threads
+# were dumped, carrying 41 FRAMES inside `ssl_wrap_socket` and exactly one in
+# `do_handshake` - which is what identified TLS ESTABLISHMENT BREADTH, rather than the
+# loudest single frame, as the shared feature of two otherwise unlike deaths (one served
+# 2 requests, one served 828). A fault no one can locate costs a whole investigation per
+# occurrence; the handler costs nothing.
+#
+# WHAT IT COSTS: no measurable runtime cost. The handlers are installed once at
+# interpreter start and are inert until a fatal signal arrives - this is NOT
+# `faulthandler.dump_traceback_later()` and it does not sample, poll or hook anything.
+#
+# WHY AN ENV AND NOT A CMD FLAG: the CMD below invokes the `uvicorn` CONSOLE SCRIPT, not
+# `python`, so there is nowhere to put `-X faulthandler`. `PYTHONFAULTHANDLER` is read by
+# the interpreter the console script starts, so it works whatever the entrypoint is - and
+# it survives someone overriding the command in compose or in a task definition.
+#
+# DISCLOSURE JUDGEMENT, recorded rather than left implicit: a faulthandler dump carries
+# file paths, function names, line numbers and thread ids. It carries NO argument values,
+# no local variables and no request bodies, so it cannot leak a credential, an account id
+# or an ARN - the things this repo's secret-scanning rules are about. The paths it does
+# reveal (`/app/src/...`) are already in the image and in every application traceback the
+# app logs today. Net judgement: safe to enable in production, and the diagnostic value is
+# large.
+ENV PYTHONFAULTHANDLER=1
 
 # Expose port
 EXPOSE 8000

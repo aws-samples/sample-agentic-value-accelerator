@@ -33,20 +33,24 @@ def get_service() -> GovernBedrockAssetsService:
     return _svc
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/overview", response_model=BedrockAssetsOverviewResponse)
-async def get_overview(_=Depends(require_role(Role.VIEWER))):
+def get_overview(_=Depends(require_role(Role.VIEWER))):
     """Combined overview of all Bedrock Flows and Prompts."""
     return get_service().get_overview()
 
 
 @router.get("/flows", response_model=FlowsResponse)
-async def get_flows(_=Depends(require_role(Role.VIEWER))):
+def get_flows(_=Depends(require_role(Role.VIEWER))):
     """List all Bedrock Flows."""
     return get_service().get_flows()
 
 
 @router.get("/flows/{flow_id}", response_model=FlowDetailResponse)
-async def get_flow_detail(
+def get_flow_detail(
     flow_id: str = Path(..., description="Flow ID or ARN"),
     _=Depends(require_role(Role.VIEWER))
 ):
@@ -55,13 +59,13 @@ async def get_flow_detail(
 
 
 @router.get("/prompts", response_model=PromptsResponse)
-async def get_prompts(_=Depends(require_role(Role.VIEWER))):
+def get_prompts(_=Depends(require_role(Role.VIEWER))):
     """List all Bedrock Prompts."""
     return get_service().get_prompts()
 
 
 @router.get("/prompts/{prompt_id}", response_model=PromptDetailResponse)
-async def get_prompt_detail(
+def get_prompt_detail(
     prompt_id: str = Path(..., description="Prompt ID or ARN"),
     _=Depends(require_role(Role.VIEWER))
 ):

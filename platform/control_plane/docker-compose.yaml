@@ -11,9 +11,35 @@
 #   - The frontend Dockerfile only COPYs a host-built dist/. Run `npm run build` in
 #     ./frontend BEFORE `docker compose build frontend`, or nginx serves the old JS.
 #
-# Readiness: /api/v1/health does not exist (404) - health_router is mounted without
-# the API prefix. Use /ping, or /api/v1/govern/compliance/posture to exercise the
-# Govern data path.
+# Readiness: health_router is mounted TWICE on purpose (main.py:287-299), so BOTH
+# /health + /ping and /api/v1/health + /api/v1/ping exist. An earlier comment here said
+# /api/v1/health 404s; that was true before the second mount and is now wrong - the
+# unprefixed pair exists because the ALB target group probes /ping and cannot be moved.
+#
+# Prefer /ping for liveness: it is async ON PURPOSE, so it still answers while the
+# 40-token threadpool is saturated, whereas /health is sync and does DB + S3 I/O. So
+# /ping 200 + /health timeout means BUSY, not down. /health/threadpool reports
+# in_use / capacity / queue_depth. Use /api/v1/govern/compliance/posture to exercise
+# the Govern data path.
+# Note /govern/health/* is a DIFFERENT router (the AWS Health service), not app liveness.
+#
+# Gateway startup, three traps in a row (all hit on 2026-10-22):
+#   1. A STALE CONTAINER fails the ~/.aws bind mount with
+#        rootfs_linux.go: lstat .//root/.aws: permission denied
+#      This is NOT a host permission problem and not an image problem - the litellm
+#      image runs as root and /root is writable (verified). `restart` and even
+#      `up -d --force-recreate` do not clear it, because the broken container is
+#      reused. Remove it first:
+#        docker compose rm -sf gateway && docker compose up -d --no-deps gateway
+#      This is the same "recreate, never restart" rule the backend needs, one step
+#      stronger.
+#   2. That failure ABORTS A PLAIN `docker compose up`, taking the backend down with
+#      it even when the backend image is fine. Use `--no-deps backend` when you only
+#      need the API, so a sick gateway cannot block it.
+#   3. The health path is `/health/liveliness`, NOT `/health` (which connection-
+#      refuses and looks like a dead container). `/v1/models` returning 401 is
+#      CORRECT - it means auth is enforced. And use 127.0.0.1 rather than localhost;
+#      the same IPv4/IPv6 resolution ambiguity documented in vite.config.ts applies.
 #
 # Services:
 #   - frontend:  React UI on http://localhost:3000
@@ -40,13 +66,21 @@ services:
       - pgdata:/var/lib/postgresql/data
 
   gateway:
-    image: ghcr.io/berriai/litellm:main-latest
+    image: ghcr.io/berriai/litellm:v1.106.6
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     ports:
       - "4000:4000"
+    # The two credentials below are deliberately literal and deliberately weak. They are
+    # scoped to this compose network: `postgres` resolves only inside it, the service
+    # publishes no port for itself, and the matching role is created by this same file.
+    # Nothing outside the developer's machine can present them. They are allowlisted rather
+    # than moved to .env because a required .env entry adds a silent-failure mode to local
+    # bring-up (an unset variable yields an empty password and an auth error that reads like
+    # a database outage), and this repo has already lost days to exactly that class of bug
+    # with AWS_REGION. Revisit if either ever reaches a shared or routable environment.
     environment:
-      - LITELLM_MASTER_KEY=sk-local-dev-key
-      - DATABASE_URL=postgresql://litellm:litellm_local@postgres:5432/litellm
+      - LITELLM_MASTER_KEY=sk-local-dev-key  # pragma: allowlist secret
+      - DATABASE_URL=postgresql://litellm:litellm_local@postgres:5432/litellm  # pragma: allowlist secret
       - REDIS_HOST=redis
       - REDIS_PASSWORD=
       - LITELLM_CONFIG_PATH=/app/config.yaml
@@ -70,7 +104,51 @@ services:
       dockerfile: platform/control_plane/backend/Dockerfile
     ports:
       - "8000:8000"
+    # ───────── LIVE SOURCE MOUNT + RELOAD (added 2026-11-03) ─────────
+    # WHAT THIS REPLACES. Until now the backend had NO source mount, so every backend
+    # edit cost a full `docker compose build backend && up -d --force-recreate backend`
+    # — minutes each, and the trap underneath it was worse than the wait: a plain
+    # `up -d --force-recreate` reuses the existing IMAGE, so the container restarted with
+    # the OLD code and looked freshly deployed. That cost a real debugging detour today,
+    # when an API kept rejecting `model` as a resource_kind after the edit had landed.
+    #
+    # The image still COPYs src/ (line 40 of the Dockerfile), so a built image remains
+    # self-contained for ECS; this mount only shadows it locally. PYTHONPATH is already
+    # /app/src in the image, so the bind path is exactly right and nothing else changes.
+    #
+    # READ-ONLY on purpose: the container has no business writing to the working tree,
+    # and a stray generated file appearing mid-edit is how a commit captured an agent's
+    # live mutation once before. PYTHONDONTWRITEBYTECODE below keeps Python from trying.
+    #
+    # THE MOUNT ITSELF IS IN THE EXISTING `volumes:` BLOCK FURTHER DOWN, not here. This
+    # service already had one, and adding a second `volumes:` key silently DROPPED the
+    # source mount — duplicate YAML keys are last-one-wins, so the file parsed fine, the
+    # comment above claimed a live mount, and the reload would never have fired. Caught
+    # by parsing the compose file and printing what the mount list actually resolved to.
+    #
+    # `--reload` needs an explicit --reload-dir: without it the watcher walks everything
+    # under WORKDIR, including the fsi_foundry data and template trees the image copies
+    # in, which on a Windows bind mount is slow enough to look hung.
+    command:
+      - uvicorn
+      - main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --reload
+      - --reload-dir
+      - /app/src
     environment:
+      # THE SETTING THAT MAKES THE RELOAD ACTUALLY WORK ON THIS HOST. uvicorn's watcher
+      # (watchfiles) uses inotify, and inotify events do NOT propagate across a Windows
+      # host -> WSL2 bind mount. Without forced polling the mount is live but the reload
+      # silently never fires, which is the worst of both worlds: it looks wired up and
+      # behaves exactly like the old no-mount setup.
+      - WATCHFILES_FORCE_POLLING=true
+      # The mount is read-only, so Python cannot write __pycache__ beside the source.
+      # Setting this stops it trying and keeps the startup log free of permission noise.
+      - PYTHONDONTWRITEBYTECODE=1
       - LITELLM_GATEWAY_URL=http://gateway:4000
       - LITELLM_MASTER_KEY=sk-local-dev-key
       - LITELLM_LOCAL_CONFIG_PATH=/app/litellm-config.yaml
@@ -112,21 +190,185 @@ services:
       # resolves. Under the colon form that intent was inexpressible - a deployer following
       # infrastructure/.env.example and setting GOVERN_AWS_REGION= would have had it quietly
       # rewritten to us-east-1, reintroducing the exact hardcoded region this change removes.
+      # AWS_PROFILE selects WHICH ACCOUNT this container reads, and its absence here was a
+      # real defect, measured 2026-12-01. `~/.aws` is bind-mounted below, so every host
+      # profile is visible inside the container - but AWS_PROFILE was declared ONLY on the
+      # `gateway` service, and there is no `env_file` on this one. So the backend always
+      # resolved `[default]`, no matter what the operator exported.
+      #
+      # WHY THAT IS WORSE THAN A CREDENTIAL ERROR: on this host `[default]` is a DIFFERENT
+      # ACCOUNT from the demo account (an IAM user, not the Isengard demo role). A
+      # wrong-ACCOUNT read does not come back empty any more than a wrong-REGION one does -
+      # it returns real resources from the wrong estate, so the app serves plausible,
+      # self-consistent, completely wrong governance data under a Live badge with nothing to
+      # notice. And every region-tier check still passes, because the REGION was right.
+      #
+      # Plain form, not `:-`: empty is meaningful and means "use the default credential
+      # chain", which is correct for a deployed task reading its ECS task role. Set
+      # AWS_PROFILE=ava-demo in `.env` to point a local stack at the demo account.
+      - AWS_PROFILE=${AWS_PROFILE-}
       - AWS_REGION=${AWS_REGION:-us-east-2}
       - GOVERN_AWS_REGION=${GOVERN_AWS_REGION-us-east-1}
+      # AWS Agent Registry. Both use the PLAIN form for the same reason
+      # GOVERN_AWS_REGION does: empty is a meaningful value, not a missing one.
+      #   AGENT_REGISTRY_ID=""     -> no registry wired; every registry route returns an
+      #                               empty list plus a warning, which is the honest
+      #                               degrade and the state this repo shipped in for weeks.
+      #   AGENT_REGISTRY_REGION="" -> follow GOVERN_AWS_REGION, resolved in
+      #                               Settings.__init__ so one place decides.
+      #
+      # These lines are why the registry was invisible to the backend after being created:
+      # putting the id in `.env` is NECESSARY BUT NOT SUFFICIENT. Compose's `.env` feeds
+      # INTERPOLATION of this file; a container only receives a variable that is listed
+      # here (or via env_file). AGENT_REGISTRY_* was referenced nowhere in this file, so
+      # `docker compose config | grep AGENT_REGISTRY` returned nothing and the container
+      # saw an empty id while `.env` plainly showed one - and the route's degrade message
+      # ("AGENT_REGISTRY_ID is empty; registry not configured") reads identically whether
+      # the registry does not exist or merely was not plumbed.
+      - AGENT_REGISTRY_ID=${AGENT_REGISTRY_ID-}
+      - AGENT_REGISTRY_REGION=${AGENT_REGISTRY_REGION-}
+      # The deployment's STATED region split, asserted at startup: the backend compares it
+      # against what it actually resolved and refuses to start on a mismatch, instead of
+      # reading an empty region and reporting a measured zero. Format
+      # `control=<region>,governed=<region>`; empty means nothing is stated, so nothing
+      # can be contradicted and no assertion runs. See
+      # core/region_config.assert_resolution().
+      #
+      # Why this is a PASS-THROUGH and not derived from the two lines above. The obvious
+      # version is `control=${AWS_REGION:-us-east-2}`, and it is wrong here - verified
+      # with `docker compose config` on this machine, which resolved it to
+      # `control=us-west-2` while the effective `AWS_REGION` on this same service was
+      # `us-east-2`. The two differ because interpolation reads the AMBIENT shell
+      # variable, whereas the effective value came from the literal pinned in
+      # docker-compose.override.yaml. Deriving the expectation would therefore have
+      # asserted the very ambient region the assertion exists to catch, and fired against
+      # a correctly configured backend.
+      #
+      # So the expectation has to be pinned next to whatever pins the regions, not
+      # computed from a variable that may have been displaced. Locally that is the
+      # override file. In CI and real deployments, set it wherever AWS_REGION is set.
+      #
+      # It is worth stating because three separate things outrank the two lines above:
+      # CONTROL_PLANE_TABLE_REGION and the per-table <PREFIX>_TABLE_REGION overrides for
+      # tier 1; the bind-mounted governed-region set at GOVERN_REGIONS_CONFIG_PATH for
+      # tier 2, which survives restarts so a runtime "govern this region" action taken
+      # long ago still applies; and an ambient AWS_REGION, because compose precedence is
+      # `shell environment > .env`.
+      - REGION_TIERS_EXPECTED=${REGION_TIERS_EXPECTED-}
       # Persisted governed-region set (tier 2 fans out over these, read-only, and
       # merges). Bind-mounted below so runtime "govern this region" survives restart;
       # absent/empty/unreadable falls back to [GOVERN_AWS_REGION].
       - GOVERN_REGIONS_CONFIG_PATH=/app/data/governed_regions.json
+      # The control-plane database, on the SAME bind mount and for the same reason.
+      #
+      # core/config.py defaults DATABASE_URL to `sqlite:///./control_plane.db` - a
+      # RELATIVE path, so it landed at /app/control_plane.db, inside the container's
+      # writable layer with nothing protecting it. Measured 2026-10-24: that file held
+      # ~1,700 rows across 17 populated catalog tables (68 use cases, 350
+      # catalog_version_history rows, 342 technology requirements, 286 data
+      # requirements). `docker compose build backend && up -d --force-recreate backend`
+      # destroys the writable layer - and that is the command this repo's own CLAUDE.md
+      # tells you to run after ANY backend edit, because there is no source mount. So the
+      # documented workflow silently discarded the catalog on every backend change.
+      #
+      # Note the FOUR slashes: `sqlite:////app/...` is an absolute path. Three would be
+      # relative again and would quietly reproduce the bug.
+      #
+      # The version history is the part that does not come back. src/data/
+      # transformation_value_model/seed.json can re-seed the catalog, but 350 rows of
+      # accumulated edits are not in any seed file.
+      - DATABASE_URL=sqlite:////app/data/control_plane.db
       - GOVERN_PREWARM_INTERVAL=150
+      # Per-agent token and cost ceilings for /govern/agentcore/token-ceilings.
+      #
+      # ALL FOUR DEFAULT TO EMPTY ON PURPOSE, and empty means "no ceiling configured",
+      # which that endpoint reports as `unconfigured` — explicitly NOT a pass. A default
+      # ceiling shipped here would be an invented number rendered beside measured usage,
+      # and it would acquire the same authority as the measurement. See
+      # core/token_ceilings.py.
+      #
+      # The colon-less form (`${VAR-}`) is used deliberately, matching GOVERN_AWS_REGION
+      # above: empty is a MEANINGFUL value here, not a missing one, so a deployer who sets
+      # `GOVERN_TOKEN_CEILING_DEFAULT=` must get empty rather than a substituted default.
+      #
+      # Ceilings are per DAY; the endpoint scales them to the requested window.
+      #   GOVERN_TOKEN_CEILING_DEFAULT=250000           tokens/day/agent
+      #   GOVERN_COST_CEILING_USD_DEFAULT=5.00          USD/day/agent
+      #   GOVERN_TOKEN_CEILINGS=agent_a=50000,agent_b=10000
+      #   GOVERN_COST_CEILINGS_USD=agent_a=1.50
+      # A malformed or non-positive entry is DROPPED, leaving that agent unconfigured —
+      # a ceiling of 0 would make every agent permanently breached and read as a finding.
+      - GOVERN_TOKEN_CEILING_DEFAULT=${GOVERN_TOKEN_CEILING_DEFAULT-}
+      - GOVERN_COST_CEILING_USD_DEFAULT=${GOVERN_COST_CEILING_USD_DEFAULT-}
+      - GOVERN_TOKEN_CEILINGS=${GOVERN_TOKEN_CEILINGS-}
+      - GOVERN_COST_CEILINGS_USD=${GOVERN_COST_CEILINGS_USD-}
+      # Ceilings for the CloudWatch ALARM planner (POST /govern/agentcore/ceiling-alarms).
+      #
+      # SEPARATE VARIABLES FROM THE FOUR ABOVE, and the separation is load-bearing rather
+      # than tidiness. A CloudWatch token alarm can only be scoped per MODEL - no metric
+      # joins an agent dimension to token counts - and the one per-agent alarm available
+      # watches invocation COUNT. So these are different quantities over a different
+      # window (per hour, not per day) and reusing the per-agent-per-day figures would
+      # silently reinterpret one as the other.
+      #
+      #   GOVERN_TOKEN_CEILING_MODEL_DEFAULT=250000     tokens/hour/model
+      #   GOVERN_TOKEN_CEILINGS_BY_MODEL=us.amazon.nova-pro-v1:0=100000
+      #   GOVERN_INVOCATION_CEILING_DEFAULT=100         invocations/hour/agent
+      #   GOVERN_INVOCATION_CEILINGS=agent_a=20
+      #
+      # Empty means no ceiling, so the planner proposes NOTHING for that subject and names
+      # the variable in its response. There is no default threshold anywhere in that path:
+      # an alarm firing at a number nobody chose is worse than no alarm.
+      - GOVERN_TOKEN_CEILING_MODEL_DEFAULT=${GOVERN_TOKEN_CEILING_MODEL_DEFAULT-}
+      - GOVERN_TOKEN_CEILINGS_BY_MODEL=${GOVERN_TOKEN_CEILINGS_BY_MODEL-}
+      - GOVERN_INVOCATION_CEILING_DEFAULT=${GOVERN_INVOCATION_CEILING_DEFAULT-}
+      - GOVERN_INVOCATION_CEILINGS=${GOVERN_INVOCATION_CEILINGS-}
+      # Concurrent BLOCKING route handlers allowed in the whole backend. 704 of 761
+      # handlers are plain `def`, so FastAPI runs them in anyio's worker threadpool
+      # rather than on the event loop; this is that pool's size, and since the image
+      # runs `uvicorn main:app` with no `--workers`, one process means this IS the
+      # deployment's ceiling.
+      #
+      # 40 is anyio's own default, KEPT after measuring rather than inherited by
+      # omission. Measured 2026-10-23: 160 simultaneous 2s blocking requests queued
+      # fairly and completed 160/160 with zero errors, and /ping stayed at a 15ms median
+      # with 67 requests queued. Peak realistic demand is ~20 (the 16-way assessment
+      # fan-out plus the pre-warmer's 4), so the measured rows at 20 and 39 show no
+      # queueing at all. Declared here rather than left implicit so the ceiling is
+      # visible and movable; raising it is NOT free, because each handler fans out
+      # internally (up to 12 AWS calls per token) and this account has already produced
+      # a Bedrock ThrottlingException. Full rationale: backend/src/core/threadpool.py.
+      #
+      # Watch it live: curl localhost:8000/health/threadpool
+      - BACKEND_THREADPOOL_SIZE=40
       - USE_DEV_AUTH=true
+      # Enable Swagger UI / ReDoc / /openapi.json for local dev. Default is
+      # false because the public cp-dev tier (ENVIRONMENT=dev reachable via
+      # api16.ava-demo.fsi.pace.aws.dev) also served the docs to the world
+      # before this flag landed — a Talos finding. Deployed task defs leave
+      # this unset; only this compose file opts in.
+      - EXPOSE_FASTAPI_DOCS=true
       - DEPLOYMENTS_TABLE_NAME=fsi-control-plane-deployments
       - GUARDRAILS_TABLE_NAME=fsi-control-plane-guardrails
-      # This table was provisioned in us-east-1 before the control plane moved to
-      # us-east-2, and it holds real templates. A control-plane table has exactly
-      # one home region (see core/region_config.py), so it is declared here rather
-      # than read as a union of both regions. Remove this line once the table is
-      # migrated into AWS_REGION.
+      # CORRECTED 2026-12-08: this said "This table was provisioned in us-east-1
+      # before the control plane moved to us-east-2, and it holds real templates."
+      # Both halves are false.
+      # (1) The control plane never moved to us-east-2. us-east-2 is THIS FILE's
+      #     region - the local-compose one - and the DEPLOYED control plane reads
+      #     us-east-1 (measured 2026-12-07 from the ECS service, task definition
+      #     ava-cp-dev-110193-task:28, all 4 running tasks on that revision;
+      #     second-hand here and not independently re-verified).
+      # (2) It holds no real templates, because it does not exist: describe_table
+      #     returned ResourceNotFoundException in all twelve regions probed
+      #     (2026-12-07, also second-hand). See infrastructure/environments/dev/
+      #     README.md.
+      # The value below is LEFT ALONE deliberately - which region should hold this
+      # table is a provisioning decision, and every candidate currently resolves to
+      # a region with no such table, so changing it only changes which empty answer
+      # you get.
+      # A control-plane table has exactly one home region (see core/region_config.py),
+      # so it is declared here rather than read as a union of both regions. Remove
+      # this line once the table is actually created or imported into AWS_REGION.
       #
       # This is the per-table escape hatch. table_region() resolves most-specific
       # first: <TABLE_KEY>_TABLE_REGION -> CONTROL_PLANE_TABLE_REGION -> AWS_REGION,
@@ -154,14 +396,44 @@ services:
       # `not_probed - SERVICE_APPROVAL_TABLE_NAME is not configured` rather than an error,
       # which reads as "nothing to probe" instead of "a real table is going unread".
       - SERVICE_APPROVAL_TABLE_NAME=fsi-control-plane-service-approval
+      # HITL approval queue + policies, provisioned 2026-11-02 by
+      # scripts/create-approval-store.py. Until these two names were declared, the whole
+      # approval engine was inert in a way that LOOKED healthy: approval_policy_engine
+      # .evaluate() returned auto_approve for EVERYTHING, POST /approval-requests 503'd,
+      # and /govern/models/onboarding reported `approved: null` on all 134 models so the
+      # funnel's "0 approved" column could never move. An empty queue is the symptom, not
+      # an error.
+      #
+      # REGION: both routes build their handle with
+      # `aws_clients.resource("dynamodb", settings.AWS_REGION)` -- AWS_REGION DIRECTLY,
+      # not table_region() -- so these two follow AWS_REGION wherever it points, which in
+      # THIS file is us-east-2. CORRECTED 2026-12-08: that used to read "so the tables live
+      # in us-east-2 like the rest of the control plane", which restated a local-compose
+      # value as a property of the control plane. us-east-2 is the local-compose region; the
+      # DEPLOYED control plane reads us-east-1 (task definition ava-cp-dev-110193-task:28,
+      # measured 2026-12-07, second-hand here and not independently re-verified), and both
+      # regions hold a populated copy of these table names with DIVERGED contents.
+      # Do NOT add a *_TABLE_REGION override here; it would be read by nothing and the table
+      # would silently go unread.
+      - APPROVAL_REQUESTS_TABLE_NAME=fsi-control-plane-approval-requests
+      - APPROVAL_POLICIES_TABLE_NAME=fsi-control-plane-approval-policies
       # Both declared in infrastructure/environments/dev/main.tf. No *_TABLE_REGION
-      # override, so they resolve to AWS_REGION (us-east-2), same as the rest of the
-      # control plane. Values match the config.py defaults; listed here so the local
-      # stack's write targets are explicit rather than implied.
+      # override, so they resolve to AWS_REGION -- us-east-2 in THIS file, because this is
+      # the local stack. CORRECTED 2026-12-08: this said "(us-east-2), same as the rest of
+      # the control plane", which reads a local value as the control plane's. The deployed
+      # control plane reads us-east-1 (see the AWS_REGION correction above), and
+      # govern-operations in particular is populated in BOTH regions with DIVERGED contents
+      # -- 51 items in us-east-1 against 31 in us-east-2, measured 2026-12-07, second-hand
+      # here and not independently re-verified. Nothing reconciles them, so a row written
+      # from this local stack does NOT appear in the deployed app.
+      # Values match the config.py defaults; listed here so the local stack's write targets
+      # are explicit rather than implied.
       - GOVERN_OPERATIONS_TABLE_NAME=fsi-control-plane-govern-operations
       - GOVERN_COMPLIANCE_TABLE_NAME=fsi-control-plane-govern-compliance
-      # Policy metadata + policy audit events. Also in us-east-2, so no *_TABLE_REGION
-      # override. Stated here for the same reason as the two above: config.py now defaults
+      # Policy metadata + policy audit events. Also follows AWS_REGION (us-east-2 in this
+      # local file), so no *_TABLE_REGION override. CORRECTED 2026-12-08: this said "Also in
+      # us-east-2", stated as a fact about the table rather than about this file's region.
+      # Stated here for the same reason as the two above: config.py now defaults
       # it correctly, but this setting's default used to be the empty string, and
       # boto3.resource("dynamodb").Table("") constructs without complaint - the resource
       # factory validates nothing, so the empty name survived a module-level lazy singleton's
@@ -177,6 +449,11 @@ services:
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-}
     volumes:
+      # Live source, READ-ONLY. Paired with --reload + WATCHFILES_FORCE_POLLING declared
+      # on this service above: a backend edit is picked up in seconds instead of costing
+      # a full image rebuild. PYTHONPATH is already /app/src in the image, so this
+      # shadows the COPYed source exactly and nothing else needs to change.
+      - ./backend/src:/app/src:ro
       - ~/.aws:/root/.aws:ro
       - ./gateway/litellm-config-local.yaml:/app/litellm-config.yaml:ro
       - ./backend/data:/app/data

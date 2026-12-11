@@ -171,7 +171,14 @@ const COMPLIANCE_GAPS: ComplianceGap[] = [
     ],
     suggestedOwner: 'Chief Risk Officer / AI Governance Council',
     recommendedTimeline: 'Quarterly board meetings',
-    governLink: { path: '/observability?tab=board-package', label: 'Board Package' },
+    // `/govern/reports`, NOT `/observability?tab=board-package`. ObservabilityLanding has
+    // no tabs at all -- it is a two-card chooser for Langfuse and AgentCore -- so this
+    // link named a tab that exists NOWHERE in the app and dropped a reader looking for
+    // board reporting onto a tracing-tool picker. Reports is the right surface on its own
+    // evidence: `ReportsLanding.tsx:153` describes itself as "Assessment and attestation,
+    // board-ready -- control assessments, attestation workflows, and audit-grade
+    // compliance reports." Measured 2026-11-20 by the deep-link gate.
+    governLink: { path: '/govern/reports', label: 'Board Package' },
     icon: 'briefcase',
   },
   {
@@ -180,7 +187,14 @@ const COMPLIANCE_GAPS: ComplianceGap[] = [
     category: 'non-technical',
     priority: 'high',
     framework: 'CRI FS AI RMF / OSFI E-23',
-    article: 'TP-1 / E23-TP-1',
+    // 'E23-TP-1' -> 'E23-DEV-4'. This is the fourth site that cited a nonexistent OSFI E-23
+    // control id; the other three were in ComplianceCenter.tsx's UNIFIED_CONTROL_MAPPINGS.
+    // E-23 has no TP family (the six are GOV/DEV/VAL/IMP/MON/INV) and nothing in the repo
+    // defines 'E23-TP-1'. Unlike the ComplianceCenter three this field is FREE TEXT - it is
+    // never resolved through CONTROL_REF_INDEX - so it rendered the fake id straight to the
+    // screen with no "not in AVA checklist" disclosure to warn a reader. A display-only
+    // citation is the worst place for a wrong id, not the most harmless.
+    article: 'TP-1 / E23-DEV-4',
     description: 'Organizations must conduct due diligence on third-party AI vendors and maintain ongoing vendor risk management.',
     platformProvides: [
       'Vendor concentration analysis',

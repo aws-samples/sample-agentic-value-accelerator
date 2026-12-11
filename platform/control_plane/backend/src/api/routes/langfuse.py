@@ -23,8 +23,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/langfuse-servers", tags=["langfuse"])
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("", response_model=List[LangfuseServerResponse])
-async def list_langfuse_servers(
+def list_langfuse_servers(
     db: Session = Depends(get_db),
     current_user: Dict = Depends(get_current_user)
 ):
@@ -43,7 +47,7 @@ async def list_langfuse_servers(
 
 
 @router.post("", response_model=LangfuseServerResponse, status_code=status.HTTP_201_CREATED)
-async def create_langfuse_server(
+def create_langfuse_server(
     server_data: LangfuseServerCreate,
     db: Session = Depends(get_db),
     current_user: Dict = Depends(get_current_user)
@@ -114,7 +118,7 @@ async def create_langfuse_server(
 
 
 @router.get("/{server_id}", response_model=LangfuseServerResponse)
-async def get_langfuse_server(
+def get_langfuse_server(
     server_id: str,
     db: Session = Depends(get_db),
     current_user: Dict = Depends(get_current_user)
@@ -155,7 +159,7 @@ async def get_langfuse_server(
 
 
 @router.patch("/{server_id}", response_model=LangfuseServerResponse)
-async def update_langfuse_server(
+def update_langfuse_server(
     server_id: str,
     server_data: LangfuseServerUpdate,
     db: Session = Depends(get_db),
@@ -220,7 +224,7 @@ async def update_langfuse_server(
 
 
 @router.delete("/{server_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_langfuse_server(
+def delete_langfuse_server(
     server_id: str,
     db: Session = Depends(get_db),
     current_user: Dict = Depends(get_current_user)

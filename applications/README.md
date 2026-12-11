@@ -38,7 +38,7 @@ A collection of multi-agent POC implementations spanning banking, payments, risk
 - Shared foundations — adapters, base classes, Terraform modules, Docker configs, agent registry
 - Deploy any use case with a single interactive script
 
-34 use cases across 7 FSI domains:
+35 use cases across 7 FSI domains:
 
 | Domain | Count | Examples |
 |--------|-------|---------|
@@ -98,7 +98,7 @@ applications/
 │   │   ├── iac/                # Terraform modules (EC2, SF, AgentCore)
 │   │   ├── docker/             # Container configurations
 │   │   └── ui/                 # Testing dashboard
-│   ├── use_cases/              # 34 FSI use case implementations
+│   ├── use_cases/              # 35 FSI use case implementations
 │   ├── data/                   # Agent registry and sample data
 │   ├── docs/                   # Architecture, deployment, security
 │   └── scripts/                # deploy.sh, test.sh, cleanup.sh

@@ -34,6 +34,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from core.security_utils import mask_account_id
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_iam import VendorIAMAccess, VendorIAMPolicy, VendorIAMRole
 
 logger = logging.getLogger(__name__)
@@ -224,10 +225,10 @@ class GovernIamService:
 
     # ── clients ──
     def _iam(self):
-        return boto3.client("iam", region_name=self.region)
+        return aws_clients.client("iam", self.region)
 
     def _access_analyzer(self):
-        return boto3.client("accessanalyzer", region_name=self.region)
+        return aws_clients.client("accessanalyzer", self.region)
 
     # ── public (cached) ──
     def get_vendor_access(self, vendor_id: str) -> VendorIAMAccess:
@@ -634,13 +635,37 @@ def _filter_via_bedrock(details: list[dict], model_keywords: list[str]) -> tuple
 
 
 def _is_stale(dt) -> bool:
+    """True when this role's last use is older than `_STALE_DAYS`, OR cannot be established.
+
+    BOTH KINDS OF ABSENCE RETURN TRUE, and until 2026-11-13 they disagreed. `dt is None`
+    returned True — correct, and reasoned: no timestamp means recent use cannot be proven,
+    so the role is treated as stale. The `except` arm returned **False**, i.e. "not stale",
+    which is the opposite choice for the same question.
+
+    Staleness is the FINDING here, so False is the flattering answer. The consumer is
+    `stale = has_access and _is_stale(last_activity_dt)`, which drives the
+    "Role(s) not used in over N days — consider deactivating stale access"
+    recommendation. A `RoleLastUsed` value this function could not parse therefore read as
+    a role in active use and generated no recommendation — a role nobody could vouch for
+    looked like a role in good standing.
+
+    Returning True can at worst over-recommend a review, which is a recommendation and not
+    an act. Returning False withholds one silently. The parse failure is logged because a
+    malformed timestamp from `iam:GetRole` is itself worth knowing about and was previously
+    swallowed without trace.
+    """
     if dt is None:
         return True
     try:
         ref = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
         return (datetime.now(timezone.utc) - ref) > timedelta(days=_STALE_DAYS)
-    except Exception:  # noqa: BLE001
-        return False
+    except Exception as exc:  # noqa: BLE001 - reported, and treated as unproven
+        logger.warning(
+            "RoleLastUsed timestamp could not be evaluated (%s); treating the role as "
+            "STALE because recent use cannot be established. This is not a measured "
+            "staleness finding.", type(exc).__name__,
+        )
+        return True
 
 
 # ── illustrative mock (not-live fallback) ─────────────────────────────────────

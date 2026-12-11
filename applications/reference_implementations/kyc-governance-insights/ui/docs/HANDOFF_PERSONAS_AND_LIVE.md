@@ -22,7 +22,7 @@
 
 - **Repo (source of truth):** WSL `\\wsl$\Ubuntu\home\roshan\ava-official`, branch
   `fchsrp/feat/kycgovernance`.
-- **AWS:** Isengard account **548509140218**, region **us-east-1**, role Admin.
+- **AWS:** Isengard account **<DEMO_ACCOUNT_ID>**, region **us-east-1**, role Admin.
   - Creds expire ~hourly. Interim helper: after pasting an Isengard bash export in WSL, run
     **`awssave`** (function in `~/.bashrc`) to persist to the default profile. Verify:
     `aws sts get-caller-identity`.
@@ -40,7 +40,7 @@
 
 ## Deploy targets (authoritative — see docs/DEPLOY_TARGETS.md)
 
-- **PROD (team URL): https://d34f241zukf5gh.cloudfront.net** (basic auth: `fsigovdemo` / `FsiDemo2026`)
+- **PROD (team URL): https://d34f241zukf5gh.cloudfront.net** (basic auth: `<BASIC_AUTH_USER>` / `<BASIC_AUTH_PASSWORD>`)
   - Bucket `kyc-governance-demo-uibucket-gzvmftyoiqv8`, dist **E1Q6VO2AHA03JB**. Deploy: `./deploy-prod.sh`.
   - **CRITICAL: this bucket hosts 4 consoles** — root `/` = KYC (our app), `/claims/`, `/mortgage/`,
     `/trade/`. **Never `s3 sync --delete`** the root; `deploy-prod.sh` is additive.
@@ -57,15 +57,15 @@
 
 | Service | Endpoint | Notes |
 |---|---|---|
-| Cedar proxy | `https://xyz.execute-api.us-east-1.amazonaws.com` | fixed (was orphan `xyz`); CORS `*` + allows x-api-key |
-| Metrics | `https://xyz.execute-api.us-east-1.amazonaws.com` | 200 ✓ |
-| Registry | `https://xyz.execute-api.us-east-1.amazonaws.com` | use `/agents` (NOT `/registry`); 200 ✓ |
-| HITL | `https://xyz.execute-api.us-east-1.amazonaws.com` | REAL api; `/api/v1/hitl/pending` = 200 (orphan was `xyz`) |
-| Grounding | `https://xyz.execute-api.us-east-1.amazonaws.com` | real but 500s (bad guardrail) |
-| LLM Judge | `https://xyz.execute-api.us-east-1.amazonaws.com/llm-judge` | `kyc-gov-llm-judge`, real scorer, verified |
-| Cedar policy store (AVP) | `xyz` | stack `kyc-cedar-gateway`, 19 policies |
+| Cedar proxy | `https://<api-id>.execute-api.us-east-1.amazonaws.com` | fixed (was orphan `<old-api-id>`); CORS `*` + allows x-api-key |
+| Metrics | `https://<api-id>.execute-api.us-east-1.amazonaws.com` | 200 ✓ |
+| Registry | `https://<api-id>.execute-api.us-east-1.amazonaws.com` | use `/agents` (NOT `/registry`); 200 ✓ |
+| HITL | `https://<api-id>.execute-api.us-east-1.amazonaws.com` | REAL api; `/api/v1/hitl/pending` = 200 (orphan was `<old-api-id>`) |
+| Grounding | `https://<api-id>.execute-api.us-east-1.amazonaws.com` | real but 500s (bad guardrail) |
+| LLM Judge | `https://<api-id>.execute-api.us-east-1.amazonaws.com/llm-judge` | `kyc-gov-llm-judge`, real scorer, verified |
+| Cedar policy store (AVP) | `L3yUSPSB7oD9EoarS8ZS9m` | stack `kyc-cedar-gateway`, 19 policies |
 
-API key for all proxies: `x-api-key: FsiDemo2026-ProxyAuth`, `x-tenant-id: fsi-demo`.
+API key for all proxies: `x-api-key: <PROXY_API_KEY>`, `x-tenant-id: fsi-demo`.
 
 ---
 
@@ -97,7 +97,7 @@ only — nothing built.
 ## PENDING — action items for the next agent
 
 ### PENDING 1 — HITL Review Queue (fix STAGED, just finish it)
-- Root cause was an **orphan endpoint**: `runtime-config.json hitl_api_url` was `j64az3x7g7` (invalid);
+- Root cause was an **orphan endpoint**: `runtime-config.json hitl_api_url` was `<old-api-id>` (invalid);
   real API is **`tovdy9yzy9`**. This is a **config fix, no backend/CFN**.
 - Already done: created DynamoDB tables `hitl-pending-reviews` + `hitl-audit-log` (PK `review_id`,
   PAY_PER_REQUEST) via CLI, seeded 2 demo reviews (Omega, Petrov). Verified

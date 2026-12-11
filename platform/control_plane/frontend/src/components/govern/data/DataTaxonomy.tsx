@@ -1,14 +1,28 @@
 /**
  * DataTaxonomy — Hierarchical classification management
  * Category schemas integrated with AVA platform and AWS services
+ *
+ * The taxonomy itself is read live: Glue data domains + Macie sensitivity
+ * categories, each gated on its own response's `live` flag, with
+ * SAMPLE_TAXONOMY as the structural fallback when neither returns anything.
+ *
+ * Two things that did NOT follow that gate have been fixed:
+ *  - The structure KPI row (Categories / Subcategories / Total Nodes /
+ *    Hierarchy Depth) carried no badge, so when the live fetch came back empty
+ *    the fallback's 3 / 12 / 15 read as a measurement of the reader's catalog.
+ *    It now takes the same `taxonomyLive` ternary as the panels below it.
+ *  - "Hierarchy Depth" was `taxonomy.some(n => n.children?.length) ? 2 : 1`,
+ *    which could never exceed 2 however deep the live tree got, while being
+ *    rendered as "levels deep". It is now computed recursively.
  */
 
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts';
-import { useDataGovernance } from './useDataGovernance';
+import { useDataGovernance, useCasePanelState } from './useDataGovernance';
 import { governDataCatalogApi } from '../../../api/client';
-import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
+import { countLabel, sumMeasured } from './dataGovernanceDerive';
+import { LiveDataBadge, MockDataBadge, PendingDataBadge } from '../DataSourceIndicator';
 import { tooltipStyle } from './dataGovernanceData';
 import StatCard from '../StatCard';
 import { Icon } from '../icons';
@@ -16,7 +30,15 @@ import { Icon } from '../icons';
 interface TaxonomyNode {
   id: string;
   name: string;
-  count?: number;
+  /**
+   * THREE STATES, not two.
+   *   `undefined` — this node carries no count of its own (the fallback structure).
+   *   `null`      — the count was ATTEMPTED and REFUSED. Renders as "unknown".
+   *   a number    — measured, `0` included and `0` still means zero.
+   * `resolveCount` below preserves all three; do not collapse null into 0 or into the
+   * use-case fallback, which is a different population entirely.
+   */
+  count?: number | null;
   children?: TaxonomyNode[];
 }
 
@@ -27,44 +49,66 @@ interface SensitivityResponse {
 }
 interface DomainsResponse {
   live: boolean;
-  domains: { name: string; table_count: number; classification: string | null }[];
+  /** `table_count` is null for a database whose `glue:GetTables` call was refused — the
+   *  database was measured, its table count was not. Mirrors `DataDomain` in client.ts. */
+  domains: { name: string; table_count: number | null; classification: string | null }[];
+  /** measured + unmeasured == attempted. Short of `attempted` means some rows are null. */
+  domains_table_count_measured?: number;
+  domains_table_count_attempted?: number;
 }
 
+/**
+ * Fallback structure, used only when the live catalog returns nothing. Carries
+ * names and nesting ONLY — every `count: 0` was deleted. Those zeros were
+ * hardcoded, not counted: `resolveCount` happens to prefer `getCount()` for
+ * this fallback today, so they rendered nowhere, but a literal zero sitting in
+ * an optional count field is one `preferNodeCount` flag away from being
+ * displayed as a measurement. Omitting the field keeps "unknown" (undefined)
+ * distinguishable from a real zero.
+ */
 const SAMPLE_TAXONOMY: TaxonomyNode[] = [
   {
     id: '1',
     name: 'Business Domains',
-    count: 0,
     children: [
-      { id: '1.1', name: 'Financial Services', count: 0 },
-      { id: '1.2', name: 'Healthcare', count: 0 },
-      { id: '1.3', name: 'Retail', count: 0 },
-      { id: '1.4', name: 'Manufacturing', count: 0 },
+      { id: '1.1', name: 'Financial Services' },
+      { id: '1.2', name: 'Healthcare' },
+      { id: '1.3', name: 'Retail' },
+      { id: '1.4', name: 'Manufacturing' },
     ],
   },
   {
     id: '2',
     name: 'AI Use Case Types',
-    count: 0,
     children: [
-      { id: '2.1', name: 'Document Processing', count: 0 },
-      { id: '2.2', name: 'Customer Service', count: 0 },
-      { id: '2.3', name: 'Data Analysis', count: 0 },
-      { id: '2.4', name: 'Code Generation', count: 0 },
+      { id: '2.1', name: 'Document Processing' },
+      { id: '2.2', name: 'Customer Service' },
+      { id: '2.3', name: 'Data Analysis' },
+      { id: '2.4', name: 'Code Generation' },
     ],
   },
   {
     id: '3',
     name: 'Data Sensitivity',
-    count: 0,
     children: [
-      { id: '3.1', name: 'Public', count: 0 },
-      { id: '3.2', name: 'Internal', count: 0 },
-      { id: '3.3', name: 'Confidential', count: 0 },
-      { id: '3.4', name: 'Restricted', count: 0 },
+      { id: '3.1', name: 'Public' },
+      { id: '3.2', name: 'Internal' },
+      { id: '3.3', name: 'Confidential' },
+      { id: '3.4', name: 'Restricted' },
     ],
   },
 ];
+
+/**
+ * Real depth of the tree. The previous expression —
+ * `taxonomy.some(n => n.children?.length) ? 2 : 1` — could only ever return 1
+ * or 2 while being rendered as "levels deep", so a deeper live taxonomy would
+ * have been understated and the tile was a constant in disguise.
+ */
+function treeDepth(nodes: TaxonomyNode[]): number {
+  if (!nodes.length) return 0;
+  return 1 + Math.max(...nodes.map(n => treeDepth(n.children ?? [])));
+}
 
 function TaxonomyTree({ nodes, useCases, depth = 0, preferNodeCount = false }: { nodes: TaxonomyNode[]; useCases: { businessDomain: string }[]; depth?: number; preferNodeCount?: boolean }) {
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(nodes.map(n => n.id)));
@@ -87,13 +131,33 @@ function TaxonomyTree({ nodes, useCases, depth = 0, preferNodeCount = false }: {
 
   // With live data, use the node's own count (Macie objects / Glue tables);
   // otherwise derive counts from the registered use cases.
-  const resolveCount = (n: TaxonomyNode): number =>
-    preferNodeCount && n.count != null ? n.count : getCount(n.name);
+  //
+  // `null` is RETURNED, not swallowed. The old expression was
+  // `preferNodeCount && n.count != null ? n.count : getCount(n.name)`, whose `!= null`
+  // test looked like a null guard but was a silent SUBSTITUTION: a Glue database whose
+  // table listing was refused fell through to the use-case counter and rendered a number
+  // from a completely different population under a Live badge. `undefined` (the fallback
+  // structure's nodes, which carry no count) still takes that fallback — that one is
+  // deliberate and is why the two cases are now distinguished.
+  const resolveCount = (n: TaxonomyNode): number | null =>
+    preferNodeCount && n.count !== undefined ? n.count : getCount(n.name);
 
   return (
     <div className="space-y-0.5">
       {nodes.map(node => {
-        const count = node.children ? node.children.reduce((acc, c) => acc + resolveCount(c), 0) : resolveCount(node);
+        // A parent sums only its MEASURED children and reports how many it had to leave
+        // out, so the badge is legible as a floor instead of quietly shrinking. All
+        // children unmeasured => the parent is unmeasured too, not 0. `sumMeasured` is
+        // pure and unit-tested in `test_unmeasured_numerics.test.ts`.
+        const childSum = node.children ? sumMeasured(node.children.map(resolveCount)) : null;
+        const unknownChildren = childSum ? childSum.attempted - childSum.measured : 0;
+        const count = childSum ? childSum.total : resolveCount(node);
+        // The chip TEXT comes from the tested helper so the three-state rule lives in one
+        // place. `showZero` is `preferNodeCount`: a live Glue/Macie 0 is a measurement and
+        // must print, while a derived use-case 0 only means "no use case mentions this
+        // category" and would chip every fallback row with noise. `null` back means omit
+        // the chip entirely — distinct from the string 'unknown'.
+        const countText = countLabel(count, { showZero: preferNodeCount });
         return (
           <div key={node.id}>
             <div
@@ -115,9 +179,32 @@ function TaxonomyTree({ nodes, useCases, depth = 0, preferNodeCount = false }: {
                 </span>
               )}
               <span className={`text-sm ${depth === 0 ? 'text-slate-900' : 'text-slate-700'}`}>{node.name}</span>
-              {count > 0 && (
-                <span className="text-[10px] px-1.5 py-0.5 bg-blue-100 text-blue-700 rounded-full ml-auto">{count}</span>
-              )}
+              {/* THREE ARMS, and none of them is a number standing in for a refusal.
+                  `count === null` is tested FIRST because `null > 0` is false and would
+                  otherwise render nothing — a blank that reads as zero. `countText ===
+                  null` is the separate "omit the chip" case and must not be confused with
+                  the string 'unknown'. */}
+              {count === null ? (
+                <span
+                  className="text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-500 rounded-full ml-auto inline-flex items-center gap-0.5"
+                  title="Table count unavailable: the Glue GetTables call for this domain was refused. Not zero — unknown."
+                >
+                  <Icon name="information-circle" className="w-2.5 h-2.5" strokeWidth={2} />
+                  {countText}
+                </span>
+              ) : countText !== null ? (
+                <span className="text-[10px] px-1.5 py-0.5 bg-blue-100 text-blue-700 rounded-full ml-auto">
+                  {countText}
+                  {unknownChildren > 0 && (
+                    <span
+                      className="ml-1 text-slate-500"
+                      title={`${unknownChildren} of ${childSum?.attempted} rows had no readable count and are excluded, so this is a floor`}
+                    >
+                      +{unknownChildren} unknown
+                    </span>
+                  )}
+                </span>
+              ) : null}
             </div>
             {node.children && expanded.has(node.id) && (
               <TaxonomyTree nodes={node.children} useCases={useCases} depth={depth + 1} preferNodeCount={preferNodeCount} />
@@ -133,10 +220,17 @@ const TAXONOMY_COLORS = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#06b6d4', 
 
 export default function DataTaxonomy() {
   const dg = useDataGovernance();
+  // Same single decision as `/govern/data/ontology` — see `useCasePanelState`.
+  const useCases = useCasePanelState(dg.loading, dg.sourcesLoaded.useCases, dg.useCaseRequirements.length);
   const [toast, setToast] = useState<string | null>(null);
 
   // Live classification taxonomy: Glue data domains + Macie sensitivity categories.
   const [liveTaxonomy, setLiveTaxonomy] = useState<TaxonomyNode[] | null>(null);
+  // How many Glue domains came back with a null `table_count` (GetTables refused), out of
+  // how many were attempted. Held separately from the tree because it is a statement about
+  // the WHOLE panel — the per-row "unknown" chip says which rows, this says that the
+  // domain totals above are a floor.
+  const [domainCountGap, setDomainCountGap] = useState<{ unknown: number; attempted: number } | null>(null);
   useEffect(() => {
     let cancelled = false;
     Promise.allSettled([governDataCatalogApi.sensitivity(), governDataCatalogApi.domains()])
@@ -148,8 +242,16 @@ export default function DataTaxonomy() {
         if (dom?.live && dom.domains?.length) {
           nodes.push({
             id: 'domains', name: 'Data Domains',
+            // `table_count` may be null. It is carried through AS null — see the three
+            // states on TaxonomyNode.count — so the row renders "unknown" instead of
+            // falling through to the use-case counter, which counts something else.
             children: dom.domains.map((d, i) => ({ id: `dom-${i}`, name: d.name, count: d.table_count })),
           });
+          // Counted from the rows rather than trusted from the payload's own
+          // `domains_table_count_*` fields, so an older backend that does not send them
+          // still gets the disclosure right.
+          const unknown = dom.domains.filter(d => d.table_count === null).length;
+          if (unknown > 0) setDomainCountGap({ unknown, attempted: dom.domains.length });
         }
         if (sens?.live && sens.breakdown?.length) {
           nodes.push({
@@ -170,6 +272,14 @@ export default function DataTaxonomy() {
 
   // Extract unique business domains from use cases
   const domains = [...new Set(dg.useCaseRequirements.map(uc => uc.businessDomain).filter(Boolean))];
+  // ALIGNED WITH THE DOMAIN DERIVATION ABOVE, which drops a falsy `businessDomain`.
+  // The "Categorized" tile counted EVERY use-case requirement, so a requirement with no
+  // business domain was reported as categorized while contributing nothing to the
+  // `domains` count rendered immediately to its left.
+  const categorizedUseCases = dg.useCaseRequirements.filter(uc => !!uc.businessDomain).length;
+  // One entry per DISTINCT resolved path, which is what `agentProfiles` now produces.
+  // Before the dedupe this summed one entry per matching parameter KEY.
+  const dataSourceParameterCount = dg.agentProfiles.reduce((acc, p) => acc + p.dataSources.length, 0);
 
   // Prefer the live catalog taxonomy; fall back to the sample structure.
   const taxonomy = liveTaxonomy ?? SAMPLE_TAXONOMY;
@@ -179,7 +289,7 @@ export default function DataTaxonomy() {
   const topCategories = taxonomy.length;
   const totalSubcategories = taxonomy.reduce((acc, n) => acc + (n.children?.length ?? 0), 0);
   const totalNodes = topCategories + totalSubcategories;
-  const hierarchyDepth = taxonomy.some(n => n.children?.length) ? 2 : 1;
+  const hierarchyDepth = treeDepth(taxonomy);
   const categoryChartData = taxonomy.map((n, i) => ({
     name: n.name,
     subcategories: n.children?.length ?? 0,
@@ -205,38 +315,74 @@ export default function DataTaxonomy() {
           </div>
         </div>
 
-        {/* Live AVA Stats */}
+        {/* AVA REGISTRY COUNTS — badged, and relabelled for what they measure.
+            This row carried NO BADGE OF ANY KIND, ten lines above a sibling row whose
+            comment and gate exist precisely because the un-badged version "presented the
+            fallback structure's 3 / 12 / 15 as a measurement". Two of its four sub-labels
+            also misdescribed their numbers:
+
+              "Using taxonomy" labelled the unfiltered `deployments.length`. A deployment
+              carries NO taxonomy signal whatsoever — nothing on it says it uses a
+              taxonomy, so the tile asserted a relationship no field expresses.
+
+              "Tagged" labelled a sum of `dataSources.length` built by pushing one entry
+              per deployment PARAMETER KEY matching s3/bucket/data_path. Nothing there is
+              tagged by anything, and before the dedupe in `useDataGovernance` one bucket
+              named by three parameters counted three times.
+
+            These come from AVA's own deployment registry (DynamoDB), not from AWS, which
+            is a different provenance from the Macie + Glue taxonomy below — so the badge
+            names that source rather than reusing `taxonomyLive`. */}
         {!dg.loading && (
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
-              <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Business Domains</div>
-              <div className="text-2xl font-semibold mt-1 text-emerald-600">{domains.length}</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">From use cases</div>
+          <div className="mb-6">
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-sm font-semibold text-slate-900">AVA Registry</h3>
+              {dg.error
+                ? <MockDataBadge integration="AVA deployment + use-case registry" />
+                : <LiveDataBadge source="AVA deployment registry" detail="Counted from AVA's own deployment and use-case records (DynamoDB). NOT an AWS read, and NOT a taxonomy tag — see each tile's sub-label for what it measures." />}
             </div>
-            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
-              <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Use Cases</div>
-              <div className="text-2xl font-semibold mt-1 text-blue-600">{dg.useCaseRequirements.length}</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">Categorized</div>
-            </div>
-            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
-              <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Agents</div>
-              <div className="text-2xl font-semibold mt-1 text-violet-600">{dg.summary.totalAgents}</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">Using taxonomy</div>
-            </div>
-            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
-              <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Data Sources</div>
-              <div className="text-2xl font-semibold mt-1 text-amber-600">{dg.agentProfiles.reduce((acc, p) => acc + p.dataSources.length, 0)}</div>
-              <div className="text-[11px] text-slate-400 mt-0.5">Tagged</div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
+                <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Business Domains</div>
+                <div className="text-2xl font-semibold mt-1 text-emerald-600">{domains.length}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">distinct non-empty domains on use cases</div>
+              </div>
+              <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
+                <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Use Cases</div>
+                <div className="text-2xl font-semibold mt-1 text-blue-600">{categorizedUseCases}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">of {dg.useCaseRequirements.length} carry a business domain</div>
+              </div>
+              <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
+                <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Agents</div>
+                <div className="text-2xl font-semibold mt-1 text-violet-600">{dg.summary.totalAgents}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">deployments in the registry</div>
+              </div>
+              <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
+                <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Data Sources</div>
+                <div className="text-2xl font-semibold mt-1 text-amber-600">{dataSourceParameterCount}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">distinct paths in deployment parameters, not a tag</div>
+              </div>
             </div>
           </div>
         )}
 
-        {/* Taxonomy Structure KPIs (from defined schema) */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
-          <StatCard label="Categories" value={topCategories} variant="success" sub="top-level facets" />
-          <StatCard label="Subcategories" value={totalSubcategories} variant="info" sub="child terms" />
-          <StatCard label="Total Nodes" value={totalNodes} variant="default" sub="in classification tree" />
-          <StatCard label="Hierarchy Depth" value={hierarchyDepth} variant="muted" sub="levels deep" />
+        {/* Taxonomy Structure KPIs — derived from whichever taxonomy is active, so
+            they take the SAME Live/Mock gate as the panels below. Un-badged, this
+            row presented the fallback structure's 3 / 12 / 15 as a measurement of
+            the reader's catalog whenever the live fetch came back empty. */}
+        <div className="mb-6">
+          <div className="flex items-center justify-between mb-2">
+            <h3 className="text-sm font-semibold text-slate-900">Taxonomy Structure</h3>
+            {taxonomyLive
+              ? <LiveDataBadge source="Macie + Glue" detail="Counted from the live taxonomy: Glue data domains + Macie sensitivity categories" />
+              : <MockDataBadge />}
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            <StatCard label="Categories" value={topCategories} variant="success" sub="top-level facets" />
+            <StatCard label="Subcategories" value={totalSubcategories} variant="info" sub="child terms" />
+            <StatCard label="Total Nodes" value={totalNodes} variant="default" sub="in classification tree" />
+            <StatCard label="Hierarchy Depth" value={hierarchyDepth} variant="muted" sub="levels deep" />
+          </div>
         </div>
 
         {/* Taxonomy Distribution Chart */}
@@ -317,16 +463,64 @@ export default function DataTaxonomy() {
             <div className="p-4 max-h-[350px] overflow-y-auto">
               <TaxonomyTree key={taxonomyLive ? 'live' : 'sample'} nodes={taxonomy} useCases={dg.useCaseRequirements} preferNodeCount={taxonomyLive} />
             </div>
+            {/* The exclusion, stated at panel scope. The per-row "unknown" chip says WHICH
+                domains have no readable table count; this says that the Data Domains total
+                above is therefore a floor. `> 0` is safe here: the state is only ever set
+                when at least one row was null. */}
+            {domainCountGap && domainCountGap.unknown > 0 && (
+              <div className="px-4 pb-3 -mt-1 text-[10px] text-slate-500 leading-snug flex items-start gap-1">
+                <Icon name="information-circle" className="w-3 h-3 mt-px shrink-0 text-slate-400" strokeWidth={2} />
+                <span>
+                  {domainCountGap.unknown} of {domainCountGap.attempted} Glue domains report an
+                  unknown table count (the <code className="text-slate-600">glue:GetTables</code> call
+                  was refused), so the domain total is a floor, not a count. Those rows are
+                  excluded rather than counted as zero.
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Use Cases by Domain */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50 flex items-center justify-between">
               <div className="text-sm font-semibold text-slate-900">Use Cases by Domain</div>
-              <LiveDataBadge />
+              {/* Gated on the feed. Same defect and same fix as the Connected Use Cases
+                  panel on `/govern/data/ontology`: an unconditional green badge over an
+                  empty array that `useDataGovernance` substitutes for a failed
+                  `prioritizationApi` read, while `/govern/data/glossary` renders 10 from
+                  the identical field. */}
+              {useCases === 'loading' ? (
+                <PendingDataBadge api="AVA prioritization (use-case register)" />
+              ) : (
+                <LiveDataBadge
+                  live={dg.sourcesLoaded.useCases}
+                  source="AVA prioritization (use-case register)"
+                  detail="Registered use cases read from the AVA prioritization service."
+                />
+              )}
             </div>
             <div className="p-4 max-h-[350px] overflow-y-auto">
-              {dg.useCaseRequirements.length === 0 ? (
+              {useCases === 'loading' ? (
+                <div className="text-center py-6">
+                  <div className="w-6 h-6 border-2 border-slate-200 border-t-blue-600 rounded-full animate-spin mx-auto mb-2" />
+                  <div className="text-sm text-slate-500">Reading the use-case register…</div>
+                </div>
+              ) : useCases === 'unreadable' ? (
+                /* Unknown, not zero — and so no "Create Use Case" prompt. */
+                <div className="text-center py-6">
+                  <Icon name="exclamation-triangle" className="w-8 h-8 text-amber-400 mx-auto mb-2" />
+                  <div className="text-sm font-medium text-slate-600">Could not read use cases</div>
+                  <div className="text-xs text-slate-400 mb-3">
+                    The AVA prioritization service did not answer, so the domain breakdown is unavailable.
+                  </div>
+                  <button
+                    onClick={dg.refresh}
+                    className="text-xs px-3 py-1.5 bg-white text-slate-600 border border-slate-200 rounded-lg hover:bg-slate-50 font-medium"
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : useCases === 'empty' ? (
                 <div className="text-center py-6">
                   <Icon name="clipboard-list" className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                   <div className="text-sm font-medium text-slate-600">No use cases registered</div>

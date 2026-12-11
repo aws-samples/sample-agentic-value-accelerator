@@ -12,8 +12,26 @@
  */
 import { useMemo } from 'react';
 import { useGovernModels } from './useGovernModels';
-import { LiveDataBadge } from './DataSourceIndicator';
+import { LiveDataBadge, PendingDataBadge } from './DataSourceIndicator';
 import LiveHeader from './LiveHeader';
+import { bareModelId, modelJoinKey } from './modelKey';
+import { lifecycleBucket, isDeprecated } from './modelLifecycleStatus';
+
+/** Em dash for a value that was not measured. Never 0, never a blank cell. */
+const NOT_MEASURED = '—';
+
+/**
+ * Per-tile provenance. `live` MUST be that tile's own source flag.
+ *
+ * The four tiles below join three independent datasets, and the strip used to badge
+ * all of them off `anyLive = catalogLive || metricsLive || cost.live` — so one live
+ * source vouched for three it knows nothing about, producing "LIVE · FROM YOUR AWS
+ * ACCOUNT" over em dashes. A source that did not answer gets Pending, not Demo:
+ * "Demo" would claim seeded data exists, and there is none here.
+ */
+function TileProvenance({ live, source, api }: { live: boolean; source: string; api: string }) {
+  return live ? <LiveDataBadge source={source} /> : <PendingDataBadge api={api} />;
+}
 
 const usd0 = (n: number) => `$${Math.round(n).toLocaleString()}`;
 const compact = (n: number) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : `${n}`;
@@ -47,20 +65,6 @@ const getUpgradeRecommendation = (modelId: string, modelName: string): string | 
   }
   return null;
 };
-
-// Strip ARN form + cross-region/provider prefixes + version suffixes so a
-// CloudWatch/CE model id lines up with a catalog modelName, e.g.
-// 'arn:aws:bedrock:us-east-1::foundation-model/global.anthropic.claude-opus-4-8'
-// and 'us.anthropic.claude-opus-4-8' both -> 'claude opus 4 8'.
-const normalizeKey = (s: string) =>
-  s.toLowerCase()
-    .replace(/^arn:[^/]*\//, '')                    // ARN -> bare id (foundation-model/…, inference-profile/…)
-    .replace(/^(us|eu|apac|us-gov|global)\./, '')   // cross-region inference prefix (incl. global.)
-    .replace(/^[a-z]+\./, '')                        // provider prefix (anthropic., amazon., …)
-    .replace(/-v\d+(:\d+)?$/, '')
-    .replace(/[.:_-]+/g, ' ')
-    .replace(/\d{6,}/g, '')
-    .trim();
 
 // Convert raw model IDs to friendly display names when catalog lookup fails
 const MODEL_FRIENDLY_NAMES: Record<string, string> = {
@@ -101,17 +105,6 @@ const MODEL_FRIENDLY_NAMES: Record<string, string> = {
   'stability.sd3-large-v1:0': 'Stable Diffusion 3',
 };
 
-// Extract short model ID from ARN or model ID string
-// e.g. "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0" -> "amazon.titan-embed-text-v2:0"
-const extractModelId = (modelId: string): string => {
-  // Handle ARN format: arn:aws:bedrock:region::foundation-model/model-id
-  if (modelId.toLowerCase().startsWith('arn:')) {
-    const match = modelId.match(/foundation-model\/(.+)$/i);
-    if (match) return match[1];
-  }
-  return modelId;
-};
-
 // Extract provider from model ID (e.g. "amazon.titan-embed-text-v2:0" -> "Amazon")
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   amazon: 'Amazon',
@@ -123,8 +116,12 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   stability: 'Stability AI',
 };
 
+// `bareModelId` replaces a local ARN-only strip here. Two gains: it also removes the
+// cross-region prefix, so 'global.anthropic.claude-x' no longer reports its provider as
+// "Global" (and 'us.…' no longer as "Us"); and it handles inference-profile ARNs, which the
+// old `/foundation-model\/(.+)$/` match did not.
 const extractProvider = (rawModelId: string): string => {
-  const modelId = extractModelId(rawModelId);
+  const modelId = bareModelId(rawModelId);
   const providerMatch = modelId.match(/^([a-z0-9]+)\./i);
   if (providerMatch) {
     const provider = providerMatch[1].toLowerCase();
@@ -133,9 +130,11 @@ const extractProvider = (rawModelId: string): string => {
   return '—';
 };
 
-// Fallback: convert model ID to a readable name if not in the lookup table
+// Fallback: convert model ID to a readable name if not in the lookup table.
+// MODEL_FRIENDLY_NAMES is keyed on BARE ids, so routing through `bareModelId` is what makes
+// a regional/global id ('us.amazon.nova-pro-v1:0') hit the table at all.
 const friendlyModelName = (rawModelId: string): string => {
-  const modelId = extractModelId(rawModelId);
+  const modelId = bareModelId(rawModelId);
 
   // Check exact match first
   if (MODEL_FRIENDLY_NAMES[modelId]) return MODEL_FRIENDLY_NAMES[modelId];
@@ -162,23 +161,27 @@ export default function LiveModelInventory() {
 
   // Join runtime metrics (the models actually being used) to catalog names + cost.
   const rows = useMemo(() => {
-    const catByKey = new Map((catalog?.models ?? []).map(m => [normalizeKey(m.name), m]));
-    const catById = new Map((catalog?.models ?? []).map(m => [normalizeKey(m.model_id), m]));
-    const costByKey = new Map((cost?.by_model ?? []).map(c => [normalizeKey(c.model), c.amount]));
+    const catByKey = new Map((catalog?.models ?? []).map(m => [modelJoinKey(m.name), m]));
+    const catById = new Map((catalog?.models ?? []).map(m => [modelJoinKey(m.model_id), m]));
+    const costByKey = new Map((cost?.by_model ?? []).map(c => [modelJoinKey(c.model), c.amount]));
 
     return (metrics?.by_model ?? []).map(m => {
-      const key = normalizeKey(m.model_id);
+      const key = modelJoinKey(m.model_id);
       const cat = catById.get(key) ?? catByKey.get(key);
       // Cost rows carry the CANONICAL Bedrock catalog display name (govern_cost
       // normalizes every CE USAGE_TYPE format to '<Family> <Tier> <Version>'), so
-      // `normalizeKey` alone bridges them to the model id — 'Claude Sonnet 4.5'
+      // `modelJoinKey` alone bridges them to the model id — 'Claude Sonnet 4.5'
       // and 'anthropic.claude-sonnet-4-5-20250929-v1:0' both give
       // 'claude sonnet 4 5'. No extra CE-name normalizer is needed here. The
       // catalog-name fallback still covers SKUs whose id drops the family word
       // (e.g. cost 'DeepSeek-R1' vs id 'deepseek.r1-v1:0').
-      const monthlyCost = costByKey.get(key) ?? (cat ? costByKey.get(normalizeKey(cat.name)) : undefined);
+      const monthlyCost = costByKey.get(key) ?? (cat ? costByKey.get(modelJoinKey(cat.name)) : undefined);
       const modelName = cat?.name ?? friendlyModelName(m.model_id);
-      const lifecycle = cat?.lifecycle ?? 'ACTIVE';
+      // NULL, not 'ACTIVE'. Two different unknowns land here and neither is health:
+      // the model may be absent from the catalog entirely (`cat` undefined), or present
+      // with no lifecycle block published. Defaulting either to ACTIVE rendered a green
+      // badge for a model whose status nobody had measured.
+      const lifecycle = cat?.lifecycle ?? null;
       return {
         id: m.model_id,
         name: modelName,
@@ -190,22 +193,67 @@ export default function LiveModelInventory() {
         outTokens: m.output_tokens,
         cost: monthlyCost,
         lifecycle,
-        upgradeRecommendation: lifecycle === 'LEGACY' ? getUpgradeRecommendation(m.model_id, modelName) : null,
+        upgradeRecommendation: isDeprecated(lifecycle) ? getUpgradeRecommendation(m.model_id, modelName) : null,
       };
     });
   }, [catalog, metrics, cost]);
 
   // Count legacy models that are actually in use (have runtime metrics)
-  const legacyModelsInUse = useMemo(() => rows.filter(r => r.lifecycle === 'LEGACY'), [rows]);
+  const legacyModelsInUse = useMemo(() => rows.filter(r => isDeprecated(r.lifecycle)), [rows]);
 
-  const anyLive = catalogLive || metricsLive || !!cost?.live;
+  const costLive = !!cost?.live;
+  const liveSourceCount = [catalogLive, metricsLive, costLive].filter(Boolean).length;
+  const allLive = liveSourceCount === 3;
+
+  /**
+   * Is the fleet error rate a MEASUREMENT?
+   *
+   * `fleet_error_rate_pct` defaults to 0.0 on the backend's own unavailable-fallback
+   * (`by_model: []`, `live: false`), and the tile's gate used to be "did a payload
+   * arrive" — so a failed CloudWatch read published a reassuring emerald 0% error
+   * rate. Three conditions, all necessary: the metrics read says it is live, there
+   * were invocations to divide by (a rate over a zero denominator is not an
+   * observation), and the only two fields the rate is computed from were actually
+   * reported. The nullable read on the counters is deliberate: they are typed
+   * non-nullable today, but if the contract ever reports "CloudWatch published no
+   * datapoint" as null — the way `cache_read_tokens` already does — a healthy 0%
+   * must not survive the change.
+   */
+  const errorRateMeasured = useMemo(() => {
+    if (!metricsLive || !metrics || metrics.total_invocations <= 0) return false;
+    const byModel = metrics.by_model ?? [];
+    if (byModel.length === 0) return false;
+    return byModel.every(m =>
+      (m.client_errors as number | null | undefined) != null &&
+      (m.server_errors as number | null | undefined) != null,
+    );
+  }, [metrics, metricsLive]);
+
+  // Latency is genuinely measured (invocation-weighted on the backend), but only when
+  // there were invocations — otherwise the backend returns 0.0 and the tile reads "0.0s".
+  const latencyMeasured = !!metricsLive && !!metrics && metrics.total_invocations > 0 && metrics.avg_latency_ms > 0;
 
   return (
-    <div className="mb-8 rounded-2xl border border-emerald-200/70 bg-gradient-to-br from-emerald-50/50 via-white to-white p-4 shadow-sm">
+    /* Emerald is now a signal rather than decoration: the container was styled emerald
+       unconditionally, which made "live from your AWS account" the visual default even
+       when nothing answered. */
+    <div className={`mb-8 rounded-2xl border p-4 shadow-sm bg-gradient-to-br via-white to-white ${
+      allLive ? 'border-emerald-200/70 from-emerald-50/50' : 'border-slate-200/70 from-slate-50/60'
+    }`}>
       <LiveHeader
-        live={anyLive}
-        label="Live · from your AWS account"
-        caption="Bedrock catalog + CloudWatch runtime + Cost Explorer"
+        live={allLive}
+        label={
+          allLive
+            ? 'Live · from your AWS account'
+            : liveSourceCount > 0
+              ? `Partially live · ${liveSourceCount} of 3 AWS sources answered`
+              : 'Not live · no AWS source answered'
+        }
+        caption={
+          `Bedrock catalog ${catalogLive ? 'live' : 'unavailable'} · ` +
+          `CloudWatch runtime ${metricsLive ? 'live' : 'unavailable'} · ` +
+          `Cost Explorer ${costLive ? 'live' : 'unavailable'}`
+        }
         autoRefresh
       />
 
@@ -228,25 +276,74 @@ export default function LiveModelInventory() {
         </div>
       )}
 
-      {/* Summary tiles */}
+      {/* Summary tiles — each badged off ITS OWN source flag. Tile 1 is the Bedrock
+          catalog; tiles 2-4 are all CloudWatch runtime metrics and used to carry no
+          badge of their own, inheriting the strip-wide `anyLive`. */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
           <div className="flex items-center gap-1.5">
-            <div className="text-2xl font-bold text-slate-900 tabular-nums">{catalog?.total ?? '—'}</div>
-            {catalogLive && <LiveDataBadge />}
+            <div className="text-2xl font-bold text-slate-900 tabular-nums">
+              {catalogLive && catalog ? catalog.total : NOT_MEASURED}
+            </div>
+            <TileProvenance
+              live={catalogLive && !!catalog}
+              source="Bedrock ListFoundationModels"
+              api="Bedrock ListFoundationModels — the catalog read did not answer, so no model count exists"
+            />
           </div>
-          <div className="text-xs text-slate-500">Bedrock models available{catalog ? ` · ${catalog.active} active` : ''}</div>
+          <div className="text-xs text-slate-500">
+            Bedrock models available{catalogLive && catalog ? ` · ${catalog.active} active` : ''}
+          </div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-          <div className="text-2xl font-bold text-indigo-600 tabular-nums">{metrics ? compact(metrics.total_invocations) : '—'}</div>
+          <div className="flex items-center gap-1.5">
+            <div className={`text-2xl font-bold tabular-nums ${metricsLive && metrics ? 'text-indigo-600' : 'text-slate-400'}`}>
+              {metricsLive && metrics ? compact(metrics.total_invocations) : NOT_MEASURED}
+            </div>
+            <TileProvenance
+              live={metricsLive && !!metrics}
+              source="CloudWatch AWS/Bedrock"
+              api="CloudWatch AWS/Bedrock — the runtime-metrics read did not report live, so no invocation count was measured"
+            />
+          </div>
           <div className="text-xs text-slate-500">Invocations · {metrics?.window_days ?? 7}d</div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-          <div className="text-2xl font-bold text-slate-900 tabular-nums">{metrics ? `${(metrics.avg_latency_ms / 1000).toFixed(1)}s` : '—'}</div>
+          <div className="flex items-center gap-1.5">
+            <div
+              className={`text-2xl font-bold tabular-nums ${latencyMeasured ? 'text-slate-900' : 'text-slate-400'}`}
+              title={latencyMeasured ? undefined : 'Not measured — no invocation in this window reported a latency datapoint. The backend returns 0.0 here, which is not a 0ms fleet latency.'}
+            >
+              {latencyMeasured && metrics ? `${(metrics.avg_latency_ms / 1000).toFixed(1)}s` : NOT_MEASURED}
+            </div>
+            <TileProvenance
+              live={latencyMeasured}
+              source="CloudWatch AWS/Bedrock InvocationLatency"
+              api="CloudWatch AWS/Bedrock — no invocation-weighted latency was measured in this window"
+            />
+          </div>
           <div className="text-xs text-slate-500">Avg latency (fleet)</div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-          <div className={`text-2xl font-bold tabular-nums ${(metrics?.fleet_error_rate_pct ?? 0) > 2 ? 'text-rose-600' : 'text-emerald-600'}`}>{metrics ? `${metrics.fleet_error_rate_pct}%` : '—'}</div>
+          <div className="flex items-center gap-1.5">
+            <div
+              className={`text-2xl font-bold tabular-nums ${
+                !errorRateMeasured ? 'text-slate-400'
+                  : (metrics?.fleet_error_rate_pct ?? 0) > 2 ? 'text-rose-600'
+                  : 'text-emerald-600'
+              }`}
+              title={errorRateMeasured
+                ? 'Measured: (client errors + server errors) / invocations across the fleet window.'
+                : 'Not measured — the fleet error rate is derived from per-model client/server error counts over a non-zero invocation count, and at least one of those was not reported. A green 0% here would be an all-clear nobody observed.'}
+            >
+              {errorRateMeasured && metrics ? `${metrics.fleet_error_rate_pct}%` : NOT_MEASURED}
+            </div>
+            <TileProvenance
+              live={errorRateMeasured}
+              source="CloudWatch AWS/Bedrock InvocationClientErrors + InvocationServerErrors"
+              api="CloudWatch AWS/Bedrock — no error counters over a measured invocation count, so no rate exists"
+            />
+          </div>
           <div className="text-xs text-slate-500">Error rate (fleet)</div>
         </div>
       </div>
@@ -255,7 +352,9 @@ export default function LiveModelInventory() {
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5">
         <div className="flex items-center gap-2.5 mb-3">
           <h3 className="text-sm font-semibold text-slate-900">Models In Use</h3>
-          {metricsLive && <LiveDataBadge />}
+          {metricsLive
+            ? <LiveDataBadge source="CloudWatch AWS/Bedrock" />
+            : <PendingDataBadge api="CloudWatch AWS/Bedrock — the runtime-metrics read did not report live" />}
           <span className="text-[11px] text-slate-400">real invocations from CloudWatch AWS/Bedrock, joined to catalog &amp; spend</span>
         </div>
         {loading ? (
@@ -283,7 +382,7 @@ export default function LiveModelInventory() {
                       {r.provider !== '—' && <span className="text-[10px] text-slate-400 ml-1.5">{r.provider}</span>}
                     </td>
                     <td className="py-2 pr-2">
-                      {r.lifecycle === 'LEGACY' ? (
+                      {lifecycleBucket(r.lifecycle) === 'LEGACY' ? (
                         <span className="group relative inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-100 text-amber-700 border border-amber-200">
                           <svg className="h-3 w-3" viewBox="0 0 20 20" fill="currentColor">
                             <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 5a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 5zm0 9a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
@@ -293,6 +392,17 @@ export default function LiveModelInventory() {
                             This model is deprecated and may be removed soon. Plan migration to avoid disruption.
                           </span>
                         </span>
+                      ) : lifecycleBucket(r.lifecycle) === 'UNREPORTED' ? (
+                        /* THREE states, not two. This branch used to fall into the green
+                           "Active" badge below, so a model AWS published no lifecycle for
+                           - or one absent from the catalog altogether - was rendered as
+                           healthy. Slate, not emerald: unknown must not look like a pass. */
+                        <span
+                          className="group relative inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-200"
+                          title="AWS published no lifecycle status for this model, or it is not in the governed catalog. Not assessed - not confirmed active."
+                        >
+                          Not reported
+                        </span>
                       ) : (
                         <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-100 text-emerald-700 border border-emerald-200">
                           Active
@@ -300,15 +410,34 @@ export default function LiveModelInventory() {
                       )}
                     </td>
                     <td className="py-2 text-right tabular-nums font-semibold text-slate-900">{r.invocations.toLocaleString()}</td>
-                    <td className="py-2 text-right tabular-nums text-slate-500">{(r.latencyMs / 1000).toFixed(1)}s</td>
-                    <td className={`py-2 text-right tabular-nums ${r.errorPct > 2 ? 'text-rose-600' : 'text-slate-500'}`}>{r.errorPct}%</td>
+                    {/* Same rule as the fleet tiles: with no invocations there is no
+                        latency and no error rate to report, and the backend returns 0.0
+                        for both. "0.0s / 0%" on a model nobody called is a measurement
+                        that was never taken. */}
+                    <td className="py-2 text-right tabular-nums text-slate-500">
+                      {r.invocations > 0 && r.latencyMs > 0
+                        ? `${(r.latencyMs / 1000).toFixed(1)}s`
+                        : <span className="text-slate-300 cursor-help" title="Not measured — no latency datapoint for this model in the window.">{NOT_MEASURED}</span>}
+                    </td>
+                    {/* TWO distinct reasons there is no error rate, and this cell used to
+                        conflate them: no invocations (no denominator) versus invocations
+                        but no error SERIES (the metric does not exist in this account's
+                        AWS/Bedrock namespace at all). Both render unmeasured, but the
+                        tooltip must not claim the first when it is the second. */}
+                    <td className={`py-2 text-right tabular-nums ${r.errorPct !== null && r.invocations > 0 && r.errorPct > 2 ? 'text-rose-600' : 'text-slate-500'}`}>
+                      {r.invocations > 0 && r.errorPct !== null
+                        ? `${r.errorPct}%`
+                        : <span className="text-slate-300 cursor-help" title={r.invocations > 0
+                            ? 'Not measured — this model has invocations but no error-rate series was returned, so the rate is unknown rather than zero.'
+                            : 'Not measured — this model recorded no invocations in the window, so there is no error rate.'}>{NOT_MEASURED}</span>}
+                    </td>
                     <td className="py-2 text-right tabular-nums text-slate-500">{compact(r.inTokens)}/{compact(r.outTokens)}</td>
                     <td className="py-2 text-right tabular-nums text-slate-700">{r.cost != null ? usd0(r.cost) : '—'}</td>
                     {legacyModelsInUse.length > 0 && (
                       <td className="py-2 pl-2 text-[11px]">
                         {r.upgradeRecommendation ? (
                           <span className="text-indigo-600 font-medium">{r.upgradeRecommendation}</span>
-                        ) : r.lifecycle === 'LEGACY' ? (
+                        ) : lifecycleBucket(r.lifecycle) === 'LEGACY' ? (
                           <span className="text-slate-400 italic">Check provider docs</span>
                         ) : null}
                       </td>

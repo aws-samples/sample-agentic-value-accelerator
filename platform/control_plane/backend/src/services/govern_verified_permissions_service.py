@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 from core.config import settings
 from core.security_utils import mask_account_id, mask_arn
 from core.ttl_cache import get_or_load
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,7 @@ class GovernVerifiedPermissionsService:
         self.region = region
 
     def _client(self):
-        return boto3.client("verifiedpermissions", region_name=self.region)
+        return aws_clients.client("verifiedpermissions", self.region)
 
     # ─────────────────── Public (cached) ───────────────────
 

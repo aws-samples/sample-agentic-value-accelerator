@@ -6,7 +6,7 @@ Tests mathematical properties like idempotency, reversibility, and consistency.
 """
 
 import pytest
-from hypothesis import given, strategies as st, assume, settings
+from hypothesis import given, strategies as st, settings
 from hypothesis.strategies import text, integers, booleans, lists, dictionaries
 import json
 from pathlib import Path
@@ -56,8 +56,12 @@ class TestSubstitutionServiceProperties:
         """
         service = SubstitutionService()
 
-        # Create content with parameter marker
-        content = f"Hello ${{param_name.upper()}}, welcome!"
+        # Create content with parameter marker. Triple braces: the outer pair is
+        # the f-string escape for a literal `{`, the inner one interpolates. With
+        # only a double pair this read `${param_name.upper()}` literally, which the
+        # `${[A-Z_]+}` pattern cannot match, so the test asserted that an
+        # unsubstitutable placeholder had been substituted.
+        content = f"Hello ${{{param_name.upper()}}}, welcome!"
         parameters = {param_name.upper(): param_value}
 
         result = service.substitute(content, parameters)
@@ -112,28 +116,34 @@ class TestSubstitutionServiceProperties:
 
     @given(
         param_name=param_names,
-        value1=param_values,
-        value2=param_values
+        value1=param_values
     )
-    def test_substitution_uses_latest_value(self, param_name: str, value1: str, value2: str):
+    def test_substitution_replaces_every_occurrence_with_the_same_value(
+        self, param_name: str, value1: str
+    ):
         """
         Property: When a parameter appears multiple times, it should be substituted consistently.
 
         All occurrences of ${PARAM} should be replaced with the same value.
-        """
-        assume(value1 != value2)  # Only test when values differ
 
+        Asserted as an exact string equality rather than by counting occurrences.
+        The counting form could not hold for every generated value: the parameter
+        alphabet includes the letters of the surrounding literal text, so a value
+        of "F" made `result.count(value1)` 4 in `First: F, Second: F`, and the
+        companion `value2 not in result` assertion failed whenever a second
+        generated value happened to be a substring of the first ("a" in "ab")
+        even though the two values differed. The separator below is a character
+        the value alphabet cannot produce, so equality is decidable.
+        """
         service = SubstitutionService()
 
         param_upper = param_name.upper()
-        content = f"First: ${{{param_upper}}}, Second: ${{{param_upper}}}"
+        content = f"${{{param_upper}}}|${{{param_upper}}}"
         parameters = {param_upper: value1}
 
         result = service.substitute(content, parameters)
 
-        # Both occurrences should be replaced with the same value
-        assert result.count(value1) == 2
-        assert value2 not in result
+        assert result == f"{value1}|{value1}"
 
     @given(
         content=st.text(min_size=0, max_size=1000)

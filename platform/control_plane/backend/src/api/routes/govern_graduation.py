@@ -9,12 +9,12 @@ shows real movement in a fresh environment.
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
-from core.rbac import Role, require_role
+from core.rbac import Role, audit_actor, require_role
 from models.govern_audit import AuditCategory, AuditEventCreate, AuditSeverity
 from models.govern_graduation import (
     AgentGraduation,
@@ -22,7 +22,12 @@ from models.govern_graduation import (
     GraduationRecordCreate,
     GraduationSummary,
 )
-from services.govern_audit_service import GovernAuditService
+from services.govern_audit_service import (
+    DEMO_SEED_MARKER,
+    DEMO_TITLE_PREFIX,
+    GovernAuditService,
+    seed_marker,
+)
 from services.govern_graduation_service import GovernGraduationService, StepDownGuardError
 
 logger = logging.getLogger(__name__)
@@ -31,40 +36,42 @@ router = APIRouter(prefix="/govern/graduation", tags=["govern-graduation"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_graduation", region_scope.CONTROL_PLANE, prefix="/govern/graduation")
 
-_svc: Optional[GovernGraduationService] = None
-
 
 def get_service() -> GovernGraduationService:
-    global _svc
-    if _svc is None:
+    def _build() -> GovernGraduationService:
         audit = GovernAuditService(
             table_name=settings.GOVERN_AUDIT_TABLE_NAME, region=settings.AWS_REGION,
         )
-        _svc = GovernGraduationService(
+        return GovernGraduationService(
             table_name=settings.GOVERN_GRADUATION_TABLE_NAME,
             audit_service=audit,
             region=settings.AWS_REGION,
         )
-    return _svc
+
+    return aws_clients.process_cached("govern_graduation:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/records", response_model=List[GraduationRecord])
-async def list_records(_=Depends(require_role(Role.VIEWER))):
+def list_records(_=Depends(require_role(Role.VIEWER))):
     return get_service().list_records()
 
 
 @router.get("/summary", response_model=GraduationSummary)
-async def summary(_=Depends(require_role(Role.VIEWER))):
+def summary(_=Depends(require_role(Role.VIEWER))):
     return get_service().summarize()
 
 
 @router.get("", response_model=List[AgentGraduation])
-async def list_graduations(_=Depends(require_role(Role.VIEWER))):
+def list_graduations(_=Depends(require_role(Role.VIEWER))):
     return get_service().list_graduations()
 
 
 @router.get("/{agent_id}", response_model=AgentGraduation)
-async def get_graduation(agent_id: str, _=Depends(require_role(Role.VIEWER))):
+def get_graduation(agent_id: str, _=Depends(require_role(Role.VIEWER))):
     g = get_service().get_graduation(agent_id)
     if not g:
         raise HTTPException(status_code=404, detail="No graduation record for agent")
@@ -72,22 +79,28 @@ async def get_graduation(agent_id: str, _=Depends(require_role(Role.VIEWER))):
 
 
 @router.post("/records", response_model=GraduationRecord, status_code=201)
-async def upsert_record(
+def upsert_record(
     req: GraduationRecordCreate,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=Depends(require_role(Role.OPERATOR)),
 ):
     """Create or update a graduation record.
 
-    The actor on every write in this file comes from the `x-user-email` header, or
-    `"unknown"` when absent - `require_role` returns only a Role, never a principal.
-    These rows record who granted an agent more autonomy, so the previous literal
-    "user" was the worst case: it reads like a real principal, so nobody goes
-    looking for the identity that was never captured. Same header core/rbac.py:88
-    reads to decide the role. Note the seed endpoint below deliberately keeps its
-    own literals ("seed", a reserved example domain) - those are honest.
+    The actor on every write in this file resolves the VERIFIED bearer token's `email`
+    claim first, then the `x-user-email` header, then `"unknown"` - see
+    `core.rbac.audit_actor`. These rows record who granted an agent more autonomy, so
+    the previous literal "user" was the worst case: it reads like a real principal, so
+    nobody goes looking for the identity that was never captured. The header on its own
+    was not enough: `_extract_role` in core/rbac.py honours `x-user-email` ONLY under
+    the dev-auth bypass, so in production the role comes from the verified JWT and the
+    header is ignored for authorization - leaving the grantor of an autonomy increase
+    as a string any caller who reached the endpoint could set. The header is kept
+    because it is still the identity in dev, which is where `_extract_role` reads it.
+    Note the seed endpoint below deliberately keeps its own literals ("seed", a
+    reserved example domain) - those are honest.
     """
-    return get_service().upsert(req, created_by=x_user_email or "unknown")
+    return get_service().upsert(req, created_by=audit_actor(request, x_user_email))
 
 
 class PromoteRequest(BaseModel):
@@ -96,15 +109,19 @@ class PromoteRequest(BaseModel):
 
 
 @router.post("/{agent_id}/promote", response_model=AgentGraduation)
-async def promote(
+def promote(
     agent_id: str,
+    # `request` precedes `req` because `req` is defaulted and Python forbids a
+    # non-defaulted parameter after a defaulted one. FastAPI resolves `Request` by
+    # annotation, not position, so the route signature is unchanged for callers.
+    request: Request,
     req: PromoteRequest = PromoteRequest(),
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=Depends(require_role(Role.OPERATOR)),
 ):
     try:
         g = get_service().promote(
-            agent_id, promoted_by=x_user_email or "unknown",
+            agent_id, promoted_by=audit_actor(request, x_user_email),
             probation_days=req.probation_days, override_step_down=req.override_step_down,
         )
     except StepDownGuardError as e:
@@ -120,15 +137,16 @@ class StepDownRequest(BaseModel):
 
 
 @router.post("/{agent_id}/step-down", response_model=AgentGraduation)
-async def step_down(
+def step_down(
     agent_id: str,
     req: StepDownRequest,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=Depends(require_role(Role.OPERATOR)),
 ):
     g = get_service().step_down(
         agent_id, reason=req.reason, triggered_by_event_id=req.triggered_by_event_id,
-        actor=x_user_email or "unknown",
+        actor=audit_actor(request, x_user_email),
     )
     if not g:
         raise HTTPException(status_code=404, detail="No graduation record for agent")
@@ -141,7 +159,7 @@ class IncidentRequest(BaseModel):
 
 
 @router.post("/{agent_id}/report-incident", response_model=AgentGraduation)
-async def report_incident(agent_id: str, req: IncidentRequest = IncidentRequest(), _=Depends(require_role(Role.OPERATOR))):
+def report_incident(agent_id: str, req: IncidentRequest = IncidentRequest(), _=Depends(require_role(Role.OPERATOR))):
     g = get_service().report_incident(agent_id, severity=req.severity, detail=req.detail)
     if not g:
         raise HTTPException(status_code=404, detail="No graduation record for agent")
@@ -178,12 +196,25 @@ _DEMO_ROSTER = [
 
 
 @router.post("/seed")
-async def seed_demo(req: SeedRequest = SeedRequest(), _=Depends(require_role(Role.OPERATOR))):
-    """Backfill the demo roster with graduation records + dated real approval events.
+def seed_demo(req: SeedRequest = SeedRequest(), _=Depends(require_role(Role.OPERATOR))):
+    """Backfill the demo roster with graduation records + dated SEED-MARKED approval events.
 
-    Every event is a real row in the audit table keyed by the canonical agent_id,
-    so the board's numbers are real counts — just pre-populated so a fresh env
-    isn't empty. Idempotent-ish: creates records and appends a backfill batch.
+    Every event is a real row in the audit table keyed by the canonical agent_id, so the
+    board's numbers are real counts — just pre-populated so a fresh env isn't empty.
+    Idempotent-ish: creates records and appends a backfill batch.
+
+    MARKED, because "a real row" is not "a measurement". This endpoint writes thousands of
+    dated APPROVAL events, and they used to come back from GET /govern/audit/events
+    indistinguishable from recorded ones: an actor at a reserved example domain, no marker,
+    and `live: true` from a reachable table over the top. Every surface computing off the
+    audit log was presenting seeded decisions as the estate's own history.
+
+    The marker is the AI Ops demo seeder's, not a new one (see the block above
+    AuditEventFeed in services/govern_audit_service.py): `summary` carries the "[DEMO] "
+    prefix and `decision_context` carries `[AVA-DEMO-SEED:<slug>]`, which is the same
+    free-text arm changes (`notes`) and SLA targets (`description`) use. One grep finds
+    all of it; `GET /govern/audit/events/feed` reports how many of the events it returns
+    carry it, in its `seeded` count.
     """
     from datetime import datetime, timedelta
     svc = get_service()
@@ -197,11 +228,15 @@ async def seed_demo(req: SeedRequest = SeedRequest(), _=Depends(require_role(Rol
         except Exception:
             pass
     created = []
+    appended = 0
     for a in _DEMO_ROSTER:
         svc.upsert(GraduationRecordCreate(
             agent_id=a["agent_id"], name=a["name"], business_unit=a["business_unit"],
             current_level=a["current_level"], reviewer_hours_per_month=a["reviewer_hours_per_month"],
         ), created_by="seed")
+        # Per-agent slug, so a teardown can target one agent's backfill rather than the
+        # whole batch. Alnum + hyphens only: that is what the seeder's slug parser reads.
+        marker = seed_marker(f"graduation-backfill-{a['agent_id']}")
         # Dated backfill: spread approve/reject events across the agent's window.
         total = a["approvals"] + a["rejects"]
         span_days = a["days"]
@@ -215,9 +250,23 @@ async def seed_demo(req: SeedRequest = SeedRequest(), _=Depends(require_role(Rol
                 severity=AuditSeverity.LOW,
                 actor="reviewer@bank.example",
                 agent=a["agent_id"],
-                summary=f"{a['name']}: backfilled decision",
+                # The prefix stays on the STORED summary rather than being cosmetic: it is
+                # the human-visible half of the seeder's marker scheme, and it is what a
+                # renderer too old to read the feed's `seeded` count can still fall back to.
+                summary=f"{DEMO_TITLE_PREFIX}{a['name']}: backfilled decision",
                 action="reject" if is_reject else "approve",
-                decision_context="Seeded historical decision for the demo roster (real audit row).",
+                decision_context=(
+                    f"{marker} Seeded historical decision for the demo roster. A real audit "
+                    "row - it really is in the table - but not a measurement of this estate."
+                ),
             ), created_by="seed", ts=event_ts)
+            appended += 1
         created.append(a["agent_id"])
-    return {"seeded_agents": created, "roster": len(_DEMO_ROSTER)}
+    # `seed_marker` / `audit_events` are reported so a caller can find or reverse exactly
+    # what this wrote without reading this file. Existing keys are unchanged.
+    return {
+        "seeded_agents": created,
+        "roster": len(_DEMO_ROSTER),
+        "audit_events": appended,
+        "seed_marker": DEMO_SEED_MARKER,
+    }

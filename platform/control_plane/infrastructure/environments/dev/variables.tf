@@ -13,15 +13,50 @@
 # Operations Hub reported a 1-agent fleet against a real fleet of 36 under a Live badge,
 # with no exception to catch and nothing in the logs.
 #
-# us-east-2 is the demo account's control-plane region (the README documents the AWS CLI
-# profile as us-east-2), which is why it is the default here rather than a value the caller
-# must remember to pass. A default that is wrong but always overridden in practice is a
-# trap set for the first person who does not override it, and the failure it produces is
-# silent.
+# CORRECTED 2026-12-08: THE DEFAULT WAS us-east-2 AND ITS STATED PREMISE IS FALSE.
+#
+# The paragraph that stood here read: "us-east-2 is the demo account's control-plane region
+# (the README documents the AWS CLI profile as us-east-2), which is why it is the default
+# here rather than a value the caller must remember to pass. A default that is wrong but
+# always overridden in practice is a trap set for the first person who does not override it,
+# and the failure it produces is silent."
+#
+# THE REASONING IS KEPT BECAUSE IT IS RIGHT. It is the premise that was wrong, and the
+# reasoning is what condemns the old value: this default WAS wrong and WAS always overridden
+# in practice, so it was exactly the trap its own comment describes.
+#
+# MEASURED 2026-12-07, from the service rather than inferred: cluster
+# `ava-cp-dev-110193-cluster` -> service `ava-cp-dev-110193-service` -> task definition
+# `ava-cp-dev-110193-task:28`, all 4 running tasks on that revision, which sets
+# `AWS_REGION=us-east-1` and `AWS_DEFAULT_REGION=us-east-1`. So the DEPLOYED control plane
+# reads us-east-1. us-east-2 is the LOCAL COMPOSE region (pinned in
+# docker-compose.override.yaml) and nothing else - the two were conflated, and this default
+# encoded the local-development region as the deployment's.
+#
+# WHY IT MATTERED RATHER THAN BEING A TIDY-UP. All 23 `fsi-control-plane-*` tables exist in
+# BOTH regions and the copies have DIVERGED: `govern-operations` holds 51 items in us-east-1
+# against 31 in us-east-2, `business-cases` 14 against 8, `prioritization` 11 against 10.
+# Nothing reconciles them. So an apply from this root targeted the region the application
+# does not read, against a populated duplicate - which is the silent failure the paragraph
+# above warns about, in its worst form. A wrong-region read does not come back empty here;
+# it comes back with plausible, self-consistent, wrong numbers. This has already cost a
+# session once: rows were written to us-east-2, confirmed by a Scan, and the deployed app
+# went on serving the us-east-1 copy, whose item ids were IDENTICAL.
+#
+# NOT GIVEN NO DEFAULT, which was the other candidate and is what `govern_aws_region` below
+# does deliberately. Rejected here because the two variables are not in the same position: a
+# governed-fleet region genuinely varies per customer and has no right answer to default to,
+# whereas this root's control plane is somewhere specific and knowable, and the comment's own
+# argument is that a caller should not have to remember a knowable value. The fix for a
+# default whose premise was false is a true premise, not the absence of one.
+#
+# AND THIS DEFAULT IS NOT A LICENCE TO APPLY. See the warning block at the top of main.tf:
+# this root manages nothing, holds no state, and an apply would collide with 20 live tables
+# and CREATE two that exist in no region - in whichever region it is pointed at.
 variable "aws_region" {
   description = "Control-plane region for this root: AVA's own DynamoDB tables, ECS, and ALBs. NOT the governed-fleet region (tier 2, GOVERN_AWS_REGION)."
   type        = string
-  default     = "us-east-2"
+  default     = "us-east-1"
 }
 
 # The governed-fleet region (tier 2): where the customer's Bedrock agents, AgentCore
@@ -68,8 +103,12 @@ variable "govern_aws_region" {
     Press Enter to accept the control-plane region, i.e. your AI estate and AVA's
     own tables are in the same place. That is correct for most single-region deployments.
 
-    Enter a region only if your AI estate is somewhere else (e.g. us-east-1 while the
-    control plane is in us-east-2 - the demo account's layout). Getting this wrong does
+    Enter a region only if your AI estate is somewhere else (e.g. eu-west-1 while the
+    control plane is in us-east-1). The example here USED to read "us-east-1 while the
+    control plane is in us-east-2 - the demo account's layout", and that is no longer the
+    demo account's layout: both tiers are us-east-1 there (see the note on `aws_region`
+    above, measured 2026-12-07 from task definition `ava-cp-dev-110193-task:28`). A
+    worked example that matches no real deployment teaches the wrong shape. Getting this wrong does
     not error: Bedrock, CloudWatch, CloudTrail and Service Quotas are all per-region and
     none of them fails on the wrong region, so AVA reads that region's inventory instead
     and the estate renders as zero.
@@ -94,10 +133,20 @@ variable "govern_aws_region" {
 # and pointed every other deployer's guardrail reads at a region where Terraform had just
 # created no such table. An empty Scan, no error.
 #
-# The demo account DOES need us-east-1: its guardrails table was provisioned there before
-# the control plane moved to us-east-2, and it holds real templates. Set
-# `-var guardrails_table_region=us-east-1` for that account. See
-# infrastructure/terraform.tfvars.example.
+# CORRECTED 2026-12-08. This said: "The demo account DOES need us-east-1: its guardrails
+# table was provisioned there before the control plane moved to us-east-2, and it holds real
+# templates. Set `-var guardrails_table_region=us-east-1` for that account." BOTH FACTS ARE
+# FALSE, and the override it recommends is pointless.
+#   * The control plane never moved to us-east-2. us-east-2 is the LOCAL COMPOSE region;
+#     the deployed control plane reads us-east-1 (task definition
+#     `ava-cp-dev-110193-task:28`, measured 2026-12-07).
+#   * `fsi-control-plane-guardrails` holds no real templates because IT DOES NOT EXIST:
+#     `describe_table` returned ResourceNotFoundException in all twelve regions probed
+#     (2026-12-07, zero endpoint failures).
+# So this variable currently selects between regions that all lack the table, and the
+# override changes which empty answer you get rather than whether you get one. LEFT IN
+# PLACE: whether that table should be provisioned, and where, is an open decision - see the
+# warning block at the top of main.tf. Deleting the variable would quietly foreclose it.
 #
 # This one KEEPS its default and is deliberately NOT prompted, unlike govern_aws_region.
 # It is a migration artefact of one account rather than a decision every deployer has to

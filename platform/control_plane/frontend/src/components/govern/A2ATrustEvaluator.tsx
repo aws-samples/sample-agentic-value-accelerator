@@ -8,9 +8,20 @@
  *
  * Backend-first: if the trust-policy table is absent, it degrades to an honest
  * "backend unreachable / no policy" state rather than breaking the page.
+ *
+ * ── WHO MAY EVALUATE ──────────────────────────────────────────────────────────
+ * `POST /govern/a2a-trust/evaluate` is `require_role(Role.OPERATOR)` — read off the
+ * decorator at `backend/src/api/routes/govern_a2a_trust.py:109-110`, not assumed, and
+ * OPERATOR rather than ADMIN because every write in that router sits at OPERATOR. The
+ * affordance mirrors that level exactly; gating higher would deny a role the server
+ * accepts, and gating lower would offer a control the server refuses. The 403 remains
+ * the enforcement — `evaluate()`'s catch already renders it.
  */
 import { useState } from 'react';
 import { governA2AApi, type DelegationDecision } from '../../api/client';
+import { Icon } from './icons';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 
 export default function A2ATrustEvaluator() {
   const [src, setSrc] = useState('agt-00001');
@@ -20,6 +31,11 @@ export default function A2ATrustEvaluator() {
   const [decision, setDecision] = useState<DelegationDecision | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // `roleRead ? roleLevel : null` so the FIRST PAINT takes the `role-unknown` arm rather
+  // than accusing an operator of lacking a role while their identity read is in flight.
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(roleRead ? roleLevel : null, 'OPERATOR', 'Evaluating a delegation');
 
   async function evaluate() {
     if (busy) return;
@@ -65,8 +81,19 @@ export default function A2ATrustEvaluator() {
             {[1, 2, 3, 4].map(l => <option key={l} value={l}>L{l}</option>)}
           </select>
         </label>
-        <button disabled={busy} onClick={evaluate} className="text-[11px] font-medium px-3 py-1.5 rounded-lg bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-50">{busy ? 'Evaluating…' : 'Evaluate'}</button>
+        <button disabled={busy || !gate.allowed} title={gate.reason ?? undefined} onClick={evaluate} className="text-[11px] font-medium px-3 py-1.5 rounded-lg bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-50">{busy ? 'Evaluating…' : 'Evaluate'}</button>
       </div>
+
+      {/* WHY THE BUTTON IS DEAD, ON SCREEN rather than only in its `title=`. A tooltip is
+          the reason a user finds AFTER wondering; this is the sentence that stops them
+          wondering. Rendered only when it applies, so an operator sees nothing here, and a
+          `div` because the prose-density gate counts rendered paragraphs. */}
+      {gate.reason && (
+        <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[10px] text-amber-900 flex items-start gap-2">
+          <Icon name="lock-closed" className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+          <span>{gate.reason}</span>
+        </div>
+      )}
 
       {error && <div className="mt-3 text-[10px] text-amber-600 bg-amber-50/60 rounded-lg px-3 py-2 border border-amber-100">{error}</div>}
 

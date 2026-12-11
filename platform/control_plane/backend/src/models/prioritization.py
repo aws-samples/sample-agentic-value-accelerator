@@ -5,8 +5,16 @@ from datetime import datetime
 from enum import Enum
 from typing import Annotated, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 import uuid
+
+from core.use_case_declarations import (
+    DataClassifications,
+    DeploymentRegions,
+    RegulatoryFrameworks,
+    SelectedModelId,
+)
+from core.use_case_scope import FOUNDRY_SLUG_RE, normalize_foundry_slug
 
 
 # ---------------------------------------------------------------------------
@@ -44,6 +52,46 @@ class UseCaseStatus(str, Enum):
     PRODUCTION = "Production"
     PAUSED = "Paused"
     ARCHIVED = "Archived"
+
+
+class DeploymentEnvironment(str, Enum):
+    """Where a use case's agents actually run.
+
+    Deliberately NOT derived from UseCaseStatus. A status of "Production" describes where
+    the use case sits in its own lifecycle, and one use case can have agents running in
+    several environments at once, so collapsing the two would assert a deployment fact
+    from a governance fact. Governance surfaces need the environment to assess blast
+    radius (HKMA Principle R.4 materiality), and no AWS field or tag carries it on a
+    Bedrock/AgentCore estate - surveyed across all 38 agents on the reference estate: the
+    only tag keys present are finopsmanaged, role, project, team and the agentcore:*
+    namespace. So it has to be declared.
+    """
+
+    PROD = "prod"
+    PILOT = "pilot"
+    DEV = "dev"
+
+
+class AutonomyScopeLevel(int, Enum):
+    """Autonomy scope on the AWS Agentic AI Security Scoping Matrix, L1-L4.
+
+    SEPARATE FROM `AutomationScope` ABOVE, AND THAT IS NOT DUPLICATION.
+    `AutomationScope` has three bands (Augmentation / Co-pilot / Full Autonomy) and is a
+    prioritization SCORING input, weighted into the composite. This is the four-level
+    governance ladder the Govern module renders (AGENT_SCOPE_META: L1 No Agency, L2
+    Prescribed Agency, L3 Supervised, L4 Full Agency) and is what risk scoring and the
+    scope distribution consume.
+
+    No mapping between them is defined anywhere in the repo, and inventing a 3-to-4
+    mapping would manufacture a level the operator never chose - the difference between
+    L1 "No Agency" and L2 "Prescribed Agency" has no counterpart in the three-band scale.
+    So this is declared independently, and remains None until it is.
+    """
+
+    L1_NO_AGENCY = 1
+    L2_PRESCRIBED = 2
+    L3_SUPERVISED = 3
+    L4_FULL_AGENCY = 4
 
 
 class GoNoGo(str, Enum):
@@ -164,7 +212,30 @@ class CostEfficiencyScores(BaseModel):
 
 
 class Scores(BaseModel):
-    """Container for all 25 sub-criterion scores."""
+    """Container for all 26 sub-criterion scores.
+
+    THE COUNT WAS 25 HERE UNTIL 2026-11-30 AND IT WAS WRONG. The six dimension models
+    above declare 5 + 5 + 5 + 5 + 3 + 3 fields, which is 26, confirmed by walking
+    `Scores.model_fields` and summing each dimension's own `model_fields` rather than by
+    reading the docstring. This is the AUTHORITATIVE declaration of the scoring model, so
+    the wrong number here is the one every other artefact had to disagree with: four sites
+    restated 25 (including `UseCaseDrawer`'s rendered "Score 25 sub-criteria" step label,
+    which reached the screen) while nineteen restated 26, among them the gate requirement
+    that acts on it (`_eval_risk_tier`, REQ-07).
+
+    AND THE DISCREPANCY HAD ALREADY BEEN MEASURED. `frontend/src/components/govern/
+    README.md` carried it in a parenthesis - *"`Scores`'s own docstring ... says 'all 25
+    sub-criterion scores'; the six dimension models declare 5+5+5+5+3+3 fields, and 26 is
+    the measured leaf count"* - so somebody did the arithmetic, wrote it down somewhere a
+    reader of the README would see it, and left both the docstring and the rendered string
+    saying 25. A correction parked in prose beside the code is not a fix; it is a second
+    artefact to keep in sync. Fixed at the source, in the renderer, and in the two comments
+    that restated it.
+
+    Do NOT re-derive this count by hand. `sum(len(f.annotation.model_fields) for f in
+    Scores.model_fields.values())` is the population, and adding a sub-criterion changes it
+    without changing this sentence.
+    """
     business_value: BusinessValueScores = Field(default_factory=BusinessValueScores)
     technical_feasibility: TechnicalFeasibilityScores = Field(default_factory=TechnicalFeasibilityScores)
     risk_governance: RiskGovernanceScores = Field(default_factory=RiskGovernanceScores)
@@ -196,6 +267,45 @@ class ComputedScore(BaseModel):
 # Use case shape
 # ---------------------------------------------------------------------------
 
+def _coerce_foundry_slug(value: object) -> Optional[str]:
+    """Normalise and validate a Foundry slug at the boundary.
+
+    Three outcomes, deliberately distinct:
+      - None / blank -> None. The use case simply has no Foundry deployment yet, and the
+        attribute is then omitted from the stored item entirely (see
+        ``PrioritizationService._to_item``). An empty string is never stored: a sentinel in
+        a join key is a fabricated join.
+      - a well-formed slug -> stripped, lowercased, with a leading ``foundry-`` removed, so
+        a value copied off ``template_id="foundry-<slug>"`` and a value copied off a LiteLLM
+        virtual key's ``metadata["use_case"]`` converge on the same token. That matches the
+        derivation already in ``services/deployment_hooks.py``.
+      - anything else -> ValueError. A typo must be rejected here rather than quietly
+        collapsing to None, which downstream reads as "this use case has no Foundry
+        deployment" and hides the broken reference.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("foundry_slug must be a string")
+    if not value.strip():
+        return None
+    slug = normalize_foundry_slug(value)
+    if slug is None:
+        raise ValueError(
+            "foundry_slug must be a Foundry slug matching "
+            f"{FOUNDRY_SLUG_RE.pattern} (lowercase letters, digits, underscore, hyphen); "
+            f"got {value!r}"
+        )
+    return slug
+
+
+# The Foundry slug is the use case's outward join key. It is an identifier, normalised on
+# the way in, so the coercion belongs to the type rather than to each declaration site -
+# UseCaseUpdate re-declares every field instead of inheriting, and a second hand-written
+# validator there is how the two would drift.
+FoundrySlug = Annotated[Optional[str], BeforeValidator(_coerce_foundry_slug)]
+
+
 class UseCaseBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     description: Optional[str] = Field(default="", max_length=2000)
@@ -210,7 +320,136 @@ class UseCaseBase(BaseModel):
     status: UseCaseStatus = UseCaseStatus.CONCEPT
     # Link to the Reference Catalog use case this record was instantiated from
     # (the Catalog_Reference). Null for standalone free-form scoring records.
+    # Holds a `catuc-<10hex>` id from the SQL `catalog_use_case` table - NOT a `uc-` id,
+    # and never this record's own `use_case_id`. See the namespace note below.
     catalog_use_case_id: Optional[str] = Field(default=None, max_length=64)
+    # Link to the Foundry slug (e.g. "kyc_banking"): the token that actually reaches
+    # deployment records as template_id="foundry-<slug>" and reaches FinOps spend as a
+    # LiteLLM virtual key's metadata["use_case"]. This is the outward join key that makes a
+    # uc- use case addressable from spend and deployments.
+    #
+    # It is deliberately a SEPARATE field from catalog_use_case_id above, which points at a
+    # design-time template in the Reference Catalog. Different namespace, different
+    # cardinality: one catalog template per record, versus a deployment-and-spend token
+    # that needs its own index. Reusing catalog_use_case_id for both would look free today
+    # (all live records have it empty) and would silently overwrite the spend join key the
+    # first time a use case is instantiated from the catalog.
+    #
+    # CORRECTED. "Different namespace" above was an aspiration stated as a fact, and it was
+    # FALSE as written: the catalog's EntitySpec for "use-cases" carried id_prefix="uc", so
+    # `transformation_value_model_service.create` and `seed_importer.import_document` both
+    # minted catalog ids from the SAME `f"{prefix}-{uuid4().hex[:10]}"` expression as the
+    # `use_case_id` default_factory in this file. One generator, one shape, ONE namespace -
+    # and 68 catalog ids ship in seed.json that satisfy UC_ID_RE while no `USECASE#<id>`
+    # item exists for any of them. Anything that validated an id with `is_valid_uc_id` and
+    # then trusted it as a registered-use-case anchor would have accepted all 68.
+    #
+    # The namespaces ARE distinct now, and making the sentence true required changing the
+    # DATA, not the comment: the catalog prefix is `catuc`, so a catalog id fails UC_ID_RE
+    # on its first three characters. A collision was never detectable by inspection - both
+    # sides were `uc-` plus 10 lowercase hex - which is exactly why the fix is a prefix and
+    # not a validation rule. Existing rows are rewritten by
+    # `migrations/002_catalog_use_case_id_prefix.py`; a re-seed alone cannot fix them
+    # because the importer skips rows whose `source_ref` is already present.
+    foundry_slug: FoundrySlug = Field(
+        default=None,
+        max_length=64,
+        description="Foundry slug (concept C) linking this use case to its deployments and "
+                    "LiteLLM spend. Omitted when the use case has no Foundry deployment.",
+    )
+    # ─────────────── Declared governance attributes ───────────────
+    # Both are None until an operator declares them, and both stay None rather than taking
+    # a plausible default, because every consumer treats them as MEASURED governance facts.
+    # HKMA Principle A.3 requires an inventory recording a use case's risk classification,
+    # lifecycle and approval status and key controls; `business_owner`, `status` and the
+    # scoring already cover most of it, and these two close the gap AWS cannot.
+    deployment_environment: Optional[DeploymentEnvironment] = Field(
+        default=None,
+        description=(
+            "Where this use case's agents run. None until declared - no AWS tag or field "
+            "carries it, so it is unmeasurable from the estate itself. Never inferred from "
+            "`status`: that is the use case's lifecycle position, not a deployment fact, "
+            "and one use case can span environments."
+        ),
+    )
+    autonomy_scope_level: Optional[AutonomyScopeLevel] = Field(
+        default=None,
+        description=(
+            "Autonomy scope L1-L4 on the AWS Agentic AI Security Scoping Matrix. None "
+            "until declared. Distinct from `automation_scope`, which is a three-band "
+            "scoring input - see AutonomyScopeLevel for why no mapping between them is "
+            "defined."
+        ),
+    )
+    # ─────────────── Four more declared governance attributes ───────────────
+    #
+    # ADDITIVE AND SPARSE. All four are Optional with a None default, nothing computes from
+    # them, and `compute()` below is untouched - so an existing record written before they
+    # existed keeps loading (`_from_item` rehydrates from the `data` blob alone and pydantic
+    # fills the default), and an UNDECLARED field never acquires a value by arithmetic. That
+    # last part is the standing hazard in this file: every one of the 26 sub-scores defaults
+    # to 3, so an entirely unscored use case computes a mid-scale risk of 9 and a verdict of
+    # 'CONDITIONAL GO' - which is why `scoring_is_default` exists to expose it. None of these
+    # four feeds a score, a weight or a verdict, and none of them has a non-None default.
+    #
+    # The vocabularies, the regexes and the coercions live in
+    # `core/use_case_declarations.py`, not here. This module is the shared PLAN record, so
+    # the whole of this change to it is four field declarations below, four matching ones on
+    # UseCaseUpdate, and the import above.
+    #
+    # WHY FOUR FIELDS AND NOT ONE NESTED OBJECT: they are read individually by four separate
+    # approval-gate requirements (REQ-03, REQ-04, REQ-06, REQ-08 in
+    # `models/govern_use_case_gates.py`), and `UseCaseScopeResolver._load_governance_map`
+    # reads the stored blob key by key - a nested object would make a record written before
+    # the nesting indistinguishable from one that declares nothing inside it.
+    selected_model_id: SelectedModelId = Field(
+        default=None,
+        description=(
+            "The model this use case selected - a Bedrock model id, a cross-region id, a "
+            "LiteLLM provider-qualified id or an application inference profile id. None "
+            "until declared. DISTINCT FROM `ai_type`, which is a category (Traditional ML "
+            "/ Generative AI / Agentic AI) and not a model choice; the two are not "
+            "derivable from one another in either direction. Never an ARN - that would "
+            "carry an account id into every response built from this record."
+        ),
+    )
+    deployment_regions: DeploymentRegions = Field(
+        default=None,
+        description=(
+            "The AWS regions this use case is approved to run in, as region codes. None "
+            "until declared, and never an empty list. DISTINCT FROM "
+            "`deployment_environment` (prod / pilot / dev), which says WHICH TIER the "
+            "agents run in and not WHERE; and distinct from the regions the fleet read "
+            "discovers an agent in, because a region something was found in is not a "
+            "region somebody specified - an undeclared region carrying a live agent is the "
+            "finding, and it is only visible if the two facts stay separate."
+        ),
+    )
+    data_classifications: DataClassifications = Field(
+        default=None,
+        description=(
+            "The classes of data this use case was declared to handle, from the controlled "
+            "vocabulary in core/use_case_declarations.DATA_CLASSIFICATIONS. None until "
+            "declared; ['none-apply'] when assessed and none apply; never an empty list. "
+            "This is a DECLARATION about the use case, not a runtime control: PII/PHI/PCI "
+            "detection exists separately as a guardrail `sensitiveInformationPolicy`, which "
+            "says what is filtered rather than what this use case handles - so a guardrail "
+            "cannot answer this and this cannot be read as evidence of filtering."
+        ),
+    )
+    regulatory_frameworks: RegulatoryFrameworks = Field(
+        default=None,
+        description=(
+            "The frameworks this use case is in scope of, from the controlled vocabulary in "
+            "core/use_case_declarations.REGULATORY_FRAMEWORKS - whose fifteen "
+            "catalog-backed terms are DERIVED from the org-level compliance catalog's own "
+            "framework ids, so the spelling is the catalog's. None until declared; "
+            "['none-apply'] when assessed and none apply; never an empty list. The "
+            "unset/none-apply distinction is load-bearing rather than tidy: a fair-lending "
+            "applicability test that reads an absent mapping as an absent obligation passes "
+            "every use case nobody has assessed."
+        ),
+    )
 
 
 class UseCaseCreate(UseCaseBase):
@@ -234,6 +473,27 @@ class UseCaseUpdate(BaseModel):
     scores: Optional[Scores] = None
     weights: Optional[DimensionWeights] = None
     catalog_use_case_id: Optional[str] = Field(default=None, max_length=64)
+    # Re-declared, not inherited: this model does not extend UseCaseBase. A partial update
+    # applies only the fields it names (the service drops None), so a slug can be SET or
+    # CHANGED through here but not cleared - clearing needs an explicit sentinel and is out
+    # of scope for this change.
+    foundry_slug: FoundrySlug = Field(default=None, max_length=64)
+    # Same partial-update semantics as foundry_slug above: settable and changeable here,
+    # not clearable. Both are governance declarations, so an accidental clear would quietly
+    # return the fleet's scope and environment to "not determined".
+    deployment_environment: Optional[DeploymentEnvironment] = None
+    autonomy_scope_level: Optional[AutonomyScopeLevel] = None
+    # Same partial-update semantics as the two above, and the same deliberate limit: these
+    # four are SETTABLE and CHANGEABLE here, not CLEARABLE. `PrioritizationService.update`
+    # drops None before applying, so omitting a field leaves the stored declaration alone -
+    # which is what makes a partial update safe, and is also why `null` cannot mean "undo
+    # this declaration". Clearing needs an explicit sentinel and is out of scope for this
+    # change; for the two list fields, `['none-apply']` is a DIFFERENT operation (it records
+    # an assessment) and must not be offered as a way to clear one.
+    selected_model_id: SelectedModelId = None
+    deployment_regions: DeploymentRegions = None
+    data_classifications: DataClassifications = None
+    regulatory_frameworks: RegulatoryFrameworks = None
 
 
 class UseCase(UseCaseBase):

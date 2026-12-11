@@ -5,6 +5,7 @@
 import { useState } from 'react';
 import { Icon } from '../govern/icons';
 import type { IconName } from '../govern/icons';
+import { SR26_AI_SCOPE_IS_INFERENCE, SR26_VERIFIED_TITLE } from '../govern/sr26Provenance';
 
 interface ReportTemplate {
   id: string;
@@ -32,7 +33,18 @@ const REPORT_TEMPLATES: ReportTemplate[] = [
   {
     id: 'sr26-2',
     name: 'SR 26-2 Model Risk Management Report',
-    description: 'Comprehensive report on AI guardrail effectiveness aligned with Federal Reserve SR 26-2 guidance',
+    // Previously: "Comprehensive report on AI guardrail effectiveness aligned with Federal
+    // Reserve SR 26-2 guidance". That dropped the OCC and FDIC co-issuers — the letter is
+    // interagency in the agencies' own words — and implied the letter speaks to AI
+    // guardrails, when footnote 3 of the attached guidance places generative and agentic AI
+    // expressly OUTSIDE its scope. (This comment used to say the letter "never mentions AI,
+    // artificial intelligence, machine learning or ML at all"; that was read off the cover
+    // note `sr2602.htm` and is false of the attachment `SR2602a1.pdf`.) Both facts are
+    // verified in ../govern/sr26Provenance, which stays the single source of truth: the AI
+    // application is attributed to AVA by importing its own words.
+    description:
+      `Report on AI guardrail effectiveness mapped to SR 26-2, ${SR26_VERIFIED_TITLE}, issued by `
+      + `the Federal Reserve, OCC and FDIC. ${SR26_AI_SCOPE_IS_INFERENCE}`,
     framework: 'SR 26-2',
     sections: ['Executive Summary', 'Guardrail Inventory', 'Effectiveness Metrics', 'Incident Analysis', 'Risk Assessment', 'Remediation Actions'],
     estimatedPages: 25,

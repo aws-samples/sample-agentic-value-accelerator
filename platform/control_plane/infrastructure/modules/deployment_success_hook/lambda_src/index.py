@@ -45,6 +45,100 @@ _queue = (
 
 _NAME_SAFE = re.compile(r"[^a-zA-Z0-9-_]+")
 
+#: The resource tag that binds a deployed agent to its registered use case.
+#:
+#: Duplicated from `backend/src/core/use_case_scope.py::AGENT_USE_CASE_TAG` because a
+#: Lambda package cannot import the backend, and this is the ONE place in the repo where
+#: that duplication is unavoidable. A second spelling of this key has already shipped once
+#: as a bug, so if you change it, change both - the backend test
+#: `test_deployment_use_case_tag.py` asserts the backend never spells it literally, and the
+#: two readers (`govern_fleet_service._use_case_from_tags` and
+#: `govern_agentcore_service._classify_scope_tags`) both match on the lowered key.
+AGENT_USE_CASE_TAG = "ava:use-case-id"
+
+#: Terraform output names that carry an AgentCore runtime ARN, in preference order.
+#: `runtime_arn` is the canonical one - every Foundry template declares it in
+#: `iac/terraform/outputs.tf`, and the CodeBuild buildspec copies `terraform output -json`
+#: into the deployment record verbatim, so the key IS the terraform output name.
+#: `agentcore_runtime_arn` comes from the service_approval templates. `agent_runtime_arn`
+#: is a read-side alias used elsewhere in the backend.
+_RUNTIME_ARN_KEYS = ("runtime_arn", "agentcore_runtime_arn", "agent_runtime_arn")
+
+
+def _runtime_arn_from_outputs(outputs: Dict[str, Any]) -> str:
+    """The first AgentCore runtime ARN in `outputs`, or "".
+
+    Only accepts an `arn:...:bedrock-agentcore:...` value: tagging a non-AgentCore ARN
+    with the AgentCore client returns an error this module would swallow, so the tag
+    would silently never be written.
+    """
+    for key in _RUNTIME_ARN_KEYS:
+        val = outputs.get(key)
+        if isinstance(val, str) and ":bedrock-agentcore:" in val:
+            return val
+    return ""
+
+
+def _tag_runtime_with_use_case(deployment: Dict[str, Any]) -> None:
+    """Tag the deployed AgentCore runtime with its registered use case.
+
+    WHY A TAG AND NOT A SIDE TABLE. The tag lives on the resource, so AWS Config and the
+    Resource Groups Tagging API can see it as well as AVA. That is what makes HKMA
+    Principle A.3 - "maintain an inventory of A.I. use cases approved for deployment, and
+    restrict the use of solutions not covered in the inventory" - detectable WITHOUT
+    consulting AVA at all: an untagged agent simply IS the shadow-A.I. finding.
+
+    WHY HERE AND NOT IN THE BACKEND. The backend's DeploymentService writes this tag too,
+    on its DEPLOYED status transition - but nothing in the backend ever performs that
+    transition. Verified: every `update_status` caller passes FAILED, PACKAGED, DELIVERED
+    or DESTROYING, and the Step Function writes `status = "deployed"` straight to DynamoDB
+    (`modules/step_functions/main.tf:663`). This Lambda is the only thing that actually
+    runs after a successful Foundry deploy, so without the write here the tag would never
+    be applied to a real deployment and `not_in_inventory` would stay pinned at `total`.
+
+    BEST-EFFORT, and deliberately a separate try/except from `_publish`. A registry
+    outage must not cost the tag, and a tagging failure must not cost the publish or the
+    deploy. Both are governance signals and neither should be able to suppress the other.
+
+    REQUIRES `bedrock-agentcore:TagResource` on this Lambda's role. Note the backend
+    records that even `ListTagsForResource` was previously denied for the deployed
+    principal, so the grant is a real prerequisite rather than a formality.
+    """
+    uc_id = (deployment.get("scope_use_case_id") or "").strip()
+    if not uc_id:
+        # A deployment with no declared use case is a real state, not an error - it is
+        # exactly what the shadow-A.I. count is measuring. Nothing to write.
+        log.info("deployment %s has no scope_use_case_id; no use-case tag written",
+                 deployment.get("deployment_id"))
+        return
+
+    arn = _runtime_arn_from_outputs(deployment.get("outputs") or {})
+    if not arn:
+        log.info("deployment %s exposes no AgentCore runtime ARN; no use-case tag written",
+                 deployment.get("deployment_id"))
+        return
+
+    # Region from the ARN, not AWS_REGION: this Lambda runs in the control-plane region
+    # while the runtime may live in a governed region, and tagging in the wrong region
+    # returns ResourceNotFoundException - which this method swallows, so the tag would
+    # silently never be written.
+    try:
+        region = arn.split(":")[3] or AWS_REGION
+    except IndexError:
+        region = AWS_REGION
+
+    try:
+        boto3.client("bedrock-agentcore-control", region_name=region).tag_resource(
+            resourceArn=arn, tags={AGENT_USE_CASE_TAG: uc_id}
+        )
+        log.info("tagged runtime for deployment %s with %s=%s",
+                 deployment.get("deployment_id"), AGENT_USE_CASE_TAG, uc_id)
+    except Exception as e:  # noqa: BLE001 - a tag must never fail a deploy
+        # The ARN is deliberately not logged: it carries the account id, and the repo's
+        # masking rule covers logs as well as API responses.
+        log.warning("use-case tag write failed for deployment %s in %s: %s",
+                    deployment.get("deployment_id"), region, type(e).__name__)
+
 
 def _build_record_name(display_name: str) -> str:
     slug = _NAME_SAFE.sub("-", (display_name or "agent").strip()).strip("-")
@@ -140,7 +234,14 @@ def _publish(deployment: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         or outputs.get("dashboard_url")
         or ""
     )
-    runtime_arn = outputs.get("agent_runtime_arn") or outputs.get("agentcore_runtime_arn") or ""
+    # PRE-EXISTING BUG, fixed here. This read only `agent_runtime_arn` and
+    # `agentcore_runtime_arn` and missed `runtime_arn` - which is the CANONICAL output
+    # name every Foundry template declares in `iac/terraform/outputs.tf`, and which the
+    # buildspec copies into the record verbatim. So a Foundry deploy fell through the
+    # `elif runtime_arn` branch below entirely and published as runtime="deployment" with
+    # the deployment_id as its reference, instead of as an agent runtime with its ARN.
+    # `_runtime_arn_from_outputs` checks all three in preference order.
+    runtime_arn = _runtime_arn_from_outputs(outputs)
     runtime_id = outputs.get("agentcore_runtime_id") or ""
     if frontend_url:
         runtime, runtime_ref = "web-app", frontend_url
@@ -336,6 +437,13 @@ def handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
             deployment.get("status"),
         )
         return {"ok": False, "reason": "status not deployed"}
+
+    # Before the publish and OUTSIDE its try, and before the already-published early
+    # return below. Tagging is idempotent (TagResource overwrites), and a deployment that
+    # was published on an earlier invocation may still be untagged - if this sat after the
+    # early return, every pre-existing record would stay invisible to the inventory
+    # forever.
+    _tag_runtime_with_use_case(deployment)
 
     if _already_published(deployment_id):
         return {"ok": True, "reason": "already published"}

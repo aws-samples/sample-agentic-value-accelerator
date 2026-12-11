@@ -37,16 +37,87 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Sequence
 
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
+
+from core.config import settings
+from core.security_utils import mask_aws_error
 
 logger = logging.getLogger(__name__)
 
 # The API's real ceiling for LookupEvents. Enforced by clamping, not by an error.
+# Confirmed against the API reference as well as by the observed clamping:
+# "The default number of results returned is 50, with a maximum of 50 possible."
 CT_PAGE_SIZE = 50
 
 # Bounds on a single detection pass. Reaching either is disclosed, never swallowed.
 CT_MAX_PAGES = 40
 CT_BUDGET_S = 40.0
+
+# ── THE RATE LIMIT, AND WHY THE FAN-OUT BELOW IS CAPPED AT TWO ───────────────────────
+#
+# Documented ceiling: "The rate of lookup requests is limited to two per second, per
+# account, per Region. If this limit is exceeded, a throttling error occurs."
+# (CloudTrail User Guide, "Viewing recent management events with the AWS CLI",
+# docs.aws.amazon.com/awscloudtrail/latest/userguide/view-cloudtrail-events-cli.html,
+# read 2026-10-23; repeated verbatim on the LookupEvents API operation docs.) It is the
+# tightest ceiling any Govern reader works against - five times tighter than Service
+# Quotas' 10/s - and it is per ACCOUNT per REGION, so it is shared with every other
+# consumer, including the other Govern surfaces that page CloudTrail.
+#
+# `max_workers` USED TO BE `len(attribute_values)`, with no cap. The pool size was
+# therefore whatever the caller's list length happened to be, which is the one number in
+# this function that is not under this module's control. At the four names in
+# BEDROCK_INVOKE_EVENT_NAMES that is four concurrent walks of up to CT_MAX_PAGES pages
+# each, i.e. up to 160 requests issued as fast as four threads can push them, against a
+# ceiling of two per second. Nothing in the old code limited that, and a caller passing a
+# longer list - which the signature invites, since it takes a `Sequence[str]` - scaled the
+# pool with it.
+#
+# The cap is 2 because that is the documented ceiling. Going wider cannot make the walk
+# finish sooner (the service is what paces it) and can only convert latency into
+# throttles, which is the worse failure: a throttle marks a value UNMEASURED and discards
+# its rows, so over-wide fan-out buys nothing and costs data. Measured against the live
+# account on 2026-10-23, a serial 22-page walk ran at 2.85 requests/second - already over
+# the documented ceiling with no competing traffic and no parallelism at all - which is
+# what settled the cap rather than a guess.
+CT_MAX_WORKERS = 2
+
+
+def cloudtrail_config() -> Config:
+    """botocore Config for a `cloudtrail` client: the default timeouts, plus retries.
+
+    WHAT IS AND IS NOT BROKEN HERE, because the sibling Service Quotas fix found a
+    legacy-mode blind spot and it does NOT generalise to this API. Measured on botocore
+    1.43.118, one logical call against a faked throttle, one case per fresh process:
+
+        service         throttle code             HTTP  legacy      standard(5)
+        cloudtrail      ThrottlingException        400  5 attempts  6 attempts
+        service-quotas  TooManyRequestsException   400  1 attempt   6 attempts
+
+    CloudTrail returns `ThrottlingException`, which legacy's `_retry.json`
+    `throttling_exception` rule matches exactly (`ThrottlingException` at HTTP 400), so
+    legacy ALREADY retried this API four times. Service Quotas returns
+    `TooManyRequestsException`, which matches no legacy rule and has no service override,
+    so there it retried ZERO times. Do not copy that diagnosis across APIs without
+    measuring: four of the five throttle codes this repo now depends on are retried by
+    legacy, and only Service Quotas' is not.
+
+    `standard` is still the right mode here, for the reason that survives the above:
+    standard adds a RETRY QUOTA (a token bucket, botocore/retries/standard.py), so a
+    sustained throttle stops being re-amplified by retries instead of each of 40 pages
+    independently retrying four times. Against a 2/s ceiling that amplification is the
+    thing that turns a slow read into a failed one. The extra attempt is incidental.
+
+    `max_attempts` IS RETRIES, NOT ATTEMPTS - verified above, where
+    `{"mode": "standard", "max_attempts": 5}` resolves to `total_max_attempts: 6`. Never
+    set it to 1; that means one retry and has already broken a working read in this repo.
+    """
+    return Config(
+        connect_timeout=settings.AVA_AWS_CONNECT_TIMEOUT_SECONDS,
+        read_timeout=settings.AVA_AWS_READ_TIMEOUT_SECONDS,
+        retries={"mode": "standard", "max_attempts": 5},
+    )
 
 # Appears in LookupResult.note when a lookup FAILED, as opposed to legitimately
 # returning nothing. Callers use it as a cache predicate: a measured zero from a
@@ -80,6 +151,15 @@ class LookupResult:
     # Attribute values whose lookup raised. Their absence from `events` is an artifact
     # of the failure, not a fact about the account.
     failed: tuple = ()
+    #: value -> the AWS error CODE its walk died on, e.g.
+    #: `{"bedrock.amazonaws.com": "ThrottlingException"}`. Keyed only for values in
+    #: `failed`, and only where AWS supplied a contractual code - a `BotoCoreError` never
+    #: reached a service and must not be given a synthetic one, so it falls back to the
+    #: exception CLASS name. Carried structurally for the same reason
+    #: `aws_paging.PageResult.error_code` is: "the read failed" and "the read was
+    #: throttled" need different sentences, and only the code can tell them apart.
+    #: Never holds the AWS message tail, which carries ARNs and account ids.
+    failure_codes: Dict[str, str] = field(default_factory=dict)
     max_pages: int = CT_MAX_PAGES
     budget_s: float = CT_BUDGET_S
 
@@ -115,7 +195,20 @@ class LookupResult:
                 "up to the requested limit; counts are a floor, not a total"
             )
         if self.failed:
-            parts.append(f"{LOOKUP_FAILED_MARKER} for {', '.join(sorted(self.failed))}")
+            # Name the AWS error code per value where AWS gave one. Without it this read
+            # "CloudTrail lookup failed for bedrock.amazonaws.com", which cannot tell an
+            # operator whether to grant a permission, enable a trail, or simply wait out
+            # a throttle - and those are the three causes, with very different responses.
+            # The code only; never the message tail.
+            named = ", ".join(
+                f"{v} ({self.failure_codes[v]})" if v in self.failure_codes else v
+                for v in sorted(self.failed)
+            )
+            parts.append(
+                f"{LOOKUP_FAILED_MARKER} for {named}; those values are UNMEASURED and any "
+                "rows already read for them were discarded, so their counts are unknown "
+                "rather than zero"
+            )
         return "; ".join(parts) if parts else None
 
 
@@ -210,6 +303,7 @@ def lookup_events_paged(
     capped: List[str] = []
     at_target: List[str] = []
     failed: List[str] = []
+    failure_codes: Dict[str, str] = {}
 
     def _record(value: str, outcome) -> None:
         events, was_capped, hit_target = outcome
@@ -219,8 +313,50 @@ def lookup_events_paged(
         if hit_target:
             at_target.append(value)
 
-    if parallel and len(attribute_values) > 1:
-        with ThreadPoolExecutor(max_workers=len(attribute_values)) as pool:
+    def _record_failure(value: str, e: BaseException) -> None:
+        """One failed value: no rows, named in `failed`, attributed where AWS attributed it.
+
+        `by_value[value] = []` is the row-discarding half and it is deliberate. `_walk`
+        accumulates into a local, so a walk that dies on page 9 of 40 loses the eight pages
+        it had already read - and that is the CORRECT outcome. A fragment of a window is
+        not a measurement of that window, and merging it would put the value in `events`
+        and in this failure list simultaneously, which is exactly the shape that let the
+        Service Quotas defect publish a 0.4% sample as a complete posture.
+        """
+        # The contractual AWS code where there is one; otherwise the exception CLASS, which
+        # names the same fault ("EndpointConnectionError") without the free text. Never a
+        # synthetic code - None would mean "the call never reached CloudTrail", which is a
+        # different fact from a denial.
+        response = getattr(e, "response", None)
+        code = None
+        if isinstance(response, dict):
+            code = (response.get("Error") or {}).get("Code")
+        failure_codes[value] = str(code) if code else type(e).__name__
+        # WARNING, not debug. A lookup that fails on every request is
+        # invisible at debug level, and its emptiness is indistinguishable
+        # from "this account has no AI activity" - which is exactly how
+        # three services came to report a measured zero they never measured.
+        #
+        # MASKED. This used to interpolate `e` bare. A botocore message quotes the calling
+        # principal's own `assumed-role/<role>/<session>` ARN and the resource ARN, so the
+        # account id reached the log on the path every CloudTrail reader in Govern uses.
+        # The error code and the attribute value are untouched, so the line stays just as
+        # diagnosable. See core/security_utils.mask_aws_error on why the ARN pass must run
+        # before the account-id pass.
+        logger.warning(
+            "CloudTrail %s=%s lookup failed (%s): %s",
+            attribute_key, value, failure_codes[value], mask_aws_error(str(e)),
+        )
+        by_value[value] = []
+        failed.append(value)
+
+    # The pool is capped at the API's documented 2/s ceiling, NOT at len(attribute_values).
+    # See CT_MAX_WORKERS for the measurement; the short version is that a wider pool
+    # against a rate-limited API cannot finish sooner and can only turn latency into
+    # throttles, and a throttle here discards rows.
+    workers = min(len(attribute_values), CT_MAX_WORKERS)
+    if parallel and workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {pool.submit(_walk, v): v for v in attribute_values}
             for fut in as_completed(futures):
                 value = futures[fut]
@@ -229,15 +365,7 @@ def lookup_events_paged(
                 except ParamValidationError:
                     raise
                 except (ClientError, BotoCoreError) as e:
-                    # WARNING, not debug. A lookup that fails on every request is
-                    # invisible at debug level, and its emptiness is indistinguishable
-                    # from "this account has no AI activity" - which is exactly how
-                    # three services came to report a measured zero they never measured.
-                    logger.warning(
-                        "CloudTrail %s=%s lookup failed: %s", attribute_key, value, e
-                    )
-                    by_value[value] = []
-                    failed.append(value)
+                    _record_failure(value, e)
     else:
         for value in attribute_values:
             try:
@@ -245,17 +373,14 @@ def lookup_events_paged(
             except ParamValidationError:
                 raise
             except (ClientError, BotoCoreError) as e:
-                logger.warning(
-                    "CloudTrail %s=%s lookup failed: %s", attribute_key, value, e
-                )
-                by_value[value] = []
-                failed.append(value)
+                _record_failure(value, e)
 
     return LookupResult(
         by_value=by_value,
         capped=tuple(capped),
         at_target=tuple(at_target),
         failed=tuple(failed),
+        failure_codes=failure_codes,
         max_pages=max_pages,
         budget_s=budget_s,
     )

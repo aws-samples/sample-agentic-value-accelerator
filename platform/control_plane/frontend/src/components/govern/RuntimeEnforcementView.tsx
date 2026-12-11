@@ -17,6 +17,9 @@ import {
 } from '../../api/client';
 import { AGENT_SCOPE_META } from './autonomyLadder';
 import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
+import { Icon } from './icons';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 
 const ACTIONS = ['read', 'write', 'execute', 'external', 'admin'] as const;
 const RISKS = ['low', 'medium', 'high', 'critical'] as const;
@@ -57,6 +60,23 @@ export default function RuntimeEnforcementView() {
       .catch(() => { if (mounted.current) setSource('demo'); });
     return () => { mounted.current = false; };
   }, []);
+
+  // `POST /govern/enforcement/evaluate` is `require_role(Role.OPERATOR)`
+  // (`govern_enforcement.py:57`), even though the call below passes `dry_run: true` — the
+  // dry-run flag is a query parameter on the same gated route, so a plan a VIEWER cannot
+  // reach is still a plan they must not be offered. `GET /enforcement/gate` above is
+  // VIEWER and stays open; over-gating a read is the mirror defect.
+  //
+  // This surface was invisible to the RBAC census until 2026-11-12: its writer is declared
+  // as `client.post<EnforcementDecision>(...)`, and the census's call pattern did not allow
+  // a generic type argument, which hid 52 write calls across the app.
+  const { roleLevel, read: roleRead } = useCallerRole();
+  // NOT named `gate`: this file already has a `gate` — the scope x action x risk MATRIX at
+  // :42, rendered at :136. Reusing the name shadowed it and the collision surfaced as four
+  // typecheck errors, two of them a `Record<string, Record<string, string>>` being passed
+  // where a string was wanted. Two different things called "gate" on one screen.
+  const evaluateGate = roleGate(roleRead ? roleLevel : null, 'OPERATOR', 'Evaluating an enforcement decision');
+  const roleBlocked = !evaluateGate.allowed;
 
   async function evaluate() {
     if (busy) return;
@@ -155,7 +175,13 @@ export default function RuntimeEnforcementView() {
           <label className="text-[10px] text-slate-500 flex-1 min-w-[140px]">Tool
             <input value={req.tool} onChange={e => setReq({ ...req, tool: e.target.value })} className="block w-full text-[11px] border border-slate-200 rounded px-2 py-1 mt-0.5" />
           </label>
-          <button disabled={busy} onClick={evaluate} className="text-[11px] font-medium px-3 py-1.5 rounded-lg bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-50">{busy ? 'Evaluating…' : 'Evaluate'}</button>
+          <button disabled={busy || roleBlocked} title={evaluateGate.reason ?? undefined} onClick={evaluate} className="text-[11px] font-medium px-3 py-1.5 rounded-lg bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-50">{busy ? 'Evaluating…' : 'Evaluate'}</button>
+          {evaluateGate.reason && (
+            <div className="mt-2 flex items-start gap-2 text-[11px] text-amber-800 bg-amber-50/70 border border-amber-200 rounded-lg px-3 py-2">
+              <Icon name="lock-closed" className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+              <span>{evaluateGate.reason}</span>
+            </div>
+          )}
         </div>
 
         {error && <div className="mt-4 text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">{error}</div>}

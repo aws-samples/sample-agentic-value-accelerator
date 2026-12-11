@@ -97,14 +97,72 @@ class DeveloperUsageTrend(BaseModel):
 
 
 class DeveloperUsageResponse(BaseModel):
-    """Developer AI usage summary — token/cost/session metrics from CloudWatch."""
+    """Developer AI usage summary — token/cost/session metrics from CloudWatch.
 
-    total_input_tokens: int = 0
-    total_output_tokens: int = 0
-    total_tokens: int = 0
-    total_cost_usd: float = 0.0
-    total_sessions: int = 0
-    active_users: int = 0
+    TWO PAYLOADS, TWO LIVENESS FLAGS — read before changing `live`.
+    ---------------------------------------------------------------
+    This response carries two independently-sourced bodies of data:
+
+      * the USAGE TOTALS (`total_*`, `active_users`, `by_user`, `by_team`, `trend`),
+        which come from OpenTelemetry metrics the coding tool itself exports to the
+        `claude_code` CloudWatch namespace; and
+      * `shadow_ai`, which comes from CloudTrail Bedrock invocation events and carries
+        its OWN `live` / `source` / `note` triple.
+
+    `live` on THIS envelope describes the usage totals and nothing else. It used to be
+    ``len(by_user) > 0 or shadow_ai.total_shadow_events > 0``, so the CloudTrail block
+    earned the flag and the OTel totals inherited it: in an account with no OTel export
+    at all, 2,280 measured CloudTrail events put a Live badge over ``total_tokens: 0``.
+    Borrowing one payload's liveness for a different payload is the house rule that
+    breaks; `shadow_ai.live` is the flag a consumer must read for the shadow block.
+
+    WHY THE TOTALS ARE `Optional` (and must stay that way)
+    ------------------------------------------------------
+    A measured zero and an unread metric stream are different facts, and `0` cannot
+    express the second. So every total is `None` when the OTel stream was not readable,
+    and a genuine `0` survives as `0` when it was. The three outcomes are published as a
+    census rather than collapsed into the boolean — same discipline as
+    `AgentCorePostureResponse.categories_measured` / `categories_total` and
+    `ConnectorCensus`:
+
+      usage_metric_streams > 0                          the namespace answered and
+                                                        carries streams; totals are
+                                                        MEASUREMENTS, including a real 0
+      streams == 0, measured == total                   the namespace answered for every
+                                                        usage metric and is EMPTY; no
+                                                        OTel export is provisioned, so
+                                                        there is nothing to total
+      measured < total                                  at least one list_metrics call
+                                                        did not answer; absence here is
+                                                        an artifact of the failure
+
+    Only the first may set `live`. The other two publish `None` totals.
+    """
+
+    total_input_tokens: Optional[int] = Field(
+        default=None,
+        description="Measured input tokens, or None when the OTel stream was unreadable. Never 0 for absent.",
+    )
+    total_output_tokens: Optional[int] = Field(
+        default=None,
+        description="Measured output tokens, or None when unmeasured. Never 0 for absent.",
+    )
+    total_tokens: Optional[int] = Field(
+        default=None,
+        description="Measured input + output tokens, or None when unmeasured. Never 0 for absent.",
+    )
+    total_cost_usd: Optional[float] = Field(
+        default=None,
+        description="Measured spend in USD, or None when unmeasured. Never 0.0 for absent.",
+    )
+    total_sessions: Optional[int] = Field(
+        default=None,
+        description="Measured session count, or None when unmeasured. Never 0 for absent.",
+    )
+    active_users: Optional[int] = Field(
+        default=None,
+        description="Measured distinct developers, or None when unmeasured. Never 0 for absent.",
+    )
     by_user: List[DeveloperUsageByUser] = Field(default_factory=list)
     by_team: List[DeveloperUsageByTeam] = Field(default_factory=list)
     trend: List[DeveloperUsageTrend] = Field(default_factory=list)
@@ -115,8 +173,30 @@ class DeveloperUsageResponse(BaseModel):
         default=None,
         description="Shadow AI detection from CloudTrail — unapproved users, tools, models"
     )
-    live: bool = Field(..., description="True when sourced from CloudWatch/CloudTrail; False on fallback")
-    source: str = Field(..., description="'cloudwatch' | 'cloudtrail' | 'unavailable-fallback'")
+    live: bool = Field(
+        ...,
+        description=(
+            "True ONLY when the OTel usage metric stream was readable AND carries streams. "
+            "Describes the usage totals alone — read shadow_ai.live for the shadow block."
+        ),
+    )
+    usage_metrics_measured: int = Field(
+        default=0,
+        description="OTel usage metric names whose list_metrics call answered (see class docstring)",
+    )
+    usage_metrics_total: int = Field(
+        default=0,
+        description="OTel usage metric names attempted. The denominator for usage_metrics_measured.",
+    )
+    usage_metric_streams: int = Field(
+        default=0,
+        description=(
+            "Metric streams discovered across the answered names. 0 with "
+            "usage_metrics_measured == usage_metrics_total means the namespace is "
+            "measurably empty; 0 with fewer measured means nobody could look."
+        ),
+    )
+    source: str = Field(..., description="'cloudwatch' | 'cloudwatch-no-telemetry' | 'unavailable-fallback'")
     note: Optional[str] = Field(default=None, description="Why fallback was used, or cache age")
 
 
@@ -509,29 +589,101 @@ class DeveloperAIPostureResponse(BaseModel):
     Provides a unified view of all AI coding activity: developer-assisted (chat,
     completions) and agentic (autonomous tasks). Surfaces governance compliance
     and risk indicators.
+
+    TWO HALVES, AND A DERIVED FIELD IS ONLY A MEASUREMENT WHEN ITS HALVES WERE READ
+    -------------------------------------------------------------------------------
+    `assisted` and `agentic` are fetched independently and degrade independently -
+    each carries its own `live` / `source` / `note`. The cross-cutting fields below
+    are computed FROM them, so each one is only as measured as the halves it reads.
+
+    The top-level `live` used to be `assisted.live or agentic.live`, while this
+    model's own field doc said "True when all sources are live". Measured on the
+    reference account the two disagreed in the worst direction: `assisted.live` was
+    True, `agentic.live` was False (CloudTrail cannot see commits, PRs or autonomy
+    level, and `agentic.note` said so), and the response went out as `live: true,
+    note: null` carrying `total_ai_coding_hours: 0.0`, `agentic_ratio: 0.0`,
+    `governance_compliant: true` and `critical_risks: 0` - every one of them a value
+    the unread half would have moved, and the last two a clean bill of health issued
+    on a source nobody read.
+
+    So `live` now means what it always claimed (BOTH halves live), `partial_live`
+    carries the one-of-two case, and the derived fields are NULLABLE and null when an
+    input they read was not live. The nullability is the load-bearing part: a flag
+    beside a retained 0.0 leaves the fabricated number in the payload for every
+    consumer that has not opted in to the flag, which is the defect itself. The same
+    argument is spelled out at `models/govern_posture_score.py::PostureScore.trend`,
+    whose `live` / `partial_live` vocabulary this reuses rather than inventing a third.
     """
 
     assisted: DeveloperUsageResponse
     agentic: AgenticCodingActivity
 
-    # Cross-cutting metrics
-    total_ai_coding_hours: float = Field(
-        0.0,
-        description="Combined assisted + agentic hours"
+    # Cross-cutting metrics. Each is gated on exactly the halves it reads - see the
+    # class docstring. Gating a half-derived field on BOTH halves would under-report
+    # (a measurable agentic risk count suppressed because CloudWatch was down), so the
+    # gates differ per field and each field says which half it needs.
+    total_ai_coding_hours: Optional[float] = Field(
+        default=None,
+        description=(
+            "Combined assisted + agentic hours, or None when EITHER half was not live - "
+            "a sum is not a total while one of its terms is unread, and the unread term "
+            "contributes 0, so the figure can only understate. NOTE even when present: "
+            "the assisted half is an ESTIMATE of 0.5 h per session, not a measured "
+            "duration; only the agentic half is a real duration sum."
+        ),
     )
-    agentic_ratio: float = Field(
-        0.0,
-        description="Portion of AI coding that's agentic (0-1)"
+    agentic_ratio: Optional[float] = Field(
+        default=None,
+        description=(
+            "Portion of AI coding that's agentic (0-1), or None when EITHER half was not "
+            "live. Both the numerator and the denominator read both halves, so an unread "
+            "agentic half drove this to exactly 0.0 - indistinguishable from a measured "
+            "'no autonomous coding happened'."
+        ),
     )
-    governance_compliant: bool = Field(
-        True,
-        description="No critical governance violations"
+    governance_compliant: Optional[bool] = Field(
+        default=None,
+        description=(
+            "No critical governance violations, or None when the AGENTIC half was not "
+            "live. Derived solely from agentic.governance_risk.risk_level. True on an "
+            "unread source is a clean bill of health nobody issued, which is why the "
+            "default is None and not True."
+        ),
     )
-    critical_risks: int = Field(0, description="Count of critical governance risks")
+    critical_risks: Optional[int] = Field(
+        default=None,
+        description=(
+            "Count of critical governance risks, or None when the AGENTIC half was not "
+            "live. Derived solely from agentic.unapproved_activity. None is NOT zero: "
+            "zero means the activity list was read and held no critical entries."
+        ),
+    )
 
     period: str = Field(..., description="Time period: 24h | 7d | 30d")
-    live: bool = Field(default=False, description="True when all sources are live")
-    source: str = Field(default="cloudwatch-otel", description="Data source")
+    live: bool = Field(
+        default=False,
+        description=(
+            "True only when BOTH the assisted and agentic halves are live. Was `or`, "
+            "which let one readable half carry the whole payload while contradicting this "
+            "very description. For the one-of-two case read partial_live."
+        ),
+    )
+    partial_live: bool = Field(
+        default=False,
+        description=(
+            "True when exactly one of the two halves is live. Same vocabulary as "
+            "PostureScore.partial_live. Never render this as Live: the cross-cutting "
+            "fields that read the unread half are null, and `note` names which."
+        ),
+    )
+    source: str = Field(
+        default="cloudwatch-otel",
+        description=(
+            "Data source summary, composed from BOTH halves' own `source` values. Was a "
+            "hardcoded 'cloudwatch-otel' that stayed put even when the agentic half had "
+            "actually come from CloudTrail."
+        ),
+    )
     note: Optional[str] = None
 
 
@@ -742,26 +894,73 @@ class PolicyUpdateRequest(BaseModel):
 # ──────────────────────────────────────────────────────────────────────────────
 
 class CostByTool(BaseModel):
-    """Cost breakdown by tool."""
+    """Cost breakdown by tool.
+
+    Token fields follow the `CostByModel` precedent below: Optional, because an
+    unmeasured count must stay distinguishable from a measured zero. This cut is a
+    SUM over the models a tool touched, so unlike `CostByModel` it has a partial
+    case - some contributing models measured, others not - and
+    `models_unmeasured` is what makes the sum readable as a FLOOR instead of a total.
+    """
 
     tool: str = Field(..., description="Tool name from userAgent")
     requests: int = Field(default=0)
-    input_tokens: int = Field(default=0)
-    output_tokens: int = Field(default=0)
+    input_tokens: Optional[int] = Field(
+        default=None,
+        description="Measured input tokens summed over this tool's models; None when "
+                    "no contributing model reported a count (never 0 as a stand-in)",
+    )
+    output_tokens: Optional[int] = Field(
+        default=None,
+        description="Measured output tokens summed over this tool's models; None when "
+                    "none reported a count, which includes models that emit no "
+                    "output-token field at all",
+    )
     estimated_cost_usd: float = Field(default=0.0)
     users: int = Field(default=0, description="Unique users")
+    models_measured: int = Field(
+        default=0,
+        description="Contributing models whose token counts were measured. The token "
+                    "DENOMINATOR for this row.",
+    )
+    models_unmeasured: int = Field(
+        default=0,
+        description="Contributing models excluded from the token sums because they "
+                    "reported no count. Non-zero means the token totals are a FLOOR.",
+    )
 
 
 class CostByUser(BaseModel):
-    """Cost breakdown by user."""
+    """Cost breakdown by user.
+
+    Token fields follow the `CostByModel` precedent below, and like `CostByTool` this
+    is a SUM over models, so `models_unmeasured` says when the sum is a floor.
+    """
 
     user: str = Field(..., description="User identity")
     requests: int = Field(default=0)
-    input_tokens: int = Field(default=0)
-    output_tokens: int = Field(default=0)
+    input_tokens: Optional[int] = Field(
+        default=None,
+        description="Measured input tokens summed over this identity's models; None "
+                    "when no contributing model reported a count",
+    )
+    output_tokens: Optional[int] = Field(
+        default=None,
+        description="Measured output tokens summed over this identity's models; None "
+                    "when none reported a count",
+    )
     estimated_cost_usd: float = Field(default=0.0)
     tools: List[str] = Field(default_factory=list, description="Tools used")
     models: List[str] = Field(default_factory=list, description="Models used")
+    models_measured: int = Field(
+        default=0,
+        description="Contributing models whose token counts were measured.",
+    )
+    models_unmeasured: int = Field(
+        default=0,
+        description="Contributing models excluded from the token sums. Non-zero means "
+                    "the token totals are a FLOOR.",
+    )
 
 
 class CostByModel(BaseModel):
@@ -819,6 +1018,21 @@ class CostAttributionResponse(BaseModel):
     period_days: int = Field(default=7)
     total_requests: int = Field(default=0)
     total_estimated_cost_usd: float = Field(default=0.0)
+    total_cost_is_floor: bool = Field(
+        default=False,
+        description=(
+            "True when the total understates real spend because at least one model "
+            "contributed only part of its priced tokens: a leg with a published rate "
+            "had no measured count, and `core.model_pricing.price_tokens` prices that "
+            "leg at $0.00 rather than dropping the row silently. Read `note` for the "
+            "model names. Machine-readable so a consumer does not have to parse prose "
+            "to learn the figure is a floor."
+        ),
+    )
+    models_partially_priced: int = Field(
+        default=0,
+        description="How many models contributed a floor rather than an exact cost.",
+    )
 
     by_tool: List[CostByTool] = Field(default_factory=list)
     by_user: List[CostByUser] = Field(default_factory=list)

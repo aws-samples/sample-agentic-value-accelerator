@@ -34,6 +34,7 @@ from services.spend_aggregator import (
     SpendAggregator,
     SpendAggregatorError,
 )
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -224,8 +225,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     region = os.environ.get(ENV_AWS_REGION, os.environ.get("AVA_AWS_REGION", "us-east-2"))
 
     # Initialize AWS clients
-    cloudwatch_client = boto3.client("cloudwatch", region_name=region)
-    dynamodb_resource = boto3.resource("dynamodb", region_name=region)
+    cloudwatch_client = aws_clients.client("cloudwatch", region)
+    dynamodb_resource = aws_clients.resource("dynamodb", region)
     table = dynamodb_resource.Table(finops_table)
 
     # Initialize Spend Aggregator

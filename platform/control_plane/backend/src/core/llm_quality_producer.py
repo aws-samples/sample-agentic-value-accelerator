@@ -37,6 +37,11 @@ read path already sources it directly from the AWS/Bedrock namespace.
 Best-effort: every signal read is guarded and the whole cycle is wrapped so the
 daemon thread never dies. Controlled by GOVERN_LLM_QUALITY_INTERVAL (seconds;
 0 = publish once at startup only; <0 = disabled), mirroring GOVERN_PREWARM_INTERVAL.
+
+The first cycle is deliberately held back behind the first cache-prewarm sweep —
+see `_STARTUP_DELAY_S` for the measured reason. Both producers are started from the
+same hook in `main.py` milliseconds apart, so without that stagger every cold start
+ran two full AWS sweeps at once while the app served its first requests.
 """
 
 from __future__ import annotations
@@ -51,7 +56,70 @@ from datetime import datetime, timezone
 logger = logging.getLogger(__name__)
 
 _DEFAULT_INTERVAL_S = 300  # 5 min — quality telemetry moves slowly; upstream reads are TTL-cached
-_STARTUP_DELAY_S = 12      # let uvicorn bind + the first cache pre-warm settle before self-deriving
+
+# STARTUP STAGGER, not "let uvicorn bind". It was 12s with the comment "let uvicorn bind +
+# the first cache pre-warm settle", and the second half of that was wrong by two orders of
+# magnitude: the first pre-warm sweep takes 80-150s, not 4s.
+#
+# THE DEFECT THIS FIXES. `main.py` starts `core.cache_prewarm.start_prewarmer()` and this
+# producer from the SAME startup hook, 6-11ms apart across the boots measured. Reordering
+# those two blocks therefore buys nothing - milliseconds against a 100s sweep. With a 12s
+# delay here against the pre-warmer's `_STARTUP_DELAY_S = 8`, both full sweeps therefore
+# ran simultaneously on EVERY cold start — measured 2026-10-23, this producer's 66.3s opening
+# cycle ran inside the pre-warmer's 106.5s cold sweep, overlapping 62% of it — at the one
+# moment the app is also serving its first requests. The contention is not theoretical:
+# trivial /ping went from ~20-35ms steady-state to 5.85s plus outright empty replies on a
+# container reporting healthy at 32% CPU.
+#
+# WHY 150s, derived from the durations recorded in core/cache_prewarm.py (every number
+# below is measured there, none is invented here):
+#
+#   * the pre-warmer waits `_STARTUP_DELAY_S = 8`, then runs sweep 1;
+#   * sweep 1 is cold and measured at 81.7 / 106.5 / 110.8 / 146.8s, so it ENDS between
+#     89.7s and 154.8s after boot;
+#   * the pre-warmer then sleeps GOVERN_PREWARM_INTERVAL (150s default), so its first IDLE
+#     GAP is [sweep-1 end, +150s] — i.e. it opens at 89.7-154.8s and closes at 239.7-304.8s.
+#
+# 150s lands this producer's first cycle inside that gap: it starts after sweep 1 has ended
+# in three of the four recorded cold sweeps, and its measured 66.3s opening cycle finishes
+# at ~216s, inside the gap in all four. The one residual overlap is the 146.8s sweep, where
+# 150s still clears the heavy phase: `_WARM_PLAN` is ordered longest-measured-member first,
+# and the eight heavy rows sum to 302.2s of measured work over `_WARM_CONCURRENCY = 4`
+# workers ≈ 75.6s — which is why the warm sweeps land at 73.3s and 75.8s. Everything the
+# cold sweep is still doing at t=150s is the cheap 0.1-16.3s tail. (Those four cold numbers
+# were themselves measured WITH this producer running concurrently, so with the stagger in
+# place they should come in shorter, not longer.)
+#
+# CHECKED AGAINST A SECOND, INDEPENDENT BOOT (container log, boot 21:03:13, 2026-10-23 —
+# the LAST boot that ran the old 12s value, so it is the defect caught in the act):
+#
+#     21:03:13.712  cache pre-warmer thread started
+#     21:03:13.718  this thread started            <- 6ms apart, as described above
+#     21:03:21.7    sweep 1 begins   (8s  prewarm delay)
+#     21:03:25.7    cycle 1 begins   (12s this delay)   <- inside sweep 1
+#     21:04:13.2    cycle 1 ends, 47.5s               <- 100% of it inside sweep 1
+#     21:04:48.6    sweep 1 ends, 86.9s               <- 55% of the sweep contended
+#     21:07:18.5    sweep 2 begins
+#
+# Replaying that boot with 150s: cycle 1 would begin at 21:05:43.7 — 55.1s AFTER sweep 1
+# ended and 94.8s BEFORE sweep 2 began — and its 47.5s would finish at 21:06:31.2, with
+# 47.3s of idle gap still to spare. Zero overlap, with margin on both sides. That boot's
+# numbers (86.9s sweep / 47.5s cycle) differ from the 106.5s / 66.3s pair above and 150s
+# clears both, which is the point of sizing off the band rather than off one sweep.
+#
+# STEADY-STATE DRIFT IS EXPECTED AND HARMLESS, AND IS NOT WHAT THIS FIXES. The two loops
+# both sleep AFTER their work, so neither period is its configured interval: the
+# pre-warmer's is sweep+150 and this producer's is cycle+300, measured at 256.5s and 366.4s.
+# They are NOT harmonically locked, so they drift in and out of phase and will collide
+# intermittently at roughly this producer's duty cycle (its cycles measured 66.3s then 3.3s,
+# i.e. 1-18% of wall-clock). That is accepted: independent periods are correct for two
+# independent producers, no single delay value can separate drifting periods, and an
+# occasional overlap in steady state is a latency blip rather than a cold start that is slow
+# for everyone at once. Only the GUARANTEED sweep-1 collision was a defect. If the
+# intermittent steady-state overlap ever needs removing too, the fix is a shared lock or
+# semaphore — a cross-module contract owned by both files, not a larger number here.
+_STARTUP_DELAY_S = 150
+
 _MAX_COMPLETED_JOBS = 5    # cap S3 result parses per cycle (results are cached ~30 min upstream)
 _EVAL_WINDOW_DAYS = 30     # guardrail telemetry window
 _INVOCATION_WINDOW_DAYS = 7
@@ -79,6 +147,23 @@ def _eval_dim_value(metric_name: str):
         return "coherence"
     if "relevance" in n:  # matches "relevance", "contextrelevance", "answerrelevance"
         return "relevance"
+    # ADDED 2026-11-16. `Builtin.Refusal` was emitted by every completed job and mapped by
+    # nothing, while `refusal_rate` sat UNMEASURED because the only other path to it needs
+    # response bodies that this account does not deliver.
+    #
+    # Measured: 44 completed jobs, each carrying `Builtin.Refusal` with a real
+    # `mean_score` over 150 scored records (0.0067 on the sample job -> 0.67%).
+    #
+    # **IT MEASURES A DIFFERENT POPULATION FROM THE INVOCATION-LOG PATH, and that is why
+    # the source string matters.** The invocation-log refusal rate is guardrail
+    # interventions on PRODUCTION traffic; this is refusals on an EVALUATION DATASET. Both
+    # are honest measurements of "how often did the model decline", and they are not
+    # interchangeable -- a reader shown the eval figure as a production rate would be
+    # misled. `sources[...]` records `bedrock-eval-jobs(N)` so the surface can say which,
+    # and the invocation-log branch still reports its own unmeasured reason rather than
+    # being satisfied by this one.
+    if "refusal" in n:
+        return "refusal_rate"
     return None
 
 
@@ -201,18 +286,75 @@ def _derive_and_publish(region: str) -> None:
     # --- Signal 3: Bedrock invocation-safety telemetry ---
     try:
         inv = GovernInvocationSafetyService(region=region).get_telemetry(days=_INVOCATION_WINDOW_DAYS)
-        if inv.live and inv.completion_calls > 0:
-            refusal = max(0.0, min(100.0, inv.intervention_rate_pct))
-            derived[D.REFUSAL_RATE] = round(refusal, 2)
-            sources[D.REFUSAL_RATE] = "invocation-safety-guardrail_intervened"
 
-            if inv.output_tokens > 0 and inv.total_calls > 0:
-                derived[D.TOKENS_PER_RESPONSE] = round(inv.output_tokens / inv.total_calls, 2)
+        # ══════════════════════════════════════════════════════════════════════════════════
+        # THE TWO DIMENSIONS HAVE DIFFERENT FATES AND THIS BLOCK USED TO COUPLE THEM
+        # ══════════════════════════════════════════════════════════════════════════════════
+        #
+        # It read `if inv.live and inv.completion_calls > 0:` and nested the token metric
+        # inside. `completion_calls` is `Optional[int]` and is **None on this account** --
+        # its own field docstring says so: "None means UNMEASURED, which is what a log group
+        # with content delivery off produces". So `None > 0` raised `TypeError`, the bare
+        # `except` swallowed it, and the cycle logged
+        # `skipped: refusal_rate + tokens_per_response (error)` **every five minutes**.
+        #
+        # TWO COSTS, and the second is the one that mattered:
+        #   1. "(error)" is not a reason. It conflated a crash in our code with an honest
+        #      unmeasured input, so the surface could not say WHY the dimension was blank.
+        #   2. **It lost a metric that WAS measurable.** Measured 2026-11-16 on this
+        #      account: `completion_calls=None` and `intervention_rate_pct=None`, but
+        #      `total_calls=13046` and `output_tokens=2417630` -- both live. So
+        #      `tokens_per_response` was computable the whole time (~185) and was being
+        #      discarded because it sat inside a guard about a different field.
+        #
+        # NO COERCION. `completion_calls or 0` would make "we could not measure" and "there
+        # were zero completion calls" the same value, which is the exact defect this module
+        # exists to prevent. The refusal rate stays UNMEASURED and says why.
+        if not inv.live:
+            skipped.append("refusal_rate + tokens_per_response (no live invocation logs)")
+        else:
+            # --- refusal_rate: needs completion_calls, which needs response BODIES ---
+            #
+            # SILENT IF SIGNAL 1 ALREADY MEASURED IT. Signal 1 (Bedrock eval jobs) now maps
+            # `Builtin.Refusal`, so on this account `refusal_rate` is usually already in
+            # `derived` by the time we get here. Reporting the invocation-log shortfall
+            # anyway put the SAME dimension in both the published list and the skipped list
+            # of one log line -- a surface reading `skipped` would have called a published
+            # metric unmeasured. A per-signal reason is only useful for a dimension that
+            # ends up with NO value.
+            #
+            # The two paths measure different populations (eval dataset vs production
+            # traffic), so this is a precedence choice and not a merge: whichever signal
+            # answered keeps its own `sources` attribution, and the loser stays quiet.
+            if D.REFUSAL_RATE in derived:
+                pass
+            elif inv.completion_calls is None or inv.intervention_rate_pct is None:
+                # Not an error and not a zero. The bodies are not delivered to this log
+                # group, and `stopReason` lives inside the output body, so interventions
+                # cannot be counted at all. Carry the service's own note rather than
+                # inventing a shorter reason.
+                skipped.append(
+                    "refusal_rate (UNMEASURED: guardrail interventions need response "
+                    "bodies, and textDataDeliveryEnabled is off for this log group -- "
+                    "this is not a rate of zero)"
+                )
+            elif inv.completion_calls > 0:
+                refusal = max(0.0, min(100.0, inv.intervention_rate_pct))
+                derived[D.REFUSAL_RATE] = round(refusal, 2)
+                sources[D.REFUSAL_RATE] = "invocation-safety-guardrail_intervened"
+            else:
+                # A MEASURED zero: the log answered and there were no completion calls.
+                skipped.append("refusal_rate (0 completion calls in the window -- measured)")
+
+            # --- tokens_per_response: needs only the two fields that ARE measured ---
+            tokens, calls = inv.output_tokens, inv.total_calls
+            if tokens is None or calls is None:
+                skipped.append("tokens_per_response (UNMEASURED: token sums not recorded)")
+            elif tokens > 0 and calls > 0:
+                derived[D.TOKENS_PER_RESPONSE] = round(tokens / calls, 2)
                 sources[D.TOKENS_PER_RESPONSE] = "invocation-safety-output-tokens"
             else:
-                skipped.append("tokens_per_response (no output-token sums recorded)")
-        else:
-            skipped.append("refusal_rate + tokens_per_response (no live invocation logs)")
+                skipped.append("tokens_per_response (0 tokens or 0 calls -- measured)")
     except Exception as e:  # noqa: BLE001
         logger.info("LLM quality producer: invocation-safety signal skipped: %s", e)
         skipped.append("refusal_rate + tokens_per_response (error)")
@@ -287,4 +429,12 @@ def start_llm_quality_producer() -> None:
             time.sleep(interval)
 
     threading.Thread(target=_loop, daemon=True, name="govern-llm-quality-producer").start()
-    logger.info("LLM quality producer started (interval=%ss)", interval)
+    # The startup delay is logged, not just the interval: it is the only visible evidence
+    # that the sweep-1 collision with core/cache_prewarm.py is being staggered, and a
+    # restart-and-observe check reads exactly this line against "Govern cache pre-warmer
+    # started" to confirm the two first cycles no longer overlap.
+    logger.info(
+        "LLM quality producer started (interval=%ss, first cycle staggered %ss behind boot "
+        "to clear the first Govern cache-prewarm sweep)",
+        interval, _STARTUP_DELAY_S,
+    )

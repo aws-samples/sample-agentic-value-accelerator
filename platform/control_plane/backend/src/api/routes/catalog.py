@@ -18,13 +18,15 @@ view and the individual type-specific pages.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, List
 
 import boto3
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends as RBACDepends
 from pydantic import BaseModel
 
+from core import aws_clients
+from core.aws_paging import paginate_bounded
 from core.config import settings
 from core.rbac import Role, require_role
 from services.deployment_service import DeploymentService
@@ -65,27 +67,24 @@ class CatalogItem(BaseModel):
     registry_record_id: str = ""
 
 
-_control_client = None
-_deploy_svc: Optional[DeploymentService] = None
-
-
 def _control():
-    global _control_client
-    if _control_client is None:
-        _control_client = boto3.client(
-            "bedrock-agentcore-control", region_name=settings.AWS_REGION
-        )
-    return _control_client
+    # process_cached, not a module-level global: the client is built through
+    # core.aws_clients, so under a scoped role it holds assumed credentials STATICALLY
+    # and a process-lifetime memo starts raising ExpiredToken ~50 minutes in.
+    return aws_clients.process_cached(
+        "catalog:agentcore-control",
+        lambda: aws_clients.client("bedrock-agentcore-control", settings.AWS_REGION),
+    )
 
 
 def _svc() -> DeploymentService:
-    global _deploy_svc
-    if _deploy_svc is None:
-        _deploy_svc = DeploymentService(
+    def _build() -> DeploymentService:
+        return DeploymentService(
             table_name=settings.DEPLOYMENTS_TABLE_NAME,
             region=settings.AWS_REGION,
         )
-    return _deploy_svc
+
+    return aws_clients.process_cached("catalog:svc", _build)
 
 
 def _isoformat(v: Any) -> str:
@@ -134,8 +133,12 @@ _RUNTIME_READY_STATUSES = {"READY"}
 _DEPLOYMENT_READY_STATUSES = {"deployed"}
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("", response_model=List[CatalogItem])
-async def list_catalog(_=RBACDepends(require_role(Role.VIEWER))):
+def list_catalog(_=RBACDepends(require_role(Role.VIEWER))):
     """Union of harnesses + agentcore runtimes + deployment records.
 
     Only returns resources in a terminal-ready state — READY for AgentCore
@@ -182,10 +185,43 @@ async def list_catalog(_=RBACDepends(require_role(Role.VIEWER))):
         logger.warning(f"list_harnesses failed for catalog: {e}")
 
     # 2) AgentCore Runtimes (direct — anything created outside AVA lands here too)
+    #
+    # PAGINATED. The bare `list_agent_runtimes()` this replaced returned ONE PAGE at the
+    # service's default size, and that was not a latent risk -- measured against this
+    # account on 2026-11-12 with a boto3 paginator, the default page is **10** and the
+    # true count is **31**. So this catalog was silently publishing a third of the
+    # runtimes, with no note and no caveat: a runtime on page 2 or 3 simply did not exist
+    # as far as the deploy catalog was concerned. Same defect as the recorded CLI
+    # `--query` instance (10 of 31) and `describe_deliveries` (10 of 90).
+    #
+    # `truncated` / `timed_out` are logged rather than published because `CatalogResponse`
+    # has no caveat field; an incomplete catalog is at least now visible in the logs
+    # instead of nowhere. Giving this response an honest-degrade triple is a wider change
+    # than a pagination fix and is deliberately not bundled here.
+    # `paginate_bounded` returns `failed=True` rather than raising, so the `except
+    # ClientError` below no longer sees a list failure -- it is checked explicitly. The
+    # result key is `agentRuntimes`, verified against this account on 2026-11-12 (the page
+    # keys are exactly `{'agentRuntimes', 'nextToken'}`). The replaced code also read a
+    # fallback `agentRuntimeSummaries` key "across SDK versions"; the installed boto3
+    # emits neither that key nor a paginator shape containing it, so the fallback was
+    # dead -- but if a future SDK reintroduces it this becomes an empty list, not an
+    # error, which is why the empty case is logged below.
     try:
-        resp = _control().list_agent_runtimes()
+        runtimes = paginate_bounded(
+            _control(), "list_agent_runtimes", "agentRuntimes",
+        )
+        if runtimes.failed:
+            logger.warning("list_agent_runtimes failed for catalog: %s", runtimes.error)
+        elif runtimes.truncated or runtimes.timed_out:
+            logger.warning(
+                "catalog: agent runtime walk incomplete (truncated=%s timed_out=%s, %d collected) — "
+                "the catalog below is a FLOOR, not the estate",
+                runtimes.truncated, runtimes.timed_out, len(runtimes.items),
+            )
+        elif not runtimes.items:
+            logger.info("catalog: list_agent_runtimes returned no runtimes under result key 'agentRuntimes'")
         harness_ids_seen = {i.id for i in items if i.type == "harness"}
-        for r in resp.get("agentRuntimes", []) or resp.get("agentRuntimeSummaries", []):
+        for r in runtimes.items:
             status = str(r.get("status") or "")
             if status not in _RUNTIME_READY_STATUSES:
                 continue

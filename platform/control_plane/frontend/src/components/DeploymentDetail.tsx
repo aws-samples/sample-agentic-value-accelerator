@@ -607,7 +607,11 @@ export default function DeploymentDetail() {
                   ],
                   ['IaC Type', deployment.iac_type],
                   ['Framework', deployment.framework_id || '—'],
-                  ['AWS Account', deployment.aws_account],
+                  // Masked by the backend to `************`. `??` not `||`: a masked
+                  // value is a MEASURED account and must not fall through to the
+                  // placeholder. Only `null` — the record never resolved an account —
+                  // gets the dash.
+                  ['AWS Account', deployment.aws_account ?? '—'],
                   ['Region', deployment.aws_region],
                   ['Created by', deployment.created_by],
                 ].map(([label, value]) => (

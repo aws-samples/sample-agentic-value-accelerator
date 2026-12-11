@@ -60,6 +60,7 @@ from pydantic import BaseModel, Field
 
 from core.security_utils import mask_account_id
 from core.ttl_cache import get_or_load
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +147,7 @@ class GovernTrustedAdvisorService:
         self.region = _SUPPORT_REGION
 
     def _client(self):
-        return boto3.client("support", region_name=self.region)
+        return aws_clients.client("support", self.region)
 
     def get_summary(self) -> TrustedAdvisorSummaryResponse:
         result, cached_at = get_or_load(

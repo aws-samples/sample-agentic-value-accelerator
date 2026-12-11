@@ -1,18 +1,37 @@
 /**
- * useIncidents - Hooks for incident management with live data
+ * useIncidents - Hooks for incident management, backed only by real sources
  *
  * Provides:
- * - useIncidents(filters) - List incidents with optional filters
+ * - useIncidents(filters) - List incidents from the operations store
  * - useIncidentDetail(id) - Get incident detail for drawer
- * - useIncidentMutations() - Create, update, and action mutations with optimistic updates
+ * - useIncidentMutations() - Create, update, and action mutations (optimistic, ROLLED BACK on failure)
  * - useOpsMetrics() - MTTR, MTTA, and other operational KPIs
+ * - useAgentRuntimeNames() - real AgentCore runtime names for agent tagging
+ * - useOwnerTags() - real owner tag values from the AI-estate tag scan
  *
- * All hooks gracefully fall back to mock data when the backend is unavailable.
+ * NOTHING HERE FALLS BACK TO MOCK DATA. The header used to promise the opposite
+ * ("All hooks gracefully fall back to mock data when the backend is unavailable"),
+ * and `useOpsMetrics` honoured it by computing MTTR/MTTA/open counts over ten
+ * hardcoded incidents. A store that is unreachable produces no measurement, not a
+ * plausible one; a store that is reachable and empty produces a measured zero.
+ * Those two states are distinguishable here (`isLive` / `live`) and callers must
+ * keep them distinguishable on screen.
+ *
+ * OPTIMISTIC UPDATES ARE PROVISIONAL, NOT AUTHORITATIVE
+ * -----------------------------------------------------
+ * Every mutation writes the change into the caller's list before the request lands
+ * so the UI does not stall. If the request then FAILS, the optimistic row is rolled
+ * back and `error` is set. It used to be kept ("user can still work with it"), which
+ * left an incident that existed in no store rendering in the Kanban board under the
+ * list's green Live badge, until the 30s poll silently deleted it. A write that did
+ * not persist has to look like a write that did not persist.
  */
 
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   governOperationsApi,
+  governAgentCoreApi,
+  governResourceTagsApi,
   type Incident,
   type IncidentFilters,
   type IncidentSeverity,
@@ -21,300 +40,29 @@ import {
   type UpdateIncidentRequest,
   type AddTimelineEventRequest,
   type OperationsMetricsSummary,
+  type AwsAgentRuntimeMetricsResponse,
+  type AwsGovernanceResourceTagsResponse,
 } from '../../../api/client';
 
 // Re-export types for convenience
 export type { Incident, IncidentFilters, IncidentSeverity, IncidentStatus };
 
 // ============================================================================
-// Mock Data - Used as fallback when backend is unavailable
+// Removed: the ten-incident mock catalog
+//
+// This file used to carry RAW_MOCK_INCIDENTS (ten fully-written FSI incidents,
+// complete with owners "John Smith"/"Sarah Chen", agents "trading-order-agent" and
+// runbook ids "RB-TRADING-001") plus reseedIncidentDates(), which shifted their
+// August-2024 timestamps forward so they would read as current.
+//
+// Every one of those was invented. None of the agents exists in the AgentCore fleet,
+// none of the runbook ids exists in the SSM document catalog, and none of the owners
+// corresponds to an owner tag on this account. They were never shown in the board or
+// the table (useIncidents starts empty), but useOpsMetrics silently averaged them into
+// MTTR/MTTA and counted them for "Open Incidents" and "This Month" whenever the live
+// operations metrics summary was not live. Deleted outright: there is no honest use for
+// a fabricated incident in a metric.
 // ============================================================================
-
-const RAW_MOCK_INCIDENTS: Incident[] = [
-  {
-    id: 'INC-2024-001',
-    title: 'Critical latency spike in trading order execution',
-    description: 'Trading order agent experiencing 5x latency increase. Orders taking 2.5s vs normal 500ms. Customer complaints increasing.',
-    severity: 'Critical',
-    status: 'Investigating',
-    owner: 'John Smith',
-    createdAt: '2024-08-11T08:15:00Z',
-    updatedAt: '2024-08-11T09:30:00Z',
-    acknowledgedAt: '2024-08-11T08:18:00Z',
-    affectedAgents: ['trading-order-agent', 'market-data-agent'],
-    relatedAlerts: ['ALT-4521', 'ALT-4523'],
-    runbooksExecuted: ['RB-TRADING-001'],
-    linkedAlertId: 'ALT-4521',
-    timeline: [
-      { id: 't1', timestamp: '2024-08-11T08:15:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: Trading latency threshold exceeded' },
-      { id: 't2', timestamp: '2024-08-11T08:16:00Z', type: 'status_change', actor: 'System', description: 'Incident auto-created from alert ALT-4521' },
-      { id: 't3', timestamp: '2024-08-11T08:18:00Z', type: 'action', actor: 'John Smith', description: 'Incident acknowledged' },
-      { id: 't4', timestamp: '2024-08-11T08:25:00Z', type: 'status_change', actor: 'John Smith', description: 'Status changed to Triaging' },
-      { id: 't5', timestamp: '2024-08-11T08:45:00Z', type: 'action', actor: 'John Smith', description: 'Executed runbook RB-TRADING-001' },
-      { id: 't6', timestamp: '2024-08-11T09:00:00Z', type: 'status_change', actor: 'John Smith', description: 'Status changed to Investigating' },
-      { id: 't7', timestamp: '2024-08-11T09:15:00Z', type: 'comment', actor: 'Sarah Chen', description: 'Identified potential issue with market data feed connection pooling' },
-    ],
-    communicationLog: [
-      { channel: 'pagerduty', timestamp: '2024-08-11T08:15:00Z', message: 'Page sent to on-call: Trading Operations' },
-      { channel: 'slack', timestamp: '2024-08-11T08:20:00Z', message: 'Incident bridge opened in #trading-incidents' },
-    ],
-  },
-  {
-    id: 'INC-2024-002',
-    title: 'KYC verification timeouts for new customer onboarding',
-    description: 'KYC agent failing to complete verifications within SLA. 40% of requests timing out after 30s.',
-    severity: 'High',
-    status: 'Identified',
-    owner: 'Sarah Chen',
-    createdAt: '2024-08-11T07:00:00Z',
-    updatedAt: '2024-08-11T10:00:00Z',
-    acknowledgedAt: '2024-08-11T07:05:00Z',
-    affectedAgents: ['kyc-verification-agent'],
-    relatedAlerts: ['ALT-4518'],
-    runbooksExecuted: ['RB-KYC-002', 'RB-KYC-003'],
-    linkedAlertId: 'ALT-4518',
-    timeline: [
-      { id: 't1', timestamp: '2024-08-11T07:00:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: KYC timeout rate exceeded 30%' },
-      { id: 't2', timestamp: '2024-08-11T07:05:00Z', type: 'action', actor: 'Sarah Chen', description: 'Incident acknowledged' },
-      { id: 't3', timestamp: '2024-08-11T08:00:00Z', type: 'status_change', actor: 'Sarah Chen', description: 'Status changed to Investigating' },
-      { id: 't4', timestamp: '2024-08-11T09:30:00Z', type: 'comment', actor: 'Sarah Chen', description: 'Root cause identified: Third-party identity verification API rate limiting' },
-      { id: 't5', timestamp: '2024-08-11T10:00:00Z', type: 'status_change', actor: 'Sarah Chen', description: 'Status changed to Identified' },
-    ],
-    communicationLog: [
-      { channel: 'slack', timestamp: '2024-08-11T07:10:00Z', message: 'Customer ops team notified of potential delays' },
-    ],
-  },
-  {
-    id: 'INC-2024-003',
-    title: 'Fraud detection false positive rate spike',
-    description: 'Fraud agent blocking 15% of legitimate transactions vs baseline 2%. Customer complaints escalating.',
-    severity: 'High',
-    status: 'Monitoring',
-    owner: 'Mike Johnson',
-    createdAt: '2024-08-10T14:00:00Z',
-    updatedAt: '2024-08-11T06:00:00Z',
-    acknowledgedAt: '2024-08-10T14:10:00Z',
-    affectedAgents: ['fraud-detection-agent', 'risk-assessment-agent'],
-    relatedAlerts: ['ALT-4510', 'ALT-4512'],
-    runbooksExecuted: ['RB-FRAUD-001'],
-    timeline: [
-      { id: 't1', timestamp: '2024-08-10T14:00:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: Fraud false positive rate threshold exceeded' },
-      { id: 't2', timestamp: '2024-08-10T14:10:00Z', type: 'action', actor: 'Mike Johnson', description: 'Incident acknowledged' },
-      { id: 't3', timestamp: '2024-08-10T16:00:00Z', type: 'comment', actor: 'Mike Johnson', description: 'Model drift detected in fraud detection model' },
-      { id: 't4', timestamp: '2024-08-10T18:00:00Z', type: 'action', actor: 'Mike Johnson', description: 'Rolled back to previous model version' },
-      { id: 't5', timestamp: '2024-08-11T06:00:00Z', type: 'status_change', actor: 'Mike Johnson', description: 'Status changed to Monitoring - false positive rate normalizing' },
-    ],
-    communicationLog: [
-      { channel: 'pagerduty', timestamp: '2024-08-10T14:00:00Z', message: 'Page sent to on-call: Fraud Operations' },
-      { channel: 'slack', timestamp: '2024-08-10T14:15:00Z', message: 'Customer service team briefed on blocked transaction handling' },
-      { channel: 'email', timestamp: '2024-08-10T15:00:00Z', message: 'Executive update sent on fraud detection issue' },
-    ],
-  },
-  {
-    id: 'INC-2024-004',
-    title: 'AML screening backlog exceeding 4-hour SLA',
-    description: 'AML agent processing queue backed up. 2,500 transactions pending review vs normal 200.',
-    severity: 'Medium',
-    status: 'Triaging',
-    owner: 'Emily Davis',
-    createdAt: '2024-08-11T10:00:00Z',
-    updatedAt: '2024-08-11T10:30:00Z',
-    acknowledgedAt: '2024-08-11T10:15:00Z',
-    affectedAgents: ['aml-screening-agent'],
-    relatedAlerts: ['ALT-4525'],
-    runbooksExecuted: [],
-    linkedAlertId: 'ALT-4525',
-    timeline: [
-      { id: 't1', timestamp: '2024-08-11T10:00:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: AML queue depth exceeded threshold' },
-      { id: 't2', timestamp: '2024-08-11T10:15:00Z', type: 'action', actor: 'Emily Davis', description: 'Incident acknowledged' },
-      { id: 't3', timestamp: '2024-08-11T10:30:00Z', type: 'status_change', actor: 'Emily Davis', description: 'Status changed to Triaging' },
-    ],
-    communicationLog: [
-      { channel: 'slack', timestamp: '2024-08-11T10:20:00Z', message: 'Compliance team notified of potential SLA breach' },
-    ],
-  },
-  {
-    id: 'INC-2024-005',
-    title: 'Portfolio rebalancing agent making suboptimal allocations',
-    description: 'Agent recommending allocations outside risk tolerance bands for 12% of portfolios.',
-    severity: 'Medium',
-    status: 'New',
-    owner: 'Alex Kumar',
-    createdAt: '2024-08-11T11:00:00Z',
-    updatedAt: '2024-08-11T11:00:00Z',
-    affectedAgents: ['portfolio-rebalance-agent', 'risk-assessment-agent'],
-    relatedAlerts: ['ALT-4528'],
-    runbooksExecuted: [],
-    linkedAlertId: 'ALT-4528',
-    timeline: [
-      { id: 't1', timestamp: '2024-08-11T11:00:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: Portfolio allocation drift detected' },
-    ],
-    communicationLog: [],
-  },
-  {
-    id: 'INC-2024-006',
-    title: 'Credit scoring model latency degradation',
-    description: 'Credit scoring responses 3x slower than baseline. Impacting loan application processing.',
-    severity: 'Medium',
-    status: 'Investigating',
-    owner: 'Rachel Wong',
-    createdAt: '2024-08-11T09:00:00Z',
-    updatedAt: '2024-08-11T10:45:00Z',
-    acknowledgedAt: '2024-08-11T09:10:00Z',
-    affectedAgents: ['credit-scoring-agent'],
-    relatedAlerts: ['ALT-4520'],
-    runbooksExecuted: ['RB-CREDIT-001'],
-    timeline: [
-      { id: 't1', timestamp: '2024-08-11T09:00:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: Credit scoring latency threshold exceeded' },
-      { id: 't2', timestamp: '2024-08-11T09:10:00Z', type: 'action', actor: 'Rachel Wong', description: 'Incident acknowledged' },
-      { id: 't3', timestamp: '2024-08-11T09:30:00Z', type: 'status_change', actor: 'Rachel Wong', description: 'Status changed to Investigating' },
-      { id: 't4', timestamp: '2024-08-11T10:00:00Z', type: 'action', actor: 'Rachel Wong', description: 'Executed runbook RB-CREDIT-001' },
-    ],
-    communicationLog: [
-      { channel: 'slack', timestamp: '2024-08-11T09:15:00Z', message: 'Lending ops team notified of potential delays' },
-    ],
-  },
-  {
-    id: 'INC-2024-007',
-    title: 'Customer service agent response quality degradation',
-    description: 'Customer service agent showing 25% decrease in CSAT scores. Escalation rate up 40%.',
-    severity: 'Low',
-    status: 'Resolved',
-    owner: 'John Smith',
-    createdAt: '2024-08-09T14:00:00Z',
-    updatedAt: '2024-08-10T10:00:00Z',
-    acknowledgedAt: '2024-08-09T14:15:00Z',
-    resolvedAt: '2024-08-10T10:00:00Z',
-    affectedAgents: ['customer-service-agent'],
-    relatedAlerts: ['ALT-4505'],
-    runbooksExecuted: ['RB-CS-001'],
-    postmortemId: 'PM-2024-003',
-    timeline: [
-      { id: 't1', timestamp: '2024-08-09T14:00:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: CSAT score drop detected' },
-      { id: 't2', timestamp: '2024-08-09T14:15:00Z', type: 'action', actor: 'John Smith', description: 'Incident acknowledged' },
-      { id: 't3', timestamp: '2024-08-09T16:00:00Z', type: 'comment', actor: 'John Smith', description: 'Identified knowledge base update causing confusion' },
-      { id: 't4', timestamp: '2024-08-09T18:00:00Z', type: 'action', actor: 'John Smith', description: 'Knowledge base rollback initiated' },
-      { id: 't5', timestamp: '2024-08-10T10:00:00Z', type: 'status_change', actor: 'John Smith', description: 'Incident resolved - CSAT scores returning to normal' },
-    ],
-    communicationLog: [
-      { channel: 'slack', timestamp: '2024-08-09T14:20:00Z', message: 'CS leadership briefed on quality issue' },
-    ],
-    resolutionNotes: 'Root cause was a recent knowledge base update that introduced conflicting information. Rolled back to previous version and scheduled review of update process.',
-  },
-  {
-    id: 'INC-2024-008',
-    title: 'Market data feed intermittent disconnections',
-    description: 'Market data agent losing connection to primary feed every 5-10 minutes. Failover to backup working.',
-    severity: 'Low',
-    status: 'Resolved',
-    owner: 'Sarah Chen',
-    createdAt: '2024-08-08T09:00:00Z',
-    updatedAt: '2024-08-08T15:00:00Z',
-    acknowledgedAt: '2024-08-08T09:10:00Z',
-    resolvedAt: '2024-08-08T15:00:00Z',
-    affectedAgents: ['market-data-agent', 'trading-order-agent'],
-    relatedAlerts: ['ALT-4490'],
-    runbooksExecuted: ['RB-MARKET-001'],
-    postmortemId: 'PM-2024-002',
-    timeline: [
-      { id: 't1', timestamp: '2024-08-08T09:00:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: Market data feed disconnection' },
-      { id: 't2', timestamp: '2024-08-08T09:10:00Z', type: 'action', actor: 'Sarah Chen', description: 'Incident acknowledged' },
-      { id: 't3', timestamp: '2024-08-08T12:00:00Z', type: 'comment', actor: 'Sarah Chen', description: 'Network team identified firewall rule issue' },
-      { id: 't4', timestamp: '2024-08-08T15:00:00Z', type: 'status_change', actor: 'Sarah Chen', description: 'Incident resolved - firewall rule corrected' },
-    ],
-    communicationLog: [
-      { channel: 'slack', timestamp: '2024-08-08T09:15:00Z', message: 'Trading desk notified of potential data delays' },
-    ],
-    resolutionNotes: 'Firewall rule change during maintenance window caused intermittent drops. Rule reverted and change process updated.',
-  },
-  {
-    id: 'INC-2024-009',
-    title: 'Compliance monitor missing regulatory deadline alerts',
-    description: 'Compliance agent failed to trigger alerts for 3 upcoming regulatory filing deadlines.',
-    severity: 'High',
-    status: 'New',
-    owner: 'Emily Davis',
-    createdAt: '2024-08-11T11:30:00Z',
-    updatedAt: '2024-08-11T11:30:00Z',
-    affectedAgents: ['compliance-monitor-agent'],
-    relatedAlerts: ['ALT-4530'],
-    runbooksExecuted: [],
-    linkedAlertId: 'ALT-4530',
-    timeline: [
-      { id: 't1', timestamp: '2024-08-11T11:30:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: Compliance deadline tracking gap detected' },
-    ],
-    communicationLog: [],
-  },
-  {
-    id: 'INC-2024-010',
-    title: 'Risk assessment model returning stale data',
-    description: 'Risk agent using cached market data from 24 hours ago for VaR calculations.',
-    severity: 'Critical',
-    status: 'Triaging',
-    owner: 'Alex Kumar',
-    createdAt: '2024-08-11T11:45:00Z',
-    updatedAt: '2024-08-11T12:00:00Z',
-    acknowledgedAt: '2024-08-11T11:50:00Z',
-    affectedAgents: ['risk-assessment-agent', 'portfolio-rebalance-agent'],
-    relatedAlerts: ['ALT-4532'],
-    runbooksExecuted: [],
-    linkedAlertId: 'ALT-4532',
-    timeline: [
-      { id: 't1', timestamp: '2024-08-11T11:45:00Z', type: 'alert', actor: 'System', description: 'Alert triggered: Risk data staleness detected' },
-      { id: 't2', timestamp: '2024-08-11T11:50:00Z', type: 'action', actor: 'Alex Kumar', description: 'Incident acknowledged' },
-      { id: 't3', timestamp: '2024-08-11T12:00:00Z', type: 'status_change', actor: 'Alex Kumar', description: 'Status changed to Triaging' },
-    ],
-    communicationLog: [
-      { channel: 'pagerduty', timestamp: '2024-08-11T11:45:00Z', message: 'Page sent to on-call: Risk Operations' },
-      { channel: 'slack', timestamp: '2024-08-11T11:55:00Z', message: 'Trading halted for affected portfolios pending investigation' },
-    ],
-  },
-];
-
-/**
- * Reseed the mock incident timestamps relative to load time.
- *
- * The literals above use a fixed reference window (August 2024). Left as-is,
- * every "open" incident would render a ~2-year duration and the "This Month"
- * KPI would always be 0. We shift every timestamp forward by a fixed delta so
- * the most recent event lands a few minutes before "now", which keeps
- * durations and month-based counts plausible regardless of the current date.
- * The internal spacing between events (and therefore MTTR/MTTD) is preserved.
- */
-function reseedIncidentDates(incidents: Incident[]): Incident[] {
-  const timestamps: number[] = [];
-  const collect = (iso?: string) => {
-    if (!iso) return;
-    const t = Date.parse(iso);
-    if (!Number.isNaN(t)) timestamps.push(t);
-  };
-  incidents.forEach(inc => {
-    collect(inc.createdAt);
-    collect(inc.updatedAt);
-    collect(inc.acknowledgedAt);
-    collect(inc.resolvedAt);
-    inc.timeline.forEach(t => collect(t.timestamp));
-    inc.communicationLog.forEach(c => collect(c.timestamp));
-  });
-  if (timestamps.length === 0) return incidents;
-
-  // Anchor the newest event ~5 minutes in the past so nothing is future-dated.
-  const shiftMs = Date.now() - Math.max(...timestamps) - 5 * 60_000;
-  const shift = (iso: string): string => new Date(Date.parse(iso) + shiftMs).toISOString();
-  const shiftOpt = (iso?: string): string | undefined => (iso ? shift(iso) : undefined);
-
-  return incidents.map(inc => ({
-    ...inc,
-    createdAt: shift(inc.createdAt),
-    updatedAt: shift(inc.updatedAt),
-    acknowledgedAt: shiftOpt(inc.acknowledgedAt),
-    resolvedAt: shiftOpt(inc.resolvedAt),
-    timeline: inc.timeline.map(t => ({ ...t, timestamp: shift(t.timestamp) })),
-    communicationLog: inc.communicationLog.map(c => ({ ...c, timestamp: shift(c.timestamp) })),
-  }));
-}
-
-const MOCK_INCIDENTS: Incident[] = reseedIncidentDates(RAW_MOCK_INCIDENTS);
 
 // ============================================================================
 // useIncidents - List incidents with filters
@@ -388,7 +136,10 @@ export function useIncidents(filters?: IncidentFilters, pollIntervalMs = 30_000)
           setTotal(0);
           setIsLive(false);
           setSource('offline (operations store unavailable)');
-          setError(null);
+          // This used to `setError(null)`, which made an unreachable store
+          // indistinguishable from a store holding zero incidents. They are opposite
+          // readings: one is "no measurement", the other is a measured zero.
+          setError(err instanceof Error ? err.message : 'Operations incident store unreachable');
         }
       } finally {
         if (mounted) setLoading(false);
@@ -493,17 +244,68 @@ export function useIncidentDetail(id: string | null): UseIncidentDetailResult {
 
 // ============================================================================
 // useIncidentMutations - Create, update, and action mutations
+//
+// OPTIMISTIC, THEN RECONCILED. Every mutation patches the caller's list before the
+// request lands so the UI does not stall, and then either commits the store's
+// authoritative record or UNDOES the patch. Keeping a failed write on screen was the
+// worst defect in this file: see the file header.
 // ============================================================================
+
+/** What the caller lends this hook: a React setState-style updater over the list. */
+type OptimisticUpdater = (updater: (incidents: Incident[]) => Incident[]) => void;
+
+/**
+ * Marker the API client puts in its rejection message when a timeline event WAS
+ * written but the follow-up re-read of the incident failed. See
+ * `governOperationsApi.addTimelineEvent`: "Timeline event WAS recorded on incident
+ * <id>, but re-reading the incident failed".
+ *
+ * That rejection is NOT "nothing happened", so it is the one failure that must not
+ * discard the optimistic patch — discarding it would erase an event the store is
+ * holding. It still reports, with different words.
+ */
+const WRITE_LANDED_MARKER = 'WAS recorded';
+
+function writeLanded(err: unknown): boolean {
+  return err instanceof Error && err.message.includes(WRITE_LANDED_MARKER);
+}
+
+/**
+ * Operator-facing description of a failed write.
+ *
+ * Says explicitly whether anything was saved, because that is the question the screen
+ * was previously answering wrongly by simply leaving the change in place.
+ */
+function failureMessage(action: string, err: unknown): string {
+  const detail = err instanceof Error ? err.message : String(err);
+  if (writeLanded(err)) {
+    return `${action}: the write reached the operations store, but re-reading the incident failed, so what is on screen is unconfirmed. ${detail}`;
+  }
+  return `${action} failed — nothing was saved to the operations store. ${detail}`;
+}
+
+/** Replace one incident with the store's authoritative record. */
+function commitIncident(
+  onOptimisticUpdate: OptimisticUpdater | undefined,
+  id: string,
+  stored: Incident,
+): void {
+  onOptimisticUpdate?.(incidents => incidents.map(inc => (inc.id === id ? stored : inc)));
+}
 
 export interface UseIncidentMutationsResult {
   /** Creating incident in progress */
   creating: boolean;
   /** Updating incident in progress */
   updating: boolean;
-  /** Error from last mutation */
+  /**
+   * Message from the last failed mutation, or null. Always says whether anything was
+   * persisted. Callers MUST render this — it is the only signal that the change they
+   * just watched appear on screen has been taken back off it.
+   */
   error: string | null;
 
-  /** Create a new incident */
+  /** Create a new incident. Resolves to null when the store rejected the write. */
   createIncident: (req: CreateIncidentRequest) => Promise<Incident | null>;
 
   /** Update an existing incident */
@@ -515,16 +317,21 @@ export interface UseIncidentMutationsResult {
   /** Acknowledge an incident */
   acknowledge: (id: string) => Promise<Incident | null>;
 
-  /** Escalate an incident */
-  escalate: (id: string) => Promise<Incident | null>;
+  /**
+   * Escalate an incident one severity step.
+   *
+   * `currentSeverity` is required: severity is a real store column, so escalation
+   * PATCHes it, and the caller is the only one holding the row to bump from.
+   */
+  escalate: (id: string, currentSeverity: IncidentSeverity) => Promise<Incident | null>;
 
   /** Resolve an incident */
   resolve: (id: string, resolutionNotes?: string) => Promise<Incident | null>;
 
-  /** Run a runbook */
+  /** Record a runbook execution against an incident (records a timeline event) */
   runRunbook: (id: string, runbookId: string) => Promise<Incident | null>;
 
-  /** Create a postmortem */
+  /** Record that a postmortem is required (records a timeline event) */
   createPostmortem: (id: string) => Promise<Incident | null>;
 
   /** Clear error */
@@ -533,14 +340,22 @@ export interface UseIncidentMutationsResult {
 
 export function useIncidentMutations(
   /** Optional callback to update local incidents state for optimistic updates */
-  onOptimisticUpdate?: (updater: (incidents: Incident[]) => Incident[]) => void
+  onOptimisticUpdate?: OptimisticUpdater,
+  /**
+   * Re-read the list from the operations store. Called after EVERY failed write.
+   *
+   * This is the rollback, and it is deliberately not a snapshot-and-restore.
+   * `onOptimisticUpdate` is a React setState updater and React does not run an updater
+   * synchronously — it queues it for the next render — so a "previous row" captured
+   * inside one is still uncaptured when the request comes back. Re-reading the store is
+   * also the stronger guarantee: after a failed write, the only honest content on screen
+   * is whatever the store actually holds.
+   */
+  onReconcile?: () => void,
 ): UseIncidentMutationsResult {
   const [creating, setCreating] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // Counter for generating mock IDs
-  const mockIdCounter = useRef(100);
 
   const clearError = useCallback(() => setError(null), []);
 
@@ -553,26 +368,61 @@ export function useIncidentMutations(
     description,
   });
 
+  /** Patch one incident in the caller's list. */
+  const patchIncident = useCallback((id: string, patch: (inc: Incident) => Incident) => {
+    onOptimisticUpdate?.(incidents => incidents.map(inc => (inc.id === id ? patch(inc) : inc)));
+  }, [onOptimisticUpdate]);
+
+  /**
+   * Undo an optimistic patch after a failed write by re-reading the store.
+   *
+   * Nothing is inferred about what the row used to be. The store is asked.
+   */
+  const rollback = useCallback((action: string, err: unknown) => {
+    console.warn(`${action} failed against the operations store:`, err);
+    setError(failureMessage(action, err));
+    onReconcile?.();
+  }, [onReconcile]);
+
   const createIncident = useCallback(async (req: CreateIncidentRequest): Promise<Incident | null> => {
     setCreating(true);
     setError(null);
 
-    // Optimistic update - create local incident immediately
+    // Provisional id. This was `INC-2024-<counter>` — exactly the shape the operations
+    // store issues — so a row that had been saved nowhere was indistinguishable from one
+    // the store had accepted. PENDING-* cannot be read as a store id, and it only lives
+    // long enough to be swapped for the real record or removed.
+    const provisionalId = `PENDING-${Date.now().toString(36)}`;
+    const now = new Date().toISOString();
+
     const optimisticIncident: Incident = {
-      id: `INC-2024-${String(mockIdCounter.current++).padStart(3, '0')}`,
+      id: provisionalId,
       title: req.title,
       description: req.description,
       severity: req.severity,
       status: 'New',
       owner: req.owner,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: now,
+      updatedAt: now,
       affectedAgents: req.affectedAgents || [],
-      relatedAlerts: req.linkedAlertId ? [req.linkedAlertId] : [],
+      // The operations store has no alert-linkage column: `linked_alert_id` is dropped on
+      // the way out and never comes back (see IncidentCreateRequest). Seeding
+      // relatedAlerts/linkedAlertId here produced a link that vanished on the next poll.
+      relatedAlerts: [],
+      // Nor a runbook-execution or postmortem column. Left empty rather than pre-filled.
       runbooksExecuted: [],
-      linkedAlertId: req.linkedAlertId,
       timeline: [createTimelineEntry('status_change', 'Incident created')],
       communicationLog: [],
+      // The tags this request is SENDING, so the optimistic row and the stored row agree.
+      //
+      // This was a flat `[]` when nothing could set tags. Now the Create Incident form can
+      // record an EU AI Act Article 73 determination as `eu-ai-act-73:<limb>`, and the
+      // store persists it (`tags` is on the backend's IncidentBase). Echoing it here means
+      // the Art. 73 column does not blink empty for one poll on a row the operator just
+      // classified. `?? []` keeps the old meaning when the caller sent none — and `[]` is
+      // still NOT a claim that the row is not seeded; only a row that came BACK from the
+      // store can answer that, and this one has not been there.
+      tags: req.tags ?? [],
     };
 
     if (onOptimisticUpdate) {
@@ -587,53 +437,42 @@ export function useIncidentMutations(
         severity: req.severity,
         owner: req.owner,
         affected_agents: req.affectedAgents,
-        linked_alert_id: req.linkedAlertId,
+        tags: req.tags,
       });
-      if (response.success) {
-        // Update with real incident data
-        if (onOptimisticUpdate) {
-          onOptimisticUpdate(incidents =>
-            incidents.map(i => i.id === optimisticIncident.id ? response.incident : i)
-          );
-        }
-        return response.incident;
-      } else {
-        throw new Error(response.message);
-      }
+      // `success` is a `true` literal on IncidentMutationResponse — failure is a rejection,
+      // never `success: false` — so reaching here means the store holds the incident.
+      commitIncident(onOptimisticUpdate, provisionalId, response.incident);
+      return response.incident;
     } catch (err) {
-      // Keep the optimistic update since API failed - user can still work with it
-      console.warn('Failed to create incident via API, keeping local version:', err);
-      return optimisticIncident;
+      // WAS: "Keep the optimistic update since API failed - user can still work with it",
+      // returning `optimisticIncident` as though it had been created. The unsaved row then
+      // rendered in the Kanban board under the incident list's green Live badge and was
+      // silently deleted by the 30s poll in useIncidents. Remove it by its provisional id
+      // (exact, and immediate) and then reconcile with the store.
+      onOptimisticUpdate?.(incidents => incidents.filter(i => i.id !== provisionalId));
+      rollback('Create incident', err);
+      return null;
     } finally {
       setCreating(false);
     }
-  }, [onOptimisticUpdate]);
+  }, [onOptimisticUpdate, rollback]);
 
   const updateIncident = useCallback(async (id: string, req: UpdateIncidentRequest): Promise<Incident | null> => {
     setUpdating(true);
     setError(null);
 
-    // Optimistic update
-    if (onOptimisticUpdate) {
-      onOptimisticUpdate(incidents =>
-        incidents.map(inc => {
-          if (inc.id !== id) return inc;
-          const now = new Date().toISOString();
-          const updates: Partial<Incident> = {
-            ...req,
-            updatedAt: now,
-          };
-          if (req.status === 'Resolved') {
-            updates.resolvedAt = now;
-          }
-          const newTimeline = [...inc.timeline];
-          if (req.status) {
-            newTimeline.push(createTimelineEntry('status_change', `Status changed to ${req.status}`));
-          }
-          return { ...inc, ...updates, timeline: newTimeline };
-        })
-      );
-    }
+    patchIncident(id, inc => {
+      const now = new Date().toISOString();
+      const updates: Partial<Incident> = { ...req, updatedAt: now };
+      if (req.status === 'Resolved') {
+        updates.resolvedAt = now;
+      }
+      const newTimeline = [...inc.timeline];
+      if (req.status) {
+        newTimeline.push(createTimelineEntry('status_change', `Status changed to ${req.status}`));
+      }
+      return { ...inc, ...updates, timeline: newTimeline };
+    });
 
     try {
       // camelCase UpdateIncidentRequest → snake_case IncidentUpdateRequest for the ops store.
@@ -642,64 +481,54 @@ export function useIncidentMutations(
         severity: req.severity,
         owner: req.owner,
         resolution_notes: req.resolutionNotes,
+        // Forwarded so the Art. 73 `eu-ai-act-73-reported` tag has a write path at all.
+        // The backend REPLACES the whole array, so callers send existing + new; see
+        // IncidentUpdateRequest.tags in api/client.ts.
+        tags: req.tags,
       });
-      if (response.success) {
-        if (onOptimisticUpdate) {
-          onOptimisticUpdate(incidents =>
-            incidents.map(i => i.id === id ? response.incident : i)
-          );
-        }
-        return response.incident;
-      } else {
-        throw new Error(response.message);
-      }
+      commitIncident(onOptimisticUpdate, id, response.incident);
+      return response.incident;
     } catch (err) {
-      console.warn('Failed to update incident via API, keeping local version:', err);
+      // WAS: keep the optimistic patch, return null, log to the console. The row then
+      // showed a status / severity / owner the store never took, under the list's Live
+      // badge, until the poll reverted it with no explanation.
+      rollback('Update incident', err);
       return null;
     } finally {
       setUpdating(false);
     }
-  }, [onOptimisticUpdate]);
+  }, [onOptimisticUpdate, patchIncident, rollback]);
 
   const addTimelineEvent = useCallback(async (id: string, req: AddTimelineEventRequest): Promise<Incident | null> => {
     setUpdating(true);
     setError(null);
 
-    // Optimistic update
-    if (onOptimisticUpdate) {
-      onOptimisticUpdate(incidents =>
-        incidents.map(inc => {
-          if (inc.id !== id) return inc;
-          const now = new Date().toISOString();
-          return {
-            ...inc,
-            updatedAt: now,
-            timeline: [...inc.timeline, createTimelineEntry(req.type, req.description, req.actor)],
-          };
-        })
-      );
-    }
+    patchIncident(id, inc => ({
+      ...inc,
+      updatedAt: new Date().toISOString(),
+      timeline: [...inc.timeline, createTimelineEntry(req.type, req.description, req.actor)],
+    }));
 
     try {
       // AddTimelineEventRequest and the ops TimelineEventRequest are structurally identical.
       const response = await governOperationsApi.addTimelineEvent(id, req);
-      if (response.success) {
-        if (onOptimisticUpdate) {
-          onOptimisticUpdate(incidents =>
-            incidents.map(i => i.id === id ? response.incident : i)
-          );
-        }
-        return response.incident;
-      } else {
-        throw new Error(response.message);
-      }
+      commitIncident(onOptimisticUpdate, id, response.incident);
+      return response.incident;
     } catch (err) {
-      console.warn('Failed to add timeline event via API, keeping local version:', err);
+      // `writeLanded` is the single exception to rolling back: the client is telling us the
+      // event IS in the store and only the re-read failed. Discarding the entry there would
+      // hide a real record.
+      if (writeLanded(err)) {
+        console.warn(`Timeline event on ${id} persisted but could not be re-read:`, err);
+        setError(failureMessage('Add timeline event', err));
+      } else {
+        rollback('Add timeline event', err);
+      }
       return null;
     } finally {
       setUpdating(false);
     }
-  }, [onOptimisticUpdate]);
+  }, [onOptimisticUpdate, patchIncident, rollback]);
 
   const acknowledge = useCallback(async (id: string): Promise<Incident | null> => {
     setUpdating(true);
@@ -707,76 +536,84 @@ export function useIncidentMutations(
 
     const now = new Date().toISOString();
 
-    // Optimistic update
-    if (onOptimisticUpdate) {
-      onOptimisticUpdate(incidents =>
-        incidents.map(inc => {
-          if (inc.id !== id) return inc;
-          return {
-            ...inc,
-            acknowledgedAt: now,
-            updatedAt: now,
-            timeline: [...inc.timeline, createTimelineEntry('action', 'Incident acknowledged')],
-          };
-        })
-      );
-    }
+    patchIncident(id, inc => ({
+      ...inc,
+      acknowledgedAt: now,
+      updatedAt: now,
+      timeline: [...inc.timeline, createTimelineEntry('action', 'Incident acknowledged')],
+    }));
 
     try {
-      // No dedicated acknowledge route on the operations store — persist a real
-      // timeline event. The store does not track acknowledgedAt, so keep the
-      // optimistic local field rather than overwriting the incident with the response.
+      // No acknowledge route on the operations store, so the real, PERSISTED effect is a
+      // timeline event. `acknowledgedAt` is not a store column at all (adaptOpsIncident
+      // hardcodes it to undefined), so it is merged back on top of the store's record and
+      // is session-local — the 30s poll drops it. Every surface that reads it (the MTTA
+      // card) is badged as unpersisted for exactly that reason.
       const response = await governOperationsApi.addTimelineEvent(id, {
         type: 'action',
         description: 'Incident acknowledged',
       });
-      return response.incident;
+      const merged: Incident = { ...response.incident, acknowledgedAt: now };
+      commitIncident(onOptimisticUpdate, id, merged);
+      return merged;
     } catch (err) {
-      console.warn('Failed to persist acknowledge to operations store, keeping local version:', err);
+      if (writeLanded(err)) {
+        setError(failureMessage('Acknowledge incident', err));
+      } else {
+        rollback('Acknowledge incident', err);
+      }
       return null;
     } finally {
       setUpdating(false);
     }
-  }, [onOptimisticUpdate]);
+  }, [onOptimisticUpdate, patchIncident, rollback]);
 
-  const escalate = useCallback(async (id: string): Promise<Incident | null> => {
+  const escalate = useCallback(async (id: string, currentSeverity: IncidentSeverity): Promise<Incident | null> => {
     setUpdating(true);
     setError(null);
 
-    // Optimistic update - bump severity
-    if (onOptimisticUpdate) {
-      onOptimisticUpdate(incidents =>
-        incidents.map(inc => {
-          if (inc.id !== id) return inc;
-          const now = new Date().toISOString();
-          const newSeverity: IncidentSeverity =
-            inc.severity === 'Low' ? 'Medium' :
-            inc.severity === 'Medium' ? 'High' : 'Critical';
-          return {
-            ...inc,
-            severity: newSeverity,
-            updatedAt: now,
-            timeline: [...inc.timeline, createTimelineEntry('status_change', `Incident escalated to ${newSeverity}`)],
-          };
-        })
-      );
-    }
+    const nextSeverity: IncidentSeverity =
+      currentSeverity === 'Low' ? 'Medium' :
+      currentSeverity === 'Medium' ? 'High' : 'Critical';
+
+    const now = new Date().toISOString();
+    patchIncident(id, inc => ({
+      ...inc,
+      severity: nextSeverity,
+      updatedAt: now,
+      timeline: [...inc.timeline, createTimelineEntry('status_change', `Incident escalated to ${nextSeverity}`)],
+    }));
 
     try {
-      // No dedicated escalate route — persist a real timeline event and keep the
-      // optimistic severity bump locally (the store's response won't carry it).
-      const response = await governOperationsApi.addTimelineEvent(id, {
-        type: 'action',
-        description: 'Incident escalated',
-      });
-      return response.incident;
+      // Escalation now PATCHes severity, which IS a real store column. It used to bump
+      // severity in local state only and write a timeline event, so the escalation reverted
+      // on the next 30s poll with no explanation — the same ghost-write as keeping a failed
+      // create. The PATCH lands first; the timeline note is the audit trail for WHY.
+      const response = await governOperationsApi.updateIncident(id, { severity: nextSeverity });
+      commitIncident(onOptimisticUpdate, id, response.incident);
+      try {
+        const withNote = await governOperationsApi.addTimelineEvent(id, {
+          type: 'action',
+          description: `Incident escalated to ${nextSeverity}`,
+        });
+        commitIncident(onOptimisticUpdate, id, withNote.incident);
+        return withNote.incident;
+      } catch (noteErr) {
+        // Partial success, stated as such: the severity IS persisted, the note is not.
+        console.warn(`Severity of ${id} escalated, but the timeline note failed:`, noteErr);
+        setError(
+          `Escalate incident: severity was saved as ${nextSeverity}, but the timeline note ` +
+          `could not be recorded. ${noteErr instanceof Error ? noteErr.message : String(noteErr)}`
+        );
+        return response.incident;
+      }
     } catch (err) {
-      console.warn('Failed to persist escalation to operations store, keeping local version:', err);
+      rollback('Escalate incident', err);
       return null;
     } finally {
       setUpdating(false);
     }
-  }, [onOptimisticUpdate]);
+  }, [onOptimisticUpdate, patchIncident, rollback]);
 
   const resolve = useCallback(async (id: string, resolutionNotes?: string): Promise<Incident | null> => {
     setUpdating(true);
@@ -784,120 +621,102 @@ export function useIncidentMutations(
 
     const now = new Date().toISOString();
 
-    // Optimistic update
-    if (onOptimisticUpdate) {
-      onOptimisticUpdate(incidents =>
-        incidents.map(inc => {
-          if (inc.id !== id) return inc;
-          return {
-            ...inc,
-            status: 'Resolved' as IncidentStatus,
-            resolvedAt: now,
-            updatedAt: now,
-            resolutionNotes,
-            timeline: [...inc.timeline, createTimelineEntry('status_change', 'Incident resolved')],
-          };
-        })
-      );
-    }
+    patchIncident(id, inc => ({
+      ...inc,
+      status: 'Resolved' as IncidentStatus,
+      resolvedAt: now,
+      updatedAt: now,
+      resolutionNotes,
+      timeline: [...inc.timeline, createTimelineEntry('status_change', 'Incident resolved')],
+    }));
 
     try {
-      // Resolve maps cleanly to the ops update route (status + resolution notes),
-      // which the store persists authoritatively — so overwrite local with response.
+      // Resolve maps cleanly to the ops update route (status + resolution notes), which the
+      // store persists authoritatively — so overwrite local with the response.
       const response = await governOperationsApi.updateIncident(id, {
         status: 'Resolved',
         resolution_notes: resolutionNotes,
       });
-      if (response.success) {
-        if (onOptimisticUpdate) {
-          onOptimisticUpdate(incidents =>
-            incidents.map(i => i.id === id ? response.incident : i)
-          );
-        }
-        return response.incident;
-      } else {
-        throw new Error(response.message);
-      }
+      commitIncident(onOptimisticUpdate, id, response.incident);
+      return response.incident;
     } catch (err) {
-      console.warn('Failed to resolve incident via operations store, keeping local version:', err);
+      // WAS: keep the optimistic patch. A Resolved card then sat in the Resolved column of a
+      // board badged Live while the store still had the incident open — the single most
+      // misleading state this screen could reach.
+      rollback('Resolve incident', err);
       return null;
     } finally {
       setUpdating(false);
     }
-  }, [onOptimisticUpdate]);
+  }, [onOptimisticUpdate, patchIncident, rollback]);
 
   const runRunbook = useCallback(async (id: string, runbookId: string): Promise<Incident | null> => {
     setUpdating(true);
     setError(null);
 
-    // Optimistic update
-    if (onOptimisticUpdate) {
-      onOptimisticUpdate(incidents =>
-        incidents.map(inc => {
-          if (inc.id !== id) return inc;
-          const now = new Date().toISOString();
-          return {
-            ...inc,
-            updatedAt: now,
-            runbooksExecuted: [...inc.runbooksExecuted, runbookId],
-            timeline: [...inc.timeline, createTimelineEntry('action', `Executed runbook ${runbookId}`)],
-          };
-        })
-      );
-    }
+    // Only a timeline entry is patched in. `runbooksExecuted` is NOT a store column
+    // (adaptOpsIncident hardcodes it to []), so appending to it produced a chip list that
+    // disappeared on the next poll. The persisted record of a runbook run is the timeline
+    // event naming the document, which the drawer already renders.
+    patchIncident(id, inc => ({
+      ...inc,
+      updatedAt: new Date().toISOString(),
+      timeline: [...inc.timeline, createTimelineEntry('action', `Executed runbook ${runbookId}`)],
+    }));
 
     try {
-      // No dedicated runbook route — persist a real timeline event; keep the
-      // optimistic runbooksExecuted entry locally.
+      // There is no runbook-execution route: this records that an operator ran it, it does
+      // not run it. SSM SendCommand / StartAutomationExecution are never called from here.
       const response = await governOperationsApi.addTimelineEvent(id, {
         type: 'action',
         description: `Executed runbook ${runbookId}`,
       });
+      commitIncident(onOptimisticUpdate, id, response.incident);
       return response.incident;
     } catch (err) {
-      console.warn('Failed to persist runbook execution to operations store, keeping local version:', err);
+      if (writeLanded(err)) {
+        setError(failureMessage('Record runbook execution', err));
+      } else {
+        rollback('Record runbook execution', err);
+      }
       return null;
     } finally {
       setUpdating(false);
     }
-  }, [onOptimisticUpdate]);
+  }, [onOptimisticUpdate, patchIncident, rollback]);
 
   const createPostmortem = useCallback(async (id: string): Promise<Incident | null> => {
     setUpdating(true);
     setError(null);
 
-    // Optimistic update
-    if (onOptimisticUpdate) {
-      onOptimisticUpdate(incidents =>
-        incidents.map(inc => {
-          if (inc.id !== id) return inc;
-          const now = new Date().toISOString();
-          const pmId = `PM-2024-${String(Math.floor(Math.random() * 1000)).padStart(3, '0')}`;
-          return {
-            ...inc,
-            postmortemId: pmId,
-            updatedAt: now,
-            timeline: [...inc.timeline, createTimelineEntry('action', `Postmortem ${pmId} created`)],
-          };
-        })
-      );
-    }
+    // This used to mint `PM-2024-<random>` into `postmortemId` and render it as a document
+    // reference. There is no postmortem store and no document behind any such id, and
+    // `postmortemId` is not a column the operations store carries either — so the id was
+    // invented, unresolvable, and erased by the next poll. Only the timeline event is real.
+    patchIncident(id, inc => ({
+      ...inc,
+      updatedAt: new Date().toISOString(),
+      timeline: [...inc.timeline, createTimelineEntry('action', 'Postmortem recorded as required')],
+    }));
 
     try {
-      // No dedicated postmortem route — persist a real timeline event; keep the
-      // optimistic postmortemId locally.
       const response = await governOperationsApi.addTimelineEvent(id, {
         type: 'action',
-        description: 'Postmortem created',
+        description: 'Postmortem recorded as required',
       });
+      commitIncident(onOptimisticUpdate, id, response.incident);
       return response.incident;
     } catch (err) {
-      console.warn('Failed to persist postmortem to operations store, keeping local version:', err);
+      if (writeLanded(err)) {
+        setError(failureMessage('Record postmortem', err));
+      } else {
+        rollback('Record postmortem', err);
+      }
       return null;
     } finally {
       setUpdating(false);
     }
-  }, [onOptimisticUpdate]);
+  }, [onOptimisticUpdate, patchIncident, rollback]);
 
   return {
     creating,
@@ -915,6 +734,7 @@ export function useIncidentMutations(
   };
 }
 
+
 // ============================================================================
 // useOpsMetrics - MTTR, MTTA, and operational KPIs
 // ============================================================================
@@ -929,11 +749,20 @@ export interface UseOpsMetricsResult {
     /** Formatted MTTR (e.g., "2.5h"). "—" when no incident has been resolved. */
     mttr: string;
     /**
+     * Raw MTTR in minutes, or null when nothing has been resolved and there is
+     * therefore no resolution time to average. Exposed separately from `mttr` so
+     * a renderer can pick a non-success colour for the unmeasured case — `null`
+     * and `0` are opposite readings and must never share a presentation.
+     */
+    mttrMinutes: number | null;
+    /**
      * Formatted MTTA - mean time to ACKNOWLEDGE (acknowledgedAt - createdAt).
      * This is not MTTD: nothing here measures detection latency. "—" when no
      * incident has been acknowledged.
      */
     mtta: string;
+    /** Raw MTTA in minutes, or null when no incident has been acknowledged. */
+    mttaMinutes: number | null;
     openIncidents: number;
     bySeverity: {
       critical: number;
@@ -943,6 +772,18 @@ export interface UseOpsMetricsResult {
     };
     thisMonth: number;
     postmortemsPending: number;
+    /**
+     * Count of resolved incidents. Needed so "0 postmortems pending" can be told
+     * apart from "nothing has ever been resolved, so there is nothing to write a
+     * postmortem for" — the first deserves a success colour, the second does not.
+     */
+    resolvedIncidents: number;
+    /**
+     * True when MTTR was read from the live operations metrics endpoint rather
+     * than derived client-side from the incident list. Derived numbers must not
+     * render under a Live badge.
+     */
+    mttrFromLiveSummary: boolean;
   };
   /** True when MTTR came from the live operations metrics endpoint */
   isLive: boolean;
@@ -986,7 +827,10 @@ export function useOpsMetrics(incidents?: Incident[], pollIntervalMs = 60_000): 
         if (mounted) {
           setApiSummary(null);
           setIsLive(false);
-          // Don't set error - we'll compute from local incidents
+          // The counts still come from the caller's live incident list, so this is not
+          // fatal — but it is why MTTR falls back to the browser-side derivation, and
+          // `mttrFromLiveSummary` reports that so the card cannot claim Live.
+          setError(err instanceof Error ? err.message : 'Operations metrics summary unavailable');
         }
       } finally {
         if (mounted) setLoading(false);
@@ -1006,7 +850,12 @@ export function useOpsMetrics(incidents?: Incident[], pollIntervalMs = 60_000): 
   // postmortems have no equivalent on the operations summary endpoint, so they
   // always come from the incident list; MTTR prefers the live summary.
   const metrics = useMemo(() => {
-    const incidentsToUse = incidents || MOCK_INCIDENTS;
+    // `incidents ?? []`, never a mock catalog. This was `incidents || MOCK_INCIDENTS`,
+    // which meant a caller that passed nothing — or passed an empty live list, since `[]`
+    // is truthy but the ten mocks were reached whenever the argument was omitted — got
+    // MTTR, MTTA, open counts and a severity split computed over ten invented incidents.
+    // With no incidents, every count is a real 0 and every average is null.
+    const incidentsToUse = incidents ?? [];
     const open = incidentsToUse.filter(i => i.status !== 'Resolved');
     const resolved = incidentsToUse.filter(i => i.status === 'Resolved');
     const thisMonth = incidentsToUse.filter(i => {
@@ -1035,15 +884,30 @@ export function useOpsMetrics(incidents?: Incident[], pollIntervalMs = 60_000): 
         ) / acknowledgedIncidents.length
       : null;
 
+    // Resolved incidents with no postmortem attached. In practice that is EVERY resolved
+    // incident: `postmortemId` is not a column the operations store carries
+    // (adaptOpsIncident hardcodes it to undefined) and nothing mints one client-side any
+    // more, so this is "resolved incidents with no postmortem system behind them", not a
+    // measured backlog. The renderer has to badge it as such.
     const postmortemsPending = resolved.filter(i => !i.postmortemId).length;
 
     // Prefer the live operations summary for MTTR; fall back to the local
     // computation when the summary is not live.
-    const mttrMinutes = apiSummary ? apiSummary.mttr_minutes : localMttrMinutes;
+    //
+    // `apiSummary.mttr_minutes` is Optional on the backend and genuinely arrives
+    // as null when no incident has been resolved in the window. That null is a
+    // MEASUREMENT, not a missing value, so it is adopted as-is — coalescing to the
+    // local computation here would quietly re-derive a number the live source just
+    // told us does not exist.
+    const mttrMinutes: number | null = apiSummary ? apiSummary.mttr_minutes : localMttrMinutes;
 
     return {
       mttr: mttrMinutes === null ? '—' : formatMinutes(mttrMinutes),
+      mttrMinutes,
       mtta: mttaMinutes === null ? '—' : formatMinutes(mttaMinutes),
+      mttaMinutes,
+      resolvedIncidents: resolved.length,
+      mttrFromLiveSummary: apiSummary !== null,
       openIncidents: open.length,
       bySeverity: {
         critical: open.filter(i => i.severity === 'Critical').length,
@@ -1067,9 +931,197 @@ export function useOpsMetrics(incidents?: Incident[], pollIntervalMs = 60_000): 
   };
 }
 
+// ============================================================================
+// useAgentRuntimeNames - the REAL AgentCore runtime names
+//
+// Replaces the ten invented agent names ('trading-order-agent' and friends) that the
+// Create Incident form used to offer as "Affected Agents". Tagging an incident with an
+// agent that does not exist poisons the one store on this account that can still gain
+// real content, and it does it in a column an auditor would read as an inventory.
+//
+// Source: GET /govern/agentcore/agent-metrics — the same payload useFleetHealth reads.
+// Read-only, and gated on the payload's OWN `live` flag: when the collector is not live
+// there is no agent list at all, which is a different statement from "no agents".
+// ============================================================================
+
+export interface UseAgentRuntimeNamesResult {
+  loading: boolean;
+  /** Distinct AgentCore runtime names, alphabetical. Empty unless the payload is live. */
+  names: string[];
+  /** The payload's OWN live flag. */
+  live: boolean;
+  source: string;
+  note?: string | null;
+  /** Rows the collector returned, BEFORE de-duplication. Not a fleet size. */
+  seriesReturned: number;
+  refresh: () => void;
+}
+
+export function useAgentRuntimeNames(windowDays = 7): UseAgentRuntimeNamesResult {
+  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<AwsAgentRuntimeMetricsResponse | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+
+    const fetchMetrics = async () => {
+      try {
+        const response = await governAgentCoreApi.agentMetrics(windowDays);
+        if (!cancelled) setData(response);
+      } catch (err) {
+        if (!cancelled) {
+          console.warn('Failed to read AgentCore runtime names:', err);
+          setData(null);
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+
+    fetchMetrics();
+    return () => { cancelled = true; };
+  }, [windowDays, refreshKey]);
+
+  const names = useMemo(() => {
+    if (!data?.live) return [];
+    // De-duplicate by name. CloudWatch publishes the AgentCore runtime series under TWO
+    // dimension sets (Name|Operation|Resource and ComputeType|Name|Operation|Resource);
+    // both carry `Name`, so the same runtime can come back more than once and the row
+    // count is not the fleet size. A Set is the honest denominator for a name list.
+    const unique = new Set<string>();
+    (data.by_agent ?? []).forEach(m => { if (m.runtime_name) unique.add(m.runtime_name); });
+    return [...unique].sort((a, b) => a.localeCompare(b));
+  }, [data]);
+
+  const refresh = useCallback(() => setRefreshKey(k => k + 1), []);
+
+  return {
+    loading,
+    names,
+    live: Boolean(data?.live),
+    source: data?.source ?? 'agentcore-agent-metrics',
+    note: data?.note ?? null,
+    seriesReturned: data?.by_agent?.length ?? 0,
+    refresh,
+  };
+}
+
+// ============================================================================
+// useOwnerTags - the REAL owner tag values on the AI estate
+//
+// Replaces the six invented OWNERS ('John Smith' and friends) that used to populate the
+// incident Owner filter, unbadged, and the Owner field of the Create Incident form.
+//
+// Source: GET /api/v1/govern/governance/resource-tags, the same call useLiveKPIs makes
+// for the governed denominator. The owner VALUES come from the sampled resources' tags,
+// masked server-side by mask_identity. Never inferred from a resource name: a resource
+// with no owner tag is reported as having no owner tag, and it stays in the denominator.
+// ============================================================================
+
+/**
+ * Tag keys that count as an owner, lower-cased, whole-key match.
+ *
+ * Mirrors `_OWNER_KEYS` in backend/src/services/govern_resource_tags_service.py. Kept in
+ * step with it deliberately: if the two drift, this list under-reports owners that the
+ * backend's own `with_owner` count includes, and the two numbers stop agreeing.
+ */
+const OWNER_TAG_KEYS = new Set([
+  'agentcore:created-by', 'created-by', 'createdby', 'created_by',
+  'owner', 'owned-by', 'ownedby', 'team', 'contact', 'contact-email',
+  'poc', 'maintainer',
+]);
+
+export interface UseOwnerTagsResult {
+  loading: boolean;
+  /** Distinct owner tag values across the SAMPLED resources, alphabetical. */
+  owners: string[];
+  /** Resources the tag scan sampled. The owner list is derived only from these. */
+  sampled: number;
+  /** AI-estate resources the scan actually found (the real denominator). */
+  totalAiResources: number;
+  /** Resources carrying an owner tag, over the whole scan — not just the sample. */
+  withOwner: number;
+  /**
+   * True when fewer resources were sampled than the scan found, so `owners` is a FLOOR:
+   * more owner values exist than were examined. Render it with FloorCountBadge.
+   */
+  truncated: boolean;
+  /** The payload's OWN live flag. */
+  live: boolean;
+  source: string;
+  note?: string | null;
+  refresh: () => void;
+}
+
+export function useOwnerTags(): UseOwnerTagsResult {
+  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<AwsGovernanceResourceTagsResponse | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+
+    const fetchTags = async () => {
+      try {
+        // 100 samples is the route's ceiling (max_samples has le=100). Asking for the
+        // ceiling keeps the owner list as close to complete as the endpoint allows;
+        // `truncated` below still says when it is not complete.
+        const response = await governResourceTagsApi.coverage(1000, 100);
+        if (!cancelled) setData(response);
+      } catch (err) {
+        if (!cancelled) {
+          console.warn('Failed to read AI-estate owner tags:', err);
+          setData(null);
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+
+    fetchTags();
+    return () => { cancelled = true; };
+  }, [refreshKey]);
+
+  const owners = useMemo(() => {
+    if (!data?.live) return [];
+    const unique = new Set<string>();
+    (data.sample_resources ?? []).forEach(resource => {
+      Object.entries(resource.tags ?? {}).forEach(([key, value]) => {
+        if (!OWNER_TAG_KEYS.has(key.trim().toLowerCase())) return;
+        const trimmed = (value ?? '').trim();
+        if (trimmed) unique.add(trimmed);
+      });
+    });
+    return [...unique].sort((a, b) => a.localeCompare(b));
+  }, [data]);
+
+  const refresh = useCallback(() => setRefreshKey(k => k + 1), []);
+
+  const sampled = data?.sample_resources?.length ?? 0;
+  const totalAiResources = data?.total_ai_resources ?? 0;
+
+  return {
+    loading,
+    owners,
+    sampled,
+    totalAiResources,
+    withOwner: data?.with_owner ?? 0,
+    truncated: Boolean(data?.live) && sampled < totalAiResources,
+    live: Boolean(data?.live),
+    source: data?.source ?? 'governance-resource-tags',
+    note: data?.note ?? null,
+    refresh,
+  };
+}
+
 export default {
   useIncidents,
   useIncidentDetail,
   useIncidentMutations,
   useOpsMetrics,
+  useAgentRuntimeNames,
+  useOwnerTags,
 };

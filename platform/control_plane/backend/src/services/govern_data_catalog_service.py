@@ -11,14 +11,20 @@ Returns graceful fallbacks when Glue is not configured or accessible.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from core.aws_paging import PageResult, paginate_bounded, paginate_bounded_manual
+from core import aws_clients
+from core import region_config
+from core.aws_paging import (
+    DENIAL_CODES,
+    PageResult,
+    paginate_bounded,
+    paginate_bounded_manual,
+)
+from core.security_utils import mask_account_id, mask_arn_in_text
 from core.ttl_cache import get_or_load
 
 logger = logging.getLogger(__name__)
@@ -47,7 +53,11 @@ class DataDomain:
     """A data domain from Glue (database)."""
     name: str
     description: str
-    table_count: int
+    #: None when THIS database's `GetTables` call failed. The database itself was
+    #: measured - it came back from `GetDatabases` - but its table count was not, and 0
+    #: is the one value that cannot say so: an empty database and a refused read were
+    #: identical in this field, differing only in a clause of the response note.
+    table_count: Optional[int]
     location: Optional[str] = None
     classification: Optional[str] = None
     quality_score: Optional[float] = None
@@ -74,8 +84,14 @@ class DataCatalogResponse:
     quality_rules: list[QualityRule] = field(default_factory=list)
     total_databases: int = 0
     total_tables: int = 0
-    total_quality_rules: int = 0
-    quality_rules_passing: int = 0
+    #: None when the `ListDataQualityRulesets` walk FAILED, or never ran at all (every
+    #: `live=False` degrade below). 0 means the walk succeeded and this catalog genuinely
+    #: has no rulesets - a real finding about the customer's data-governance maturity,
+    #: which is exactly why a refused read must not borrow it. The pair moves together:
+    #: `quality_rules_passing` is the numerator of the same ratio, so publishing 0 for it
+    #: beside a null total would reinstate half the lie.
+    total_quality_rules: Optional[int] = None
+    quality_rules_passing: Optional[int] = None
     setup_guidance: Optional[dict] = None
     # True only when every walk reached the end of its list, so the counts above are exact.
     # False means at least one is a FLOOR, and `note` says which.
@@ -89,7 +105,8 @@ class DataCatalogResponse:
 class GovernDataCatalogService:
     """Service for AWS Glue Data Catalog integration."""
 
-    def __init__(self, region: str = "us-east-1"):
+    def __init__(self, region: str | None = None):
+        region = region or region_config.control_region()
         self.region = region
 
     def get_catalog_summary(self) -> DataCatalogResponse:
@@ -125,7 +142,9 @@ class GovernDataCatalogService:
         a bound is named in `note` so the total is not read as exact.
         """
         try:
-            glue = boto3.client("glue", region_name=self.region)
+            # Through core.aws_clients so this service can run under the scoped
+            # AVAGovernRole. `self.region` is tier 2 and passes through unchanged.
+            glue = aws_clients.client("glue", self.region)
 
             db_read = paginate_bounded(
                 glue, "get_databases", "DatabaseList",
@@ -136,12 +155,16 @@ class GovernDataCatalogService:
                 # A failed listing must NOT fall through to the "no databases found" degrade
                 # below: that one claims a measurement ("this account has no databases") from
                 # a read that measured nothing.
-                return self._degraded_from_error(db_read.error)
+                return self._degraded_from_page(db_read)
 
             domains = []
             total_tables = 0
             capped_dbs: list[str] = []
             failed_dbs: list[str] = []
+            # Distinct AWS codes from the per-database fan-out. Deduplicated because the
+            # usual case is the same denial on every database, and repeating it per name
+            # would bury a different one.
+            failed_reasons: set[str] = set()
 
             for db in db_read.items:
                 db_name = db.get("Name", "")
@@ -154,15 +177,25 @@ class GovernDataCatalogService:
                     max_items=_MAX_TABLES_PER_DB, budget_s=_TABLE_BUDGET_S,
                     DatabaseName=db_name,
                 )
-                table_count = len(table_read.items)
-                total_tables += table_count
                 if table_read.failed:
                     # A 0 from a failed read is not a measured 0. Recorded so total_tables is
                     # not presented as exact, where the old `except: table_count = 0` made a
-                    # broken database look identical to an empty one.
+                    # broken database look identical to an empty one - and now carried as
+                    # None on the row as well, because the note was the only place that
+                    # distinction existed and a per-row number outlives a note.
+                    #
+                    # The partial items are deliberately NOT counted either. A mid-walk
+                    # failure leaves a floor of an unknown population, and adding it to
+                    # total_tables would move a published total by an arbitrary amount.
+                    table_count = None
                     failed_dbs.append(db_name)
-                elif not table_read.complete:
-                    capped_dbs.append(db_name)
+                    if table_read.failure_reason:
+                        failed_reasons.add(table_read.failure_reason)
+                else:
+                    table_count = len(table_read.items)
+                    total_tables += table_count
+                    if not table_read.complete:
+                        capped_dbs.append(db_name)
 
                 # Classification from the first table, if any. Unchanged in behaviour: it was
                 # always a sample rather than a survey, and one page is enough for a sample.
@@ -192,6 +225,7 @@ class GovernDataCatalogService:
 
             db_capped = not db_read.complete
             rules_capped = rules_read is not None and not rules_read.complete
+            rules_failed = rules_read is not None and rules_read.failed
             complete = not (db_capped or capped_dbs or failed_dbs or rules_capped)
 
             parts = [
@@ -207,12 +241,27 @@ class GovernDataCatalogService:
                     f"{', '.join(capped_dbs[:5])}"
                 )
             if failed_dbs:
+                reasons = (
+                    f" ({', '.join(sorted(failed_reasons))})" if failed_reasons else ""
+                )
                 parts.append(
-                    f"table listing failed for {len(failed_dbs)} database(s): "
-                    f"{', '.join(failed_dbs[:5])}; the table total is an undercount"
+                    f"table listing failed for {len(failed_dbs)} database(s)"
+                    f"{reasons}: {', '.join(failed_dbs[:5])}; those databases report an "
+                    f"unknown table count, not zero, and the table total is an undercount"
                 )
             if rules_capped:
                 parts.append("data quality ruleset listing stopped at a bound")
+            if rules_failed:
+                # Was logged at DEBUG and otherwise invisible: the response published
+                # `total_quality_rules: 0` with nothing in the note, so a denial on the
+                # ruleset listing read as "this catalog has no data quality rules" - a
+                # finding about the customer's governance maturity, invented by a
+                # permission. `degraded` was already set from this; now it says why, AND
+                # the count itself is None so the number cannot contradict this sentence.
+                parts.append(
+                    f"data quality rules could not be read ({rules_read.failure_reason}), "
+                    f"so the rule count is unknown rather than zero"
+                )
 
             return DataCatalogResponse(
                 live=True,
@@ -222,10 +271,15 @@ class GovernDataCatalogService:
                 quality_rules=quality_rules,
                 total_databases=len(domains),
                 total_tables=total_tables,
-                total_quality_rules=len(quality_rules),
-                quality_rules_passing=sum(1 for r in quality_rules if r.status == "pass"),
+                # EXCLUDED on a failed walk, not zeroed. `len(quality_rules)` on that path
+                # is the length of a list the failure emptied, not a count of rulesets.
+                total_quality_rules=None if rules_failed else len(quality_rules),
+                quality_rules_passing=(
+                    None if rules_failed
+                    else sum(1 for r in quality_rules if r.status == "pass")
+                ),
                 complete=complete,
-                degraded=bool(failed_dbs) or (rules_read is not None and rules_read.failed),
+                degraded=bool(failed_dbs) or rules_failed,
             )
 
         except ClientError as e:
@@ -253,43 +307,65 @@ class GovernDataCatalogService:
                 setup_guidance=self._get_setup_guidance("unavailable"),
             )
 
-    def _degraded_from_error(self, error: Optional[str]) -> DataCatalogResponse:
+    def _degraded_from_page(self, read: PageResult) -> DataCatalogResponse:
         """Build the degrade for a database listing that failed rather than came back empty.
 
-        `paginate_bounded` reports an AWS failure as `failed=True` instead of raising, so the
-        reason has to be read back off the message. botocore builds every ClientError string
-        from a fixed template - "An error occurred (Code) when calling the Op operation: msg" -
-        so the parenthesised code is reliable; a BotoCoreError has no such code and falls
-        through to the unavailable branch, which is the same split the raising path used.
+        `paginate_bounded` reports an AWS failure as `failed=True` instead of raising, and
+        it now carries the CODE rather than only the message. This function used to scan
+        `str(e)` for a parenthesised word - the third such regex in the backend, all three
+        reconstructing a field the walk already had and all three depending on a botocore
+        `__str__` template botocore does not promise to keep. The regex is gone; the split
+        between "denied", "no code at all" and "some other AWS error" is unchanged.
 
-        Only the code is surfaced, never the full message: it can carry ARNs and account ids.
+        Only the code is surfaced, never the full message: it can carry ARNs and account
+        ids. The missing GRANT is named now, which the old "Access denied to Glue Data
+        Catalog" could not do - an operator had to guess between `glue:GetDatabases`,
+        `glue:GetTables` and the two data-quality actions.
         """
-        text = error or ""
-        code_match = re.search(r"\(([A-Za-z][A-Za-z0-9]*)\)", text)
-        error_code = code_match.group(1) if code_match else ""
+        action = read.denied_action or read.op
 
-        if error_code in ("AccessDeniedException", "UnauthorizedAccess", "AccessDenied"):
+        if read.error_code in DENIAL_CODES:
             return DataCatalogResponse(
                 live=False,
                 source="glue-catalog",
-                note="Access denied to Glue Data Catalog",
+                # "Grant that action, or confirm the service is enabled" rather than
+                # asserting a missing grant: an error code cannot tell a policy denial
+                # from a service that reports "not enabled" as one. See
+                # core.aws_paging.denial_note for the measured cases.
+                note=(
+                    f"Access denied reading the Glue Data Catalog: AWS returned "
+                    f"{read.error_code} on {action}. Grant that action, or confirm Glue "
+                    f"is available in this region."
+                ),
                 setup_guidance=self._get_setup_guidance("access_denied"),
                 degraded=True,
             )
-        if not error_code:
-            logger.warning("Glue Data Catalog unavailable: %s", text)
+        if not read.error_code:
+            # No contractual code: the call never reached Glue. A different operator
+            # action from a refusal, so it keeps its own branch and its own sentence -
+            # which now names the fault CLASS, because "unavailable" on its own does not
+            # distinguish a DNS failure from an expired credential.
+            logger.warning(
+                "Glue Data Catalog unavailable (%s): %s",
+                read.failure_reason,
+                mask_account_id(mask_arn_in_text(read.error or "")),
+            )
             return DataCatalogResponse(
                 live=False,
                 source="glue-catalog",
-                note="Glue Data Catalog unavailable",
+                note=f"Glue Data Catalog unavailable: {read.failure_reason}",
                 setup_guidance=self._get_setup_guidance("unavailable"),
                 degraded=True,
             )
-        logger.warning("Glue Data Catalog error: %s", text)
+        logger.warning(
+            "Glue Data Catalog error (%s): %s",
+            read.failure_reason,
+            mask_account_id(mask_arn_in_text(read.error or "")),
+        )
         return DataCatalogResponse(
             live=False,
             source="glue-catalog",
-            note=f"Glue error: {error_code}",
+            note=f"Glue error: {read.error_code} on {action}",
             setup_guidance=self._get_setup_guidance("error"),
             degraded=True,
         )
@@ -315,7 +391,15 @@ class GovernDataCatalogService:
         if rulesets_read.failed:
             # Access denial on data quality is expected on most accounts and was already
             # non-fatal here, so it stays non-fatal: the catalog itself is still live.
-            logger.debug("Data quality rules not available: %s", rulesets_read.error)
+            # Raised from DEBUG to INFO and given a reason: the caller now discloses this
+            # failure in `note`, so the log line has to be findable when someone goes
+            # looking for the cause of that disclosure. The message is masked because a
+            # Glue AccessDenied names the calling principal's ARN.
+            logger.info(
+                "Glue data quality rules not available (%s): %s",
+                rulesets_read.failure_reason,
+                mask_account_id(mask_arn_in_text(rulesets_read.error or "")),
+            )
             return rules, rulesets_read
 
         try:

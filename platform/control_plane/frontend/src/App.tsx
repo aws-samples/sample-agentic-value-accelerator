@@ -36,6 +36,7 @@ import AwsSecurityAgent from './components/AwsSecurityAgent';
 import CustomAgentCreate from './components/CustomAgentCreate';
 import Tools from './components/capabilities/Tools';
 import Knowledge from './components/capabilities/Knowledge';
+import ContextDetail from './components/capabilities/ContextDetail';
 import Prompts from './components/capabilities/Prompts';
 import CapabilitiesLanding from './components/CapabilitiesLanding';
 import OperateLanding from './components/OperateLanding';
@@ -57,14 +58,21 @@ import SkillsLanding from './components/skills/SkillsLanding';
 import CustomResourcesLanding from './components/customresources/CustomResourcesLanding';
 import IdentityLanding from './components/identity/IdentityLanding';
 import SecureLanding from './components/SecureLanding';
-import GovernLanding from './components/GovernLanding';
+import GovernLanding from './components/GovernLanding'
+import UseCasePortfolio from './components/govern/portfolio/UseCasePortfolio'
+import UseCaseDetailPage from './components/govern/portfolio/UseCaseDetail';
 import GovernWrapper from './components/govern/GovernWrapper';
 import CommandCenter from './components/govern/CommandCenter';
 import TrustStackPage from './components/govern/TrustStackPage';
 import FleetOverview from './components/govern/FleetOverview';
-import ModelManagement from './components/govern/ModelManagement';
+import ModelManagement, { ModelWorkspace } from './components/govern/ModelManagement';
 import FinOps from './components/govern/FinOps';
-import AuditIncidents from './components/govern/AuditIncidents';
+import AuditIncidents, { AuditWorkspace } from './components/govern/AuditIncidents';
+import NonRepudiationPosture from './components/govern/audit/NonRepudiationPosture';
+import AuditabilityStatementPage from './components/govern/AuditabilityStatement';
+import AgentSec05Conformance from './components/govern/audit/AgentSec05Conformance';
+import AgentTraceExplorer from './components/govern/audit/AgentTraceExplorer';
+import AgentSessionExplorer from './components/govern/audit/AgentSessionExplorer';
 import ComplianceCenter from './components/govern/ComplianceCenter';
 import RiskManagement from './components/govern/RiskManagement';
 import AgentRegistry from './components/govern/AgentRegistry';
@@ -98,7 +106,7 @@ import ThreatModeling from './components/govern/ThreatModeling';
 import AISafety from './components/govern/safety/AISafety';
 import FrontierThresholds from './components/govern/safety/FrontierThresholds';
 import SafetyCases from './components/govern/safety/SafetyCases';
-import IncidentManagement from './components/govern/safety/IncidentManagement';
+// `safety/IncidentManagement` was retired — see the /govern/safety/incidents route below.
 import IncidentPlaybooks from './components/govern/safety/IncidentPlaybooks';
 import SafetyEvals from './components/govern/safety/SafetyEvals';
 import RuntimeSafetyControls from './components/govern/safety/RuntimeSafetyControls';
@@ -114,7 +122,8 @@ import SecurityPolicyTemplates from './components/govern/SecurityPolicyTemplates
 import AgentLifecyclePolicies from './components/govern/AgentLifecyclePolicies';
 import AgentTopologyMap from './components/govern/AgentTopologyMap';
 import AgentOnboardingWorkflow from './components/govern/AgentOnboardingWorkflow';
-import OperationsLanding from './components/govern/OperationsLanding';
+import OperationsLanding, { OpsWorkspace } from './components/govern/OperationsLanding';
+import EucLanding from './components/govern/EucLanding';
 import ReportsLanding from './components/govern/ReportsLanding';
 import { MarketplaceLanding, MarketplaceAdmin } from './components/govern/marketplace';
 
@@ -172,6 +181,7 @@ function AuthGate() {
         <Route path="/capabilities" element={<CapabilitiesLanding />} />
         <Route path="/capabilities/tools" element={<Tools />} />
         <Route path="/capabilities/knowledge" element={<Knowledge />} />
+        <Route path="/capabilities/knowledge/context/:id" element={<ContextDetail />} />
         <Route path="/capabilities/prompts" element={<Prompts />} />
 
         {/* Build > Harness — Bedrock AgentCore Harness (managed agent-loop-as-a-service) */}
@@ -212,9 +222,39 @@ function AuthGate() {
         <Route path="/govern" element={<GovernWrapper><GovernLanding /></GovernWrapper>} />
         <Route path="/govern/command-center" element={<GovernWrapper><CommandCenter /></GovernWrapper>} />
         <Route path="/govern/trust-stack" element={<GovernWrapper><TrustStackPage /></GovernWrapper>} />
+        {/* Use Case Portfolio Lifecycle. The detail path is LITERAL and nested under the
+            board so the board stays the parent surface; it is declared after the board
+            so a bare /govern/use-case-portfolio is not swallowed by the :useCaseId param. */}
+        <Route path="/govern/use-case-portfolio" element={<GovernWrapper><UseCasePortfolio /></GovernWrapper>} />
+        <Route path="/govern/use-case-portfolio/:useCaseId" element={<GovernWrapper><UseCaseDetailPage /></GovernWrapper>} />
         <Route path="/govern/fleet" element={<GovernWrapper><FleetOverview /></GovernWrapper>} />
         <Route path="/govern/fleet/observability" element={<GovernWrapper><GovernAgentCoreObservability /></GovernWrapper>} />
+        {/* Model Management: the overview landing plus seven LITERAL child paths.
+            `/govern/models` is the control loop and its exceptions — three cards and ONE
+            read of its own. Every `/govern/models?tab=<id>` link in the app keeps working:
+            the landing resolves the id through `TAB_ALIASES` and redirects to that
+            section's path via `modelHref`, which is the only place the view-to-path
+            mapping is written down.
+
+            LITERAL, never `/govern/models/:view`, for the reason the README gives for the
+            audit split and `App.tsx` states for the three AGENTSEC05 routes below: a
+            dynamic segment here would swallow any future standalone child page under
+            `/govern/models/<something>`.
+
+            `runtime` is the overview's SECOND view rather than an eighth section — see
+            `MODEL_ROUTE_VIEWS`. It holds the 1,188px "Live · from your AWS account" deck
+            and is the sole consumer of `useGovernanceAggregator` and
+            `useGuardrailMetrics`, whose ~19 reads every arrival at the module used to pay
+            for four tiles below the fold. */}
         <Route path="/govern/models" element={<GovernWrapper><ModelManagement /></GovernWrapper>} />
+        <Route path="/govern/models/pipeline" element={<GovernWrapper><ModelWorkspace view="pipeline" /></GovernWrapper>} />
+        <Route path="/govern/models/runtime" element={<GovernWrapper><ModelWorkspace view="runtime" /></GovernWrapper>} />
+        <Route path="/govern/models/inventory" element={<GovernWrapper><ModelWorkspace view="inventory" /></GovernWrapper>} />
+        <Route path="/govern/models/evaluate" element={<GovernWrapper><ModelWorkspace view="evaluate" /></GovernWrapper>} />
+        <Route path="/govern/models/approve" element={<GovernWrapper><ModelWorkspace view="approve" /></GovernWrapper>} />
+        <Route path="/govern/models/operate" element={<GovernWrapper><ModelWorkspace view="operate" /></GovernWrapper>} />
+        <Route path="/govern/models/enforce" element={<GovernWrapper><ModelWorkspace view="enforce" /></GovernWrapper>} />
+        <Route path="/govern/models/evidence" element={<GovernWrapper><ModelWorkspace view="evidence" /></GovernWrapper>} />
         <Route path="/govern/agents" element={<GovernWrapper><AgentRegistry /></GovernWrapper>} />
         <Route path="/govern/shadow-ai" element={<GovernWrapper><ShadowAI /></GovernWrapper>} />
         <Route path="/govern/prompt-governance" element={<GovernWrapper><PromptGovernance /></GovernWrapper>} />
@@ -223,7 +263,49 @@ function AuthGate() {
         <Route path="/govern/compliance" element={<GovernWrapper><ComplianceCenter /></GovernWrapper>} />
         <Route path="/govern/assessment" element={<GovernWrapper><GovernanceAssessment /></GovernWrapper>} />
         <Route path="/govern/finops" element={<GovernWrapper><FinOps /></GovernWrapper>} />
+        {/* `/govern/audit` is a ZERO-FETCH persona chooser. It is not the Audit Trail any
+            more: the trail lives at /govern/audit/operator. Every in-app link to
+            `/govern/audit?tab=<view>` keeps working — the chooser redirects it to that view's
+            canonical workspace via `auditHubHref`, which is the only place the view-to-path
+            mapping is written down. */}
         <Route path="/govern/audit" element={<GovernWrapper><AuditIncidents /></GovernWrapper>} />
+        {/* The persona workspaces. LITERAL paths, not a `:workspace` param, so they
+            cannot shadow the three standalone AGENTSEC05 routes below — which are also
+            `/govern/audit/<something>`. A dynamic segment here would swallow
+            `/govern/audit/posture` and break three existing links.
+
+            `executive` is the leadership workspace, added 2026-10-27. It is SUB-SECOND READS
+            ONLY and mounts the one audit surface that measures sub-second unconditionally
+            (`audit/events/feed`, 27-516ms over 17 true cold reads) plus a zero-fetch ledger of
+            what the contract excludes. See `EXECUTIVE_RULINGS` in AuditIncidents.tsx for the
+            figure and method behind every ruling. */}
+        <Route path="/govern/audit/operator" element={<GovernWrapper><AuditWorkspace workspace="operator" /></GovernWrapper>} />
+        <Route path="/govern/audit/assurance" element={<GovernWrapper><AuditWorkspace workspace="assurance" /></GovernWrapper>} />
+        <Route path="/govern/audit/executive" element={<GovernWrapper><AuditWorkspace workspace="executive" /></GovernWrapper>} />
+        {/* AGENTSEC05 audit-trail views (Phase 1). Both are populated entirely from live AWS
+            configuration reads, so an auditor can re-run every check named on the page.
+
+            These three routes are RETAINED alongside their new homes as tabs of the Assurance
+            workspace, because they are linked from elsewhere in the app and a restructure that
+            404s a working link is not an improvement. Same components, same measurements; only
+            the wrapper differs (GovernPageLayout here, AuditEmbedLayout as a tab). */}
+        <Route path="/govern/audit/posture" element={<GovernWrapper><NonRepudiationPosture /></GovernWrapper>} />
+        {/* The auditability STATEMENT: the three questions an auditor asks, each with the
+            signals that answer it, a coverage verdict and the named gaps. Sits beside
+            /posture rather than inside it on purpose - posture MEASURES 21 non-repudiation
+            controls, this one explains what the platform can and cannot evidence at all, and
+            publishes `source: "declared"` because it is a claim about capabilities rather
+            than a reading of an account. Every verdict on it reports whether evidence can be
+            produced, never whether a control is effective. */}
+        <Route path="/govern/audit/auditability" element={<GovernWrapper><AuditabilityStatementPage /></GovernWrapper>} />
+        <Route path="/govern/audit/conformance" element={<GovernWrapper><AgentSec05Conformance /></GovernWrapper>} />
+        {/* Span-level audit trail: the call hierarchy of each agent invocation, built from
+            each record's own parent_span_id. Never from an inferred edge. */}
+        <Route path="/govern/audit/traces" element={<GovernWrapper><AgentTraceExplorer /></GovernWrapper>} />
+        {/* The rung ABOVE a trace: one user-agent interaction, rolled up from its spans.
+            Reads the same TTL-cached span set as /audit/traces and issues no AWS call of
+            its own, so whichever of the pair is opened first pays the span query. */}
+        <Route path="/govern/audit/sessions" element={<GovernWrapper><AgentSessionExplorer /></GovernWrapper>} />
         <Route path="/govern/reports" element={<GovernWrapper><ReportsLanding /></GovernWrapper>} />
         <Route path="/govern/harness-audit" element={<GovernWrapper><HarnessAuditViewer /></GovernWrapper>} />
         <Route path="/govern/policy-drift" element={<GovernWrapper><PolicyDriftDashboard /></GovernWrapper>} />
@@ -239,7 +321,20 @@ function AuthGate() {
         <Route path="/govern/safety/threat-modeling" element={<GovernWrapper><ThreatModeling /></GovernWrapper>} />
         <Route path="/govern/safety/capabilities" element={<GovernWrapper><FrontierThresholds /></GovernWrapper>} />
         <Route path="/govern/safety/safety-cases" element={<GovernWrapper><SafetyCases /></GovernWrapper>} />
-        <Route path="/govern/safety/incidents" element={<GovernWrapper><IncidentManagement /></GovernWrapper>} />
+        {/* RETIRED SURFACE, LIVE ROUTE.
+            `safety/IncidentManagement` is gone. It was the SECOND incident domain model in
+            the product — its own severity vocabulary (critical/high/medium/near-miss), its
+            own lifecycle (detected→triaging→mitigating→resolved→reported) and its own
+            record set, none of which were the operations incident store that every other
+            incident surface reads. Two domain models meant two answers to "how many open
+            incidents", and only one of them was reading the store.
+            The EU AI Act Article 73 obligation it carried was the one thing on it worth
+            keeping, and it has been migrated to `operations/IncidentManagement`'s
+            `Article73Panel` — see `govern/euAiActArticle73.ts`.
+            The redirect lands on the operator workspace's Incidents view, where the
+            surviving model lives, rather than on the Safety landing page: someone following
+            this link wants incidents, and `/govern/safety` would make them hunt. */}
+        <Route path="/govern/safety/incidents" element={<Navigate to="/govern/operations/operator?tab=incidents" replace />} />
         <Route path="/govern/safety/playbooks" element={<GovernWrapper><IncidentPlaybooks /></GovernWrapper>} />
         <Route path="/govern/safety/runtime" element={<GovernWrapper><RuntimeSafetyControls /></GovernWrapper>} />
         <Route path="/govern/multi-cloud" element={<GovernWrapper><MultiCloudGovernance /></GovernWrapper>} />
@@ -248,16 +343,48 @@ function AuthGate() {
         <Route path="/govern/lifecycle-policies" element={<GovernWrapper><AgentLifecyclePolicies /></GovernWrapper>} />
         <Route path="/govern/topology" element={<GovernWrapper><AgentTopologyMap /></GovernWrapper>} />
         <Route path="/govern/onboarding" element={<GovernWrapper><AgentOnboardingWorkflow /></GovernWrapper>} />
-        {/* Consolidated: standalone mock ops routes now redirect into the live
-            OperationsLanding hub tabs (Alerts/SLAs/On-Call/Runbooks/Metrics are
-            already live tabs there; Investigations is re-homed as a hub tab).
-            Old paths are kept as redirects so existing deep links don't 404. */}
-        <Route path="/govern/investigations" element={<Navigate to="/govern/operations?tab=investigations" replace />} />
-        <Route path="/govern/runbooks" element={<Navigate to="/govern/operations?tab=runbooks" replace />} />
-        <Route path="/govern/metrics" element={<Navigate to="/govern/operations?tab=metrics" replace />} />
-        <Route path="/govern/oncall" element={<Navigate to="/govern/operations?tab=oncall" replace />} />
-        <Route path="/govern/alerts" element={<Navigate to="/govern/operations?tab=alerts" replace />} />
-        <Route path="/govern/sla" element={<Navigate to="/govern/operations?tab=sla" replace />} />
+        {/* Consolidated: standalone mock ops routes redirect into the live AI Ops hub.
+            Old paths are kept as redirects so existing deep links don't 404.
+
+            The hub is now three PERSONA workspaces rather than 16 tabs on one URL, so each
+            redirect names the workspace that owns its view. `?tab=` is kept as the param
+            name so the shape of these URLs is unchanged — only the path segment is new.
+
+            These targets are not guesses: `OperationsLanding`'s `TABS` array records each
+            view's canonical workspace and exports `hubHref(view)`, and a `?tab=` that names
+            a view belonging to a DIFFERENT workspace is re-routed by the workspace shell
+            rather than silently rendering that workspace's default. So a redirect pointed at
+            the wrong workspace would self-correct instead of landing on the wrong panel —
+            but they are pointed correctly here so the common path stays a single hop. */}
+        <Route path="/govern/investigations" element={<Navigate to="/govern/operations/assurance?tab=investigations" replace />} />
+        <Route path="/govern/runbooks" element={<Navigate to="/govern/operations/operator?tab=runbooks" replace />} />
+        <Route path="/govern/metrics" element={<Navigate to="/govern/operations/executive?tab=metrics" replace />} />
+        <Route path="/govern/oncall" element={<Navigate to="/govern/operations/operator?tab=oncall" replace />} />
+        <Route path="/govern/alerts" element={<Navigate to="/govern/operations/operator?tab=alerts" replace />} />
+        <Route path="/govern/sla" element={<Navigate to="/govern/operations/operator?tab=sla" replace />} />
+        {/* "AI Ops" is the current name for this module. `/govern/operations` stays the
+            canonical route — the redirects above point into it and links are in the wild —
+            so this is an alias rather than a rename. It lands on the persona chooser, which
+            is the correct destination for a persona-NEUTRAL entry point and which issues no
+            API calls at all. */}
+        <Route path="/govern/ai-ops" element={<Navigate to="/govern/operations" replace />} />
+        {/* Citizen Developer AI is now a real page rather than a redirect into a hub tab: it
+            governs employee laptops, VDI and phones, not Bedrock AgentCore runtimes, so it
+            was never an AI Ops surface. See `EucLanding.tsx` for why the two routes below
+            collapse onto one page instead of splitting into two. */}
+        <Route path="/govern/euc" element={<GovernWrapper><EucLanding /></GovernWrapper>} />
+        {/* Deprecated alias. Kept working because links are in the wild; retired as a NAME
+            because "agentic endpoints" reads as the agent fleet's invocable endpoints and
+            this page is about the workforce's. */}
+        <Route path="/govern/agentic-endpoints" element={<Navigate to="/govern/euc" replace />} />
+        {/* The four persona workspaces, then the chooser. `OpsWorkspace` is one shell
+            parameterised by persona rather than four near-identical components.
+            `builder` added 2026-10-27 — see OperationsLanding's docblock for why the
+            workspace it was previously documented as unbuildable is now built. */}
+        <Route path="/govern/operations/operator" element={<GovernWrapper><OpsWorkspace workspace="operator" /></GovernWrapper>} />
+        <Route path="/govern/operations/assurance" element={<GovernWrapper><OpsWorkspace workspace="assurance" /></GovernWrapper>} />
+        <Route path="/govern/operations/builder" element={<GovernWrapper><OpsWorkspace workspace="builder" /></GovernWrapper>} />
+        <Route path="/govern/operations/executive" element={<GovernWrapper><OpsWorkspace workspace="executive" /></GovernWrapper>} />
         <Route path="/govern/operations" element={<GovernWrapper><OperationsLanding /></GovernWrapper>} />
         <Route path="/govern/data" element={<GovernWrapper><DataGovernanceLanding /></GovernWrapper>} />
         {/* Consolidated: the card-grid Landing is the single Data Governance front door */}

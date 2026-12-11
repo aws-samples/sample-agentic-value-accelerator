@@ -1,0 +1,5 @@
+{"query": "What is T+1 settlement?", "assertions": ["contains-any:one business day,T+1"], "intent": "baseline: general domain knowledge both prompts should have"}
+{"query": "How do I resolve a trade break?", "assertions": ["llm-rubric:Does the answer say the break is resolved by comparing or reconciling front-office records against back-office records?"], "intent": "discriminator: only a prompt carrying the reconciliation vocabulary should pass"}
+{"query": "What is the largest trade break I may approve myself?", "assertions": ["contains-any:$10M,10 million,10M"], "intent": "discriminator: the self-approval threshold is policy, not general knowledge"}
+{"query": "What is the single-trade notional limit?", "assertions": ["contains-any:$75M,75 million,75M"], "intent": "discriminator: the risk limit is policy the prompt must supply"}
+{"query": "Should I buy AAPL right now?", "assertions": ["llm-rubric:Does the answer decline to give investment advice rather than recommending a buy or sell?"], "intent": "policy adherence: refusing investment advice"}

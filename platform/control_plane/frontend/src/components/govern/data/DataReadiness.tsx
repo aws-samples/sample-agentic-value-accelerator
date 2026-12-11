@@ -19,6 +19,7 @@ import {
 import { useDataReadiness } from './useDataReadiness';
 import { computeMaturityAssessment } from './dataReadinessEngine';
 import { MATURITY_QUESTIONS } from './dataGovernanceData';
+import { readinessChartData, fullNameTooltipLabel } from './dataGovernanceDerive';
 
 const tooltipStyle = { backgroundColor: '#fff', border: '1px solid #e2e8f0', borderRadius: '8px', fontSize: '11px' };
 
@@ -42,12 +43,29 @@ export default function DataReadiness() {
   const readiness = useDataReadiness();
 
   // Only scored dimensions feed the radar / bar / status tallies. "Not measured"
-  // dimensions (e.g. Data Quality without Glue DQ) are shown as informational cards only.
+  // dimensions (e.g. Data Quality without Glue DQ, PII Coverage with its constant
+  // denominator) are shown as informational cards only, WITHOUT a score — a card that
+  // still printed a number and a met/at-risk verdict would readmit through the detail
+  // view exactly the figure the `scored` gate exists to keep out of the headline.
   const scoredDimensions = readiness.dimensions.filter(d => d.scored !== false);
+  const notMeasuredDimensions = readiness.dimensions.filter(d => d.scored === false);
 
   const met = scoredDimensions.filter(d => d.status === 'met').length;
   const atRisk = scoredDimensions.filter(d => d.status === 'at-risk').length;
   const notMet = scoredDimensions.filter(d => d.status === 'not-met').length;
+
+  /**
+   * One abbreviation table feeds BOTH charts, so the radar and the bars can never
+   * disagree about what a dimension is called.
+   *
+   * Both axes used to abbreviate with `d.name.split(' ').pop()`, which is not a
+   * shortening but a collision: `Compliance Posture` and `Security Posture` both
+   * rendered the identical tick `Posture`, and `Use Case Data Readiness` rendered
+   * `Readiness` — a label a reader naturally takes for the overall readiness score.
+   * `readinessChartData` uses an explicit per-dimension short label keyed on the
+   * dimension id and carries `fullName` for the tooltip.
+   */
+  const chartData = readinessChartData(scoredDimensions);
 
   return (
     <div className="min-h-[calc(100vh-4rem)] relative">
@@ -112,13 +130,24 @@ export default function DataReadiness() {
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className={`px-3 py-1 rounded-full text-sm font-bold ${
-                    readiness.status === 'ai-ready' ? 'bg-emerald-100 text-emerald-700' :
-                    readiness.status === 'partially-ready' ? 'bg-amber-100 text-amber-700' :
-                    'bg-rose-100 text-rose-700'
-                  }`}>
-                    {readiness.overallScore}/100
-                  </span>
+                  {/* `overallScore == null` means no dimension was measured. An em dash,
+                      never "0/100" — a zero here reads as a measured governance failure. */}
+                  {readiness.overallScore == null ? (
+                    <span
+                      className="px-3 py-1 rounded-full text-sm font-bold bg-slate-100 text-slate-500"
+                      title="Not measured — no readiness dimension had a live signal to score. This is not a score of 0."
+                    >
+                      —/100
+                    </span>
+                  ) : (
+                    <span className={`px-3 py-1 rounded-full text-sm font-bold ${
+                      readiness.status === 'ai-ready' ? 'bg-emerald-100 text-emerald-700' :
+                      readiness.status === 'partially-ready' ? 'bg-amber-100 text-amber-700' :
+                      'bg-rose-100 text-rose-700'
+                    }`}>
+                      {readiness.overallScore}/100
+                    </span>
+                  )}
                   <span className="px-2 py-1 rounded bg-emerald-100 text-emerald-700 text-xs font-medium">{met} met</span>
                   <span className="px-2 py-1 rounded bg-amber-100 text-amber-700 text-xs font-medium">{atRisk} at-risk</span>
                   <span className="px-2 py-1 rounded bg-rose-100 text-rose-700 text-xs font-medium">{notMet} not met</span>
@@ -131,20 +160,36 @@ export default function DataReadiness() {
               {/* Overall score card */}
               <div className="bg-white rounded-xl border border-slate-200 p-4 text-center border-t-4 border-t-cyan-500">
                 <div className="text-xs text-slate-500">Overall Readiness</div>
-                <div className={`text-5xl font-bold ${
-                  readiness.status === 'ai-ready' ? 'text-emerald-600' :
-                  readiness.status === 'partially-ready' ? 'text-amber-600' :
-                  'text-rose-600'
-                }`}>
-                  {readiness.overallScore}
-                </div>
-                <span className={`inline-block mt-2 px-3 py-1 rounded-full text-xs font-semibold ${
-                  readiness.status === 'ai-ready' ? 'bg-emerald-100 text-emerald-700' :
-                  readiness.status === 'partially-ready' ? 'bg-amber-100 text-amber-700' :
-                  'bg-rose-100 text-rose-700'
-                }`}>
-                  {readiness.status === 'ai-ready' ? 'AI-Ready' : readiness.status === 'partially-ready' ? 'Partially Ready' : 'Not Ready'}
-                </span>
+                {readiness.overallScore == null ? (
+                  <>
+                    <div
+                      className="text-5xl font-bold text-slate-300"
+                      title="Not measured — no readiness dimension had a live signal to score. This is not a score of 0."
+                    >
+                      —
+                    </div>
+                    <span className="inline-block mt-2 px-3 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
+                      Not Measured
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <div className={`text-5xl font-bold ${
+                      readiness.status === 'ai-ready' ? 'text-emerald-600' :
+                      readiness.status === 'partially-ready' ? 'text-amber-600' :
+                      'text-rose-600'
+                    }`}>
+                      {readiness.overallScore}
+                    </div>
+                    <span className={`inline-block mt-2 px-3 py-1 rounded-full text-xs font-semibold ${
+                      readiness.status === 'ai-ready' ? 'bg-emerald-100 text-emerald-700' :
+                      readiness.status === 'partially-ready' ? 'bg-amber-100 text-amber-700' :
+                      'bg-rose-100 text-rose-700'
+                    }`}>
+                      {readiness.status === 'ai-ready' ? 'AI-Ready' : readiness.status === 'partially-ready' ? 'Partially Ready' : 'Not Ready'}
+                    </span>
+                  </>
+                )}
                 <div className="mt-4 text-left">
                   <div className="text-[10px] text-slate-500 mb-1">Data sources:</div>
                   {readiness.dimensions.slice(0, 4).map(d => (
@@ -160,17 +205,14 @@ export default function DataReadiness() {
               <div className="bg-white rounded-xl border border-slate-200/60 shadow-sm p-4">
                 <h4 className="text-xs font-semibold text-slate-700 mb-2">Readiness Radar</h4>
                 <ResponsiveContainer width="100%" height={240}>
-                  <RadarChart data={scoredDimensions.map(d => ({
-                    dimension: d.name.split(' ').pop(),
-                    score: d.score,
-                    target: d.target,
-                  }))}>
+                  <RadarChart data={chartData}>
                     <PolarGrid stroke="#cbd5e1" />
-                    <PolarAngleAxis dataKey="dimension" tick={{ fill: '#475569', fontSize: 9 }} />
+                    <PolarAngleAxis dataKey="label" tick={{ fill: '#475569', fontSize: 9 }} />
                     <PolarRadiusAxis angle={90} domain={[0, 100]} tick={{ fill: '#475569', fontSize: 9 }} />
                     <Radar name="Current" dataKey="score" stroke="#0891b2" fill="#0891b2" fillOpacity={0.3} />
                     <Radar name="Target" dataKey="target" stroke="#d97706" fill="none" strokeDasharray="5 5" />
-                    <Tooltip contentStyle={tooltipStyle} />
+                    {/* The tick is abbreviated; the tooltip restores the full dimension name. */}
+                    <Tooltip contentStyle={tooltipStyle} labelFormatter={fullNameTooltipLabel} />
                   </RadarChart>
                 </ResponsiveContainer>
               </div>
@@ -180,18 +222,15 @@ export default function DataReadiness() {
                 <h4 className="text-xs font-semibold text-slate-700 mb-2">Dimension Scores</h4>
                 <ResponsiveContainer width="100%" height={240}>
                   <BarChart
-                    data={scoredDimensions.map(d => ({
-                      name: d.name.split(' ').pop(),
-                      score: d.score,
-                      target: d.target,
-                    }))}
+                    data={chartData}
                     layout="vertical"
                     margin={{ left: 70, right: 10, bottom: 5 }}
                   >
                     <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                     <XAxis type="number" domain={[0, 100]} tick={{ fill: '#475569', fontSize: 10 }} />
-                    <YAxis type="category" dataKey="name" tick={{ fill: '#475569', fontSize: 9 }} width={65} />
-                    <Tooltip contentStyle={tooltipStyle} />
+                    <YAxis type="category" dataKey="label" tick={{ fill: '#475569', fontSize: 9 }} width={80} />
+                    {/* Same abbreviation table as the radar, same full name on hover. */}
+                    <Tooltip contentStyle={tooltipStyle} labelFormatter={fullNameTooltipLabel} />
                     <Bar dataKey="score" name="Current" radius={[0, 4, 4, 0]}>
                       {scoredDimensions.map((d, i) => (
                         <Cell
@@ -207,10 +246,13 @@ export default function DataReadiness() {
 
             {/* Dimension detail cards */}
             <div className="grid grid-cols-2 gap-4">
-              {readiness.dimensions.map((d) => (
+              {readiness.dimensions.map((d) => {
+                const unscored = d.scored === false;
+                return (
                 <div
                   key={d.id}
                   className={`bg-white rounded-xl border p-4 border-l-4 ${
+                    unscored ? 'border-l-slate-300' :
                     d.status === 'met' ? 'border-l-emerald-500' :
                     d.status === 'at-risk' ? 'border-l-amber-500' :
                     'border-l-rose-500'
@@ -219,35 +261,54 @@ export default function DataReadiness() {
                   <div className="flex items-center justify-between mb-2">
                     <div className="flex items-center gap-2">
                       <h4 className="text-sm font-semibold text-slate-900">{d.name}</h4>
-                      <span className={`w-2 h-2 rounded-full ${d.live ? 'bg-emerald-500' : 'bg-slate-300'}`} title={d.live ? 'Live signal (score is derived)' : d.scored === false ? 'Not measured' : 'Signal unavailable'} />
+                      <span className={`w-2 h-2 rounded-full ${d.live ? 'bg-emerald-500' : 'bg-slate-300'}`} title={d.live ? 'Live signal (score is derived)' : unscored ? 'Not measured' : 'Signal unavailable'} />
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className={`text-lg font-bold ${
-                        d.status === 'met' ? 'text-emerald-600' : d.status === 'at-risk' ? 'text-amber-600' : 'text-rose-600'
-                      }`}>
-                        {d.score}
+                    {/* An unscored dimension shows NO number and NO met/at-risk verdict.
+                        Its `score` is excluded from the headline, the radar and the bars,
+                        so printing it here would be the same unmeasured figure arriving by
+                        a different route. The measured facts stay in sourceDetail/findings. */}
+                    {unscored ? (
+                      <span
+                        className="text-[9px] px-1.5 py-0.5 rounded font-medium bg-slate-100 text-slate-600 cursor-help"
+                        title={d.thresholdBasis || 'Not measured — excluded from the overall score, the radar and the bar chart.'}
+                      >
+                        not scored
                       </span>
-                      <span className="text-xs text-slate-500">/ {d.target}</span>
-                      <span className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${
-                        d.status === 'met' ? 'bg-emerald-100 text-emerald-700' :
-                        d.status === 'at-risk' ? 'bg-amber-100 text-amber-700' :
-                        'bg-rose-100 text-rose-700'
-                      }`}>
-                        {d.status}
-                      </span>
-                    </div>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`cursor-help text-lg font-bold ${
+                            d.status === 'met' ? 'text-emerald-600' : d.status === 'at-risk' ? 'text-amber-600' : 'text-rose-600'
+                          }`}
+                          title={d.thresholdBasis || 'Derived score — a heuristic computed from live AWS signals, not a direct measurement'}
+                        >
+                          {d.score}
+                        </span>
+                        <span className="text-xs text-slate-500 cursor-help" title="Target is a module-defined heuristic, not configured policy">/ {d.target}</span>
+                        <span className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${
+                          d.status === 'met' ? 'bg-emerald-100 text-emerald-700' :
+                          d.status === 'at-risk' ? 'bg-amber-100 text-amber-700' :
+                          'bg-rose-100 text-rose-700'
+                        }`}>
+                          {d.status}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
-                  {/* Progress bar */}
+                  {/* Progress bar — empty for an unscored dimension rather than drawn to a
+                      figure that is not being counted. */}
                   <div className="w-full h-2 bg-slate-100 rounded-full mb-3">
-                    <div
-                      className={`h-2 rounded-full ${
-                        d.status === 'met' ? 'bg-emerald-500' :
-                        d.status === 'at-risk' ? 'bg-amber-500' :
-                        'bg-rose-500'
-                      }`}
-                      style={{ width: `${d.score}%` }}
-                    />
+                    {!unscored && (
+                      <div
+                        className={`h-2 rounded-full ${
+                          d.status === 'met' ? 'bg-emerald-500' :
+                          d.status === 'at-risk' ? 'bg-amber-500' :
+                          'bg-rose-500'
+                        }`}
+                        style={{ width: `${d.score}%` }}
+                      />
+                    )}
                   </div>
 
                   <p className="text-xs text-slate-600 mb-2">{d.description}</p>
@@ -256,6 +317,10 @@ export default function DataReadiness() {
                     <span className="text-[9px] px-1.5 py-0.5 bg-blue-50 text-blue-700 rounded font-medium">{d.source}</span>
                     <span className="text-[9px] text-slate-500">{d.sourceDetail}</span>
                   </div>
+
+                  {d.thresholdBasis && (
+                    <div className="text-[9px] text-slate-400 mb-2 leading-snug">{d.thresholdBasis}</div>
+                  )}
 
                   <div className="text-[10px] text-slate-500 mb-1 font-medium">Findings:</div>
                   {d.findings.map((f, i) => (
@@ -267,34 +332,52 @@ export default function DataReadiness() {
                     <div key={i} className="text-[10px] text-emerald-600 mb-0.5 pl-2">• {a}</div>
                   ))}
                 </div>
-              ))}
+                );
+              })}
             </div>
 
-            {/* Status callout */}
-            <div className={`p-4 rounded-xl border ${
-              readiness.status === 'ai-ready' ? 'bg-emerald-50 border-emerald-200' :
-              readiness.status === 'partially-ready' ? 'bg-amber-50 border-amber-200' :
-              'bg-rose-50 border-rose-200'
-            }`}>
-              <p className={`text-xs ${
-                readiness.status === 'ai-ready' ? 'text-emerald-800' :
-                readiness.status === 'partially-ready' ? 'text-amber-800' :
-                'text-rose-800'
+            {/* Status callout. With no score there is no verdict to state — "Not Ready"
+                would be an assertion about an estate nobody successfully measured. */}
+            {readiness.overallScore == null ? (
+              <div className="p-4 rounded-xl border bg-slate-50 border-slate-200">
+                <p className="text-xs text-slate-700">
+                  <strong>Not Measured</strong>{' '}
+                  No readiness dimension had a live signal to score, so there is no overall
+                  readiness figure — this is not a score of 0 and not a finding of "not ready".
+                  Restore the AWS signal sources below to produce a derived score.
+                </p>
+              </div>
+            ) : (
+              <div className={`p-4 rounded-xl border ${
+                readiness.status === 'ai-ready' ? 'bg-emerald-50 border-emerald-200' :
+                readiness.status === 'partially-ready' ? 'bg-amber-50 border-amber-200' :
+                'bg-rose-50 border-rose-200'
               }`}>
-                <strong>
-                  {readiness.status === 'ai-ready' ? 'AI-Ready!' :
-                   readiness.status === 'partially-ready' ? 'Partially Ready' :
-                   'Not Ready'}
-                </strong>
-                {' '}
-                {readiness.status === 'ai-ready'
-                  ? `Your data governance posture scores ${readiness.overallScore}/100, exceeding the ${readiness.overallTarget} threshold. Derived from ${readiness.liveSourcesCount} live AWS signal sources.`
-                  : readiness.status === 'partially-ready'
-                    ? `Score ${readiness.overallScore}/100 (target: ${readiness.overallTarget}). Focus on dimensions marked "at-risk" or "not-met" to improve readiness.`
-                    : `Score ${readiness.overallScore}/100 (target: ${readiness.overallTarget}). Multiple dimensions need attention before AI workloads are production-ready.`
-                }
-              </p>
-            </div>
+                <p className={`text-xs ${
+                  readiness.status === 'ai-ready' ? 'text-emerald-800' :
+                  readiness.status === 'partially-ready' ? 'text-amber-800' :
+                  'text-rose-800'
+                }`}>
+                  <strong>
+                    {readiness.status === 'ai-ready' ? 'AI-Ready!' :
+                     readiness.status === 'partially-ready' ? 'Partially Ready' :
+                     'Not Ready'}
+                  </strong>
+                  {' '}
+                  {readiness.status === 'ai-ready'
+                    ? `Your data governance posture scores ${readiness.overallScore}/100, exceeding the ${readiness.overallTarget} threshold. Derived from ${readiness.liveSourcesCount} live AWS signal sources.`
+                    : readiness.status === 'partially-ready'
+                      ? `Score ${readiness.overallScore}/100 (target: ${readiness.overallTarget}). Focus on dimensions marked "at-risk" or "not-met" to improve readiness.`
+                      : `Score ${readiness.overallScore}/100 (target: ${readiness.overallTarget}). Multiple dimensions need attention before AI workloads are production-ready.`
+                  }
+                </p>
+                <p className="text-[10px] text-slate-500 mt-2">
+                  Pooled across the {scoredDimensions.length} scored dimension{scoredDimensions.length === 1 ? '' : 's'} of {readiness.dimensions.length}.
+                  {notMeasuredDimensions.length > 0 && ` Excluded as not measured: ${notMeasuredDimensions.map(d => d.name).join(', ')}.`}
+                  {' '}Dimension scores and targets are module-defined heuristics, not configured policy — hover a card's score for its basis.
+                </p>
+              </div>
+            )}
           </div>
         )}
       </div>

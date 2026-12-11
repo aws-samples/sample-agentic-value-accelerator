@@ -427,7 +427,9 @@ def test_an_unmeasured_error_budget_is_null_not_a_full_one(monkeypatch):
 
     assert resp.slas == []
     assert resp.avg_error_budget_remaining_pct is None
-    assert "null rather than a stand-in value" in resp.note
+    # overall_compliance_pct joined it in the same note once it became Optional too - see
+    # test_govern_operations_unmeasured_percentages.py.
+    assert "null rather than stand-in values" in resp.note
 
 
 def test_the_two_sla_views_agree_about_provenance(monkeypatch):

@@ -22,25 +22,28 @@ from models.advpo import (
 )
 from services.advpo_service import AdvPOService
 from core.config import settings
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/advpo", tags=["advpo"])
 
-_svc = None
-
 
 def get_service() -> AdvPOService:
-    global _svc
-    if _svc is None:
-        _svc = AdvPOService(
+    def _build() -> AdvPOService:
+        return AdvPOService(
             region=settings.AWS_REGION,
             results_bucket=settings.ADVPO_BUCKET,
         )
-    return _svc
+
+    return aws_clients.process_cached("advpo:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/models", response_model=AdvPOModelList)
-async def list_models(_=Depends(require_role(Role.OPERATOR))):
+def list_models(_=Depends(require_role(Role.OPERATOR))):
     """List target models available in the backend's AWS region.
 
     Returns global.* inference profiles, the region's own CRIS profiles
@@ -55,7 +58,7 @@ async def list_models(_=Depends(require_role(Role.OPERATOR))):
 
 
 @router.get("/datasets", response_model=AdvPODatasetList)
-async def list_datasets(_=Depends(require_role(Role.OPERATOR))):
+def list_datasets(_=Depends(require_role(Role.OPERATOR))):
     """List existing datasets under the datasets/ prefix in the bucket"""
     svc = get_service()
     try:
@@ -68,7 +71,7 @@ async def list_datasets(_=Depends(require_role(Role.OPERATOR))):
 
 
 @router.post("/datasets", response_model=AdvPODatasetUploadResult, status_code=201)
-async def upload_dataset(req: AdvPODatasetUpload, _=Depends(require_role(Role.OPERATOR))):
+def upload_dataset(req: AdvPODatasetUpload, _=Depends(require_role(Role.OPERATOR))):
     """Upload an evaluation dataset (JSONL) into the dedicated datasets/ prefix.
     A 6-character uuid suffix is appended to the file name to keep it unique."""
     svc = get_service()
@@ -82,7 +85,7 @@ async def upload_dataset(req: AdvPODatasetUpload, _=Depends(require_role(Role.OP
 
 
 @router.delete("/datasets", status_code=202)
-async def delete_dataset(key: str = Query(..., description="Dataset object key under datasets/"), _=Depends(require_role(Role.OPERATOR))):
+def delete_dataset(key: str = Query(..., description="Dataset object key under datasets/"), _=Depends(require_role(Role.OPERATOR))):
     """Delete an existing dataset from the bucket's datasets/ prefix"""
     svc = get_service()
     try:
@@ -96,7 +99,7 @@ async def delete_dataset(key: str = Query(..., description="Dataset object key u
 
 
 @router.get("/jobs", response_model=AdvPOJobList)
-async def list_jobs(
+def list_jobs(
     max_results: int = Query(default=50, ge=1, le=1000),
     next_token: str | None = Query(default=None),
     _=Depends(require_role(Role.OPERATOR)),
@@ -111,7 +114,7 @@ async def list_jobs(
 
 
 @router.post("/jobs", response_model=AdvPOJobSummary, status_code=201)
-async def create_job(req: AdvPOJobCreate, _=Depends(require_role(Role.OPERATOR))):
+def create_job(req: AdvPOJobCreate, _=Depends(require_role(Role.OPERATOR))):
     """Create a new advanced prompt optimization job in Bedrock"""
     svc = get_service()
     try:
@@ -124,7 +127,7 @@ async def create_job(req: AdvPOJobCreate, _=Depends(require_role(Role.OPERATOR))
 
 
 @router.get("/jobs/{job_identifier}", response_model=AdvPOJob)
-async def get_job(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
+def get_job(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
     """Get the status and details of an advanced prompt optimization job"""
     svc = get_service()
     try:
@@ -137,7 +140,7 @@ async def get_job(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
 
 
 @router.get("/jobs/{job_identifier}/results", response_model=AdvPOResults)
-async def get_job_results(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
+def get_job_results(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
     """Read the results JSONL for a completed job back from S3"""
     svc = get_service()
     try:
@@ -152,7 +155,7 @@ async def get_job_results(job_identifier: str, _=Depends(require_role(Role.OPERA
 
 
 @router.post("/jobs/{job_identifier}/stop", status_code=202)
-async def stop_job(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
+def stop_job(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
     """Stop a running advanced prompt optimization job"""
     svc = get_service()
     try:
@@ -166,7 +169,7 @@ async def stop_job(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
 
 
 @router.delete("/jobs/{job_identifier}", status_code=202)
-async def delete_job(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
+def delete_job(job_identifier: str, _=Depends(require_role(Role.OPERATOR))):
     """Delete an advanced prompt optimization job"""
     svc = get_service()
     try:

@@ -1,0 +1,87 @@
+########################################################################
+# AI Eval Platform — AVA pipeline buildspec (thin delegator)
+#
+# AVA's Control Plane runs its own CodeBuild buildspec which extracts this
+# project and invokes the ROOT entry points — `scripts/deploy.sh` for
+# deploy, `scripts/destroy.sh` for destroy. This file is kept so a hand-
+# rolled CodeBuild project (or a maintainer running the same path locally)
+# can hit identical commands, keeping the two paths from drifting.
+#
+# AVA injects:
+#   DEPLOYMENT_ID, AWS_TARGET_REGION, ACTION (deploy|destroy),
+#   AVA_FSI_APP_SIGNING_SECRET, AVA_UI_LOGIN_URL
+#
+# AVA_FSI_APP_SIGNING_SECRET + AVA_UI_LOGIN_URL are read from the AVA
+# Control Plane's shared Secrets Manager entry by the Control Plane
+# packaging service and injected into this CodeBuild job's environment.
+# When present, scripts/deploy.sh forwards them as CDK context so the
+# dashboard + API stacks turn on AVA FSI SSO verification (see
+# cdk/lib/dashboard-stack.ts and cdk/lib/api-stack.ts).
+########################################################################
+version: 0.2
+
+env:
+  variables:
+    REGION: ""           # set from AWS_TARGET_REGION at runtime below
+    PROJECT: "ai-eval-fsi"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 20
+      python: 3.12
+    commands:
+      - export REGION="${AWS_TARGET_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
+      - export AWS_DEFAULT_REGION="$REGION"
+      - export CDK_DEFAULT_REGION="$REGION"
+      - echo "Region = $REGION | Project = $PROJECT | Action = ${ACTION:-deploy}"
+      - python3 -m pip install --quiet bedrock-agentcore==1.20.0
+      - command -v agentcore >/dev/null && agentcore --version || true
+
+  pre_build:
+    commands:
+      - chmod +x scripts/*.sh
+      # scripts/preflight.sh verifies tool availability + bootstrap + Bedrock
+      # model access. It is safe to run in CodeBuild (uses the task role).
+      - ./scripts/preflight.sh || echo "preflight returned non-zero (continuing — AVA pipeline validates its own prereqs)"
+
+  build:
+    commands:
+      - |
+        if [ "${ACTION:-deploy}" = "destroy" ]; then
+          ./scripts/destroy.sh
+        else
+          ./scripts/deploy.sh
+        fi
+
+  post_build:
+    commands:
+      # AVA's pipeline expects outputs at /tmp/outputs.json. Build a thin JSON
+      # digest from the CDK outputs file + the Phase 7 outputs so the control
+      # plane can render DashboardUrl, LangfuseUrl, RunnerArn, GatewayUrl.
+      - |
+        python3 - <<'PY' || true
+        import json, os, pathlib
+        root = pathlib.Path('.')
+        cdk_out = json.loads((root / '.deploy-outputs.json').read_text()) if (root / '.deploy-outputs.json').exists() else {}
+        p7_out  = json.loads((root / '.phase7-outputs.json').read_text()) if (root / '.phase7-outputs.json').exists() else {}
+        proj = os.environ.get('PROJECT', 'ai-eval-fsi')
+        def g(stack, key):
+            return cdk_out.get(f'{proj}-{stack}', {}).get(key, '')
+        digest = {
+            'dashboard_url': g('dashboard', 'DashboardUrl'),
+            'api_url':       g('api', 'ApiUrl'),
+            'langfuse_url':  g('observability', 'LangfuseUrl'),
+            'guardrail_id':  g('guardrail', 'GuardrailId'),
+            'datasets_bucket': g('storage', 'DatasetsBucketName'),
+            'mcp_gateway_url': p7_out.get('mcpGatewayUrl', ''),
+            'runner_arn':      p7_out.get('runnerArn', ''),
+        }
+        pathlib.Path('/tmp/outputs.json').write_text(json.dumps(digest, indent=2))
+        print(json.dumps(digest, indent=2))
+        PY
+
+artifacts:
+  files:
+    - /tmp/outputs.json
+  discard-paths: yes

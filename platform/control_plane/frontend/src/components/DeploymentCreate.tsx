@@ -1,8 +1,42 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { getTemplates, getTemplate, deploymentsApi } from '../api/client';
+// `prioritizationApi` is the registry that MINTS `uc-` ids (backend prioritization.py:
+// `f"uc-{uuid.uuid4().hex[:10]}"`), so the picker's options can only ever be ids that
+// already exist and will survive the backend's `uc-<10 hex>` validator. Chosen over
+// `useCasePortfolioApi.portfolio`, which is the governed view but reads the AWS fleet and
+// is ~66s cold — far too slow for a control inside a deploy wizard.
+import { getTemplates, getTemplate, deploymentsApi, prioritizationApi, type UseCase } from '../api/client';
 import type { Template, DeploymentCreate as DeploymentCreateType } from '../types';
 import LoadingSpinner from './LoadingSpinner';
+
+/**
+ * The POST body for a deploy, with the scope anchor OMITTED when nothing was chosen.
+ *
+ * WHY THIS IS A FUNCTION AND NOT A FIELD OF `form`. The obvious shape — put
+ * `scope_use_case_id: ''` in the wizard's `form` state and POST `form` verbatim — is the
+ * defect, not the fix. The backend validator
+ * (`normalize_scope_use_case_id`, `backend/src/models/deployment.py:69`) raises ValueError
+ * for any string that is not a `uc-` id, so an unattributed deploy would 422 on the blank
+ * and the operator would see the whole deployment fail rather than a deployment with no
+ * attribution. Keeping the picker's value in its own state means `form` can never carry a
+ * value this payload has to strip.
+ *
+ * `null` is wrong for a second, independent reason: `DeploymentService._to_item` pops the
+ * attribute when unset precisely so an unattributed deploy stores NO attribute, because a
+ * stored NULL reads as a value rather than as "no attribution" and a sparse GSI keyed on
+ * the anchor rejects the entire PutItem for a NULL key.
+ *
+ * Exported so the request that would actually go out can be asserted by value
+ * (`src/tests/test_deployment_use_case_attribution.test.ts`); this suite has no jsdom and
+ * no RTL, so the component itself cannot be rendered to observe its POST.
+ */
+export function deploymentCreatePayload(
+  form: DeploymentCreateType,
+  scopeUseCaseId: string,
+): DeploymentCreateType {
+  const scope = scopeUseCaseId.trim();
+  return { ...form, ...(scope ? { scope_use_case_id: scope } : {}) };
+}
 
 export default function DeploymentCreate() {
   const [templates, setTemplates] = useState<Template[]>([]);
@@ -11,6 +45,20 @@ export default function DeploymentCreate() {
     deployment_name: '', template_id: '', iac_type: '', framework_id: '',
     aws_region: '', parameters: {},
   });
+  // ── Scope attribution for THIS deploy ─────────────────────────────────────
+  // Held OUTSIDE `form` on purpose — see `deploymentCreatePayload`. `''` means the
+  // operator has not attributed this deployment, and it is the default deliberately: a
+  // pre-selected first use case would attribute every deploy to whatever the registry
+  // happened to list first, which is a fabricated join that nobody chose.
+  const [scopeUseCaseId, setScopeUseCaseId] = useState('');
+  const [useCases, setUseCases] = useState<UseCase[]>([]);
+  // THREE STATES, not two. `useCases.length === 0` cannot distinguish "the registry
+  // answered and holds nothing" from "the registry could not be read", and those need
+  // opposite UI: the first says register a use case, the second says the read failed.
+  // Without this the select would render empty and silently assert that nobody has
+  // registered anything — a fact about the estate, on the strength of a failed read.
+  const [useCasesLive, setUseCasesLive] = useState(false);
+  const [useCasesError, setUseCasesError] = useState<string | null>(null);
   const [selectedTemplate, setSelectedTemplate] = useState<Template | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -18,6 +66,31 @@ export default function DeploymentCreate() {
   const navigate = useNavigate();
 
   useEffect(() => { if (step >= 1) getTemplates().then(setTemplates); }, [step]);
+
+  // The registered use cases this deploy can be attributed to. A SEPARATE effect from the
+  // template load above, and deliberately not chained to it: the registry read is
+  // independent of the catalog, and chaining would make a slow or failed registry read
+  // delay (or break) the wizard's own data.
+  useEffect(() => {
+    let closed = false;
+    prioritizationApi
+      .list()
+      .then((rows) => {
+        if (closed) return;
+        setUseCases(rows);
+        setUseCasesLive(true);
+        setUseCasesError(null);
+      })
+      .catch((e: unknown) => {
+        if (closed) return;
+        // live stays FALSE, so the control renders as unavailable rather than as empty.
+        setUseCasesLive(false);
+        setUseCasesError(e instanceof Error ? e.message : 'The use case registry could not be read.');
+      });
+    return () => {
+      closed = true;
+    };
+  }, []);
 
   const location = useLocation();
   const [pendingTemplateId, setPendingTemplateId] = useState<string | null>(null);
@@ -72,7 +145,9 @@ export default function DeploymentCreate() {
     setSubmitting(true);
     setError(null);
     try {
-      const result = await deploymentsApi.create(form);
+      // NOT `create(form)`. The scope anchor is spread in here and the key is omitted when
+      // nothing was chosen — see `deploymentCreatePayload`.
+      const result = await deploymentsApi.create(deploymentCreatePayload(form, scopeUseCaseId));
       if (result.execution_arn) {
         navigate(`/deployments/${result.deployment_id}`);
         return;
@@ -103,7 +178,13 @@ export default function DeploymentCreate() {
                 </div>
                 <div className="flex gap-3">
                   <button onClick={() => navigate('/deployments')} className="btn-primary">View Deployments</button>
-                  <button onClick={() => { setSuccessResult(null); setStep(0); setSelectedTemplate(null); setForm({deployment_name:'',template_id:'',iac_type:'',framework_id:'',aws_region:'',parameters:{}}); }} className="btn-secondary">Deploy Another</button>
+                  {/*
+                    The scope anchor is reset alongside `form`. It lives in its own state,
+                    so a reset that forgot it would carry the previous deploy's
+                    attribution onto the next one — silently crediting a second
+                    initiative's deployment to the first one's use case.
+                  */}
+                  <button onClick={() => { setSuccessResult(null); setStep(0); setSelectedTemplate(null); setScopeUseCaseId(''); setForm({deployment_name:'',template_id:'',iac_type:'',framework_id:'',aws_region:'',parameters:{}}); }} className="btn-secondary">Deploy Another</button>
                 </div>
               </div>
             </div>
@@ -153,7 +234,7 @@ export default function DeploymentCreate() {
                   </svg>
                 </div>
                 <h3 className="text-base font-semibold text-slate-900 mb-1 group-hover:text-blue-700 transition-colors">FSI Foundry Use Case</h3>
-                <p className="text-sm text-slate-500">Deploy a multi-agent POC from 34 ready-to-deploy use cases across banking, risk, capital markets, and more.</p>
+                <p className="text-sm text-slate-500">Deploy a multi-agent POC from 35 ready-to-deploy use cases across banking, risk, capital markets, and more.</p>
                 <div className="mt-3 text-xs font-medium text-blue-600">Browse use cases →</div>
               </button>
 
@@ -312,6 +393,86 @@ export default function DeploymentCreate() {
                         </select>
                       </div>
                     )}
+
+                    {/*
+                      ATTRIBUTION FOR THIS DEPLOY — the writer that makes
+                      `Deployment.scope_use_case_id` real.
+
+                      Without a control here the field is declared, validated and
+                      persisted end to end while never being populated by the product, and
+                      any gate wired to it then reports a confident zero forever. That is
+                      not hypothetical: it is the recorded state of
+                      `BusinessCase.scope_use_case_id`, which
+                      `components/govern/portfolio/UseCasePortfolio.tsx` renders as exactly
+                      that finding.
+                    */}
+                    <div>
+                      {/*
+                        A SPAN, NOT A `<label htmlFor>`. The select renders in only ONE of
+                        the three states below, so a label pointing at `deploy-scope-uc`
+                        would dangle in the other two — an association to a control that is
+                        not on the page, which a screen reader announces as a label with no
+                        field. The select carries its own `aria-label` instead, which keeps
+                        the accessible name without a fourth branch deciding whether a
+                        label is safe to render.
+                      */}
+                      <span className="label">Attribute this deployment to</span>
+                      {useCasesLive && useCases.length > 0 && (
+                        <select
+                          id="deploy-scope-uc"
+                          aria-label="Attribute this deployment to a registered use case"
+                          className="input-field"
+                          value={scopeUseCaseId}
+                          onChange={(e) => setScopeUseCaseId(e.target.value)}
+                        >
+                          {/*
+                            The unattributed option is FIRST and is the default. Its label
+                            states the CONSEQUENCE, because an operator choosing it is
+                            choosing to leave the deployment unjoinable rather than
+                            skipping a formality.
+                          */}
+                          <option value="">No use case — this deployment will not count as gate evidence</option>
+                          {[...useCases]
+                            .sort((a, b) => a.name.localeCompare(b.name))
+                            .map((uc) => (
+                              <option key={uc.use_case_id} value={uc.use_case_id}>
+                                {uc.name}
+                              </option>
+                            ))}
+                        </select>
+                      )}
+                      {/*
+                        MEASURED EMPTY. The registry answered and holds nothing, so the
+                        honest statement is that no use case exists to attribute to — not
+                        that the control is broken.
+                      */}
+                      {useCasesLive && useCases.length === 0 && (
+                        <p className="text-xs text-slate-400">
+                          no registered use cases — register one in Plan to attribute this deployment
+                        </p>
+                      )}
+                      {/*
+                        UNREADABLE, and deliberately NOT rendered as an empty select. An
+                        empty dropdown would assert that nobody has registered a use case,
+                        which is a fact about the estate, on the strength of a failed read.
+                      */}
+                      {!useCasesLive && (
+                        <p className="text-xs text-amber-600" title={useCasesError ?? undefined}>
+                          use case registry unavailable — this deployment cannot be attributed
+                        </p>
+                      )}
+                      {/*
+                        Echo the chosen ANCHOR, not just the name. The join key is the `uc-`
+                        id, and showing it is what lets an operator confirm the deploy will
+                        land on the initiative they meant rather than on a same-named
+                        duplicate.
+                      */}
+                      {scopeUseCaseId && (
+                        <p className="mt-1.5 text-xs text-slate-400">
+                          Scope anchor <code className="font-mono text-[11px] text-slate-500">{scopeUseCaseId}</code>
+                        </p>
+                      )}
+                    </div>
 
                     <div className="p-4 bg-blue-50/50 border border-blue-200/60 rounded-xl">
                       <h4 className="text-sm font-semibold text-blue-900 mb-2 flex items-center gap-2">

@@ -105,7 +105,13 @@ def get_dimension_metadata(dim: LlmQualityDimension) -> dict:
 
 
 class LlmQualityMetric(BaseModel):
-    """A single LLM quality metric data point."""
+    """A single LLM quality metric data point.
+
+    EVERY instance of this model is a MEASURED CloudWatch datapoint. A dimension with
+    no datapoint is OMITTED from `LlmQualitySnapshot.metrics` and named in
+    `unmeasured_dimensions` instead -- it is never emitted with a stand-in value.
+    See the `LlmQualitySnapshot` docstring for the defect that earned that rule.
+    """
 
     # `model_id` is an AI model identifier (a Bedrock modelId) - meaningful domain
     # vocabulary, not a pydantic internal. Pydantic reserves the `model_` prefix, so
@@ -119,13 +125,55 @@ class LlmQualityMetric(BaseModel):
     model_id: Optional[str] = Field(None, description="Model ID (e.g., anthropic.claude-3)")
     use_case: Optional[str] = Field(None, description="Use case tag (e.g., customer-support)")
     timestamp: datetime = Field(..., description="When the metric was recorded")
+    #: The CloudWatch MetricName this value was read from. Published so a reader can
+    #: re-run the read, and so an absence can be stated as "no datapoint for <name>"
+    #: rather than as a bare missing dimension.
+    metric_name: Optional[str] = Field(None, description="CloudWatch MetricName read")
+    #: Seconds between `timestamp` and the moment of the read. A dimension can be
+    #: genuinely measured and badly STALE at the same time, and those are different
+    #: claims: measured 2026-11-16, relevance_score and coherence_score last published
+    #: 2026-11-15T13:15Z (~31h earlier) while groundedness_score and harmful_rate were
+    #: current to the minute. Without this field all four read as "now".
+    age_seconds: Optional[int] = Field(None, description="Age of the datapoint at read time")
 
 
 class LlmQualitySnapshot(BaseModel):
-    """Current values for all LLM quality dimensions."""
+    """Current values for the LLM quality dimensions THAT WERE MEASURED.
+
+    ── WHY `metrics` IS NOT TOTAL OVER `LlmQualityDimension` ────────────────────────────
+    It used to be, and that was a live honesty defect. `_fetch_current_metrics` set ONE
+    `has_real_data` boolean across eight dimensions, so a single dimension with a
+    datapoint published `live: true` for the whole snapshot -- while the dimensions with
+    NO datapoint were filled in from a module-level `_MOCK_VALUES` table and emitted
+    alongside the real ones, indistinguishable.
+
+    Measured by driving `GET /api/v1/govern/llm-quality/metrics` on 2026-11-16: the
+    response carried `live: true` and EIGHT dimensions when the `AVA/LLMQuality`
+    namespace holds FOUR metrics, of which only two were publishing. So
+    `relevance: 92.3` and `coherence: 89.1` (both verbatim `_MOCK_VALUES` entries, against
+    real CloudWatch values of 98.74 and 98.62) reached the UI under a Live badge. The
+    only tell was the timestamp shape: measured dimensions carried a CloudWatch bucket
+    boundary, invented ones carried `utcnow()`.
+
+    So the rule is structural rather than a matter of discipline: an unmeasured dimension
+    has NO `LlmQualityMetric` to render, which is why the four list fields below exist.
+    `measured + unmeasured == the dimensions asked for`, and a consumer that iterates
+    `metrics` cannot reach a value that was not read from CloudWatch.
+    """
 
     metrics: List[LlmQualityMetric] = Field(default_factory=list)
     period_minutes: int = Field(5, description="Aggregation period in minutes")
+    #: The CloudWatch namespace read. Published so the surface can name it.
+    namespace: str = Field("AVA/LLMQuality", description="CloudWatch namespace read")
+    #: Dimensions that returned a datapoint. Exactly the dimensions in `metrics`.
+    measured_dimensions: List[LlmQualityDimension] = Field(default_factory=list)
+    #: Dimensions asked for that returned NO datapoint in the window. These have no
+    #: entry in `metrics` at all. Render them as unmeasured, never as 0.
+    unmeasured_dimensions: List[LlmQualityDimension] = Field(default_factory=list)
+    #: Measured dimensions whose newest datapoint is older than `stale_after_seconds`.
+    #: A SUBSET of `measured_dimensions`, not a third bucket.
+    stale_dimensions: List[LlmQualityDimension] = Field(default_factory=list)
+    stale_after_seconds: int = Field(3600, description="Staleness horizon for the field above")
     live: bool = Field(..., description="True if from real CloudWatch data")
     source: str = Field(..., description="Data source identifier")
     note: Optional[str] = Field(None, description="Status message or caveat")
@@ -140,12 +188,23 @@ class LlmQualityDatapoint(BaseModel):
 
 
 class LlmQualityTrend(BaseModel):
-    """Time series for a specific quality dimension."""
+    """Time series for a specific quality dimension.
+
+    `datapoints` is EMPTY when the series does not exist in CloudWatch. It used to be
+    filled by `_generate_mock_trend`, which built 24 points from `random.uniform` --
+    so two successive reads of the same window returned different "history", and the
+    series was not even reproducible, let alone measured. `live: false` with an empty
+    list and a note naming the MetricName that was looked up is the honest shape: the
+    caller cannot plot a fabricated line, and it is told what to go and publish.
+    """
 
     dimension: LlmQualityDimension
     label: str = Field("", description="Human-friendly dimension label")
     datapoints: List[LlmQualityDatapoint] = Field(default_factory=list)
     period_hours: int = Field(24, description="Trend window in hours")
+    #: The CloudWatch MetricName queried, present on the empty/absent arm too so the
+    #: surface can say WHICH series is missing rather than that "the trend" is missing.
+    metric_name: Optional[str] = Field(None, description="CloudWatch MetricName queried")
     live: bool = Field(..., description="True if from real CloudWatch data")
     source: str = Field("", description="Data source identifier")
     note: Optional[str] = Field(None, description="Status message or caveat")

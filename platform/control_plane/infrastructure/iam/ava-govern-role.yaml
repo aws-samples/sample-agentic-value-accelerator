@@ -1,12 +1,83 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: |
-  AVA Govern IAM Role - Read-only access for the Agentic Value Accelerator
-  governance platform. Deploy this stack before launching AVA Govern.
 
-  This role follows AWS security best practices:
-  - Least privilege (read-only, scoped to specific services)
-  - No long-lived credentials (uses IAM roles with auto-rotating tokens)
-  - Supports ECS, EKS, EC2, Lambda, and App Runner deployments
+# ══════════════════════════════════════════════════════════════════════════════════════════
+# THIS TEMPLATE COULD NOT BE DEPLOYED AT ALL UNTIL 2026-11-12, AND THE DEPLOYED STACK HID IT
+# ══════════════════════════════════════════════════════════════════════════════════════════
+#
+# Everything below this banner used to live in the top-level `Description`, which had grown
+# to 2,912 characters. CloudFormation's hard limit is 1,024, so every `create-change-set`
+# and `validate-template` call failed with:
+#
+#     Template format error: 'Description' length is greater than 1024.
+#
+# The `ava-govern-iam` stack reads CREATE_COMPLETE, which is what made this invisible: it
+# was created from an EARLIER revision, before the Description grew. So the stack was
+# healthy and the committed IaC was undeployable at the same time, and nothing compared the
+# two. A fresh clone could not deploy the grant this platform's whole honesty story depends
+# on.
+#
+# `cfn-lint` had been reporting it as E1003 the entire time. It was dismissed as cosmetic
+# BECAUSE the stack looked healthy — a deployed resource is not evidence that the source
+# that claims to describe it still applies.
+#
+# The content is kept verbatim, as a COMMENT. Comments do not count toward the limit, the
+# measured table below is the most valuable thing in this file, and deleting it to satisfy a
+# length check would have traded a deploy failure for a knowledge loss.
+#
+# ──────────────────────────────────────────────────────────────────────────────────────────
+#
+# ARN-SCOPED STATEMENTS USE A REGION WILDCARD ON PURPOSE. DO NOT "FIX" THEM BACK
+# TO ${AWS::Region}.
+#
+# AVA governs a MULTI-REGION estate. core/region_config.py tier 2 (the customer's
+# Bedrock/AgentCore fleet) is explicitly a SET of regions, fanned out over by
+# core/multiregion.run_over_regions - while this stack is created in exactly one
+# region, so ${AWS::Region} resolves to the CONTROL PLANE's region and not to the
+# region the resource being read lives in.
+#
+# Every statement here was pinned to ${AWS::Region}, and `iam:SimulateCustomPolicy`
+# returned implicitDeny for all of them against a resource in any other region.
+# That failure is the dangerous kind: implicitDeny is INDISTINGUISHABLE in the UI
+# from a missing action, so the symptom is "AVA needs more permissions" and the
+# cause is a scoping defect that more actions cannot fix. kms:DescribeKey is the
+# case already observed in this estate - a CloudTrail trail's KMS key lives in a
+# different region than the governed one.
+#
+# Measured 2026-10-23 with iam:SimulateCustomPolicy, stack rendered for us-east-1
+# and the probe resource in us-east-2 (placeholder account 123456789012 throughout):
+#
+#   Sid                           pinned        wildcard
+#   AccessAnalyzerFindingsRead    implicitDeny  allowed
+#   AuditManagerEvidenceRead      implicitDeny  allowed
+#   GlueCatalogRead               implicitDeny  allowed
+#   SageMakerProcessingJobRead    implicitDeny  allowed
+#   KMSKeyMetadataRead            implicitDeny  allowed
+#   ApiGatewayRead                implicitDeny  allowed
+#   CodeCommitRead                implicitDeny  allowed
+#   S3SageMakerMonitorRead        implicitDeny  allowed   (region is in the NAME)
+#   LlmQuality DeleteAlarms       implicitDeny  allowed   (write policy)
+#   CloudTrailLakeQuery           allowed       allowed   (control: already wild)
+#   GuardDutyFindingsRead         implicitDeny  implicitDeny  -- see below
+#
+# GuardDutyFindingsRead is NOT VERIFIED either way. IAM's simulator returns
+# implicitDeny for a GuardDuty detector ARN even against Resource "*", while the
+# same action with no ResourceArns at all returns allowed - so the simulator
+# cannot resolve detector ARNs and says nothing about this statement. It has the
+# same ARN shape as its seven verified neighbours and was widened with them, by
+# reasoning rather than by measurement.
+#
+# The account-id and resource-path scoping is UNCHANGED. Only the region field
+# was widened, so the role still cannot read another account's resources, and the
+# blast radius grows by exactly the set of regions the customer operates in.
+# ══════════════════════════════════════════════════════════════════════════════════════════
+
+Description: >-
+  AVA Govern IAM role for the Agentic Value Accelerator governance platform. Read-only by
+  default, least privilege, scoped per service, with no long-lived credentials. Supports ECS,
+  EKS, EC2, Lambda and App Runner, plus named IAM principals for local development and CI.
+  Deploy this stack before launching AVA Govern. ARN-scoped statements use a region wildcard
+  deliberately because AVA governs a multi-region estate; see the comment block above this
+  Description for the measured evidence, and do not re-pin them to the stack region.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -16,6 +87,7 @@ Metadata:
         Parameters:
           - ComputeType
           - EvaluationOutputBucketArns
+          - WorkloadResourcePrefix
           - EnableWriteActions
           - EnableCostExplorer
           - EnableBedrock
@@ -30,6 +102,8 @@ Metadata:
         default: Where will AVA Govern run?
       EvaluationOutputBucketArns:
         default: Bedrock evaluation output bucket ARNs (optional, narrows S3 read)
+      WorkloadResourcePrefix:
+        default: AVA resource name prefix (optional, narrows the event bus and pipeline writes)
       EnableWriteActions:
         default: Allow the few write actions Govern features need? (default no)
       EnableCostExplorer:
@@ -73,6 +147,39 @@ Parameters:
       - never unconditional. Setting this is the single largest permission reduction
       available in this template.
 
+  WorkloadResourcePrefix:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional. The name prefix AVA's own EventBridge bus and Step Functions state
+      machines were created with. Terraform builds it as
+      "<project_name>-cp-<environment>-<account_id_short>" (infrastructure/main.tf,
+      local.name_prefix), so it is deployment specific and cannot be hardcoded here.
+      When set, the two write grants in AVAGovernWriteActions are scoped to
+      event-bus/<prefix>* and stateMachine:<prefix>*. When left empty they fall back to
+      any bus or state machine IN THIS ACCOUNT ONLY - never unconditional, but wider
+      than it needs to be. Set this whenever write actions are enabled.
+
+  TrustedPrincipalArns:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: >-
+      Optional. IAM principal ARNs allowed to assume this role directly, comma separated
+      (a user, another role, or an account root for delegation).
+
+      WHY THIS EXISTS, measured 2026-11-12. Every ComputeType arm trusts an AWS SERVICE
+      principal, so a deployment that is not ECS/EKS/EC2/Lambda/AppRunner produces a role
+      that NOTHING CAN ASSUME. The stack deployed in this account is proof: ComputeType=ecs
+      created AVAGovernRole trusting only ecs-tasks.amazonaws.com, while AVA actually runs
+      in local Docker as an IAM USER with AdministratorAccess. So the scoped role existed
+      and was unreachable, and the control plane went on running unscoped and ungovernable
+      by its own controls - a role-targeted Deny cannot reach a non-role principal.
+
+      Leave EMPTY for a real ECS/EKS/EC2 deployment; the service arm is the correct trust
+      there and an IAM principal arm would only widen it. Set it for local development, for
+      CI, or for cross-account delegation. Narrow it to the exact principal: an account
+      root ARN here trusts every principal in that account that also holds sts:AssumeRole.
+
   EnableWriteActions:
     Type: String
     Default: 'false'
@@ -80,7 +187,8 @@ Parameters:
     Description: >-
       Allow the small set of WRITE actions some Govern features need: applying a
       guardrail to test it, publishing the AVA/LLMQuality custom metrics, creating
-      CloudWatch dashboards/alarms, and requesting service-quota increases. Defaults
+      CloudWatch dashboards/alarms, publishing to AVA's own EventBridge bus, starting
+      AVA's own deployment pipeline, and requesting service-quota increases. Defaults
       to FALSE - Govern is read-only by design, and every surface degrades honestly
       rather than erroring when a permission is absent. Turn this on only if you use
       those features. See AVAGovernWriteActions below for the exact grants.
@@ -151,6 +259,8 @@ Conditions:
 
   # Empty CommaDelimitedList joins to '' — that is how we detect "not provided".
   ScopeEvalBuckets: !Not [!Equals [!Join ['', !Ref EvaluationOutputBucketArns], '']]
+  ScopeWorkloadPrefix: !Not [!Equals [!Ref WorkloadResourcePrefix, '']]
+  TrustIamPrincipals: !Not [!Equals [!Join ['', !Ref TrustedPrincipalArns], '']]
 
   UseWriteActions: !Equals [!Ref EnableWriteActions, 'true']
   UseCostExplorer: !Equals [!Ref EnableCostExplorer, 'true']
@@ -169,6 +279,47 @@ Resources:
       RoleName: AVAGovernRole
       Description: Read-only role for AVA Govern platform
       MaxSessionDuration: 3600
+      # WHO MAY ASSUME THIS ROLE. The statements below cover the COMPUTE service AVA runs
+      # on, and nothing else.
+      #
+      # ────────────────────────────────────────────────────────────────────────────────
+      # IF YOU USE FRONTIER AGENTS CONSOLE FEDERATION, READ THIS FIRST.
+      # ────────────────────────────────────────────────────────────────────────────────
+      # It is the mirror image of this block, on a DIFFERENT role, and it breaks on
+      # deployment and nowhere earlier.
+      #
+      # `POST /api/v1/frontier-agents/console-url` (api/routes/frontier_agents.py) calls
+      # sts:AssumeRole on FRONTIER_AGENTS_FEDERATION_ROLE_ARN to mint a console
+      # federation URL. That call is made by whatever identity the backend holds. With
+      # AVA_GOVERN_ROLE_ARN unset it is the compute role named above. With
+      # AVA_GOVERN_ROLE_ARN set it is THIS ROLE - the federation becomes a role CHAIN,
+      # AVAGovernRole -> federation role.
+      #
+      # So enabling the scoped role changes WHO is asking, and two things must hold:
+      #
+      #   1. The FEDERATION role's trust policy must name this role as a principal:
+      #
+      #        { "Effect": "Allow",
+      #          "Principal": { "AWS": "<the AVAGovernRole ARN from this stack>" },
+      #          "Action": "sts:AssumeRole" }
+      #
+      #      A trust policy that names only the ECS task role is the common case and it
+      #      will fail, because the task role is no longer the caller.
+      #
+      #   2. This role needs sts:AssumeRole on that federation role ARN.
+      #
+      # NEITHER IS IN THIS TEMPLATE, DELIBERATELY. The federation role is not created
+      # here and its ARN is deployment-specific, and adding sts:AssumeRole would widen a
+      # read-only role for a feature that is off by default - nothing in
+      # docker-compose.yaml sets FRONTIER_AGENTS_FEDERATION_ROLE_ARN. Add both only when
+      # you turn the feature on, following the EnableWriteActions opt-in pattern.
+      #
+      # THE FAILURE IS LOUD AND ATTRIBUTABLE, which is why this is documented rather than
+      # pre-granted: AssumeRole returns AccessDenied instead of federating as some wider
+      # identity, and the backend logs "AssumeRole on <masked federation role>, attempted
+      # by <masked principal>, failed: ..." so the log names which role could not assume
+      # which. There is no silent-widening path. Role chaining also caps the session at
+      # 3600s regardless of the target role's MaxSessionDuration.
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -220,6 +371,18 @@ Resources:
                 - sts:AssumeRole
                 - sts:TagSession
             - !Ref AWS::NoValue
+          # Named IAM principals. See TrustedPrincipalArns for why: without this arm a
+          # deployment that is not one of the five compute services gets a role nothing can
+          # assume, which is how this account ended up running AVA as an unscoped IAM user
+          # while a correctly-scoped role sat unreachable. Empty by default, so a real ECS
+          # deployment is unchanged and no account gains trust it did not ask for.
+          - !If
+            - TrustIamPrincipals
+            - Effect: Allow
+              Principal:
+                AWS: !Ref TrustedPrincipalArns
+              Action: sts:AssumeRole
+            - !Ref AWS::NoValue
       Tags:
         - Key: Application
           Value: AVA-Govern
@@ -237,23 +400,41 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # TRIMMED 2026-10-26: ce:GetDimensionValues, ce:GetReservationCoverage, ce:GetTags,
+          # ce:GetUsageForecast and ce:ListCostCategoryDefinitions were granted and called
+          # by nothing. Note what REMAINS and why: ce:ListCostAllocationTags is kept because
+          # the FinOps "Cost by Tag" surface reads it, and it is the read half of the
+          # cost-allocation-tag activation - not to be confused with the trimmed
+          # ListCostCategoryDefinitions, which is a different feature (cost CATEGORIES).
+          # ce:GetCostCategories and ce:DescribeCostCategoryDefinition remain KNOWN_GAP
+          # entries: called, ungranted, and deliberately not fixed here.
           - Sid: CostExplorerRead
             Effect: Allow
             Action:
               - ce:GetCostAndUsage
               - ce:GetCostAndUsageWithResources
               - ce:GetCostForecast
-              - ce:GetDimensionValues
-              - ce:GetReservationCoverage
+              # ADDED 2026-11-18, same discovery and the SAME SHAPE as
+              # `bedrock:ListEvaluationJobs` above: the write was granted and the read was
+              # not. `ce:CreateAnomalyMonitor` sits in `CostControlCreate`, so AVA could
+              # CREATE a cost-anomaly monitor and then not READ the anomalies it produced
+              # -- which is the entire content of the Cost Anomalies surface. The deployed
+              # app logged `ce:GetAnomalies` AccessDenied against the demo account.
+              - ce:GetAnomalies
+              - ce:GetAnomalyMonitors
+              - ce:GetAnomalySubscriptions
               - ce:GetReservationPurchaseRecommendation
               - ce:GetReservationUtilization
               - ce:GetSavingsPlansCoverage
               - ce:GetSavingsPlansUtilization
-              - ce:GetTags
-              - ce:GetUsageForecast
               - ce:ListCostAllocationTags
-              - ce:ListCostCategoryDefinitions
             Resource: '*'
+          # NOTE: the cost-attribution readiness reads (organizations, bcm-data-exports)
+          # are NOT here. They live in the AVAGovernAttributionRead MANAGED policy, because
+          # adding them inline pushed the rendered inline aggregate from 7,594 to 7,844
+          # characters against a 10,240 IAM cap. The gate that caught that calls it "drift
+          # rather than breakage", which is the moment it is cheap to fix - so the budget
+          # was preserved rather than the ceiling raised.
 
   # Bedrock Policy
   BedrockPolicy:
@@ -267,35 +448,119 @@ Resources:
         Version: '2012-10-17'
         Statement:
           # Bedrock Agents
+          #
+          # TRIMMED 2026-10-26: eight sub-resource reads (List/Get on AgentVersion,
+          # AgentAlias, AgentActionGroup, AgentKnowledgeBase) were granted and called by
+          # nothing. Derived from tests/test_govern_iam_action_inventory.py's `_needed()`
+          # inventory and confirmed by an independent grep of backend/src for each
+          # snake_case operation name: zero call sites each. Removed to fit IAM's 10,240
+          # character aggregate for a role's INLINE policies - see the header note on the
+          # size budget. Re-add any of them in the same breath as the code that calls it;
+          # the inventory gate will demand the grant the moment a call site appears.
           - Sid: BedrockAgentsRead
             Effect: Allow
             Action:
               - bedrock:ListAgents
               - bedrock:GetAgent
-              - bedrock:ListAgentVersions
-              - bedrock:GetAgentVersion
-              - bedrock:ListAgentAliases
-              - bedrock:GetAgentAlias
-              - bedrock:ListAgentActionGroups
-              - bedrock:GetAgentActionGroup
-              - bedrock:ListAgentKnowledgeBases
-              - bedrock:GetAgentKnowledgeBase
+              # Scope attribution for CLASSIC Bedrock agents, the sibling of
+              # bedrock-agentcore:ListTagsForResource in AgentCorePolicy. The IAM prefix
+              # for the classic agent API is `bedrock`, NOT `bedrock-agent` - a
+              # `bedrock-agent:` string here would authorize nothing, and the action
+              # inventory gate maps the boto3 client name onto this prefix.
+              # govern_fleet_service reads the tag through a bedrock-agent client; all 7
+              # classic agents on the reference estate carry it.
+              - bedrock:ListTagsForResource
+              # ADDED 2026-11-18. The `bedrock-prompts` probe's declared api string is
+              # `bedrock-agent:ListPrompts`, but the IAM action AWS evaluates is
+              # `bedrock:ListPrompts` -- the measured denial named `bedrock:ListPrompts`
+              # verbatim. This is the same client-name-vs-IAM-prefix trap the comment
+              # above records for ListTagsForResource, hit a second time, which is why
+              # the grant is derived from the DENIAL TEXT and not from the probe's own
+              # api label.
+              - bedrock:ListPrompts
             Resource: '*'
 
           # Bedrock Models
+          #
+          # TRIMMED 2026-10-26: the per-model detail reads and the custom-model /
+          # customization-job / provisioned-throughput families were granted and never
+          # called. The surfaces here consume the LIST calls only. Same derivation and
+          # the same independent grep as BedrockAgentsRead above.
           - Sid: BedrockModelsRead
             Effect: Allow
             Action:
               - bedrock:ListFoundationModels
-              - bedrock:GetFoundationModel
-              - bedrock:ListCustomModels
-              - bedrock:GetCustomModel
-              - bedrock:ListModelCustomizationJobs
-              - bedrock:GetModelCustomizationJob
-              - bedrock:ListProvisionedModelThroughputs
-              - bedrock:GetProvisionedModelThroughput
               - bedrock:ListInferenceProfiles
-              - bedrock:GetInferenceProfile
+              # ADDED 2026-11-18, found by DRIVING the deployed app rather than by reading
+              # this file. `govern_evals_service` logged
+              # "ListEvaluationJobs unavailable, returning fallback: AccessDeniedException"
+              # against the demo account's task role.
+              #
+              # THE SHAPE IS WORTH NOTING BECAUSE IT RECURS: the WRITE was granted and the
+              # matching READ was not. `bedrock:CreateEvaluationJob` is in
+              # `ModelEvaluationSubmit` below, so AVA could submit an evaluation job and
+              # then not list the jobs it had submitted. A permission audit that reads
+              # this template cannot see that -- the actions present are all legitimate,
+              # and the defect is an absence. Only exercising the surface finds it.
+              - bedrock:ListEvaluationJobs
+              - bedrock:GetEvaluationJob
+            Resource: '*'
+
+          # ───────── Evaluation cadence, READ ONLY (added 2026-11-02) ─────────
+          # Behind GET /govern/evals/automation, which answers whether a recurring
+          # model-evaluation cadence EXISTS, whether it is enabled, and when it last ran.
+          #
+          # WHY THESE ARE WORTH GRANTING RATHER THAN DECLARING A KNOWN_GAP. Ungranted,
+          # the surface reports cadence_status "unknown" — the least useful possible
+          # answer for the one read whose entire job is to prove a governance control
+          # exists. "We re-evaluate our models weekly" is exactly the claim an auditor
+          # tests, and an unknown here means AVA cannot substantiate it.
+          #
+          # ALL FOUR OF THESE ARE READS, and the cadence is still CREATED by
+          # scripts/create-eval-automation.py (or the Terraform equivalent in
+          # infrastructure/environments/dev/model-eval-automation.tf), never by the
+          # backend.
+          #
+          # CORRECTION, 2026-11-10. This comment used to continue "— so nothing here can
+          # start, stop, enable or alter a schedule". That is now FALSE and the sentence is
+          # quoted rather than deleted, because it was the stated justification for granting
+          # reads only and the next author would otherwise restate it. The backend CAN now
+          # enable and disable this one schedule: see EvalCadenceStateWrite in
+          # AVAGovernWriteActions below, behind POST /govern/evals/automation-apply. What
+          # stays true: nothing in src/ creates, deletes or re-targets a schedule, and the
+          # write lives in the opt-in policy, so a default deployment of this template
+          # still cannot change a schedule at all.
+          #
+          # DELIBERATELY ABSENT: states:DescribeExecution and
+          # states:GetExecutionHistory. Both already live in AVAGovernWriteActions under
+          # `Condition: UseWriteActions`, whose parameter defaults to false, so a Govern
+          # READ depending on either would go dark in every default deployment — and
+          # tests/test_govern_iam_action_inventory.py has a test for exactly that
+          # (test_no_govern_read_depends_on_the_opt_in_write_policy). ListExecutions
+          # carries the status and timestamps this surface needs; the per-execution
+          # detail it does not.
+          - Sid: EvalCadenceRead
+            Effect: Allow
+            Action:
+              - scheduler:GetSchedule
+            Resource: !Sub 'arn:${AWS::Partition}:scheduler:*:${AWS::AccountId}:schedule/*/ava-govern-model-eval-*'
+
+          - Sid: EvalCadenceStateMachineRead
+            Effect: Allow
+            Action:
+              - states:DescribeStateMachine
+              - states:ListExecutions
+            Resource: !Sub 'arn:${AWS::Partition}:states:*:${AWS::AccountId}:stateMachine:ava-govern-model-eval-*'
+
+          # Account-level by nature: ListStateMachines takes no resource, so it cannot be
+          # scoped to one machine. It returns names and ARNs only — no definition, no
+          # execution data — and it is how the surface distinguishes "no cadence exists"
+          # from "a cadence exists and is disabled", which are different governance
+          # facts and must not collapse into each other.
+          - Sid: EvalCadenceDiscovery
+            Effect: Allow
+            Action:
+              - states:ListStateMachines
             Resource: '*'
 
           # Bedrock Guardrails
@@ -319,19 +584,18 @@ Resources:
               - bedrock:ListKnowledgeBases
               - bedrock:GetKnowledgeBase
               - bedrock:ListDataSources
-              - bedrock:GetDataSource
+              # TRIMMED 2026-10-26: bedrock:GetDataSource, granted and never called.
             Resource: '*'
 
           # Bedrock Flows (agent workflows)
+          #
+          # TRIMMED 2026-10-26: the flow VERSION and ALIAS sub-resource reads were granted
+          # and never called; only the flow list and flow detail are consumed.
           - Sid: BedrockFlowsRead
             Effect: Allow
             Action:
               - bedrock:ListFlows
               - bedrock:GetFlow
-              - bedrock:ListFlowVersions
-              - bedrock:GetFlowVersion
-              - bedrock:ListFlowAliases
-              - bedrock:GetFlowAlias
             Resource: '*'
 
           # Bedrock Model Invocation Logging
@@ -356,25 +620,38 @@ Resources:
           - Sid: CloudWatchMetricsRead
             Effect: Allow
             Action:
+              # TRIMMED 2026-10-26: cloudwatch:DescribeAlarmHistory,
+              # cloudwatch:DescribeAlarmsForMetric and cloudwatch:ListDashboards were
+              # granted and never called. The prefix here is `cloudwatch` and that is
+              # correct - `monitoring` is CloudWatch's SIGNING and ENDPOINT prefix, not its
+              # IAM action prefix. Do not "normalise" these to `monitoring:`; see the
+              # ACTION_PREFIX note in tests/test_govern_iam_action_inventory.py.
               - cloudwatch:GetMetricData
               - cloudwatch:GetMetricStatistics
               - cloudwatch:ListMetrics
               - cloudwatch:DescribeAlarms
-              - cloudwatch:DescribeAlarmHistory
-              - cloudwatch:DescribeAlarmsForMetric
               - cloudwatch:GetDashboard
-              - cloudwatch:ListDashboards
             Resource: '*'
 
           # CloudWatch Logs
           - Sid: CloudWatchLogsRead
             Effect: Allow
             Action:
+              # ADDED 2026-11-01, and only because code now calls them. These two back
+              # GET /govern/agentcore/observability-setup, which measures the subject set
+              # for the enable-tracing act: which runtimes have a delivery source, and
+              # which of those sources are actually LINKED by a delivery. A source with
+              # no delivery emits nowhere, so reading sources alone would report a
+              # configured-looking runtime as covered.
+              # DescribeDeliveryDestinations is deliberately still NOT granted - nothing
+              # calls it. See the vended-logs note further down this file.
+              - logs:DescribeDeliveries
+              - logs:DescribeDeliverySources
               - logs:DescribeLogGroups
               - logs:DescribeLogStreams
               - logs:FilterLogEvents
               - logs:GetLogEvents
-              - logs:GetLogGroupFields
+              # TRIMMED 2026-10-26: logs:GetLogGroupFields, granted and never called.
               - logs:GetQueryResults
               - logs:StartQuery
               - logs:StopQuery
@@ -387,7 +664,8 @@ Resources:
               - xray:GetTraceSummaries
               - xray:BatchGetTraces
               - xray:GetServiceGraph
-              - xray:GetTraceGraph
+              # TRIMMED 2026-10-26: xray:GetTraceGraph, granted and never called. Distinct
+              # from xray:GetServiceGraph, which IS called and stays.
             Resource: '*'
 
   # CloudTrail Policy
@@ -405,12 +683,43 @@ Resources:
             Effect: Allow
             Action:
               - cloudtrail:LookupEvents
+              # TRIMMED 2026-10-26: cloudtrail:GetTrail and cloudtrail:ListTrails were
+              # granted and never called. DescribeTrails is the call the code actually
+              # makes and it returns the same trail configuration, so the two Get/List
+              # siblings were pure surplus rather than a lost capability.
               - cloudtrail:DescribeTrails
-              - cloudtrail:GetTrail
               - cloudtrail:GetTrailStatus
-              - cloudtrail:ListTrails
               - cloudtrail:GetEventSelectors
+              # CloudTrail Lake store discovery, called by govern_ctlake_service.py:177
+              # and govern_data_source_probes.py:526 with no grant. A List API with no
+              # resource-level support, so it stays in this '*' statement rather than the
+              # scoped one below.
+              - cloudtrail:ListEventDataStores
             Resource: '*'
+
+          # CloudTrail Lake query, called by govern_ctlake_service.py:228,231,250 with no
+          # grant. This is the ONLY way to read CloudTrail DATA events - LookupEvents
+          # returns management events exclusively, so InvokeAction and every other data
+          # event is invisible without these.
+          #
+          # CancelQuery matters more than it looks: the service cancels its own query when
+          # the local poll budget expires (govern_ctlake_service.py:250) specifically so an
+          # abandoned Lake query stops scanning and stops billing. Denied, the call is
+          # swallowed by its except and the query bills on unattended.
+          #
+          # All three authorize against the eventdatastore resource, so they are scoped to
+          # stores in THIS account. The store's ARN ends in a service-generated UUID, not
+          # its name, so the individual store cannot be named here - but account scoping is
+          # meaningful rather than cosmetic: event data stores support resource-based
+          # policies that grant cross-account query, and Govern has no business reading
+          # another account's store.
+          - Sid: CloudTrailLakeQuery
+            Effect: Allow
+            Action:
+              - cloudtrail:StartQuery
+              - cloudtrail:GetQueryResults
+              - cloudtrail:CancelQuery
+            Resource: !Sub 'arn:${AWS::Partition}:cloudtrail:*:${AWS::AccountId}:eventdatastore/*'
 
   # IAM Read Policy (for policy analysis in governance)
   IAMReadPolicy:
@@ -434,29 +743,154 @@ Resources:
               - iam:ListRoles
               - iam:ListPolicies
               - iam:SimulatePrincipalPolicy
+              # ADDED 2026-12-01 for the latent-invoke-capability surface
+              # (GET /govern/latent-capability/invoke-model). It needs the PERMITTED half of
+              # "which principals may invoke a model and never have", and this is the only
+              # call that returns roles WITH their inline and attached policy documents in
+              # one paginated read - the per-role alternative is ListRoles + ListRolePolicies
+              # + GetRolePolicy + ListAttachedRolePolicies + GetPolicyVersion per role, which
+              # on a 400-role account is four figures of API calls against a request budget.
+              #
+              # READ-ONLY, AND DELIBERATELY NOT IN `KNOWN_GAP`. That dict is a LEDGER of
+              # surfaces which "will read as 'not measured' in any deployment using the
+              # codified role", and its own comment warns that adding an entry should be a
+              # deliberate act rather than the way to make the inventory test pass. Filing
+              # this there would have made the pillar's headline authority control
+              # permanently unmeasured by design, which is not the intent.
+              #
+              # IT IS ACCOUNT-WIDE AND THAT IS THE POINT, not an oversight: the question is
+              # which principals ANYWHERE hold the grant, so a resource-scoped version could
+              # not answer it. It returns no secret material - policy documents, role
+              # metadata and attachment graphs only.
+              #
+              # AND DECLARING IT HERE GRANTS NOTHING ON ITS OWN. This template provisions
+              # `AVAGovernRole`, which does not exist in the measured account - the app runs
+              # as the Terraform `*-ecs-task-role` - so this is the CODIFIED least-privilege
+              # definition, not the deployed grant. The surface degrades honestly without it
+              # (`live=false`, `unmeasurable:read-failed`), which is why adding the action is
+              # safe to do ahead of the grant rather than after it.
+              - iam:GetAccountAuthorizationDetails
             Resource: '*'
 
   # ---------------------------------------------------------------------------
   # SIZE BUDGET: IAM caps the aggregate size of all inline policies on one role
   # at 10,240 characters (whitespace excluded). With every Enable parameter set
-  # to true, the eleven inline policies below total roughly 9,360 characters,
-  # leaving about 880 characters of headroom. Before adding actions here, check
+  # to true, the eleven AWS::IAM::Policy resources here render to 9,480
+  # characters, leaving 760 characters of headroom. Before adding actions, check
   # that headroom. If a new capability does not fit, add it as a separate
   # AWS::IAM::ManagedPolicy (6,144 characters each, 20 attachable per identity)
   # rather than shrinking an existing statement.
   #
-  # Every action below is read, list, get, or describe only. AVA Govern never
-  # writes to a governed account. Two features are therefore intentionally
-  # unsupported by this role: Service Quotas increase requests and the harness
-  # audit S3 sink. See docs/ava-govern-iam-permissions.md.
+  # That escape hatch has now been used once: AVAGovernWriteActions is a
+  # ManagedPolicy, not an inline policy, and is therefore NOT part of the 9,480.
+  # Closing the EventBridge and Step Functions gaps pushed the all-inline
+  # aggregate to 10,620 - over the cap - which would have failed the stack with
+  # LimitExceeded for every deployment that set EnableWriteActions=true, while
+  # looking fine in review. Measure after editing; do not estimate.
+  #
+  # Every action below is read, list, get, or describe only - AVA Govern never
+  # writes to a GOVERNED account. The only writes in this template are the opt-in
+  # AVAGovernWriteActions managed policy at the end, which targets AVA's OWN
+  # resources (its metric namespace, its alarms, its event bus, its pipeline) plus
+  # the deliberate service-quota increase request. The harness audit S3 sink
+  # remains unsupported. See docs/ava-govern-iam-permissions.md.
   # ---------------------------------------------------------------------------
 
   # Security Services Policy (findings readers)
+  #
+  # A MANAGED policy, not an inline one, and that is what makes this template
+  # deployable. Converted 2026-10-26. IAM caps the AGGREGATE of a role's INLINE
+  # policies at 10,240 characters; a customer managed policy is outside that budget
+  # and gets its own 6,144-character allowance. This was the largest inline policy at
+  # 3,326 rendered characters, so relocating this ONE resource takes the inline
+  # aggregate from 10,920 (over by 680, LimitExceeded) to 7,594 (2,646 to spare).
+  #
+  # Removing never-called grants could not have achieved this. The 34 trimmed that day
+  # were worth 957 characters against the 1,637 needed, and everything still granted is
+  # called by something - so the remaining options were to break a surface or to change
+  # the SHAPE. This changes the shape: the role's effective permissions are identical,
+  # only the container differs.
+  #
+  # Nothing about the capability gating changes. A resource-level `Condition` is a
+  # CloudFormation construct and works on any resource type - `AVAGovernWriteActions`
+  # below has always been a ManagedPolicy carrying `Condition: UseWriteActions`, which
+  # is the proof. `EnableSecurityServices=false` still creates no policy at all.
+  #
+  # `ManagedPolicyName` needs CAPABILITY_NAMED_IAM, which this stack ALREADY requires
+  # for `RoleName: AVAGovernRole` and for the managed policy below, so this adds no new
+  # deployment requirement. Attachment is still `Roles: [!Ref AVAGovernRole]`, the same
+  # property name and the same meaning as the inline form.
+  #
+  # Managed-policy attachments per role: 2 of a default quota of 10, both conditional.
+  # Do NOT convert further policies to buy headroom - one conversion clears the cap and
+  # each additional one widens the blast radius for no measured benefit.
+  # ───────── Cost attribution readiness (added 2026-10-30) ─────────
+  # A MANAGED policy, not inline, and that is the whole reason it is its own resource:
+  # adding these four reads to CostExplorerPolicy took the rendered inline aggregate from
+  # 7,594 to 7,844 characters against IAM's 10,240 cap. The inventory gate flagged it as
+  # drift while it still fitted, so the budget was preserved instead of the ceiling raised.
+  #
+  # WHAT THESE READS BUY. An InvokeModel call is not a tagged resource, so 100% of this
+  # account's $1,237/30d of Bedrock spend lands in the empty-tag group under `agent`,
+  # `project` AND `agentcore:project-name` - every per-agent cost figure in the product is
+  # therefore a PRO-RATA share. /govern/agentcore/attribution-readiness uses these to say
+  # WHICH prerequisite is missing instead of reporting "not available":
+  #
+  #   organizations:DescribeOrganization  cost-allocation tag activation is PAYER-account
+  #       only. Without this, a member account is indistinguishable from a payer one and
+  #       the surface would offer an action AWS refuses outright.
+  #   bcm-data-exports:ListExports        identity-level cost needs a CUR 2.0 export to
+  #       land in. Zero exist here, and an export created before identity attribution was
+  #       enabled NEVER backfills, so a new one is required.
+  #
+  # The two ListTagsForResource entries are there because the inventory gate attributes
+  # every method in a service file to every client in that file, and the file issuing
+  # these also reads scope tags. Both are tag READS and granting them changes nothing.
+  #
+  # ALL FOUR ARE READS. None alters a tag, an export or an organisation, and the endpoint
+  # behind them creates nothing - it is a GET.
+  AttributionReadinessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: AVAGovernAttributionRead
+      Description: >-
+        Read-only prerequisites for attributing Bedrock spend per agent: whether this is
+        the payer account (cost-allocation tag activation is payer-only) and whether a
+        CUR 2.0 export exists for identity-level cost to land in. A managed policy because
+        the role's inline budget is near its measured ceiling.
+      Roles:
+        - !Ref AVAGovernRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CostAttributionReadinessRead
+            Effect: Allow
+            Action:
+              - organizations:DescribeOrganization
+              - organizations:ListTagsForResource
+              - bcm-data-exports:ListExports
+              - bcm-data-exports:ListTagsForResource
+              # ce:ListTagsForResource belongs with these rather than with the other ce
+              # grants: it is the same over-attribution artefact, and keeping it inline
+              # left the aggregate 25 characters over its ceiling.
+              - ce:ListTagsForResource
+            Resource: '*'
+
   SecurityServicesPolicy:
-    Type: AWS::IAM::Policy
+    Type: AWS::IAM::ManagedPolicy
     Condition: UseSecurityServices
     Properties:
-      PolicyName: AVAGovernSecurityServices
+      ManagedPolicyName: AVAGovernSecurityServices
+      Description: >-
+        Read-only findings and posture reads for AVA Govern: Security Hub (findings, and
+        CSPM standards/controls), GuardDuty, Inspector, Macie, Detective, IAM Access
+        Analyzer and Security Lake, plus AWS Config conformance packs, IAM Identity Center
+        ownership resolution, AWS Backup, Well-Architected, Resilience Hub, FIS, WAFv2,
+        Artifact, Clean Rooms, Control Tower, DataZone, Firewall Manager, Security Agent
+        and Continuum. A managed policy because it is the largest policy in this template
+        and the role's inline budget cannot hold it - which is also why the Config
+        conformance-pack reads are here rather than beside the Config rule reads in
+        ComplianceAuditPolicy.
       Roles:
         - !Ref AVAGovernRole
       PolicyDocument:
@@ -469,6 +903,70 @@ Resources:
               - securityhub:GetFindings
             Resource: '*'
 
+          # Security Hub CSPM - STANDARDS and CONTROL posture. ADDED 2026-11-30 for
+          # services/govern_cspm_standards_service.py and the `securityhub-standards`
+          # probe. None of these is implied by GetFindings above, and the converse holds
+          # too: GetFindings answers on an account with zero standards enabled, which is
+          # why the two tiles are separate probes.
+          #
+          # Same standing caveat as every statement here: declaring an action does not
+          # prove the grant is DEPLOYED. AVAGovernRole does not exist in the account.
+          - Sid: SecurityHubCspmStandardsRead
+            Effect: Allow
+            Action:
+              # The enabled-subscription population. The only one that sets `live`.
+              - securityhub:GetEnabledStandards
+              # The catalog, for standard names and the "of what AWS offers" denominator.
+              - securityhub:DescribeStandards
+              # The control population per standard, with each control's ENABLED/DISABLED
+              # state. NOT a compliance verdict - no CSPM API returns one; the verdict
+              # comes from Compliance.Status on findings, covered by GetFindings above.
+              - securityhub:DescribeStandardsControls
+            Resource: '*'
+
+          # AWS Config CONFORMANCE PACKS - a different artifact from the Config RULES in
+          # ComplianceAuditPolicy, and none of the four grants below is implied by any of
+          # those. ADDED 2026-11-30 for
+          # services/govern_config_conformance_packs_service.py and the
+          # `config-conformance-packs` probe.
+          #
+          # NOT ISO/IEC 42001 conformance records - a different meaning of the word; those
+          # are a DynamoDB-backed store and need no AWS grant.
+          #
+          # WHY A CONFIG STATEMENT IS IN THE SECURITY SERVICES POLICY. Not taxonomy - the
+          # inline budget. ComplianceAuditPolicy is an `AWS::IAM::Policy`, so adding these
+          # four actions there pushed the rendered inline aggregate to 8,576 against the
+          # measured ceiling of 8,336, and the ceiling's own note says the previous raise
+          # "is the last one that will be" (headroom 1,904 against the 1,637 that were
+          # needed the last time this template hit LimitExceeded). This file is an
+          # `AWS::IAM::ManagedPolicy` with its own 6,144-character budget, which is the
+          # remedy the gate's failure message names. A conformance pack is also a posture
+          # artifact rather than a rule inventory, so the placement is not arbitrary.
+          #
+          # STANDING CAVEAT, AND IT APPLIES TO EVERY STATEMENT IN THIS FILE: declaring an
+          # action here does NOT prove the grant is deployed. This template provisions
+          # AVAGovernRole, which does not exist in the account (`iam get-role` ->
+          # NoSuchEntity, recorded in ava-govern-required-actions.md) and is disconnected
+          # from Terraform; the app runs as the Terraform-managed `*-ecs-task-role`. The
+          # Security Lake entry in this same policy is the worked example of the trap -
+          # the action was declared here, an operator could "verify" it, and the call was
+          # still refused.
+          - Sid: ConfigConformancePackRead
+            Effect: Allow
+            Action:
+              # The pack population. The only one of the four that sets `live`.
+              - config:DescribeConformancePacks
+              # The CloudFormation deployment state. A pack can be present in the call
+              # above while its stack is CREATE_FAILED, so this is a separate fact and
+              # not an optimisation.
+              - config:DescribeConformancePackStatus
+              # AWS's own COMPLIANT/NON_COMPLIANT roll-up per pack.
+              - config:GetConformancePackComplianceSummary
+              # The rule-level verdicts inside a pack, which is what lets the surface say
+              # HOW MANY rules fail rather than only THAT the pack is non-compliant.
+              - config:DescribeConformancePackCompliance
+            Resource: '*'
+
           # GuardDuty - detector discovery is account level
           - Sid: GuardDutyListDetectors
             Effect: Allow
@@ -476,13 +974,16 @@ Resources:
               - guardduty:ListDetectors
             Resource: '*'
 
-          # GuardDuty - findings are scoped to detectors in this account
+          # GuardDuty - findings are scoped to detectors in this account.
+          # Region wildcard: see the template Description. This is the ONE widened
+          # statement the simulator cannot evaluate (it refuses detector ARNs even
+          # against Resource "*"), so its correctness is reasoned, not measured.
           - Sid: GuardDutyFindingsRead
             Effect: Allow
             Action:
               - guardduty:ListFindings
               - guardduty:GetFindings
-            Resource: !Sub 'arn:${AWS::Partition}:guardduty:${AWS::Region}:${AWS::AccountId}:detector/*'
+            Resource: !Sub 'arn:${AWS::Partition}:guardduty:*:${AWS::AccountId}:detector/*'
 
           # Inspector - vulnerability findings and coverage
           - Sid: Inspector2Read
@@ -490,6 +991,15 @@ Resources:
             Action:
               - inspector2:ListFindings
               - inspector2:ListCoverage
+              # ADDED 2026-11-18, found by running the SHIPPED probe registry under the
+              # deployed task role's own credentials rather than by reading this file.
+              # The `inspector` data-source probe calls BatchGetAccountStatus -- it is the
+              # call that distinguishes "Inspector is not enabled" from "we cannot see
+              # Inspector", and without it the tile reported access_denied while the two
+              # findings grants above sat unused. Same shape as bedrock:ListEvaluationJobs
+              # below: the detail reads were granted and the one call that establishes
+              # REACHABILITY was not.
+              - inspector2:BatchGetAccountStatus
             Resource: '*'
 
           # Detective - behavior graph and investigation discovery
@@ -524,7 +1034,125 @@ Resources:
             Effect: Allow
             Action:
               - access-analyzer:ListFindings
-            Resource: !Sub 'arn:${AWS::Partition}:access-analyzer:${AWS::Region}:${AWS::AccountId}:analyzer/*'
+            Resource: !Sub 'arn:${AWS::Partition}:access-analyzer:*:${AWS::AccountId}:analyzer/*'
+
+          # ─────────────── Added 2026-10-23 for the HKMA ART data sources ───────────────
+          # Every statement below was caught by
+          # tests/test_govern_iam_action_inventory.py, which fails when the backend calls
+          # an action this template does not grant. That gate is the only thing that can
+          # detect this class: under the developer identity the call SUCCEEDS, and under
+          # the real role the panel merely says "not measured". The actions were
+          # deliberately NOT added to KNOWN_GAP, because that would have silenced the
+          # obligation rather than met it.
+          #
+          # Resource is '*' on all of them for a stated reason rather than by default:
+          # none of these services exposes a resource ARN that the policy simulator can
+          # resolve for a LIST call, and the one place that was tried - GuardDuty detector
+          # ARNs - returned implicitDeny for every ARN shape including a correctly-pinned
+          # one, so a narrower Resource here would deny a read while LOOKING correct.
+          # Narrow these when AWS documents a resolvable list-scope, not before.
+
+          # IAM Identity Center - resolves whether a declared agent owner is a real
+          # directory identity (HKMA ART A.2 "named owner"). Measured 0 of 38 resolvable
+          # against a POPULATED directory, which is the finding.
+          - Sid: IdentityCenterOwnershipRead
+            Effect: Allow
+            Action:
+              - sso:ListInstances
+              # TRIMMED 2026-10-26: sso:DescribeInstance, granted and never called.
+              # ListInstances already returns the instance ARN and identity-store id, which
+              # is all the ownership resolution needs. The prefix is `sso`, NOT `sso-admin`
+              # - there is no `sso-admin:` IAM prefix at all.
+              - sso:ListPermissionSets
+              - sso:ListAccountsForProvisionedPermissionSet
+              - sso:ListAccountAssignments
+              - identitystore:ListUsers
+              - identitystore:ListGroups
+            Resource: '*'
+
+          # AWS Backup - recovery evidence for HKMA R.4.3. Note the measured conclusion:
+          # GetSupportedResourceTypes returns 19 types and none is Bedrock, AgentCore or
+          # SageMaker, so no configuration of AWS Backup can protect the fleet. The grant
+          # is still needed to MEASURE that rather than assume it.
+          - Sid: BackupRecoveryRead
+            Effect: Allow
+            Action:
+              - backup:ListBackupPlans
+              - backup:ListBackupSelections
+              - backup:GetBackupSelection
+              - backup:ListBackupVaults
+              - backup:ListProtectedResources
+              - backup:ListRestoreJobs
+              - backup:ListRestoreTestingPlans
+              - backup:ListRestoreTestingSelections
+              - backup:GetSupportedResourceTypes
+            Resource: '*'
+
+          # Resilience and assurance - the HKMA Resilience pillar. All four measured ZERO
+          # on the reference account, and the zeros are the findings: no AWS-attested
+          # Well-Architected review exists, no resilience app is assessed, no fault
+          # injection was ever planned, and no regional web ACL exists.
+          - Sid: ResilienceAssuranceRead
+            Effect: Allow
+            Action:
+              - wellarchitected:ListWorkloads
+              - wellarchitected:ListLenses
+              - wellarchitected:ListLensReviews
+              - resiliencehub:ListApps
+              - resiliencehub:ListAppAssessments
+              - resiliencehub:ListResiliencyPolicies
+              - fis:ListExperimentTemplates
+              - fis:ListExperiments
+              - wafv2:ListWebACLs
+              - wafv2:GetWebACL
+            Resource: '*'
+
+          # AWS Artifact - third-party assurance evidence for HKMA R.5.2, replacing a
+          # 9-entry hardcoded literal that is 2% of the 397 reports AWS actually offers.
+          # ListReports only: GetReport needs a termToken that GetTermForReport issues
+          # along with the terms being agreed to, so no unattended collector can fetch a
+          # report and no download grant belongs here.
+          - Sid: ArtifactReportListing
+            Effect: Allow
+            Action:
+              - artifact:ListReports
+            Resource: '*'
+
+          # AI-service census - proves the estate is MEASURABLY free of managed AI
+          # resources outside Bedrock rather than assumed to be. Every one returned zero,
+          # and the completeness requirement means a single denial here invalidates the
+          # claim - which is precisely why the grants are needed.
+          # RENAMED 2026-11-18, and the rename IS the fix. This statement was called
+          # `AiServiceCensusRead` and its comment claimed the census grants were
+          # "precisely why the grants are needed" -- while granting FOUR actions, none of
+          # which the census calls. The AI-service census reads comprehend, rekognition,
+          # textract, transcribe, translate, polly, kendra, personalize, forecast and
+          # qbusiness; those thirteen calls were granted NOWHERE in this template, so the
+          # `ai-service-census` tile reported "no AI-service list call answered" -- an
+          # honest zero that reads as "the estate has no AI outside Bedrock", which is the
+          # opposite conclusion from the truth ("we cannot see").
+          #
+          # The four actions below are the DATA-GOVERNANCE discovery probes, which is what
+          # they always were. The real census now lives in AiServiceCensusPolicy below.
+          # A Sid is documentation, and a name that asserts the wrong population made the
+          # absence invisible to every audit that read this file.
+          - Sid: DataGovernanceDiscoveryRead
+            Effect: Allow
+            Action:
+              - cleanrooms:ListCollaborations
+              - controltower:ListLandingZones
+              - datazone:ListDomains
+              - fms:ListPolicies
+            Resource: '*'
+
+          # AgentCore policy summaries - needed to report enforcementMode. The engine
+          # route alone carries no policy count and no mode, so a surface reading it
+          # could say "1 engine, ACTIVE" and nothing about whether anything is enforced.
+          - Sid: AgentCorePolicySummaryRead
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:ListPolicySummaries
+            Resource: '*'
 
           # Security Lake - data lake, subscriber, and log source inventory
           - Sid: SecurityLakeRead
@@ -533,6 +1161,181 @@ Resources:
               - securitylake:ListDataLakes
               - securitylake:ListSubscribers
               - securitylake:ListLogSources
+            Resource: '*'
+
+          # ──────── Added 2026-10-23: AWS Continuum / AWS Security Agent ────────
+          # AWS Continuum is AWS's exposure-management service and AWS Security Agent is
+          # now part of it. Feeds GET /govern/continuum/exposure
+          # (services/govern_continuum_service.py), which measures whether exposure
+          # validation is actually being PERFORMED, not merely enabled.
+          #
+          # IAM PREFIXES, FROM THE SERVICE AUTHORIZATION REFERENCE - NOT GUESSED FROM THE
+          # BOTO3 CLIENT ID. This template already carries five counterexamples to that
+          # guess (cloudwatch -> monitoring, sagemaker -> api.sagemaker,
+          # resourcegroupstaggingapi -> tag, stepfunctions -> states, sso-admin -> sso),
+          # so both prefixes were read off AWS's own reference:
+          #   * "AWS Security Agent (service prefix: securityagent)" -
+          #     docs.aws.amazon.com/service-authorization/latest/reference/list_securityagent.html
+          #     (corroborated by securityagent/latest/userguide/security_iam_service-with-iam.html:
+          #     "Policy actions in AWS Security Agent use the following prefix before the
+          #     action: securityagent:")
+          #   * "AWS Continuum (service prefix: continuum)" -
+          #     docs.aws.amazon.com/service-authorization/latest/reference/list_continuum.html
+          # Both happen to equal their client id. That is a coincidence worth recording
+          # rather than a rule worth relying on.
+          #
+          # READS ONLY, DELIBERATELY. StartPentestJob, StartThreatModelJob,
+          # StartCodeReviewJob, StartCodeRemediation, UpdateFinding, VerifyTargetDomain
+          # and every Create/Delete/Tag action are OUT OF SCOPE and are granted nowhere -
+          # not here and not in the opt-in AVAGovernWriteActions policy. A penetration
+          # test is an active attack against infrastructure; AVA observes that it has or
+          # has not been run and must never be able to start one.
+
+          # Account-level inventory. Resource '*' because the authorization reference
+          # defines NO resource type for these three actions (the "Resource types"
+          # column is blank for ListApplications, ListAgentSpaces and ListTargetDomains),
+          # so there is nothing narrower to scope to. Confirmed with
+          # iam:SimulateCustomPolicy, placeholder account 123456789012: all three
+          # 'allowed' with Resource '*'.
+          - Sid: SecurityAgentInventoryRead
+            Effect: Allow
+            Action:
+              - securityagent:ListApplications
+              - securityagent:ListAgentSpaces
+              - securityagent:ListTargetDomains
+            Resource: '*'
+
+          # Per-agent-space continuous-validation artifacts. UNLIKE the HKMA block
+          # further down, these ARE narrowed: the authorization reference marks
+          # AgentSpace as a REQUIRED resource type for all three actions, and the
+          # simulator can resolve the ARN - which is the documented resolvable
+          # list-scope that block says to wait for.
+          #
+          # Measured with iam:SimulateCustomPolicy (placeholder account 123456789012,
+          # probe resource arn:aws:securityagent:<region>:<account>:agent-space/abc12345):
+          #
+          #   Resource scope                        probe us-east-1   probe us-east-2
+          #   agent-space/* with region wildcard    allowed           allowed
+          #   agent-space/* pinned to us-east-1     allowed           implicitDeny
+          #
+          # So the REGION WILDCARD IS LOAD-BEARING, exactly as this file's header says:
+          # the stack is created in the control-plane region while Security Agent
+          # resources live in the GOVERNED region (core/region_config.py tier 2).
+          #
+          # Corrected 2026-12-08: this said "the live application is in us-east-1 against
+          # a control plane in us-east-2". The control-plane half was false. Both Terraform
+          # roots default aws_region to us-east-1 (infrastructure/variables.tf:4 and
+          # infrastructure/environments/dev/variables.tf:59, read 2026-12-08), and the
+          # DEPLOYED control plane reads us-east-1 - measured 2026-12-07 from task
+          # definition ava-cp-dev-110193-task:28 (all 4 running tasks on that revision set
+          # AWS_REGION=us-east-1 and AWS_DEFAULT_REGION=us-east-1); not independently
+          # re-verified here. us-east-2 is the local-compose region only, pinned in
+          # docker-compose.override.yaml.
+          #
+          # THAT DOES NOT MAKE THE PIN SAFE. Tier 1 and tier 2 happening to resolve to the
+          # same region in one account is a coincidence of this deployment, not a property:
+          # tier 2 is a SET of regions fanned out over by core/multiregion.run_over_regions,
+          # so ${AWS::Region} still denies every read outside whichever single region the
+          # stack was created in. Do not "fix" the '*' back to ${AWS::Region}; it would deny
+          # every read while looking correct, and the symptom would be a panel reading
+          # "not measured".
+          - Sid: SecurityAgentValidationActivityRead
+            Effect: Allow
+            Action:
+              - securityagent:ListPentests
+              - securityagent:ListThreatModels
+              - securityagent:ListCodeReviews
+            Resource: !Sub 'arn:${AWS::Partition}:securityagent:*:${AWS::AccountId}:agent-space/*'
+
+          # Continuum's own API, read purely to establish REACHABILITY: two measured
+          # zeros ("0 environments, 0 collectors") are a finding, while an unreadable
+          # API is not a finding at all, and the surface has to tell them apart.
+          #
+          # Narrowed for the same reason as above - the reference marks `environments`
+          # required for ListEnvironments and `collectors` required for ListCollectors -
+          # and verified the same way: region-wildcard 'allowed' against probe resources
+          # in both us-east-1 and us-east-2, while a us-east-1 pin returned implicitDeny
+          # against a us-east-2 resource. Note the ARN path segments are PLURAL
+          # (`environments/`, `collectors/`), per the reference's resource-type table.
+          #
+          # EXPECTED cfn-lint WARNING, do not "fix" it: cfn-lint emits
+          #   W3037 'continuum' is not a known IAM service prefix
+          # for the two statements below. The prefix is correct. It was read straight off
+          # https://docs.aws.amazon.com/service-authorization/latest/reference/list_continuum.html
+          # which states "AWS Continuum (service prefix: continuum)" and defines the
+          # condition keys continuum:CollectorArn / EnvironmentArn / RepositoryName /
+          # S3BucketName. cfn-lint ships a bundled snapshot of AWS service prefixes and
+          # Continuum is new enough not to be in it yet - the same list DOES already carry
+          # `securityagent`, which is why only these two statements warn. Deleting or
+          # renaming the prefix to silence the linter would break a grant that works.
+          # Re-check when cfn-lint is next upgraded; the warning should disappear on its own.
+          - Sid: ContinuumExposureRead
+            Effect: Allow
+            Action:
+              - continuum:ListEnvironments
+            Resource: !Sub 'arn:${AWS::Partition}:continuum:*:${AWS::AccountId}:environments/*'
+
+          - Sid: ContinuumCollectorsRead
+            Effect: Allow
+            Action:
+              - continuum:ListCollectors
+            Resource: !Sub 'arn:${AWS::Partition}:continuum:*:${AWS::AccountId}:collectors/*'
+
+  # AI-SERVICE CENSUS
+  #
+  # A MANAGED POLICY AND NOT AN INLINE STATEMENT, for two independent reasons. The
+  # thirteen actions are ~420 characters and the role's INLINE aggregate is capped at
+  # 10,240 across every inline policy -- the CostExplorer statement above records being
+  # 25 characters over that ceiling, so there is no inline headroom. And
+  # AVAGovernSecurityServices, where the mis-named statement used to live, is already
+  # described in its own text as "the largest policy in this template".
+  #
+  # WHAT THIS ESTABLISHES, and why a partial grant is worse than none: the census asks ten
+  # AWS AI services whether any managed AI resources exist outside Bedrock. Its value is
+  # entirely in COMPLETENESS -- `found: false, exact_count: 0` is only honest if every
+  # call answered, which is why the service publishes subcalls_reached/subcalls_total and
+  # degrades when they differ. A missing grant turns "measurably Bedrock-only" into a
+  # zero produced by blindness, and the two are indistinguishable on the surface without
+  # that ratio.
+  #
+  # THIRTEEN CALLS, TEN SERVICES: comprehend, rekognition and forecast each contribute
+  # two operations. Each action below is the one the probe actually invokes, read out of
+  # `_CENSUS` in govern_ai_service_census_service.py rather than guessed from the service
+  # name -- rekognition uses DescribeProjects and NOT ListProjects, and polly's
+  # ListLexicons takes no page size at all. None of these operations supports
+  # resource-level scoping; they are account-wide list calls, so `Resource: '*'` is the
+  # only form that grants anything.
+  AiServiceCensusPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: UseSecurityServices
+    Properties:
+      ManagedPolicyName: AVAGovernAiServiceCensus
+      Description: >-
+        Read-only list calls across ten non-Bedrock AWS AI services, so AVA can state
+        whether managed AI resources exist outside Bedrock as a MEASUREMENT rather than
+        an assumption. Completeness is the point: a single missing grant turns a true
+        zero into an unknowable one.
+      Roles:
+        - !Ref AVAGovernRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AiServiceCensusRead
+            Effect: Allow
+            Action:
+              - comprehend:ListEndpoints
+              - comprehend:ListDocumentClassifiers
+              - rekognition:ListCollections
+              - rekognition:DescribeProjects
+              - textract:ListAdapters
+              - transcribe:ListTranscriptionJobs
+              - translate:ListTerminologies
+              - polly:ListLexicons
+              - kendra:ListIndices
+              - personalize:ListDatasetGroups
+              - forecast:ListPredictors
+              - forecast:ListDatasetGroups
+              - qbusiness:ListApplications
             Resource: '*'
 
   # Compliance and Audit Policy
@@ -553,7 +1356,25 @@ Resources:
               - config:DescribeConfigRules
               - config:DescribeComplianceByConfigRule
               - config:GetComplianceDetailsByConfigRule
+              # ADDED 2026-11-18. The `config` probe's FIRST call is
+              # DescribeConfigurationRecorders, because no recorder means AWS Config is
+              # not enabled in this region -- `_p_config` raises ProbeNotEnabled on an
+              # empty list. Granting the three rule reads without it meant the probe
+              # could never reach the point of reading a rule: it died on the
+              # enablement check and reported access_denied, which sends an operator to
+              # fix IAM for the rules rather than to the one missing grant.
+              - config:DescribeConfigurationRecorders
             Resource: '*'
+
+          # AWS Config CONFORMANCE PACK reads are NOT here, deliberately. They live in
+          # SecurityServicesPolicy (Sid ConfigConformancePackRead), which is an
+          # AWS::IAM::ManagedPolicy and therefore outside the role's 10,240-character
+          # inline aggregate. Putting them in this inline policy first took the rendered
+          # aggregate from 8,336 to 8,576 against a measured ceiling of 8,336, and the
+          # note on RENDERED_INLINE_CEILING in tests/test_govern_iam_action_inventory.py
+          # had already recorded that the previous raise "is the last one that will be" -
+          # headroom is 1,904 characters against the 1,637 that were needed the last time
+          # this template hit LimitExceeded. So the grant moved rather than the ceiling.
 
           # Audit Manager - assessment discovery is account level
           - Sid: AuditManagerListAssessments
@@ -569,7 +1390,7 @@ Resources:
               - auditmanager:GetAssessment
               - auditmanager:GetEvidenceFoldersByAssessment
               - auditmanager:GetEvidenceByEvidenceFolder
-            Resource: !Sub 'arn:${AWS::Partition}:auditmanager:${AWS::Region}:${AWS::AccountId}:assessment/*'
+            Resource: !Sub 'arn:${AWS::Partition}:auditmanager:*:${AWS::AccountId}:assessment/*'
 
           # Organizations - service control policy inventory
           - Sid: OrganizationsPolicyRead
@@ -613,6 +1434,17 @@ Resources:
               - bedrock-agentcore:ListPolicyEngines
               - bedrock-agentcore:ListWorkloadIdentities
               - bedrock-agentcore:GetWorkloadIdentity
+              # Scope attribution. This reads the `ava:use-case-id` tag that binds a
+              # runtime to its registered use case, and it was the widest single gap in
+              # the KNOWN_GAP ledger: four surfaces (/govern/agents, /govern/fleet,
+              # /govern/trust-stack, /govern/command-center) report every agent as
+              # unattributed without it, which makes "shadow AI" indistinguishable from
+              # "we were denied". A DENIAL IS NOT AN ABSENT TAG - govern_agentcore_service
+              # models that distinction (SCOPE_TAGS_DENIED, scope_live=False) and this
+              # grant is what lets it report a measured absence instead of an unknown.
+              # Measured on the reference estate 2026-10-26: 23 of 31 runtimes and 7 of 7
+              # classic agents already CARRY the tag, so the gap was never the write.
+              - bedrock-agentcore:ListTagsForResource
             Resource: '*'
 
   # Data and Model Governance Policy
@@ -633,9 +1465,9 @@ Resources:
               - glue:GetDatabases
               - glue:GetTables
             Resource:
-              - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
-              - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/*'
-              - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/*/*'
+              - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:catalog'
+              - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:database/*'
+              - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:table/*/*'
 
           # Glue Data Quality - ruleset and evaluation run history
           - Sid: GlueDataQualityRead
@@ -658,6 +1490,13 @@ Resources:
               - sagemaker:ListArtifacts
               - sagemaker:ListContexts
               - sagemaker:ListAssociations
+              # ADDED 2026-11-18. `SageMakerProcessingJobRead` below already grants
+              # DescribeProcessingJob "for Model Monitor job status", and the S3
+              # statement after it reaches the monitor's baseline and violation reports --
+              # but the call that ENUMERATES the monitoring schedules was missing, so the
+              # `sagemaker-monitor` probe was denied while two statements existed
+              # downstream of it to read results it could never find.
+              - sagemaker:ListMonitoringSchedules
             Resource: '*'
 
           # SageMaker - Model Monitor job status
@@ -665,18 +1504,25 @@ Resources:
             Effect: Allow
             Action:
               - sagemaker:DescribeProcessingJob
-            Resource: !Sub 'arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:processing-job/*'
+            Resource: !Sub 'arn:${AWS::Partition}:sagemaker:*:${AWS::AccountId}:processing-job/*'
 
           # S3 - SageMaker Model Monitor baseline and violation reports in the
           # default SageMaker bucket, which has a deterministic name.
+          #
+          # The region here is in the BUCKET NAME, not in the ARN's region field, so
+          # the wildcard sits inside the name: `sagemaker-*-<account>`. SageMaker's
+          # own convention is one such bucket PER REGION, so a pinned name read
+          # exactly one governed region's monitor output and implicitDenied the rest -
+          # verified by simulation. Still account-scoped: the trailing `-${AWS::AccountId}`
+          # means this cannot reach a bucket outside this account.
           - Sid: S3SageMakerMonitorRead
             Effect: Allow
             Action:
               - s3:ListBucket
               - s3:GetObject
             Resource:
-              - !Sub 'arn:${AWS::Partition}:s3:::sagemaker-${AWS::Region}-${AWS::AccountId}'
-              - !Sub 'arn:${AWS::Partition}:s3:::sagemaker-${AWS::Region}-${AWS::AccountId}/*'
+              - !Sub 'arn:${AWS::Partition}:s3:::sagemaker-*-${AWS::AccountId}'
+              - !Sub 'arn:${AWS::Partition}:s3:::sagemaker-*-${AWS::AccountId}/*'
 
           # S3 - Bedrock evaluation job output.
           #
@@ -707,6 +1553,53 @@ Resources:
                 # Confines the fallback to buckets owned by THIS account.
                 aws:ResourceAccount: !Ref 'AWS::AccountId'
 
+          # S3 - posture of the Bedrock invocation-log bucket (the EVIDENCE bucket).
+          #
+          # These are the reads behind the NR-04..NR-07 non-repudiation controls in
+          # govern_audit_posture_service: is the evidence versioned, is it immutable, is
+          # it encrypted, does anything stop it being deleted. Every one of them was
+          # previously reachable from code and ungranted, carried in the action-inventory
+          # gate's KNOWN_GAP, which means the controls answered "unmeasured" under the
+          # codified role and only ever looked measured because the numbers were taken
+          # under a developer AdministratorAccess identity.
+          #
+          # Three of the action NAMES do not match their operation names and are the kind
+          # of mistake that passes review and fails at runtime:
+          #   GetBucketEncryption          -> s3:GetEncryptionConfiguration
+          #   GetBucketLifecycleConfiguration -> s3:GetLifecycleConfiguration
+          #   GetObjectLockConfiguration   -> s3:GetBucketObjectLockConfiguration
+          #   ListObjectVersions           -> s3:ListBucketVersions
+          #
+          # s3:ListBucketVersions and s3:GetObjectRetention are the COVERAGE pair. The
+          # bucket-level Object Lock flag says immutability is possible; only per-version
+          # retention says an object is actually retained, and measuring that needs the
+          # version list plus one GetObjectRetention per version. Without these two the
+          # coverage sample reports unmeasured rather than falsely reporting zero.
+          #
+          # All seven are reads. Nothing here can write, retain, or delete an object -
+          # applying or lifting a retention hold is s3:PutObjectRetention /
+          # s3:BypassGovernanceRetention, which are deliberately NOT granted anywhere in
+          # this template, including the opt-in write policy.
+          - Sid: S3EvidenceBucketPostureRead
+            Effect: Allow
+            Action:
+              - s3:GetBucketVersioning
+              - s3:GetBucketObjectLockConfiguration
+              - s3:GetBucketPolicy
+              - s3:GetEncryptionConfiguration
+              - s3:GetLifecycleConfiguration
+              - s3:ListBucketVersions
+              - s3:GetObjectRetention
+            Resource: '*'
+            Condition:
+              StringEquals:
+                # Bucket posture is only ever read for buckets this account owns. The
+                # bucket name is discovered at runtime from the Bedrock logging
+                # configuration, so it cannot be enumerated here, but it is always
+                # same-account by construction - Bedrock only delivers invocation logs
+                # to a destination in its own account and Region.
+                aws:ResourceAccount: !Ref 'AWS::AccountId'
+
           # KMS - key discovery is account level
           - Sid: KMSListKeys
             Effect: Allow
@@ -721,7 +1614,7 @@ Resources:
             Action:
               - kms:DescribeKey
               - kms:GetKeyRotationStatus
-            Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+            Resource: !Sub 'arn:${AWS::Partition}:kms:*:${AWS::AccountId}:key/*'
 
           # Resource Groups Tagging API - the IAM prefix is "tag", not
           # "resourcegroupstaggingapi"
@@ -749,15 +1642,43 @@ Resources:
             Action:
               - servicequotas:ListServiceQuotas
               - servicequotas:GetServiceQuota
+              # Both already called by govern_capacity_service.py:686,743 without a grant.
+              # The default-quota read is how capacity distinguishes "this account was
+              # raised" from "this is the service default", and the history read is how it
+              # shows a pending increase - without them the tab silently loses both.
+              #
+              # '*' rather than a quota ARN: the service/quota pairs are not a fixed list
+              # here, they are whatever ListServiceQuotas enumerates at request time
+              # (govern_capacity_service.py:269,279), so there is no set of quota codes to
+              # name in this template. GetAWSDefaultServiceQuota in particular reads an
+              # AWS-owned default, not an account-owned resource.
+              - servicequotas:GetAWSDefaultServiceQuota
+              - servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota
             Resource: '*'
 
           # Systems Manager - managed node, document, and command inventory
+          #
+          # GetInventory and ListInventoryEntries were missing while code already called
+          # them, so both paths returned AccessDenied at runtime:
+          #   - GetInventory backs the Citizen Developer AI (EUC) collector
+          #     (services/govern_euc_collectors.py, SsmInventoryCollector) which reads a
+          #     custom inventory type per managed node. Without this the surface reports
+          #     "unconfigured collector" for what is actually a permissions failure -
+          #     exactly the confusion that module exists to prevent.
+          #   - ListInventoryEntries backs govern_developer_ai_service.py:3331.
+          #
+          # '*' for both: GetInventory is an account-wide aggregate query with no single
+          # resource to scope to, and while ListInventoryEntries does take an InstanceId,
+          # the caller sweeps whatever DescribeInstanceInformation just returned, so the
+          # instance set is discovered at request time and is not knowable here.
           - Sid: SSMInventoryRead
             Effect: Allow
             Action:
               - ssm:DescribeInstanceInformation
               - ssm:ListDocuments
               - ssm:ListCommands
+              - ssm:GetInventory
+              - ssm:ListInventoryEntries
             Resource: '*'
 
           # AWS Health - service event feed
@@ -791,8 +1712,8 @@ Resources:
             Action:
               - apigateway:GET
             Resource:
-              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis'
-              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/*'
+              - !Sub 'arn:${AWS::Partition}:apigateway:*::/restapis'
+              - !Sub 'arn:${AWS::Partition}:apigateway:*::/restapis/*'
 
           # Secrets Manager - METADATA ONLY. AVA Govern counts secrets to
           # attest a control; it never reads secret material. GetSecretValue
@@ -819,7 +1740,7 @@ Resources:
               - codecommit:GetCommit
               - codecommit:GetFolder
               - codecommit:GetFile
-            Resource: !Sub 'arn:${AWS::Partition}:codecommit:${AWS::Region}:${AWS::AccountId}:*'
+            Resource: !Sub 'arn:${AWS::Partition}:codecommit:*:${AWS::AccountId}:*'
 
   # FinOps Extended Policy (budgets and rightsizing, gated with Cost Explorer)
   FinOpsExtendedPolicy:
@@ -851,10 +1772,11 @@ Resources:
   # ───────────────────────────────────────────────────────────────────────────
   # WRITE ACTIONS - opt-in, default OFF (EnableWriteActions).
   #
-  # Every other policy in this template is read-only. These four statements are the
-  # complete set of writes any Govern feature needs, ported from the parameterised
-  # infra/ templates that previously carried them outside version control. Two were
-  # tightened on the way in:
+  # Every other policy in this template is read-only. The statements below are the
+  # complete set of writes any Govern feature needs. Most were ported from the
+  # parameterised infra/ templates that previously carried them outside version control;
+  # events:PutEvents and the states: actions were added later to close a gap where the
+  # code already called them. Two of the ported ones were tightened on the way in:
   #
   #   - DeleteAlarms was Resource '*', which could delete ANY CloudWatch alarm in the
   #     account including alarms other teams depend on. It is now scoped to alarms
@@ -865,17 +1787,353 @@ Resources:
   #
   # PutMetricData was already correctly conditioned to the AVA/LLMQuality namespace in
   # the source template and is carried over unchanged.
+  #
+  # This is an AWS::IAM::ManagedPolicy, unlike every other policy here. It is not a
+  # style choice: inline policies share a single 10,240-character budget per role and
+  # these statements no longer fit in it (see SIZE BUDGET above). A managed policy gets
+  # its own 6,144-character budget. Measured 2026-10-23 after the observability grants
+  # were added: this PolicyDocument is 3,003 source characters with whitespace and
+  # comments excluded, leaving ~3,100. That is an upper bound rather than the rendered
+  # size - the !Sub ARNs resolve shorter than they are written, while the YAML-to-JSON
+  # conversion adds punctuation - so treat it as a proxy and re-measure, do not estimate.
+  # Keeping the writes out of the inline budget also means enabling them can never push
+  # the read policies over the cap. NOTE: on an existing stack this replaces the former inline policy -
+  # CloudFormation deletes it and creates the managed policy, so the role briefly has
+  # neither. Enable writes in the same change only if a gap is acceptable.
   # ───────────────────────────────────────────────────────────────────────────
   AVAGovernWriteActions:
-    Type: AWS::IAM::Policy
+    Type: AWS::IAM::ManagedPolicy
     Condition: UseWriteActions
     Properties:
-      PolicyName: AVAGovernWriteActions
+      ManagedPolicyName: AVAGovernWriteActions
+      Description: >-
+        Opt-in write actions for AVA Govern: guardrail test invocation, AVA/LLMQuality
+        custom metrics, CloudWatch dashboards and alarms, AVA's own event bus and
+        deployment pipeline, use-case scope attribution tagging, and service-quota
+        increase requests.
       Roles:
         - !Ref AVAGovernRole
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # ───────── Feature attribution (added 2026-11-16) ─────────
+          # ONE RUNTIME CALL, behind GET /govern/sagemaker/feature-attribution, which
+          # computes EXACT Shapley feature attributions for the Evidence tab.
+          #
+          # WHY IT IS HERE RATHER THAN IN KNOWN_GAP. SageMaker Clarify is the managed way
+          # to get these and it REFUSES to run on this account - create_processing_job
+          # returns `ValidationException: SageMaker Clarify processing is in maintenance
+          # mode and is not available to new customers`. AWS's own documented replacement
+          # (clarify-availability-change, "Replacing model explainability") is to compute
+          # SHAP directly against the deployed model, which needs exactly this action. So
+          # unlike the organizations:* entries - where refusing on the missing grant IS
+          # the control's design - here the grant is what makes the feature work at all,
+          # and KNOWN_GAP would permanently document a broken surface instead.
+          #
+          # IT IS CLASSIFIED AS A WRITE AND IT CHANGES NOTHING. InvokeEndpoint runs an
+          # inference; it creates no resource and mutates no state. What it does do is
+          # BILL and emit CloudTrail, which is why it belongs behind the opt-in policy
+          # rather than in the always-on read set: a read-only deployment should not be
+          # able to spend money without someone turning this on.
+          #
+          # THE COST IS BOUNDED AND KNOWN. 2^n invocations per explained instance, where n
+          # is the model's feature count; the service refuses above 12 features rather
+          # than silently switching to sampling. For the one endpoint this explains
+          # (4 features) that is 16 calls, memoised - measured 16, not the 32 a naive
+          # enumeration issues.
+          #
+          # SCOPED TO THE ONE ENDPOINT. Not a wildcard: this grant explains a specific
+          # governed model, and a wider one would let the Govern role invoke any inference
+          # endpoint in the account.
+          # THE ACTION PREFIX IS `sagemaker`, NOT `sagemaker-runtime`, and I wrote it wrong
+          # first. `sagemaker-runtime` is the boto3 CLIENT name and the request-signing
+          # prefix; the IAM action prefix is `sagemaker`. Granting
+          # `sagemaker-runtime:InvokeEndpoint` names an action IAM has never heard of, so it
+          # grants nothing and the call is denied at runtime.
+          #
+          # This is the SAME trap already recorded for `cloudwatch` vs `monitoring`, where
+          # `monitoring` is likewise the signing prefix and was propagated as an IAM prefix.
+          # cfn-lint W3037 caught it ("'sagemaker-runtime' is not one of [...]") and I
+          # nearly dismissed it as a stale service list - which is exactly how an
+          # undeployable `Description` survived in this template for weeks.
+          # Verified against three AWS doc pages, all showing `sagemaker:InvokeEndpoint`.
+          - Sid: FeatureAttributionInvoke
+            Effect: Allow
+            Action:
+              - sagemaker:InvokeEndpoint
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/ava-govern-fraud-endpoint'
+          # ───────── Cost controls (added 2026-10-30) ─────────
+          # Two creates behind POST /govern/cost/controls, which is the FIRST action in a
+          # module of 30 read-only endpoints. The reads there were already thorough -
+          # budget-versus-actual joined, budgets over 80%/100% counted - while nothing
+          # could act on a measured live breach of $7,389.70 against $6,500 of limits.
+          #
+          # WHAT THESE DO AND DO NOT DO. A BUDGET ALERTS; it does not cap spend. The only
+          # true cap is a budget ACTION (budgets:CreateBudgetAction), which can attach a
+          # DENY policy to an IAM principal - it is deliberately NOT granted here and NOT
+          # built, because it needs its own authorisation and blast-radius analysis. An
+          # anomaly monitor DETECTS and cannot enforce either.
+          #
+          # So enabling these two grants cannot stop production: the worst case is an
+          # extra budget notification and an extra anomaly monitor. The endpoint behind
+          # them is DRY RUN by default and ADMIN-gated.
+          #
+          # NO UPDATE OR DELETE. budgets:ModifyBudget and budgets:DeleteBudget are absent
+          # on purpose: this account already carries two budgets AVA did not create
+          # (`Bedrock`, `Demo-Monthly-Cost-Budget`) and a budget may be the only record of
+          # an agreed limit. The planner reports them as `foreign` and never touches them,
+          # and that guarantee is weaker if the grant exists.
+          - Sid: CostControlCreate
+            Effect: Allow
+            Action:
+              - budgets:CreateBudget
+              - ce:CreateAnomalyMonitor
+            Resource: '*'
+          # ───────── Model evaluation submission (added 2026-11-02) ─────────
+          # One write, behind POST /govern/evals/jobs, which is what lets AVA run an
+          # evaluation instead of only reading the results of one somebody ran by hand.
+          #
+          # THIS IS THE ONLY GRANT IN THIS POLICY THAT SPENDS MONEY DIRECTLY, and the
+          # spend is irreversible. Bedrock has no dry run: running the evaluation IS the
+          # cost. Every dataset record is inferred on the model under test, and for
+          # LLM-as-a-judge every record is inferred AGAIN on the judge, once per metric --
+          # measured on the 150-record 4-metric probe, that is 150 model calls plus 600
+          # judge calls per job, about $0.60-$1.70 per model.
+          #
+          # WHAT BOUNDS IT. The endpoint is apply=FALSE by default and OPERATOR-gated, so
+          # a plan is free and an apply is deliberate; the planner returns a cost estimate
+          # with its assumptions before anything is submitted; a job whose name already
+          # exists is SKIPPED rather than duplicated; and every create carries a
+          # deterministic clientRequestToken derived from the job name, so a retry after a
+          # timeout cannot double the bill. There is a per-request job cap as well.
+          #
+          # NO STOP OR DELETE. bedrock:StopEvaluationJob is absent because nothing in AVA
+          # cancels a job, and granting a verb no code issues only widens the role.
+          - Sid: ModelEvaluationSubmit
+            Effect: Allow
+            Action:
+              - bedrock:CreateEvaluationJob
+            Resource: '*'
+          # PassRole is the permission the IAM inventory gate CANNOT see, because boto3
+          # never issues it as an API call -- it is checked implicitly when Bedrock is
+          # handed a service role. Without it CreateEvaluationJob fails with
+          # "not authorized to perform: iam:PassRole", which looks like a Bedrock problem
+          # and is not.
+          #
+          # Scoped to the ONE evaluation role by name (provisioned by
+          # scripts/create-model-eval-role.py), not to '*': an unscoped PassRole lets this
+          # role hand ANY role to a service, which is a privilege-escalation primitive.
+          # The iam:PassedToService condition narrows it further, so the role can only
+          # ever be passed to Bedrock.
+          - Sid: PassEvaluationServiceRoleToBedrockOnly
+            Effect: Allow
+            Action:
+              - iam:PassRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AVAGovernModelEvalRole'
+            Condition:
+              StringEquals:
+                iam:PassedToService: bedrock.amazonaws.com
+          # ───────── Evaluation cadence STATE, write (added 2026-11-10) ─────────
+          # ONE action, on ONE schedule, and it is the only thing in this template that can
+          # start a RECURRING bill. Behind POST /govern/evals/automation-apply.
+          #
+          # WHAT IT DOES. Moves ava-govern-model-eval-probe between DISABLED and ENABLED.
+          # Enabling makes it fire weekly, and every firing bills Bedrock inference per
+          # dataset record per model plus the judge once per metric — measured on the live
+          # schedule's own payload: 3 models x 150 records = 450 model inferences plus
+          # 1,800 judge inferences, about $1.61 per firing across the two models that have
+          # a published rate. Disabling stops that and is instantly reversible.
+          #
+          # WHY IT IS NOT CreateSchedule OR DeleteSchedule. Neither is granted and neither
+          # is called. Provisioning the cadence creates two IAM roles, a state machine and a
+          # 400-day log group; it is an operator act run once by a human
+          # (scripts/create-eval-automation.py), not a product capability reachable from a
+          # web request. A governance tool that can DELETE the cadence it reports on is a
+          # worse risk than the gap that closes.
+          #
+          # WHAT BOUNDS IT. The endpoint is dry_run=TRUE by default and ADMIN-gated, so a
+          # plan is free and a write is deliberate; the plan returns a per-firing cost
+          # estimate with its drivers before anything is written; and the apply REFUSES —
+          # it does not warn — on an unreadable current state, a no-op (already in the
+          # requested state), a trivial reason, a definition it could not read in full, or
+          # an ENABLE whose per-firing cost could not be estimated. The refusals are
+          # asymmetric on purpose: enabling an unpriceable recurring charge is the worst
+          # outcome reachable here, disabling one is strictly an improvement.
+          #
+          # SCOPED TO THE SAME ARN PATTERN AS EvalCadenceRead above, deliberately: the read
+          # and the write see exactly the same set of schedules, so nothing in the account's
+          # other schedules is reachable. Do NOT widen this to schedule/*/* — every other
+          # schedule in the account belongs to something AVA does not govern.
+          - Sid: EvalCadenceStateWrite
+            Effect: Allow
+            Action:
+              - scheduler:UpdateSchedule
+            Resource: !Sub 'arn:${AWS::Partition}:scheduler:*:${AWS::AccountId}:schedule/*/ava-govern-model-eval-*'
+          # PassRole AGAIN, and for a different service — this one is not a duplicate of the
+          # Bedrock grant above. UpdateSchedule resends the schedule's Target, which carries
+          # the EventBridge Scheduler execution role, so AWS checks iam:PassRole on it.
+          # Verified against the EventBridge Scheduler identity-based policy reference,
+          # whose own UpdateSchedule example pairs the action with exactly this condition;
+          # without it the call fails "not authorized to perform: iam:PassRole", which reads
+          # as a Scheduler problem and is not. The inventory gate CANNOT see this: boto3
+          # never issues PassRole as an API call.
+          #
+          # Scoped to the ONE scheduler execution role by name, not to role/*: an unscoped
+          # PassRole lets this role hand ANY role to a service, which is a
+          # privilege-escalation primitive. That role can do exactly one thing —
+          # states:StartExecution on the evaluation state machine.
+          - Sid: PassEvalSchedulerRoleToSchedulerOnly
+            Effect: Allow
+            Action:
+              - iam:PassRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AVAGovernEvalSchedulerRole'
+            Condition:
+              StringEquals:
+                iam:PassedToService: scheduler.amazonaws.com
+          # ───────── Cost attribution (added 2026-10-30) ─────────
+          # ONE write, and it is the only path to attributing Bedrock spend per agent.
+          #
+          # WHY IT IS NEEDED. An InvokeModel call is not a tagged resource: 100% of this
+          # account's $1,237/30d of Bedrock spend falls in the empty-tag group under
+          # `agent`, `project` AND `agentcore:project-name`. An APPLICATION-type inference
+          # profile IS taggable and Bedrock bills through it, so creating one per
+          # (agent, model) pair is what turns a pro-rata estimate into a real figure. It
+          # also yields NATIVE per-profile token metrics, which is the only way per-agent
+          # token alarming becomes possible at all.
+          #
+          # Projects - AWS's own recommended application-level method - do NOT support
+          # bedrock-runtime, which is what this fleet calls. So this is not a preference.
+          #
+          # WHY IT IS SAFER THAN IT LOOKS. Creating a profile does not grant access, change
+          # a model, alter a quota or move money: it creates a billing-and-metrics alias
+          # over a model the caller can already invoke. The endpoint behind it is DRY RUN
+          # by default and ADMIN-gated, so enabling this grant does not by itself create
+          # anything. Quota is 1,000 per account and the fleet needs 16.
+          #
+          # NO DELETE IS GRANTED, deliberately. A profile that spend has been billed
+          # through is the only record of that attribution, so removing it destroys history
+          # that cannot be rebuilt. bedrock:DeleteInferenceProfile is absent on purpose -
+          # do not add it to "clean up"; the planner reports unwanted profiles as orphaned
+          # and leaves them.
+          - Sid: InferenceProfileAttribution
+            Effect: Allow
+            Action:
+              - bedrock:CreateInferenceProfile
+              # TagResource is what carries the `agent` key into Cost Explorer. Without it
+              # the profile exists and attributes nothing, which is the half-built state
+              # the surface is built to report rather than hide.
+              - bedrock:TagResource
+            Resource: '*'
+          # ───────── Fleet Controls (added 2026-10-23) ─────────
+          # THE MOST DANGEROUS GRANTS IN THIS FILE. Read before enabling.
+          #
+          # EmergencyControls offered 11 fleet actions and called no endpoint at all;
+          # four now have a real AWS mechanism, and these are the actions they need.
+          # Nothing in the repo caught their absence: the IAM inventory gate filters
+          # write actions out, so it covers reads only. That blind spot is the reason
+          # these were missing while the code that calls them shipped.
+          #
+          # iam:PutRolePolicy is the kill switch. ROLES ARE SHARED: 38 agents occupy 18
+          # execution roles and one role carries 13 agents, ten of them registered and
+          # compliant. So a single grant here can deny thirteen agents at once, and two
+          # of them are AVA's own eval and demo machinery. The service refuses a live run
+          # on a shared role until the co-occupants are acknowledged, but IAM cannot
+          # enforce that - it is a property of the caller, not of the policy.
+          #
+          # Scoped to the execution-role name patterns the fleet actually uses rather than
+          # to role/*, so this cannot deny an arbitrary role in the account. Widen only
+          # with a measured reason: a wildcard here is an account-wide outage waiting for
+          # one mis-typed agent id.
+          - Sid: FleetKillSwitchRolePolicy
+            Effect: Allow
+            Action:
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AmazonBedrockAgentCoreSDKRuntime-*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AmazonBedrockAgentCoreHarness*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AmazonBedrockExecutionRoleForAgents_*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/service-role/AmazonBedrockAgentCore*'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/soc-agent-bedrock-role'
+
+          # LOG_ONLY mode. enforcementMode is a PER-POLICY member of UpdatePolicy -
+          # UpdatePolicyEngine's entire input is {policyEngineId, description} and cannot
+          # set it. There is also a third, separate LOG_ONLY on the gateway's
+          # policyEngineConfiguration.mode; this grant is only for the middle one.
+          #
+          # This one genuinely changes behaviour: the gateway carries
+          # policyEngineConfiguration with mode ENFORCE, so Cedar IS on a request path
+          # here and moving a policy to LOG_ONLY stops it denying.
+          - Sid: FleetPolicyEnforcementMode
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:UpdatePolicy
+            Resource: '*'
+
+          # Scope attribution WRITE. DeploymentService._tag_runtime_with_use_case writes
+          # the `ava:use-case-id` tag onto a newly deployed runtime, and the two MCP
+          # provisioners pass the same key in CreateAgentRuntime's `tags` map.
+          #
+          # A WRITE, so it lives here behind UseWriteActions and never in a read policy.
+          # The matching READ (ListTagsForResource) is deliberately in the always-on
+          # AgentCorePolicy/BedrockPolicy instead: attribution must be measurable on a
+          # least-privilege deployment that never opts into writes at all, and the
+          # inventory gate fails any Govern read that depends on this managed policy.
+          #
+          # Additive and reversible, which is the whole reason tagging is a safe write:
+          # TagResource sets one key and leaves every other tag on the resource alone.
+          # UntagResource is DELIBERATELY NOT GRANTED - nothing in src/ removes a scope
+          # tag, and a governance tool that can erase its own attribution evidence is a
+          # worse risk than the gap it would close.
+          - Sid: ScopeAttributionTagWrite
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:TagResource
+              - bedrock:TagResource
+            Resource: '*'
+
+          # Guardrail pattern filter. CreateGuardrailVersion FIRST, every time: it is the
+          # only rollback point, because UpdateGuardrail is a FULL REPLACEMENT and any
+          # policy block not resent is DROPPED. A partial update silently weakens a
+          # guardrail while returning success, which is why the service resends all five
+          # unchanged blocks and raises rather than drops on the two members that are not
+          # simple renames.
+          - Sid: FleetGuardrailPatternFilter
+            Effect: Allow
+            Action:
+              - bedrock:CreateGuardrailVersion
+              - bedrock:UpdateGuardrail
+            Resource: !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:guardrail/*'
+
+          # DELIBERATELY NOT GRANTED: bedrock:CreateGuardrail / bedrock:DeleteGuardrail.
+          #
+          # DO NOT "FIX" THIS ABSENCE. It is a decision, and
+          # backend/tests/test_govern_guardrail_mechanism_scope.py fails if either verb
+          # appears anywhere in this file.
+          #
+          # The guardrail-EFFICACY control is measured against a DISPOSABLE guardrail
+          # that is created, configured through three postures, probed and deleted -
+          # see backend/scripts/guardrail_mechanism_probe.py. That script needs both
+          # verbs. AVA's product role does not get them, for two reasons:
+          #
+          #   1. A governance tool that can delete the controls it reports on is a worse
+          #      risk than the gap it closes. The guardrails in this account are live
+          #      safety controls and DeleteGuardrail against the wrong identifier is
+          #      unrecoverable. UpdateGuardrail is granted above and is already the
+          #      sharpest verb here - it is a FULL REPLACEMENT, so any policy block not
+          #      resent is DROPPED while the call returns success - and it is scoped to
+          #      a documented write path rather than to resource creation.
+          #   2. The probe is an operator action run once by a human with their own
+          #      credentials, not a product capability reachable from a web request.
+          #      Nothing under src/ calls either verb, which is why the action-inventory
+          #      gate (tests/test_govern_iam_action_inventory.py, which scans
+          #      src/services, src/core and src/api) does not require them.
+          #
+          # The measurement that probe takes is published under its own response field
+          # and its own DynamoDB partition precisely because it is a statement about
+          # AWS's enforcement mechanism and NOT about this account's guardrails.
+
           # Apply a guardrail to test it against sample content. A write-shaped verb
           # that creates nothing - it evaluates input and returns a verdict.
           - Sid: GuardrailInvocation
@@ -904,13 +2162,157 @@ Resources:
               - cloudwatch:PutMetricAlarm
             Resource: '*'
 
+          # AVA's own event bus and deployment pipelines. These are WRITES in a role that
+          # is read-only by design, and they had NO grant at all while the code already
+          # called them - grepping this file for "events:" or "states:" returned nothing,
+          # so both paths failed at runtime:
+          #   - services/event_service.py:35,56 puts AVA's own domain events.
+          #   - services/pipeline_service.py:53,145 start a pipeline execution, and :82,86
+          #     describe it and read its history.
+          # They stay in this write section, beside the other deliberate writes, rather
+          # than being folded into a read Sid where a reviewer would miss them.
+          #
+          # ON THE ARNs: do not substitute a guessed literal prefix here. These resources
+          # are named "<local.name_prefix>-..." by Terraform - the bus is
+          # "<prefix>-<eventbridge_bus_name>" (modules/eventbridge/main.tf:5), the pipelines
+          # are "<prefix>-deployment" (modules/step_functions/main.tf:222) and
+          # "<prefix>-frontier-agents-pipeline" (modules/frontier_agents_pipeline/main.tf:296)
+          # - and name_prefix itself is "<project_name>-cp-<environment>-<account_id_short>"
+          # (main.tf:37). That is deployment specific, so WorkloadResourcePrefix carries it
+          # and the fallback stays confined to this account rather than going unconditional.
+          # A wrong literal here is worse than the wildcard: it denies every call while
+          # looking tightly scoped.
+          - Sid: AvaEventBusWrite
+            Effect: Allow
+            Action:
+              - events:PutEvents
+            Resource: !If
+              - ScopeWorkloadPrefix
+              - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:event-bus/${WorkloadResourcePrefix}*'
+              - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:event-bus/*'
+
+          - Sid: AvaPipelineExecution
+            Effect: Allow
+            Action:
+              - states:StartExecution
+            Resource: !If
+              - ScopeWorkloadPrefix
+              - !Sub 'arn:${AWS::Partition}:states:*:${AWS::AccountId}:stateMachine:${WorkloadResourcePrefix}*'
+              - !Sub 'arn:${AWS::Partition}:states:*:${AWS::AccountId}:stateMachine:*'
+
+          # DescribeExecution and GetExecutionHistory are execution-level permissions: they
+          # take an EXECUTION arn, which is :execution:<stateMachineName>:<executionName>.
+          # The execution name is generated at start time, so only the state-machine
+          # segment can be constrained - hence the trailing ':*'. Both are reads; they sit
+          # here only because they share the execution ARN shape with StartExecution above.
+          # GetExecutionHistory was missing while pipeline_service.py:86 already paged it.
+          - Sid: AvaPipelineExecutionRead
+            Effect: Allow
+            Action:
+              - states:DescribeExecution
+              - states:GetExecutionHistory
+            Resource: !If
+              - ScopeWorkloadPrefix
+              - !Sub 'arn:${AWS::Partition}:states:*:${AWS::AccountId}:execution:${WorkloadResourcePrefix}*:*'
+              - !Sub 'arn:${AWS::Partition}:states:*:${AWS::AccountId}:execution:*:*'
+
           # Deleting is scoped by name prefix: the role can remove alarms it created
           # and nothing else.
           - Sid: CloudWatchDeleteOwnAlarms
             Effect: Allow
             Action:
               - cloudwatch:DeleteAlarms
-            Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:AVA-*'
+            Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:AVA-*'
+
+          # ───────── Observability enablement (added 2026-10-23) ─────────
+          # Two Govern buttons that WRITE to the governed account and had no grant at all,
+          # found by widening the IAM inventory gate to cover writes - the same blind spot
+          # that hid the Fleet Controls grants above. Both are one-time account or
+          # per-agent setup, not part of any read path.
+          #
+          #   - services/govern_agentcore_service.py enable_tracing(): create_log_group,
+          #     two put_delivery_source, two put_delivery_destination, two create_delivery.
+          #   - services/govern_agentcore_service.py enable_transaction_search():
+          #     xray.update_trace_segment_destination(Destination="CloudWatchLogs").
+          #
+          # NECESSARY, NOT SUFFICIENT, and the gap is AWS's not ours. The
+          # service-authorization reference lists these as the actions these four calls
+          # authorize against, so the gate is satisfied - but CloudWatch's own vended-logs
+          # setup guide requires more for delivery to actually work end to end:
+          # logs:PutResourcePolicy + logs:DescribeResourcePolicies (so AWS can write the
+          # log-group policy that lets delivery.logs.amazonaws.com publish),
+          # logs:DescribeDeliveryDestinations, and for the XRAY destination
+          # xray:PutResourcePolicy plus Transaction Search itself
+          # (application-signals:StartDiscovery, xray:UpdateIndexingRule,
+          # iam:CreateServiceLinkedRole). Those are deliberately NOT granted here: each is
+          # account-wide, none is called by this code, and granting a permission no code
+          # path exercises is how a least-privilege policy quietly stops being one. The
+          # feature therefore needs an operator to enable Transaction Search once, by hand.
+          #
+          # CORRECTED 2026-11-01: this list used to include
+          # logs:Describe{Deliveries,DeliverySources} on the same "none is called by this
+          # code" reasoning, which was true when written and is no longer. Both are now
+          # called by GET /govern/agentcore/observability-setup and are granted in
+          # CloudWatchLogsRead above. DescribeDeliveryDestinations is still uncalled and
+          # still ungranted, so the reasoning stands for it alone - the rule is "granted
+          # because called", not "granted because adjacent".
+          # See docs.aws.amazon.com/AmazonCloudWatch/latest/logs/AWS-logs-infrastructure-V2-CloudWatchLogs.html
+          # and .../monitoring/Enable-TransactionSearch.html.
+          #
+          # NOT required, despite the name: bedrock-agentcore:AllowVendedLogDeliveryForResource
+          # exists, but its documented resource types are `memory` and `payment-manager`
+          # only - `runtime` is not one of them - so granting it on a runtime ARN would
+          # match nothing. Verified against the AgentCore service-authorization reference.
+          - Sid: AgentCoreTracingLogDelivery
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+            # The only log-group name this code creates. AgentCore observability requires
+            # the /aws/vendedlogs/ prefix (CloudWatch's own recommendation, because the
+            # auto-generated resource policy is capped at 51,200 bytes and is written per
+            # prefix), so the scope is exact rather than a guess.
+            Resource: !Sub 'arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:/aws/vendedlogs/bedrock-agentcore/*'
+
+          # Resource: the delivery triplet, NOT '*'. Each name is "<agentRuntimeId>-logs-"
+          # or "-traces-" suffixed, and an agentRuntimeId is generated by AWS at runtime
+          # creation, so there is no resolvable literal prefix to anchor on - only the
+          # account and the resource TYPE can be constrained. CreateDelivery is the one
+          # action here that authorizes against all three types at once (delivery,
+          # delivery-source, delivery-destination), which is why all three are listed.
+          #
+          # A narrower scope IS available and is deliberately not used yet:
+          # logs:PutDeliverySource takes a logs:LogGeneratingResourceArns condition key
+          # that would pin the source to arn:...:bedrock-agentcore:*:<account>:runtime/*.
+          # It is multi-valued, so getting the set operator wrong denies every call while
+          # reviewing as tighter - the failure mode this file warns about twice already -
+          # and it has not been verified against a live call. Add it with a measurement,
+          # not with a guess.
+          - Sid: AgentCoreTracingDeliveryWiring
+            Effect: Allow
+            Action:
+              - logs:PutDeliverySource
+              - logs:PutDeliveryDestination
+              - logs:CreateDelivery
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:logs:*:${AWS::AccountId}:delivery-source:*'
+              - !Sub 'arn:${AWS::Partition}:logs:*:${AWS::AccountId}:delivery-destination:*'
+              - !Sub 'arn:${AWS::Partition}:logs:*:${AWS::AccountId}:delivery:*'
+
+          # Resource '*' is forced: X-Ray defines only `group` and `sampling-rule` resource
+          # types and UpdateTraceSegmentDestination authorizes against neither, so there is
+          # no ARN to scope to. The condition key is the available narrowing and it is
+          # exact - this call only ever sends Destination="CloudWatchLogs", and the key is
+          # single-valued, so StringEquals cannot be bypassed by a second value. It is an
+          # ACCOUNT-WIDE setting: enabling it changes where every X-Ray segment in the
+          # region goes, which is why it sits behind the opt-in gate.
+          - Sid: TransactionSearchEnablement
+            Effect: Allow
+            Action:
+              - xray:UpdateTraceSegmentDestination
+            Resource: '*'
+            Condition:
+              StringEquals:
+                xray:TraceSegmentDestination: CloudWatchLogs
 
           # Opens a real AWS support case. Deliberately last and deliberately gated.
           - Sid: ServiceQuotaRequests
@@ -970,6 +2372,7 @@ Outputs:
       Data and model governance: ${EnableDataGovernance}
       Operations: ${EnableOperations}
       Write actions (opt-in): ${EnableWriteActions}
+      Write scope prefix: "${WorkloadResourcePrefix}" (empty = any bus/state machine in this account)
 
   NextSteps:
     Description: Instructions for using this role

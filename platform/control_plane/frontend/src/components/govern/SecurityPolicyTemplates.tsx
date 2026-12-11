@@ -9,12 +9,49 @@
  * - Allowed tool categories
  *
  * Similar to Microsoft Agent365's policy template functionality.
+ *
+ * ────────────────────────────────────────────────────────────────────────────────
+ * THIS PAGE IS A CATALOGUE. IT WRITES NOTHING.
+ * ────────────────────────────────────────────────────────────────────────────────
+ *
+ * Three buttons used to claim otherwise:
+ *
+ *  - "Apply" ran `handleApplyToAgent`, which showed a green-ticked toast reading
+ *    `Applied "FSI Strict" policy to Prototype Agent` — past tense, success-styled —
+ *    and closed the drawer. There was no API call of any kind. The drawer promised
+ *    "This will apply all guardrail, logging, HITL, data access, and tool
+ *    configurations…" and the page header promised to "enforce guardrails, logging,
+ *    and access controls in one click".
+ *  - "Customize" / "Create Variant" collected a template name and description, then
+ *    toasted "Opening editor…" and discarded the input.
+ *  - "Create Custom" toasted "Opening custom policy template editor…" and opened
+ *    nothing at all.
+ *
+ * DECISION: Apply is KEPT and gated behind an explicit two-step demo confirmation
+ * (the house pattern from `safety/IncidentPlaybooks.tsx`), because the apply workflow
+ * is this page's reason to exist and a gated affordance still demonstrates it. The
+ * result is now a neutral, present-tense preview of what a real apply WOULD change,
+ * with links to the surfaces that actually govern attachment — never a past-tense
+ * success. The two editor buttons are REMOVED outright: unlike Apply they have no
+ * destination at any fidelity, so gating them would just be a banner on a dead end,
+ * and removing them also removes a form whose input was thrown away.
+ *
+ * COVERAGE NUMBERS. "15 Agents Covered / 2 Unassigned" and "N agents using this
+ * template" were `filter().length` over `MOCK_AGENTS`, a 17-row fixture. They
+ * contradicted the authoritative fleet reading (`GET /api/v1/govern/fleet/summary`:
+ * 38 agents, 0 of the 7 with readable guardrail attachment protected, 31 unreadable),
+ * and the page's `MockDataBadge integration="Policy template backend"` reads as "the
+ * catalogue is seeded", not "these coverage numbers are invented". The two fleet-shaped
+ * tiles are gone, replaced by the measured reading under a `ProvenanceBadge`; the
+ * surviving fixture counts now say "sample roster" in the label itself.
  */
 
-import { useState, useMemo } from 'react';
+import { useEffect, useState, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { Icon, type IconName } from './icons';
-import { MockDataBadge } from './DataSourceIndicator';
+import { MockDataBadge, ProvenanceBadge } from './DataSourceIndicator';
 import Drawer from './Drawer';
+import { governFleetApi, type FleetSummaryResponse } from '../../api/client';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -369,6 +406,12 @@ const MOCK_TEMPLATES: PolicyTemplate[] = [
   },
 ];
 
+/**
+ * A 17-row SAMPLE ROSTER, not a fleet. None of these agents exists in the reader's
+ * account; the real estate is 38 Bedrock/AgentCore agents with different names. Used
+ * only to demonstrate the apply workflow and to label the catalogue's own counts.
+ * Never aggregate this into anything that reads as a coverage measurement.
+ */
 const MOCK_AGENTS: Agent[] = [
   { id: 'agent-001', name: 'Customer Service Agent', currentPolicy: 'tmpl-001' },
   { id: 'agent-002', name: 'Compliance Assistant', currentPolicy: 'tmpl-001' },
@@ -427,8 +470,38 @@ export default function SecurityPolicyTemplates() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [filterCategory, setFilterCategory] = useState<PolicyTemplate['category'] | 'all'>('all');
   const [applyDrawerOpen, setApplyDrawerOpen] = useState(false);
-  const [customizeDrawerOpen, setCustomizeDrawerOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  /** Agent chosen in the apply drawer, awaiting the explicit demo confirmation. */
+  const [pendingAgentId, setPendingAgentId] = useState<string | null>(null);
+  /** Agent the user confirmed through. Shows the "what this would change" preview. */
+  const [previewAgentId, setPreviewAgentId] = useState<string | null>(null);
+
+  // The authoritative coverage reading, replacing the two fixture-derived tiles.
+  const [fleetRes, setFleetRes] = useState<FleetSummaryResponse | null>(null);
+  const [fleetLoading, setFleetLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    governFleetApi.summary()
+      .then(r => { if (!cancelled) setFleetRes(r); })
+      .catch(() => { if (!cancelled) setFleetRes(null); })
+      .finally(() => { if (!cancelled) setFleetLoading(false); });
+    return () => { cancelled = true; };
+  }, []);
+
+  /**
+   * Per-agent guardrail attachment in the backend's three buckets. Null whenever the
+   * read produced no usable measurement — `unprotected: null` means "nobody could
+   * check", and coalescing it to 0 would claim a fully protected fleet.
+   */
+  const coverage = useMemo(() => {
+    if (!fleetRes?.live) return null;
+    const s = fleetRes.summary;
+    if (s.unprotected === null || s.unprotected === undefined) return null;
+    const measured = s.total - s.policy_unmeasured;
+    if (measured <= 0) return null;
+    return { total: s.total, measured, protectedCount: measured - s.unprotected, unreadable: s.policy_unmeasured };
+  }, [fleetRes]);
+  const coveragePending = fleetLoading && fleetRes === null;
 
   const filteredTemplates = useMemo(() => {
     if (filterCategory === 'all') return templates;
@@ -439,55 +512,39 @@ export default function SecurityPolicyTemplates() {
     total: templates.length,
     builtIn: templates.filter(t => t.isBuiltIn).length,
     custom: templates.filter(t => !t.isBuiltIn).length,
-    agentsCovered: agents.filter(a => a.currentPolicy).length,
-    agentsUnassigned: agents.filter(a => !a.currentPolicy).length,
+    // Roster assignments, NOT fleet coverage. The label says so on screen.
+    rosterAssigned: agents.filter(a => a.currentPolicy).length,
+    rosterSize: agents.length,
   }), [templates, agents]);
 
-  const showToast = (message: string) => {
-    setToast(message);
-    setTimeout(() => setToast(null), 3000);
-  };
-
-  const handleApplyToAgent = (template: PolicyTemplate, agentId: string) => {
-    const agent = agents.find(a => a.id === agentId);
-    showToast(`Applied "${template.name}" policy to ${agent?.name || 'agent'}`);
+  const closeApplyDrawer = () => {
     setApplyDrawerOpen(false);
+    setPendingAgentId(null);
+    setPreviewAgentId(null);
   };
 
-  const handleCustomize = (template: PolicyTemplate) => {
-    showToast(`Creating variant of "${template.name}" - Opening editor...`);
-    setCustomizeDrawerOpen(false);
-    setDrawerOpen(false);
-  };
-
-  const handleCreateCustom = () => {
-    showToast('Opening custom policy template editor...');
-  };
+  const pendingAgent = pendingAgentId ? agents.find(a => a.id === pendingAgentId) ?? null : null;
+  const previewAgent = previewAgentId ? agents.find(a => a.id === previewAgentId) ?? null : null;
 
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between flex-wrap gap-4">
+      <div className="flex items-start justify-between flex-wrap gap-4">
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">Security Policy Templates</h1>
-            <MockDataBadge integration="Policy template backend" />
+            <MockDataBadge integration="Policy template backend — this build stores and applies nothing" />
           </div>
-          <p className="text-sm text-slate-500 mt-1">
-            Pre-built security policy templates for AI agents — enforce guardrails, logging, and access controls in one click.
+          <p className="text-sm text-slate-500 mt-1 max-w-3xl">
+            A catalogue of pre-built security policy templates for AI agents, covering guardrails, logging, HITL,
+            data access, and tool scope. This build is read-only: nothing here configures, attaches, or enforces
+            anything in your AWS account.
           </p>
         </div>
-        <button
-          onClick={handleCreateCustom}
-          className="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-lg hover:bg-indigo-700 transition-colors flex items-center gap-2"
-        >
-          <Icon name="plus" className="w-4 h-4" />
-          Create Custom
-        </button>
       </div>
 
-      {/* Stats */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+      {/* Catalogue stats. Facts about the catalogue only — no fleet-shaped numbers. */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
           <div className="text-2xl font-bold text-slate-900 tabular-nums">{stats.total}</div>
           <div className="text-xs text-slate-500">Total Templates</div>
@@ -501,12 +558,65 @@ export default function SecurityPolicyTemplates() {
           <div className="text-xs text-slate-500">Custom</div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-          <div className="text-2xl font-bold text-emerald-600 tabular-nums">{stats.agentsCovered}</div>
-          <div className="text-xs text-slate-500">Agents Covered</div>
+          <div className="text-2xl font-bold text-slate-400 tabular-nums">{stats.rosterAssigned}/{stats.rosterSize}</div>
+          <div
+            className="text-xs text-slate-500 cursor-help"
+            title="Assignments in the demo sample roster used by the apply workflow below. These 17 agents are examples and are not in your fleet — this is not a coverage measurement."
+          >
+            Sample-roster assignments
+          </div>
         </div>
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-          <div className="text-2xl font-bold text-amber-600 tabular-nums">{stats.agentsUnassigned}</div>
-          <div className="text-xs text-slate-500">Unassigned</div>
+      </div>
+
+      {/* ── Measured fleet policy coverage ──────────────────────────────────────
+          The honest counterpart to the tiles that used to sit above: this is the
+          reader's own estate, read from the fleet service, and it is what the two
+          deleted "Agents Covered / Unassigned" tiles contradicted. */}
+      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <Icon name="shield-check" className="w-4 h-4 text-slate-400" />
+              <span className="text-sm font-semibold text-slate-900">Measured guardrail attachment across your fleet</span>
+              <ProvenanceBadge
+                loading={coveragePending}
+                live={coverage !== null}
+                source="Fleet guardrail attachment"
+                integration="Per-agent guardrail attachment (GET /govern/fleet/summary)"
+                detail={coverage ? `${coverage.protectedCount}/${coverage.measured} readable agents protected` : null}
+              />
+            </div>
+            <p className="text-[11px] text-slate-500 mt-1 max-w-2xl">
+              What is actually attached to your agents today. The templates below do not read, set, or affect
+              this number — attachment is governed in Secure · Guardrails and reported in Agentic Fleet.
+            </p>
+            <div className="flex flex-wrap gap-2 mt-2">
+              <Link to="/secure/guardrails" className="text-[10px] font-medium px-2 py-0.5 rounded bg-slate-100 text-blue-600 hover:bg-blue-50">Secure · Guardrails →</Link>
+              <Link to="/govern/fleet" className="text-[10px] font-medium px-2 py-0.5 rounded bg-slate-100 text-blue-600 hover:bg-blue-50">Agentic Fleet →</Link>
+            </div>
+          </div>
+          <div className="text-right">
+            {coveragePending ? (
+              <div className="text-sm text-slate-400">reading…</div>
+            ) : coverage === null ? (
+              <div className="text-sm text-slate-500 max-w-[16rem]">
+                Per-agent guardrail attachment could not be read. Unknown — not zero, and not a clean result.
+                {fleetRes?.note && <div className="text-[10px] text-slate-400 mt-1">{fleetRes.note}</div>}
+              </div>
+            ) : (
+              <>
+                <div className={`text-2xl font-bold tabular-nums ${coverage.protectedCount === coverage.measured ? 'text-emerald-600' : 'text-rose-600'}`}>
+                  {coverage.protectedCount}/{coverage.measured}
+                </div>
+                <div className="text-xs text-slate-500">agents with readable attachment are protected</div>
+                {coverage.unreadable > 0 && (
+                  <div className="text-[11px] text-amber-700 mt-1">
+                    {coverage.unreadable} of {coverage.total} agents have unreadable attachment — excluded, not counted as protected or unprotected
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         </div>
       </div>
 
@@ -617,16 +727,21 @@ export default function SecurityPolicyTemplates() {
                   </div>
                 </div>
 
-                {/* Agents Using */}
+                {/* Sample-roster count. Was "N agents using this template", which read as
+                    a fleet fact; it is `agentsUsing.length` over a hand-written array. */}
                 <div className="flex items-center gap-2 pt-2 border-t border-slate-200/60">
                   <Icon name="cpu-chip" className="w-3.5 h-3.5 text-slate-400" />
-                  <span className="text-[10px] text-slate-500">
-                    {template.agentsUsing.length} agent{template.agentsUsing.length !== 1 ? 's' : ''} using this template
+                  <span
+                    className="text-[10px] text-slate-500 cursor-help"
+                    title="Agents in the demo sample roster assigned to this template. Example names; not your fleet."
+                  >
+                    {template.agentsUsing.length} sample-roster agent{template.agentsUsing.length !== 1 ? 's' : ''}
                   </span>
                 </div>
               </div>
 
-              {/* Card Actions */}
+              {/* Card Actions. "Customize" removed — it opened a form whose input was
+                  discarded. Apply survives, gated inside the drawer. */}
               <div className="p-3 border-t border-slate-100 flex items-center justify-between gap-2">
                 <button
                   onClick={() => {
@@ -637,26 +752,18 @@ export default function SecurityPolicyTemplates() {
                 >
                   View Details
                 </button>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => {
-                      setSelectedTemplate(template);
-                      setCustomizeDrawerOpen(true);
-                    }}
-                    className="px-2.5 py-1.5 text-xs font-medium text-indigo-600 hover:text-indigo-700 hover:bg-indigo-50 rounded-lg transition-colors"
-                  >
-                    Customize
-                  </button>
-                  <button
-                    onClick={() => {
-                      setSelectedTemplate(template);
-                      setApplyDrawerOpen(true);
-                    }}
-                    className="px-2.5 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors"
-                  >
-                    Apply
-                  </button>
-                </div>
+                <button
+                  onClick={() => {
+                    setSelectedTemplate(template);
+                    setPendingAgentId(null);
+                    setPreviewAgentId(null);
+                    setApplyDrawerOpen(true);
+                  }}
+                  className="px-2.5 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors"
+                  title="Opens a demo walkthrough of the apply workflow. Nothing is applied."
+                >
+                  Apply (demo)
+                </button>
               </div>
             </div>
           );
@@ -940,168 +1047,225 @@ export default function SecurityPolicyTemplates() {
               </div>
             </div>
 
-            {/* Agents Using */}
+            {/* Sample roster for this template */}
             <div className="bg-slate-50/80 rounded-xl border border-slate-200/60 p-4">
-              <h4 className="text-sm font-semibold text-slate-900 mb-3 flex items-center gap-2">
+              <h4 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
                 <Icon name="cpu-chip" className="w-4 h-4 text-slate-500" />
-                Agents Using This Template ({selectedTemplate.agentsUsing.length})
+                Sample Roster For This Template ({selectedTemplate.agentsUsing.length})
               </h4>
+              <p className="text-[11px] text-slate-500 mt-0.5 mb-3">
+                Demo agents used to illustrate the workflow. These names are not in your fleet, and this is not
+                a count of agents the template is attached to.
+              </p>
               <div className="flex flex-wrap gap-2">
                 {selectedTemplate.agentsUsing.map(agent => (
-                  <span key={agent} className="text-xs px-2 py-1 rounded-lg bg-white border border-slate-200 text-slate-700">
+                  <span key={agent} className="text-xs px-2 py-1 rounded-lg bg-white border border-dashed border-slate-300 text-slate-600">
                     {agent}
                   </span>
                 ))}
               </div>
             </div>
 
-            {/* Actions */}
+            {/* Actions. "Create Variant" removed with the rest of the editor path. */}
             <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200">
               <button
                 onClick={() => {
-                  handleCustomize(selectedTemplate);
-                }}
-                className="px-4 py-2 text-sm font-medium text-indigo-600 hover:text-indigo-700 hover:bg-indigo-50 rounded-lg transition-colors"
-              >
-                Create Variant
-              </button>
-              <button
-                onClick={() => {
+                  setPendingAgentId(null);
+                  setPreviewAgentId(null);
                   setApplyDrawerOpen(true);
                 }}
                 className="px-4 py-2 text-sm font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors"
+                title="Opens a demo walkthrough of the apply workflow. Nothing is applied."
               >
-                Apply to Agent
+                Apply to Agent (demo)
               </button>
             </div>
           </div>
         )}
       </Drawer>
 
-      {/* Apply to Agent Drawer */}
+      {/* ── Apply to Agent Drawer (gated demo walkthrough) ────────────────────
+          Three-state flow: pick an agent → explicit demo confirmation → a neutral
+          preview of what a real apply WOULD change. No step claims success, and the
+          success-styled past-tense toast that used to fire here is gone. */}
       <Drawer
         open={applyDrawerOpen}
-        onClose={() => setApplyDrawerOpen(false)}
-        title="Apply Policy Template"
-        subtitle={`Select an agent to apply the "${selectedTemplate?.name}" policy template`}
+        onClose={closeApplyDrawer}
+        title="Apply Policy Template (demo)"
+        subtitle={`Walk through applying the "${selectedTemplate?.name}" policy template`}
         width="md"
       >
         <div className="space-y-4">
-          <div className="text-sm text-slate-600 mb-4">
-            This will apply all guardrail, logging, HITL, data access, and tool configurations from the template to the selected agent.
+          {/* The unmissable gate. Same shape as safety/IncidentPlaybooks.tsx. */}
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-3">
+            <div className="flex items-start gap-2">
+              <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+              <div className="text-[11px] text-amber-800">
+                <span className="font-semibold">Demo build — nothing is applied.</span> In production this would
+                write the template's guardrail, logging, HITL, data-access, and tool configuration onto the
+                selected agent. This build makes no API call: no guardrail is attached, no logging is enabled,
+                no policy is changed, and nothing is persisted. The agents listed below are a sample roster and
+                are not in your fleet.
+              </div>
+            </div>
           </div>
 
-          {/* Unassigned Agents */}
-          <div>
-            <div className="text-xs font-semibold text-amber-700 mb-2 flex items-center gap-2">
-              <Icon name="exclamation-triangle" className="w-3.5 h-3.5" />
-              Unassigned Agents
-            </div>
-            <div className="space-y-2">
-              {agents.filter(a => !a.currentPolicy).map(agent => (
+          {previewAgent && selectedTemplate ? (
+            /* ── Step 3: what a real apply would change ── */
+            <div className="space-y-3">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <div className="flex items-center gap-2">
+                  <Icon name="information-circle" className="w-4 h-4 text-slate-500" />
+                  <span className="text-sm font-semibold text-slate-800">No change was made</span>
+                </div>
+                <p className="text-[11px] text-slate-600 mt-1">
+                  A real apply of <span className="font-medium">{selectedTemplate.name}</span> to{' '}
+                  <span className="font-medium">{previewAgent.name}</span> would set the configuration below.
+                  Nothing was written, and {previewAgent.name} is unchanged — as is every agent in your account.
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 divide-y divide-slate-100 text-[11px]">
+                <div className="flex items-start justify-between gap-3 px-3 py-2">
+                  <span className="text-slate-500">Guardrails</span>
+                  <span className="text-slate-800 text-right">
+                    {selectedTemplate.guardrails.contentFilters.length} content filters · PII {selectedTemplate.guardrails.piiHandling}
+                    {selectedTemplate.guardrails.groundingEnabled ? ' · grounding on' : ''}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-3 px-3 py-2">
+                  <span className="text-slate-500">Logging</span>
+                  <span className="text-slate-800 text-right">
+                    {selectedTemplate.logging.retentionDays}d retention
+                    {selectedTemplate.logging.sensitiveDataMasking ? ' · masking on' : ''}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-3 px-3 py-2">
+                  <span className="text-slate-500">HITL</span>
+                  <span className="text-slate-800 text-right">
+                    {selectedTemplate.hitl.required ? `required at ${selectedTemplate.hitl.approvalThreshold}` : 'optional'} · {selectedTemplate.hitl.reviewFrequency}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-3 px-3 py-2">
+                  <span className="text-slate-500">Data access</span>
+                  <span className="text-slate-800 text-right">
+                    {selectedTemplate.dataAccess.allowedClassifications.join(', ') || 'none'}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-3 px-3 py-2">
+                  <span className="text-slate-500">Tools</span>
+                  <span className="text-slate-800 text-right">
+                    max blast radius {selectedTemplate.tools.maxBlastRadius} · {selectedTemplate.tools.allowedCategories.length} categories allowed
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 p-3">
+                <div className="text-[11px] font-semibold text-slate-700 mb-1.5">Where this is governed for real</div>
+                <div className="flex flex-wrap gap-2">
+                  <Link to="/secure/guardrails" onClick={closeApplyDrawer} className="text-[11px] font-medium px-2 py-1 rounded bg-slate-100 text-blue-600 hover:bg-blue-50">Secure · Guardrails →</Link>
+                  <Link to="/govern/fleet" onClick={closeApplyDrawer} className="text-[11px] font-medium px-2 py-1 rounded bg-slate-100 text-blue-600 hover:bg-blue-50">Agentic Fleet · attachment →</Link>
+                  <Link to="/govern/agents?tab=human-oversight" onClick={closeApplyDrawer} className="text-[11px] font-medium px-2 py-1 rounded bg-slate-100 text-blue-600 hover:bg-blue-50">Human Oversight · HITL →</Link>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 flex justify-end gap-3">
                 <button
-                  key={agent.id}
-                  onClick={() => selectedTemplate && handleApplyToAgent(selectedTemplate, agent.id)}
-                  className="w-full flex items-center justify-between p-3 bg-amber-50 hover:bg-amber-100 rounded-lg border border-amber-200 transition-colors text-left"
+                  onClick={() => { setPreviewAgentId(null); setPendingAgentId(null); }}
+                  className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-800"
                 >
-                  <div className="flex items-center gap-3">
-                    <Icon name="cpu-chip" className="w-4 h-4 text-amber-600" />
-                    <span className="text-sm font-medium text-slate-900">{agent.name}</span>
-                  </div>
-                  <span className="text-xs text-amber-600 font-medium">No policy</span>
+                  Back to agent list
                 </button>
-              ))}
+                <button
+                  onClick={closeApplyDrawer}
+                  className="px-4 py-2 text-sm font-medium bg-slate-800 text-white rounded-lg hover:bg-slate-900 transition-colors"
+                >
+                  Close
+                </button>
+              </div>
             </div>
-          </div>
+          ) : pendingAgent && selectedTemplate ? (
+            /* ── Step 2: explicit confirmation ── */
+            <div className="space-y-3">
+              <div className="rounded-lg border border-slate-200 p-3">
+                <div className="text-sm font-semibold text-slate-800">
+                  Apply "{selectedTemplate.name}" to {pendingAgent.name}?
+                </div>
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Confirming does <span className="font-semibold">not</span> apply the policy. It shows what a
+                  real apply would configure. No AWS call is made and nothing is stored.
+                </p>
+              </div>
+              <div className="pt-1 flex justify-end gap-3">
+                <button
+                  onClick={() => setPendingAgentId(null)}
+                  className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={() => { setPreviewAgentId(pendingAgent.id); setPendingAgentId(null); }}
+                  className="px-4 py-2 text-sm font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors"
+                >
+                  Continue — nothing will be applied
+                </button>
+              </div>
+            </div>
+          ) : (
+            /* ── Step 1: pick an agent from the sample roster ── */
+            <>
+              <div>
+                <div className="text-xs font-semibold text-amber-700 mb-2 flex items-center gap-2">
+                  <Icon name="exclamation-triangle" className="w-3.5 h-3.5" />
+                  Sample roster · no policy assigned
+                </div>
+                <div className="space-y-2">
+                  {agents.filter(a => !a.currentPolicy).map(agent => (
+                    <button
+                      key={agent.id}
+                      onClick={() => setPendingAgentId(agent.id)}
+                      className="w-full flex items-center justify-between p-3 bg-amber-50 hover:bg-amber-100 rounded-lg border border-amber-200 transition-colors text-left"
+                    >
+                      <div className="flex items-center gap-3">
+                        <Icon name="cpu-chip" className="w-4 h-4 text-amber-600" />
+                        <span className="text-sm font-medium text-slate-900">{agent.name}</span>
+                      </div>
+                      <span className="text-xs text-amber-600 font-medium">No policy</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-          {/* Assigned Agents */}
-          <div>
-            <div className="text-xs font-semibold text-slate-700 mb-2 flex items-center gap-2">
-              <Icon name="check-circle" className="w-3.5 h-3.5 text-emerald-500" />
-              Agents with Existing Policy (will override)
-            </div>
-            <div className="space-y-2 max-h-64 overflow-y-auto">
-              {agents.filter(a => a.currentPolicy).map(agent => {
-                const currentTemplate = templates.find(t => t.id === agent.currentPolicy);
-                return (
-                  <button
-                    key={agent.id}
-                    onClick={() => selectedTemplate && handleApplyToAgent(selectedTemplate, agent.id)}
-                    className="w-full flex items-center justify-between p-3 bg-white hover:bg-slate-50 rounded-lg border border-slate-200 transition-colors text-left"
-                  >
-                    <div className="flex items-center gap-3">
-                      <Icon name="cpu-chip" className="w-4 h-4 text-slate-500" />
-                      <span className="text-sm font-medium text-slate-900">{agent.name}</span>
-                    </div>
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-600">
-                      {currentTemplate?.name || 'Unknown'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+              <div>
+                <div className="text-xs font-semibold text-slate-700 mb-2 flex items-center gap-2">
+                  <Icon name="check-circle" className="w-3.5 h-3.5 text-emerald-500" />
+                  Sample roster · policy already assigned (a real apply would override)
+                </div>
+                <div className="space-y-2 max-h-64 overflow-y-auto">
+                  {agents.filter(a => a.currentPolicy).map(agent => {
+                    const currentTemplate = templates.find(t => t.id === agent.currentPolicy);
+                    return (
+                      <button
+                        key={agent.id}
+                        onClick={() => setPendingAgentId(agent.id)}
+                        className="w-full flex items-center justify-between p-3 bg-white hover:bg-slate-50 rounded-lg border border-slate-200 transition-colors text-left"
+                      >
+                        <div className="flex items-center gap-3">
+                          <Icon name="cpu-chip" className="w-4 h-4 text-slate-500" />
+                          <span className="text-sm font-medium text-slate-900">{agent.name}</span>
+                        </div>
+                        <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+                          {currentTemplate?.name || 'Unknown'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </Drawer>
-
-      {/* Customize Drawer */}
-      <Drawer
-        open={customizeDrawerOpen}
-        onClose={() => setCustomizeDrawerOpen(false)}
-        title="Customize Template"
-        subtitle={`Create a variant based on "${selectedTemplate?.name}"`}
-        width="md"
-      >
-        <div className="space-y-4">
-          <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
-            <div className="text-sm font-medium text-blue-800 mb-1">Creating a Custom Variant</div>
-            <div className="text-xs text-blue-700">
-              This will create a new custom policy template based on "{selectedTemplate?.name}" that you can modify to fit your specific requirements.
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">New Template Name</label>
-            <input
-              type="text"
-              placeholder={`${selectedTemplate?.name} (Custom)`}
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Description</label>
-            <textarea
-              rows={3}
-              placeholder="Describe the purpose and modifications of this custom template..."
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
-            />
-          </div>
-
-          <div className="pt-4 border-t border-slate-200 flex justify-end gap-3">
-            <button
-              onClick={() => setCustomizeDrawerOpen(false)}
-              className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-700"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={() => selectedTemplate && handleCustomize(selectedTemplate)}
-              className="px-4 py-2 text-sm font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors"
-            >
-              Create & Edit
-            </button>
-          </div>
-        </div>
-      </Drawer>
-
-      {/* Toast */}
-      {toast && (
-        <div className="fixed bottom-4 right-4 bg-slate-800 text-white px-4 py-3 rounded-lg shadow-lg z-50 animate-fade-in flex items-center gap-2">
-          <Icon name="check-circle" className="w-4 h-4 text-emerald-400" />
-          {toast}
-        </div>
-      )}
     </div>
   );
 }

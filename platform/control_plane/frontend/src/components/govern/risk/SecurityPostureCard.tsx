@@ -186,7 +186,39 @@ export default function SecurityPostureCard() {
             <span className="flex items-center gap-2 text-[11px] text-slate-500">
               <span className="tabular-nums">{vulns!.total} findings</span>
               <span className="text-slate-300">·</span>
-              <span className="tabular-nums">{vulns!.covered_resources} covered resources</span>
+              {/* `covered_resources` is `number | null`. React renders null as EMPTY, so
+                  the old `{vulns!.covered_resources} covered resources` degraded to
+                  " covered resources" — a blank that reads as zero — the moment the
+                  backend started sending the honest null for a refused
+                  `inspector2:ListCoverage`. Explicit `=== null`, never `||`, so a measured
+                  0 still prints as "0 covered resources". */}
+              {vulns!.covered_resources === null ? (
+                <span
+                  className="text-slate-400"
+                  title={`Scan coverage could not be read in ${
+                    (vulns!.coverage_reads_attempted ?? 0) - (vulns!.coverage_reads_measured ?? 0)
+                  } of ${vulns!.coverage_reads_attempted ?? 0} region(s). Unknown, not zero.`}
+                >
+                  covered resources unknown
+                </span>
+              ) : (
+                <span className="tabular-nums">
+                  {vulns!.covered_resources} covered resources{' '}
+                  {/* A partial sum is a FLOOR. Stated, not implied by the note alone.
+                      `?? 0` on both sides is deliberate even though the backend model
+                      declares them non-Optional: a container built before these fields
+                      existed omits them, and `undefined > undefined` is false — safe, but
+                      only by accident. 0 > 0 is false on purpose. */}
+                  {(vulns!.coverage_reads_attempted ?? 0) > (vulns!.coverage_reads_measured ?? 0) && (
+                    <span
+                      className="ml-1 text-slate-400"
+                      title={`${vulns!.coverage_reads_measured} of ${vulns!.coverage_reads_attempted} coverage reads answered, so this is a floor`}
+                    >
+                      (floor — {vulns!.coverage_reads_measured}/{vulns!.coverage_reads_attempted} regions)
+                    </span>
+                  )}
+                </span>
+              )}
               <RegionCoverageBadge regions={vulns!.regions} noun="Vulnerability counts" />
             </span>
           )}

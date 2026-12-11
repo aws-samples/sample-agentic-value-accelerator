@@ -30,7 +30,13 @@ PROJECT="sales-recommend"
 # in a fresh account.
 MODEL_ID="${MODEL_ID:-global.anthropic.claude-sonnet-4-6}"
 AUTH_USERNAME="${AUTH_USERNAME:-admin}"
-AUTH_PASSWORD="${AUTH_PASSWORD:-AVA-Deploy-2026}"
+AUTH_PASSWORD="${AUTH_PASSWORD:-}"
+if [ -z "$AUTH_PASSWORD" ]; then
+  # Generated rather than defaulted to a literal: a hardcoded fallback meant every deploy
+  # from every clone shared one basic-auth password, committed in this file. The value is
+  # echoed once at the end of the deploy -- capture it there.
+  AUTH_PASSWORD="Ava$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)1"
+fi
 ACTION="${ACTION:-deploy}"
 
 # State backend — auto-created if not exists
@@ -159,11 +165,48 @@ rm -rf "$BUILD_DIR" "$AGENT_ZIP"
 echo "  ✓ Agent code uploaded (self-contained code deploy)"
 
 echo "→ Building UI container..."
-docker build --platform linux/arm64 -t "${PROJECT}-ui" "$SCRIPT_DIR/ui/"
-docker tag "${PROJECT}-ui:latest" "${UI_REPO}:latest"
+if command -v sha256sum >/dev/null 2>&1; then
+  UI_DOCKERFILE_SHA256=$(sha256sum "$SCRIPT_DIR/ui/Dockerfile" | awk '{print $1}')
+else
+  UI_DOCKERFILE_SHA256=$(shasum -a 256 "$SCRIPT_DIR/ui/Dockerfile" | awk '{print $1}')
+fi
+UI_IMAGE_TAG="${DEPLOYMENT_ID}-$(date -u +%Y%m%d%H%M%S)"
+echo "  Dockerfile SHA-256: ${UI_DOCKERFILE_SHA256}"
+docker build --pull --no-cache --platform linux/arm64 \
+  --label "org.opencontainers.image.revision=${UI_DOCKERFILE_SHA256}" \
+  -t "${PROJECT}-ui:${UI_IMAGE_TAG}" "$SCRIPT_DIR/ui/"
+
+# Verify the packages in the FINAL runtime image before it can be pushed. This
+# catches a stale/unpatched Dockerfile even when the build itself succeeds.
+echo "→ Verifying UI runtime security package versions..."
+docker run --rm --platform linux/arm64 --entrypoint sh "${PROJECT}-ui:${UI_IMAGE_TAG}" -ec '
+  openssl_version="$(apk list --installed openssl 2>/dev/null | awk '\''NR==1 {v=$1; sub(/^openssl-/,"",v); print v}'\'')"
+  zlib_version="$(apk list --installed zlib 2>/dev/null | awk '\''NR==1 {v=$1; sub(/^zlib-/,"",v); print v}'\'')"
+  echo "  openssl=${openssl_version} zlib=${zlib_version}"
+  [ -n "$openssl_version" ] && [ "$(apk version -t "$openssl_version" "3.5.9-r1")" != "<" ]
+  [ -n "$zlib_version" ] && [ "$(apk version -t "$zlib_version" "1.4-r0")" != "<" ]
+'
+
+# Push a unique, immutable build tag for auditability. Keep :latest only as a
+# convenience pointer; ECS never deploys it.
+docker tag "${PROJECT}-ui:${UI_IMAGE_TAG}" "${UI_REPO}:${UI_IMAGE_TAG}"
+docker tag "${PROJECT}-ui:${UI_IMAGE_TAG}" "${UI_REPO}:latest"
 echo "→ Pushing UI container..."
+docker push "${UI_REPO}:${UI_IMAGE_TAG}"
 docker push "${UI_REPO}:latest"
-echo "  ✓ UI pushed"
+
+UI_REPO_NAME="${UI_REPO##*/}"
+UI_IMAGE_DIGEST=$(aws ecr describe-images \
+  --repository-name "$UI_REPO_NAME" \
+  --image-ids "imageTag=${UI_IMAGE_TAG}" \
+  --region "$REGION" \
+  --query 'imageDetails[0].imageDigest' --output text)
+if [[ ! "$UI_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "ERROR: ECR did not return a valid digest for ${UI_REPO}:${UI_IMAGE_TAG} (got '${UI_IMAGE_DIGEST:-<empty>}')." >&2
+  exit 1
+fi
+UI_IMAGE_URI="${UI_REPO}@${UI_IMAGE_DIGEST}"
+echo "  ✓ UI pushed and resolved: ${UI_IMAGE_URI}"
 
 # ── Step 5: Full Terraform apply ─────────────────────────────────────
 echo ""
@@ -175,23 +218,38 @@ terraform apply -input=false -auto-approve \
   -var="basic_auth_username=${AUTH_USERNAME}" \
   -var="basic_auth_password=${AUTH_PASSWORD}" \
   -var="fsi_app_signing_secret=${AVA_FSI_APP_SIGNING_SECRET:-}" \
-  -var="ava_ui_login_url=${AVA_UI_LOGIN_URL:-}"
+  -var="ava_ui_login_url=${AVA_UI_LOGIN_URL:-}" \
+  -var="ui_image_uri=${UI_IMAGE_URI}"
 
 echo "  ✓ Full infrastructure deployed"
 
-# ── Step 6: Force ECS to pull latest image ───────────────────────────
+# ── Step 6: Verify ECS is running the image just built ───────────────
 echo ""
-echo "→ Forcing ECS service redeployment..."
-CLUSTER=$(terraform output -raw ecs_cluster_name 2>/dev/null || echo "")
-if [ -n "$CLUSTER" ]; then
-  SERVICE_NAME=$(aws ecs list-services --cluster "$CLUSTER" --region "$REGION" \
-    --query 'serviceArns[0]' --output text 2>/dev/null | xargs -I{} basename {})
-  if [ -n "$SERVICE_NAME" ] && [ "$SERVICE_NAME" != "None" ]; then
-    aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE_NAME" \
-      --force-new-deployment --region "$REGION" > /dev/null 2>&1 || true
-    echo "  ✓ ECS service redeployed"
-  fi
+echo "→ Verifying ECS deployment uses ${UI_IMAGE_DIGEST}..."
+CLUSTER=$(terraform output -raw ecs_cluster_name)
+SERVICE_ARN=$(aws ecs list-services --cluster "$CLUSTER" --region "$REGION" \
+  --query 'serviceArns[0]' --output text)
+if [ -z "$SERVICE_ARN" ] || [ "$SERVICE_ARN" = "None" ]; then
+  echo "ERROR: no ECS service found in cluster ${CLUSTER}." >&2
+  exit 1
 fi
+SERVICE_NAME="${SERVICE_ARN##*/}"
+aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE_NAME" \
+  --force-new-deployment --region "$REGION" >/dev/null
+aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE_NAME" --region "$REGION"
+TASK_ARN=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE_NAME" \
+  --desired-status RUNNING --region "$REGION" --query 'taskArns[0]' --output text)
+if [ -z "$TASK_ARN" ] || [ "$TASK_ARN" = "None" ]; then
+  echo "ERROR: ECS service ${SERVICE_NAME} has no running task after stabilization." >&2
+  exit 1
+fi
+RUNNING_IMAGE_DIGEST=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" \
+  --region "$REGION" --query 'tasks[0].containers[0].imageDigest' --output text)
+if [ "$RUNNING_IMAGE_DIGEST" != "$UI_IMAGE_DIGEST" ]; then
+  echo "ERROR: ECS is running ${RUNNING_IMAGE_DIGEST:-<empty>}, expected ${UI_IMAGE_DIGEST}." >&2
+  exit 1
+fi
+echo "  ✓ ECS is running the newly built image digest ${RUNNING_IMAGE_DIGEST}"
 
 # ── Done ─────────────────────────────────────────────────────────────
 CF_URL=$(terraform output -raw cloudfront_url 2>/dev/null || echo "(propagating...)")
@@ -213,7 +271,11 @@ cat > /tmp/outputs.json <<JSON
   "app_url": "${APP_URL}",
   "ui_url": "${APP_URL}",
   "cloudfront_url": "${CF_URL}",
-  "agent_runtime_arn": "${RUNTIME_ARN}"
+  "agent_runtime_arn": "${RUNTIME_ARN}",
+  "ui_dockerfile_sha256": "${UI_DOCKERFILE_SHA256}",
+  "ui_image_tag": "${UI_IMAGE_TAG}",
+  "ui_image_digest": "${UI_IMAGE_DIGEST}",
+  "ui_image_uri": "${UI_IMAGE_URI}"
 }
 JSON
 echo "→ Wrote /tmp/outputs.json"

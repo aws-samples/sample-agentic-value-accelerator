@@ -128,7 +128,7 @@ export default function Navigation() {
                     </div>
                     <div>
                       <div className="text-sm font-medium text-slate-800 group-hover:text-white transition-colors">FSI Foundry</div>
-                      <div className="text-xs text-slate-400 group-hover:text-blue-100 transition-colors">34 multi-agent use cases</div>
+                      <div className="text-xs text-slate-400 group-hover:text-blue-100 transition-colors">35 multi-agent use cases</div>
                     </div>
                   </Link>
                   <Link to="/applications/app-factory" onClick={() => setAppsOpen(false)}
@@ -220,7 +220,14 @@ export default function Navigation() {
               </button>
               {obsOpen && (
                 <div className="absolute top-full left-0 mt-1.5 w-72 bg-white rounded-xl border border-slate-200 py-2 z-50 animate-fade-in-scale" style={{ animationDuration: '0.12s', boxShadow: '0 8px 24px rgba(0,0,0,0.06)' }}>
-                  <Link to="/observability?tab=agent-safety" onClick={() => setObsOpen(false)}
+                  {/* `/govern/safety`, NOT `/observability?tab=agent-safety`.
+                      ObservabilityLanding has no tabs -- it is a two-card chooser for
+                      Langfuse and AgentCore -- so this top-level nav entry named a tab that
+                      exists nowhere and landed "Agent Safety" on a tracing-tool picker.
+                      The AI Safety surface is `<Route path="/govern/safety">` in App.tsx.
+                      Measured 2026-11-20 by the deep-link gate; the mobile menu carried the
+                      same broken url and is fixed with it. */}
+                  <Link to="/govern/safety" onClick={() => setObsOpen(false)}
                     className="flex items-center px-3 py-3 hover:bg-blue-500 hover:text-white hover:scale-105 transition-all duration-200 rounded-lg mx-1.5 hover:shadow-md group">
                     <div className="w-9 h-9 rounded-lg flex items-center justify-center bg-red-50 mr-3 group-hover:bg-white transition-colors">
                       <svg className="w-4.5 h-4.5 text-red-600 group-hover:text-red-500 transition-colors" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
@@ -481,7 +488,7 @@ export default function Navigation() {
             <div className="py-2">
               <div className="px-4 py-1 text-xs font-semibold text-slate-400 uppercase tracking-wide">Observability</div>
               <Link
-                to="/observability?tab=agent-safety"
+                to="/govern/safety"
                 onClick={() => setMobileMenuOpen(false)}
                 className="block px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 rounded-lg transition-colors"
               >

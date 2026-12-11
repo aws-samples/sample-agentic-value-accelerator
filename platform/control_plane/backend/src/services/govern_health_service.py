@@ -44,6 +44,7 @@ from pydantic import BaseModel, Field
 
 from core.security_utils import mask_account_id
 from core.ttl_cache import get_or_load
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +135,7 @@ class GovernHealthService:
 
     def _health(self):
         if self._client is None:
-            self._client = boto3.client("health", region_name=self.region)
+            self._client = aws_clients.client("health", self.region)
         return self._client
 
     # ── Public (cached) entrypoint ──────────────────────────────────────────────

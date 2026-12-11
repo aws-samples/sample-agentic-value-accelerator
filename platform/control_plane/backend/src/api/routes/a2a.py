@@ -31,12 +31,12 @@ from typing import Any, Dict, Optional
 from urllib.parse import urljoin
 
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends as RBACDepends, Header, HTTPException
+from fastapi import APIRouter, Depends as RBACDepends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from core import safe_fetch
 from core.config import settings
-from core.rbac import Role, require_role
+from core.rbac import Role, audit_actor, require_role
 from core.safe_fetch import SafeFetchError
 from services import agent_registry_client as reg
 from services import approval_policy_engine as policy
@@ -297,14 +297,18 @@ def _fetch_agent_card(endpoint: str) -> tuple[str, Dict[str, Any]]:
 # ─── Routes ─────────────────────────────────────────────────────────────────
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/curated")
-async def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
+def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
     """Reference A2A agents — demos + samples. Not vetted for production."""
     path = _curated_path()
     if not os.path.exists(path):
         return {"agents": [], "warning": f"a2a_curated.json not found at {path}"}
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception as e:
         logger.error(f"failed to read a2a_curated.json: {e}")
@@ -312,7 +316,7 @@ async def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/list")
-async def list_agents(_=RBACDepends(require_role(Role.VIEWER))):
+def list_agents(_=RBACDepends(require_role(Role.VIEWER))):
     """Registered A2A servers — from AWS Agent Registry, record type AGENT."""
     if not reg._registry_id():
         return {
@@ -333,7 +337,7 @@ async def list_agents(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/{agent_id}")
-async def get_agent(agent_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_agent(agent_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     try:
         rec = reg.get_record(agent_id)
         return _to_ui(rec)
@@ -345,7 +349,7 @@ async def get_agent(agent_id: str, _=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.post("/fetch-card")
-async def fetch_agent_card(req: AgentCardFetchRequest, _=RBACDepends(require_role(Role.VIEWER))):
+def fetch_agent_card(req: AgentCardFetchRequest, _=RBACDepends(require_role(Role.VIEWER))):
     """Fetch the well-known AgentCard so the Create form can preview it.
 
     A refusal the allowlist could clear says so here too, not only on the mutation
@@ -368,8 +372,9 @@ async def fetch_agent_card(req: AgentCardFetchRequest, _=RBACDepends(require_rol
 
 
 @router.post("", status_code=201)
-async def register_agent(
+def register_agent(
     req: A2aAgentCreate,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     # VIEWER floor — the policy engine decides whether approval is needed.
     _=RBACDepends(require_role(Role.VIEWER)),
@@ -392,7 +397,12 @@ async def register_agent(
             status_code=403,
             detail=f"Approval Policy denies A2A registration for '{req.name.strip()}': {verdict.reason or 'no reason given'}",
         )
-    final_status = "APPROVED" if verdict.mode == policy.MODE_AUTO_APPROVE else "PENDING_APPROVAL"
+    # ONE DERIVATION for both statuses -- see `statuses_for_mode` in
+    # agent_registry_client.py for why. This line and the queue row's status used to be
+    # keyed on DIFFERENT constants with OPPOSITE fallbacks, so an unrecognised mode landed
+    # the record strict and the row permissive: stuck pending, beside a row asserting it
+    # was approved.
+    final_status, _row_status = reg.statuses_for_mode(verdict.mode)
 
     # Fetch the AgentCard once — the record carries it inline so downstream
     # consumers don't need to hit the endpoint again for capabilities.
@@ -439,11 +449,20 @@ async def register_agent(
         logger.exception("publish_a2a_server unhandled")
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
-    if verdict.mode == policy.MODE_REQUIRE_APPROVAL:
+    # AUDIT-ONLY ROW ON AUTO-APPROVE, added 2026-11-16. This read
+    # `if verdict.mode == policy.MODE_REQUIRE_APPROVAL:`, so an AUTO-APPROVED registration
+    # left NO queue row at all -- invisible in the Approval Queue and absent from the audit
+    # trail. `deployments.py` was the only one of seven that already wrote one, which is
+    # why the helper's `initial_status='approved'` branch existed and was unreachable here.
+    # An audit trail that omits the decisions nobody reviewed is the wrong half to omit.
+    # `enqueue_approval` is best-effort and returns None without a table, so this cannot
+    # fail a registration.
+    if verdict.mode != policy.MODE_DENY:
         reg.enqueue_approval(
+            initial_status=_row_status,
             record=record,
             kind="a2a",
-            requested_by=x_user_email or "unknown",
+            requested_by=audit_actor(request, x_user_email),
             justification=f"Register A2A server '{req.name.strip()}' at {req.endpoint.strip()}",
             verdict=verdict,
         )
@@ -451,7 +470,7 @@ async def register_agent(
 
 
 @router.patch("/{agent_id}")
-async def update_agent(agent_id: str, req: A2aAgentUpdate, _=RBACDepends(require_role(Role.OPERATOR))):
+def update_agent(agent_id: str, req: A2aAgentUpdate, _=RBACDepends(require_role(Role.OPERATOR))):
     """Update mutable fields on an A2A record.
 
     Endpoint change re-fetches the AgentCard so the stored `data.agent_card`
@@ -521,7 +540,7 @@ async def update_agent(agent_id: str, req: A2aAgentUpdate, _=RBACDepends(require
 
 
 @router.delete("/{agent_id}", status_code=204)
-async def delete_agent(agent_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def delete_agent(agent_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
     """Deprecate the A2A record (soft delete)."""
     try:
         reg.deprecate(agent_id, reason="Deprecated via AVA A2A Servers page")

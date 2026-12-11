@@ -96,15 +96,29 @@ else
 fi
 
 # ── Demo credentials (secret handling) ────────────────────────────────────────
-# The demo user password comes from the DEMO_ADMIN_PASSWORD env var; the historical value
-# 'Demo1234' is kept ONLY as a documented fallback so a fresh clone still runs hands-free.
-# The password is NEVER echoed to stdout/CloudWatch (was previously printed in plaintext).
-# Note: it must satisfy the hardened Cognito policy (>=12 chars, upper+lower+digit) — the
-# fallback below does. This REPLACES the old 8-char 'Demo1234', which the hardened policy would
-# now reject. Override for anything non-throwaway:  DEMO_ADMIN_PASSWORD=... ./deploy.sh
+# The demo user password comes from the DEMO_ADMIN_PASSWORD env var. When it is unset the
+# script GENERATES one rather than falling back to a literal, so a fresh clone still runs
+# hands-free without a password living in version control. Earlier revisions kept a hardcoded
+# fallback here; the secret scanner now rejects that shape (shell-default-credential), and it
+# was the same defect as shipping a known password, since every clone deployed the same one.
+# The password is NEVER echoed to stdout/CloudWatch (was previously printed in plaintext) —
+# read it from the gitignored .demo-creds-<env> file, or pass --print-creds.
+# The generated value satisfies the hardened Cognito policy (>=12 chars, upper+lower+digit)
+# by construction: a mixed-case prefix and a trailing digit bracket the random middle, so no
+# unlucky draw can produce a non-compliant password.
+# Override for anything non-throwaway:  DEMO_ADMIN_PASSWORD=... ./deploy.sh
 # --print-creds surfaces the login block at the end (otherwise creds are written only to the
 # gitignored .demo-creds-<env> file, never to the console/log).
-DEMO_ADMIN_PASSWORD="${DEMO_ADMIN_PASSWORD:-DemoPassword2026}"
+# Shared generator: mixed-case prefix + random middle + trailing digit, so the hardened
+# Cognito policy is satisfied regardless of the random draw.
+_ava_gen_password() {
+  printf 'Ava%s1' "$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)"
+}
+DEMO_ADMIN_PASSWORD="${DEMO_ADMIN_PASSWORD:-}"
+if [ -z "$DEMO_ADMIN_PASSWORD" ]; then
+  DEMO_ADMIN_PASSWORD="$(_ava_gen_password)"
+  _DEMO_PASSWORD_GENERATED=true
+fi
 PRINT_CREDS=false
 for _arg in "$@"; do [ "$_arg" = "--print-creds" ] && PRINT_CREDS=true; done
 
@@ -399,7 +413,12 @@ echo "[2/8] Creating demo users..."
 # kept secret so admin access requires the operator to actually know it.
 # Override at deploy time with DEMO_ADMIN_PASSWORD_OVERRIDE=... if you want to
 # rotate the admin password independently.
-DEMO_ADMIN_PASSWORD_ADMIN="${DEMO_ADMIN_PASSWORD_OVERRIDE:-DemoAdm1nPassword2026}"
+DEMO_ADMIN_PASSWORD_ADMIN="${DEMO_ADMIN_PASSWORD_OVERRIDE:-}"
+if [ -z "$DEMO_ADMIN_PASSWORD_ADMIN" ]; then
+  # Generated independently of the persona password, keeping the property this block
+  # relies on: admin access requires the operator to read the creds file.
+  DEMO_ADMIN_PASSWORD_ADMIN="$(_ava_gen_password)"
+fi
 
 for EMAIL in alice@demo.com bob@demo.com admin@demo.com; do
     # Temp password must satisfy the (hardened) Cognito password policy — min 12 + complexity.
@@ -2280,17 +2299,25 @@ echo ""
 CREDS_FILE=".demo-creds${SFX}"
 cat > "$CREDS_FILE" << EOF
 # AgentCore demo credentials (env='${DEMO_ENV:-live}'). GITIGNORED — do not commit.
-# Password source: \$DEMO_ADMIN_PASSWORD env var (documented fallback if unset). Rotate for real use.
+# Password source: \$DEMO_ADMIN_PASSWORD / \$DEMO_ADMIN_PASSWORD_OVERRIDE, else generated per
+# deploy. Nothing is hardcoded, so THIS FILE is the only record — keep it until you no longer
+# need the environment. Rotate for real use.
+#
+# admin@demo.com has its OWN password, deliberately: the personas are shareable, admin is not.
+# This file used to print \$DEMO_ADMIN_PASSWORD on all three lines while the admin user was
+# created with \$DEMO_ADMIN_PASSWORD_ADMIN, so the admin line was simply wrong. That was
+# survivable while both values were hardcoded in the script; now that they are generated, a
+# wrong line here would make admin access unrecoverable.
 alice@demo.com / $DEMO_ADMIN_PASSWORD   (PM: Core Bond Fund, Short Duration Income Fund)
 bob@demo.com   / $DEMO_ADMIN_PASSWORD   (PM: Government Securities Fund)
-admin@demo.com / $DEMO_ADMIN_PASSWORD   (Access Control admin)
+admin@demo.com / $DEMO_ADMIN_PASSWORD_ADMIN   (Access Control admin)
 EOF
 chmod 600 "$CREDS_FILE" 2>/dev/null || true
 echo "Demo Users: 3 accounts created. Credentials written to $CREDS_FILE (gitignored)."
 if [ "$PRINT_CREDS" = "true" ]; then
     echo "  alice@demo.com / $DEMO_ADMIN_PASSWORD (PM: Core Bond Fund, Short Duration Income Fund)"
     echo "  bob@demo.com   / $DEMO_ADMIN_PASSWORD (PM: Government Securities Fund)"
-    echo "  admin@demo.com / $DEMO_ADMIN_PASSWORD (Access Control admin)"
+    echo "  admin@demo.com / $DEMO_ADMIN_PASSWORD_ADMIN (Access Control admin)"
 else
     echo "  (re-run with --print-creds to display the password here)"
 fi

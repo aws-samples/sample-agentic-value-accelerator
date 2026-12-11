@@ -145,6 +145,29 @@ resource "aws_iam_role_policy" "hook" {
           "${var.agent_registry_arn}/record/*",
         ]
       },
+      {
+        # The use-case tag write. `_tag_runtime_with_use_case` binds a deployed
+        # AgentCore runtime to its registered use case with the
+        # `ava:use-case-id` tag, which is what makes HKMA Principle A.3's
+        # "restrict the use of solutions not covered in the inventory"
+        # detectable from AWS alone - an untagged runtime IS the shadow-AI
+        # finding.
+        #
+        # This Lambda, not the backend, needs the grant: nothing in the backend
+        # ever performs the DEPLOYED status transition its own tag write hangs
+        # off (every update_status caller passes FAILED/PACKAGED/DELIVERED/
+        # DESTROYING, and the Step Function writes status="deployed" straight to
+        # DynamoDB), so this is the only path that runs after a real deploy.
+        #
+        # Resource "*" because the runtime ARN is not known until the deploy
+        # completes and may live in a governed region other than this Lambda's.
+        # Scoped by ACTION instead: TagResource only, no untag, no delete.
+        Effect = "Allow"
+        Action = [
+          "bedrock-agentcore:TagResource",
+        ]
+        Resource = "*"
+      },
     ]
   })
 }

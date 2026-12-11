@@ -19,6 +19,10 @@ export default function CreateEngineModal({ onClose, onCreated }: Props) {
   const [gateways, setGateways] = useState<Gateway[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingGateways, setLoadingGateways] = useState(true);
+  // Did the gateway list read FAIL, as distinct from returning an empty measured list?
+  // Without this the picker says "No gateways found" in both cases, which tells a user
+  // their account has none when in fact nobody looked.
+  const [gatewayReadFailed, setGatewayReadFailed] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -28,16 +32,22 @@ export default function CreateEngineModal({ onClose, onCreated }: Props) {
   const loadGateways = async () => {
     setLoadingGateways(true);
     try {
+      // `.gateways` — the route is now an envelope carrying its own live/source/note.
       const data = await policiesApi.listGateways();
-      setGateways(data);
+      setGateways(data.gateways);
+      setGatewayReadFailed(!data.live);
     } catch {
-      // Fallback with known gateway
-      setGateways([{
-        gateway_id: 'fsi-agent-kit-gateway-XXXXXXXXXX',
-        name: 'fsi-agent-kit-gateway',
-        status: 'ACTIVE',
-        use_case: 'Main Gateway',
-      }]);
+      // EXCLUDE, DO NOT FABRICATE.
+      //
+      // This catch used to synthesise a gateway named 'fsi-agent-kit-gateway' with
+      // `status: 'ACTIVE'` and a placeholder id, then offer it in the picker — asserting
+      // the attachment target was up at the exact moment AWS could not be asked, and
+      // inviting the user to attach an engine to an id that may not exist. The backend's
+      // identical fabrication was removed in the same pass; this was its mirror image.
+      //
+      // An unread list is EMPTY plus a stated reason, never a plausible row.
+      setGateways([]);
+      setGatewayReadFailed(true);
     } finally {
       setLoadingGateways(false);
     }
@@ -146,7 +156,19 @@ export default function CreateEngineModal({ onClose, onCreated }: Props) {
                     )}
                   </button>
                 ))}
-                {gateways.length === 0 && (
+                {/* THREE states, not two. This read "No gateways found. Create a use case
+                    first to provision a gateway." on BOTH an empty measured list and a
+                    failed read, telling the user to go build something when in fact
+                    nothing had been looked at. A measured empty list keeps the original
+                    copy, because there the advice is correct. */}
+                {gateways.length === 0 && gatewayReadFailed && (
+                  <p className="text-xs text-amber-600 text-center py-4">
+                    The gateway list could not be read, so no gateways can be offered. This is not a
+                    statement that your account has none — retry, or check access to
+                    bedrock-agentcore:ListGateways.
+                  </p>
+                )}
+                {gateways.length === 0 && !gatewayReadFailed && (
                   <p className="text-xs text-slate-400 text-center py-4">No gateways found. Create a use case first to provision a gateway.</p>
                 )}
               </div>

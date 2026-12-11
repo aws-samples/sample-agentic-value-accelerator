@@ -1,0 +1,4794 @@
+{
+  "schema_version": 1,
+  "generated_from": "platform/control_plane/frontend/src/components/govern/mockData.ts (COMPLIANCE_CENTER_FRAMEWORKS)",
+  "regenerate_with": "cd platform/control_plane/frontend && node scripts/generate-compliance-catalog.mjs",
+  "framework_count": 15,
+  "control_count": 826,
+  "frameworks": [
+    {
+      "id": "sr26-2",
+      "name": "SR 26-2 — Model Risk Management",
+      "short_name": "SR 26-2",
+      "categories": [
+        {
+          "name": "Model Development",
+          "controls": [
+            {
+              "id": "DEV-1",
+              "label": "Model design documented with objectives, methodology, and assumptions",
+              "section": "§IV Model Development"
+            },
+            {
+              "id": "DEV-2",
+              "label": "Input data sources and quality assessment documented",
+              "section": "§IV Model Development"
+            },
+            {
+              "id": "DEV-3",
+              "label": "Testing methodology and results documented",
+              "section": "§IV Model Development"
+            },
+            {
+              "id": "DEV-4",
+              "label": "Limitations and known weaknesses documented",
+              "section": "§IV Model Development"
+            },
+            {
+              "id": "DEV-5",
+              "label": "Explainability and interpretability requirements documented",
+              "section": "§IV Model Development"
+            },
+            {
+              "id": "DEV-6",
+              "label": "Bias testing methodology and results documented",
+              "section": "§IV Model Development"
+            },
+            {
+              "id": "DEV-7",
+              "label": "Data quality controls for ML training data",
+              "section": "§IV Model Development"
+            },
+            {
+              "id": "DEV-8",
+              "label": "Feature engineering documentation",
+              "section": "§IV Model Development"
+            },
+            {
+              "id": "DEV-9",
+              "label": "Model selection rationale documented",
+              "section": "§IV Model Development"
+            }
+          ]
+        },
+        {
+          "name": "Third-Party Model Risk",
+          "controls": [
+            {
+              "id": "TPR-1",
+              "label": "Third-party model due diligence completed",
+              "section": "§VII"
+            },
+            {
+              "id": "TPR-2",
+              "label": "Foundation model vendor assessment (Bedrock, OpenAI, etc.)",
+              "section": "§VII"
+            },
+            {
+              "id": "TPR-3",
+              "label": "Model supply chain risk assessment",
+              "section": "§VII"
+            },
+            {
+              "id": "TPR-4",
+              "label": "Third-party model performance monitoring",
+              "section": "§VII"
+            },
+            {
+              "id": "TPR-5",
+              "label": "Contractual requirements for model vendors documented",
+              "section": "§VII"
+            },
+            {
+              "id": "TPR-6",
+              "label": "Exit strategy for third-party models",
+              "section": "§VII"
+            }
+          ]
+        },
+        {
+          "name": "Model Validation",
+          "controls": [
+            {
+              "id": "VAL-1",
+              "label": "Independent validation performed by qualified personnel",
+              "section": "§V Components of Model Validation"
+            },
+            {
+              "id": "VAL-2",
+              "label": "Validation scope covers conceptual soundness",
+              "section": "§V Conceptual Soundness"
+            },
+            {
+              "id": "VAL-3",
+              "label": "Outcomes analysis performed",
+              "section": "§V Outcomes Analysis"
+            },
+            {
+              "id": "VAL-4",
+              "label": "Validation frequency defined and adhered to",
+              "section": "§V Components of Model Validation"
+            }
+          ]
+        },
+        {
+          "name": "Implementation & Use",
+          "controls": [
+            {
+              "id": "USE-1",
+              "label": "Appropriate use boundaries documented",
+              "section": "§IV Model Use"
+            },
+            {
+              "id": "USE-2",
+              "label": "Performance monitoring active",
+              "section": "§IV Model Use"
+            },
+            {
+              "id": "USE-3",
+              "label": "Overrides and exceptions logged",
+              "section": "§IV Model Use"
+            },
+            {
+              "id": "USE-4",
+              "label": "User training completed",
+              "section": "§IV Model Use"
+            }
+          ]
+        },
+        {
+          "name": "Governance & Controls",
+          "controls": [
+            {
+              "id": "GOV-1",
+              "label": "Model inventory maintained",
+              "section": "§VI Model Inventory"
+            },
+            {
+              "id": "GOV-2",
+              "label": "Roles and responsibilities defined",
+              "section": "§VI Roles and Responsibilities"
+            },
+            {
+              "id": "GOV-3",
+              "label": "Policies and procedures established",
+              "section": "§VI"
+            },
+            {
+              "id": "GOV-4",
+              "label": "Board and senior management reporting",
+              "section": "§VI"
+            }
+          ]
+        },
+        {
+          "name": "Ongoing Monitoring",
+          "controls": [
+            {
+              "id": "MON-1",
+              "label": "Continuous performance monitoring (not point-in-time)",
+              "section": "§V Ongoing Model Monitoring"
+            },
+            {
+              "id": "MON-2",
+              "label": "Drift detection and alerting configured",
+              "section": "§V Ongoing Model Monitoring"
+            },
+            {
+              "id": "MON-3",
+              "label": "Automated revalidation triggers defined",
+              "section": "§V Ongoing Model Monitoring"
+            },
+            {
+              "id": "MON-4",
+              "label": "Outcome analysis vs predictions performed",
+              "section": "§V Ongoing Model Monitoring"
+            }
+          ]
+        },
+        {
+          "name": "AI Controls (AVA extension, not in the letter)",
+          "controls": [
+            {
+              "id": "AI-1",
+              "label": "Prompt injection defense documentation",
+              "section": "AVA extension (no SR 26-2 section)"
+            },
+            {
+              "id": "AI-2",
+              "label": "Hallucination monitoring and controls",
+              "section": "AVA extension (no SR 26-2 section)"
+            },
+            {
+              "id": "AI-3",
+              "label": "Context window management documented",
+              "section": "AVA extension (no SR 26-2 section)"
+            },
+            {
+              "id": "AI-4",
+              "label": "RAG retrieval quality validation",
+              "section": "AVA extension (no SR 26-2 section)"
+            },
+            {
+              "id": "AI-5",
+              "label": "Agent tool use authorization controls",
+              "section": "AVA extension (no SR 26-2 section)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "nist-ai-rmf",
+      "name": "NIST AI RMF 1.0",
+      "short_name": "NIST AI RMF",
+      "categories": [
+        {
+          "name": "GOVERN (GV)",
+          "controls": [
+            {
+              "id": "NIST-GV-1.1",
+              "label": "Legal and regulatory requirements involving AI are understood, managed, and documented",
+              "section": "GOVERN 1.1"
+            },
+            {
+              "id": "NIST-GV-1.2",
+              "label": "The characteristics of trustworthy AI are integrated into organizational policies, processes, procedures, and practices",
+              "section": "GOVERN 1.2"
+            },
+            {
+              "id": "NIST-GV-1.3",
+              "label": "Processes, procedures, and practices are in place to determine the needed level of risk management activities based on assessed risk",
+              "section": "GOVERN 1.3"
+            },
+            {
+              "id": "NIST-GV-1.4",
+              "label": "The risk management process and its outcomes are established through transparent policies, procedures, and other controls",
+              "section": "GOVERN 1.4"
+            },
+            {
+              "id": "NIST-GV-1.5",
+              "label": "Ongoing monitoring and periodic review of the risk management process and its outcomes are planned, organizational roles and responsibilities clearly defined",
+              "section": "GOVERN 1.5"
+            },
+            {
+              "id": "NIST-GV-1.6",
+              "label": "Mechanisms are in place to inventory AI systems and are resourced according to organizational risk priorities",
+              "section": "GOVERN 1.6"
+            },
+            {
+              "id": "NIST-GV-1.7",
+              "label": "Processes and procedures are in place for decommissioning and phasing out AI systems safely and in a manner that does not increase risks",
+              "section": "GOVERN 1.7"
+            },
+            {
+              "id": "NIST-GV-2.1",
+              "label": "Roles and responsibilities and lines of communication related to mapping, measuring, and managing AI risks are documented and communicated",
+              "section": "GOVERN 2.1"
+            },
+            {
+              "id": "NIST-GV-2.2",
+              "label": "The organization has a defined AI risk management program that oversees operational AI systems",
+              "section": "GOVERN 2.2"
+            },
+            {
+              "id": "NIST-GV-2.3",
+              "label": "Executive leadership of the organization takes responsibility for decisions about risks associated with AI system development and deployment",
+              "section": "GOVERN 2.3"
+            },
+            {
+              "id": "NIST-GV-3.1",
+              "label": "Decision-making related to mapping, measuring, and managing AI risks throughout the lifecycle is informed by a diverse team",
+              "section": "GOVERN 3.1"
+            },
+            {
+              "id": "NIST-GV-3.2",
+              "label": "Policies and procedures are in place to define and differentiate roles and responsibilities for human-AI configurations and oversight",
+              "section": "GOVERN 3.2"
+            },
+            {
+              "id": "NIST-GV-4.1",
+              "label": "Organizational policies and practices are in place to foster a critical thinking culture and risk-aware workforce",
+              "section": "GOVERN 4.1"
+            },
+            {
+              "id": "NIST-GV-4.2",
+              "label": "Organizational teams document the risks and potential impacts of AI technology",
+              "section": "GOVERN 4.2"
+            },
+            {
+              "id": "NIST-GV-4.3",
+              "label": "Organizational practices are in place to enable AI testing, identification of incidents, and information sharing",
+              "section": "GOVERN 4.3"
+            },
+            {
+              "id": "NIST-GV-5.1",
+              "label": "Organizational policies and practices are in place to collect, consider, prioritize, and integrate feedback from those impacted by AI systems",
+              "section": "GOVERN 5.1"
+            },
+            {
+              "id": "NIST-GV-5.2",
+              "label": "Mechanisms are established to enable AI actors to regularly incorporate adjudicated feedback from relevant AI actors",
+              "section": "GOVERN 5.2"
+            },
+            {
+              "id": "NIST-GV-6.1",
+              "label": "Policies and procedures are in place that address AI risks associated with third-party entities, including risks of infringement of intellectual property or personal data",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "NIST-GV-6.2",
+              "label": "Contingency processes are in place to handle failures or incidents in third-party data or AI systems deemed to be high-risk",
+              "section": "GOVERN 6.2"
+            }
+          ]
+        },
+        {
+          "name": "MAP (MP)",
+          "controls": [
+            {
+              "id": "NIST-MP-1.1",
+              "label": "Intended purposes, potentially beneficial uses, context of use, and users of the AI system are understood and documented",
+              "section": "MAP 1.1"
+            },
+            {
+              "id": "NIST-MP-1.2",
+              "label": "Interdisciplinary AI actors, competencies, skills, and capacities for establishing context are identified and documented",
+              "section": "MAP 1.2"
+            },
+            {
+              "id": "NIST-MP-1.3",
+              "label": "The organization's mission and relevant goals for the AI system are understood and documented",
+              "section": "MAP 1.3"
+            },
+            {
+              "id": "NIST-MP-1.4",
+              "label": "The business value or context of business use has been clearly defined or, in the case of assessing existing AI systems, re-evaluated",
+              "section": "MAP 1.4"
+            },
+            {
+              "id": "NIST-MP-1.5",
+              "label": "Organizational risk tolerances are determined and documented",
+              "section": "MAP 1.5"
+            },
+            {
+              "id": "NIST-MP-1.6",
+              "label": "System requirements (e.g., human-AI interaction) and goals informed by scientific principles are documented",
+              "section": "MAP 1.6"
+            },
+            {
+              "id": "NIST-MP-2.1",
+              "label": "The specific tasks and methods used to implement the tasks the AI system will perform are identified",
+              "section": "MAP 2.1"
+            },
+            {
+              "id": "NIST-MP-2.2",
+              "label": "Information about the AI system's knowledge limits and how system outputs may be utilized and overseen by humans is documented",
+              "section": "MAP 2.2"
+            },
+            {
+              "id": "NIST-MP-2.3",
+              "label": "Scientific integrity and ethics considerations are identified and documented, including those that relate to representative and robust measurement, data protection, and privacy",
+              "section": "MAP 2.3"
+            },
+            {
+              "id": "NIST-MP-3.1",
+              "label": "Potential benefits of intended AI system functionality and performance are examined and documented",
+              "section": "MAP 3.1"
+            },
+            {
+              "id": "NIST-MP-3.2",
+              "label": "Potential costs, including non-monetary costs, which result from expected or anticipated AI errors or system functionality are examined and documented",
+              "section": "MAP 3.2"
+            },
+            {
+              "id": "NIST-MP-3.3",
+              "label": "Targeted application scope is specified and documented based on established context and AI system capabilities",
+              "section": "MAP 3.3"
+            },
+            {
+              "id": "NIST-MP-3.4",
+              "label": "Processes for operator and practitioner proficiency with AI system performance and trustworthiness are defined",
+              "section": "MAP 3.4"
+            },
+            {
+              "id": "NIST-MP-3.5",
+              "label": "Processes for human oversight are defined, documented, and integrated into AI system design",
+              "section": "MAP 3.5"
+            },
+            {
+              "id": "NIST-MP-4.1",
+              "label": "Approaches for mapping AI technology and human impacts of the AI system across the lifecycle are developed and documented",
+              "section": "MAP 4.1"
+            },
+            {
+              "id": "NIST-MP-4.2",
+              "label": "Internal risk controls are identified and documented for the AI system and its deployment context",
+              "section": "MAP 4.2"
+            }
+          ]
+        },
+        {
+          "name": "MEASURE (MS)",
+          "controls": [
+            {
+              "id": "NIST-MS-1.1",
+              "label": "Approaches and metrics for measurement of AI risks are developed and documented based on intended use, context, and the likelihood of negative impacts",
+              "section": "MEASURE 1.1"
+            },
+            {
+              "id": "NIST-MS-1.2",
+              "label": "Appropriateness of metrics and effectiveness of existing controls are regularly reviewed and updated",
+              "section": "MEASURE 1.2"
+            },
+            {
+              "id": "NIST-MS-1.3",
+              "label": "Internal experts are engaged to assess measurement of AI system performance and trustworthiness characteristics",
+              "section": "MEASURE 1.3"
+            },
+            {
+              "id": "NIST-MS-2.1",
+              "label": "Test sets, metrics, and details about the tools used during evaluation are documented",
+              "section": "MEASURE 2.1"
+            },
+            {
+              "id": "NIST-MS-2.2",
+              "label": "AI systems are evaluated for accuracy and precision, and errors are analyzed",
+              "section": "MEASURE 2.2"
+            },
+            {
+              "id": "NIST-MS-2.3",
+              "label": "AI systems are evaluated for reliability, and results are documented",
+              "section": "MEASURE 2.3"
+            },
+            {
+              "id": "NIST-MS-2.4",
+              "label": "AI systems' robustness and resilience are evaluated and documented",
+              "section": "MEASURE 2.4"
+            },
+            {
+              "id": "NIST-MS-2.5",
+              "label": "AI systems are evaluated for safety and documented",
+              "section": "MEASURE 2.5"
+            },
+            {
+              "id": "NIST-MS-2.6",
+              "label": "AI systems are evaluated for fairness and documented, and bias is assessed",
+              "section": "MEASURE 2.6"
+            },
+            {
+              "id": "NIST-MS-2.7",
+              "label": "AI systems are evaluated for security and resilience against adversarial attacks",
+              "section": "MEASURE 2.7"
+            },
+            {
+              "id": "NIST-MS-2.8",
+              "label": "AI systems are evaluated for explainability and interpretability",
+              "section": "MEASURE 2.8"
+            },
+            {
+              "id": "NIST-MS-2.9",
+              "label": "AI systems are evaluated for privacy risk, and documented",
+              "section": "MEASURE 2.9"
+            },
+            {
+              "id": "NIST-MS-2.10",
+              "label": "Privacy risk of the AI system is evaluated relative to data subjects",
+              "section": "MEASURE 2.10"
+            },
+            {
+              "id": "NIST-MS-2.11",
+              "label": "Fairness and bias metrics are computed and monitored for subgroups",
+              "section": "MEASURE 2.11"
+            }
+          ]
+        },
+        {
+          "name": "MANAGE (MG)",
+          "controls": [
+            {
+              "id": "NIST-MG-1.1",
+              "label": "A determination is made as to whether the AI system achieves its intended purposes and stated objectives and whether its development and deployment is aligned with established organizational risk tolerances",
+              "section": "MANAGE 1.1"
+            },
+            {
+              "id": "NIST-MG-1.2",
+              "label": "Treatment of documented AI risks is prioritized based on impact, likelihood, and available resources and methods",
+              "section": "MANAGE 1.2"
+            },
+            {
+              "id": "NIST-MG-1.3",
+              "label": "Responses to the risk are documented and applied to mitigate identified AI risks",
+              "section": "MANAGE 1.3"
+            },
+            {
+              "id": "NIST-MG-1.4",
+              "label": "Negative residual risks are documented and monitored",
+              "section": "MANAGE 1.4"
+            },
+            {
+              "id": "NIST-MG-2.1",
+              "label": "Resources required to manage AI risks are taken into account",
+              "section": "MANAGE 2.1"
+            },
+            {
+              "id": "NIST-MG-2.2",
+              "label": "Mechanisms are in place and applied to sustain the value of deployed AI systems",
+              "section": "MANAGE 2.2"
+            },
+            {
+              "id": "NIST-MG-2.3",
+              "label": "Mechanisms are in place and applied to enable AI system operators or users to flag and report issues and errors",
+              "section": "MANAGE 2.3"
+            },
+            {
+              "id": "NIST-MG-2.4",
+              "label": "Mechanisms are in place to enable regular review and revision of response actions",
+              "section": "MANAGE 2.4"
+            },
+            {
+              "id": "NIST-MG-3.1",
+              "label": "AI risks and benefits from third-party entities are monitored",
+              "section": "MANAGE 3.1"
+            },
+            {
+              "id": "NIST-MG-3.2",
+              "label": "Pre-trained models are evaluated for performance, bias, and security before deployment and re-evaluated periodically",
+              "section": "MANAGE 3.2"
+            },
+            {
+              "id": "NIST-MG-4.1",
+              "label": "Post-deployment AI system monitoring plans are implemented, including mechanisms for capturing and evaluating feedback from users and other relevant AI actors",
+              "section": "MANAGE 4.1"
+            },
+            {
+              "id": "NIST-MG-4.2",
+              "label": "Measurable activities are in place to support response and recovery activities",
+              "section": "MANAGE 4.2"
+            },
+            {
+              "id": "NIST-MG-4.3",
+              "label": "AI system decommissioning mechanisms are in place and documented",
+              "section": "MANAGE 4.3"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "eu-ai-act",
+      "name": "EU AI Act (Regulation 2024/1689)",
+      "short_name": "EU AI Act",
+      "categories": [
+        {
+          "name": "High-Risk Classification (Art. 6-7)",
+          "controls": [
+            {
+              "id": "Art.6",
+              "label": "Classification rules for high-risk AI systems applied (Annex III listing or safety component of product under EU harmonization)",
+              "section": "Article 6"
+            },
+            {
+              "id": "Art.7",
+              "label": "High-risk classification criteria tracked for Commission amendments to Annex III",
+              "section": "Article 7"
+            }
+          ]
+        },
+        {
+          "name": "High-Risk — Provider Requirements (Art. 8-15)",
+          "controls": [
+            {
+              "id": "Art.8",
+              "label": "Compliance with high-risk requirements ensured (Art. 9-15 obligations)",
+              "section": "Article 8"
+            },
+            {
+              "id": "Art.9",
+              "label": "Risk management system established",
+              "section": "Article 9"
+            },
+            {
+              "id": "Art.10",
+              "label": "Data and data governance requirements met",
+              "section": "Article 10"
+            },
+            {
+              "id": "Art.11",
+              "label": "Technical documentation maintained (Annex IV)",
+              "section": "Article 11"
+            },
+            {
+              "id": "Art.12",
+              "label": "Automatic record-keeping / logging enabled",
+              "section": "Article 12"
+            },
+            {
+              "id": "Art.13",
+              "label": "Transparency & information to deployers",
+              "section": "Article 13"
+            },
+            {
+              "id": "Art.14",
+              "label": "Human oversight measures",
+              "section": "Article 14"
+            },
+            {
+              "id": "Art.15",
+              "label": "Accuracy, robustness, cybersecurity",
+              "section": "Article 15"
+            }
+          ]
+        },
+        {
+          "name": "High-Risk — Conformity & Registration (Art. 16-49)",
+          "controls": [
+            {
+              "id": "Art.16",
+              "label": "General provider obligations met",
+              "section": "Article 16"
+            },
+            {
+              "id": "Art.17",
+              "label": "Quality management system in place",
+              "section": "Article 17"
+            },
+            {
+              "id": "Art.43",
+              "label": "Conformity assessment completed",
+              "section": "Article 43"
+            },
+            {
+              "id": "Art.47",
+              "label": "EU declaration of conformity drawn up",
+              "section": "Article 47"
+            },
+            {
+              "id": "Art.48",
+              "label": "CE marking affixed after conformity assessment",
+              "section": "Article 48"
+            },
+            {
+              "id": "Art.49",
+              "label": "High-risk AI system registered in EU database before placing on market",
+              "section": "Article 49"
+            }
+          ]
+        },
+        {
+          "name": "Deployer Obligations (Art. 26-29)",
+          "controls": [
+            {
+              "id": "Art.26",
+              "label": "Deployer obligations met (use per instructions, human oversight, input data, monitoring)",
+              "section": "Article 26"
+            },
+            {
+              "id": "Art.27",
+              "label": "Fundamental Rights Impact Assessment (FRIA) performed before deployment",
+              "section": "Article 27"
+            },
+            {
+              "id": "Art.28",
+              "label": "Notification to provider when deployer modifies high-risk AI system or changes intended purpose",
+              "section": "Article 28"
+            }
+          ]
+        },
+        {
+          "name": "GPAI Model Obligations (Art. 51-56)",
+          "controls": [
+            {
+              "id": "Art.51",
+              "label": "GPAI model provider obligations apply (technical docs, downstream info, copyright, training summary)",
+              "section": "Article 51"
+            },
+            {
+              "id": "Art.52",
+              "label": "Free and open-source GPAI model exception criteria assessed",
+              "section": "Article 53(2)"
+            },
+            {
+              "id": "Art.53.1a",
+              "label": "Technical documentation maintained per Annex XI",
+              "section": "Article 53(1)(a)"
+            },
+            {
+              "id": "Art.53.1b",
+              "label": "Information provided to downstream deployers",
+              "section": "Article 53(1)(b)"
+            },
+            {
+              "id": "Art.53.1c",
+              "label": "Copyright policy in place",
+              "section": "Article 53(1)(c)"
+            },
+            {
+              "id": "Art.53.1d",
+              "label": "Training-content summary available",
+              "section": "Article 53(1)(d)"
+            },
+            {
+              "id": "Art.54",
+              "label": "Authorized representatives designated for non-EU GPAI providers",
+              "section": "Article 54"
+            },
+            {
+              "id": "Art.55",
+              "label": "Systemic-risk GPAI model obligations (adversarial eval, incident reporting, cybersecurity)",
+              "section": "Article 55"
+            },
+            {
+              "id": "Art.56",
+              "label": "Codes of practice for GPAI models monitored and compliance tracked",
+              "section": "Article 56"
+            }
+          ]
+        },
+        {
+          "name": "Transparency Obligations (Art. 50)",
+          "controls": [
+            {
+              "id": "Art.50.1",
+              "label": "AI systems interacting with natural persons: users informed they are interacting with AI (unless obvious)",
+              "section": "Article 50(1)"
+            },
+            {
+              "id": "Art.50.2",
+              "label": "Emotion recognition / biometric categorization: persons exposed are informed of AI operation",
+              "section": "Article 50(2)"
+            },
+            {
+              "id": "Art.50.3",
+              "label": "AI-generated content (image/audio/video): output marked as artificially generated (C2PA or equivalent)",
+              "section": "Article 50(3)"
+            },
+            {
+              "id": "Art.50.4",
+              "label": "Deepfake disclosure: synthetic content resembling real persons/events disclosed unless editorial use",
+              "section": "Article 50(4)"
+            }
+          ]
+        },
+        {
+          "name": "Market Surveillance & Incidents (Art. 71-73)",
+          "controls": [
+            {
+              "id": "Art.71",
+              "label": "EU database registration for high-risk AI systems (provider/deployer data submission)",
+              "section": "Article 71"
+            },
+            {
+              "id": "Art.72",
+              "label": "Post-market monitoring system established by provider",
+              "section": "Article 72"
+            },
+            {
+              "id": "Art.73",
+              "label": "Serious-incident reporting process (provider reports immediately, and no later than: 15 days general Art. 73(2) / 10 days death Art. 73(4) / 2 days critical infrastructure or widespread infringement Art. 73(3))",
+              "section": "Article 73"
+            }
+          ]
+        },
+        {
+          "name": "Prohibited Practices (Art. 5)",
+          "controls": [
+            {
+              "id": "Art.5.1a",
+              "label": "No subliminal/manipulative/deceptive techniques",
+              "section": "Article 5(1)(a)"
+            },
+            {
+              "id": "Art.5.1b",
+              "label": "No exploitation of vulnerabilities (age, disability, social/economic situation)",
+              "section": "Article 5(1)(b)"
+            },
+            {
+              "id": "Art.5.1c",
+              "label": "No social scoring by public authorities",
+              "section": "Article 5(1)(c)"
+            },
+            {
+              "id": "Art.5.1d",
+              "label": "No biometric categorization inferring sensitive attributes (race, political, religion, sexual orientation)",
+              "section": "Article 5(1)(d)"
+            },
+            {
+              "id": "Art.5.1e",
+              "label": "No untargeted facial image scraping from internet/CCTV",
+              "section": "Article 5(1)(e)"
+            },
+            {
+              "id": "Art.5.1f",
+              "label": "No emotion inference in workplace/education (except medical/safety)",
+              "section": "Article 5(1)(f)"
+            },
+            {
+              "id": "Art.5.1g",
+              "label": "No predictive policing based solely on profiling",
+              "section": "Article 5(1)(g)"
+            },
+            {
+              "id": "Art.5.1h",
+              "label": "No real-time remote biometric identification in public spaces (with limited exceptions)",
+              "section": "Article 5(1)(h)"
+            }
+          ]
+        },
+        {
+          "name": "High-Risk — Provider Obligations (Art. 18-25)",
+          "controls": [
+            {
+              "id": "Art.18",
+              "label": "CE marking affixed (visible, legible, indelible)",
+              "section": "Article 18"
+            },
+            {
+              "id": "Art.19",
+              "label": "Conformity assessment procedure completed before placing on market",
+              "section": "Article 19"
+            },
+            {
+              "id": "Art.20",
+              "label": "Automatically generated logs retained (minimum period per national law)",
+              "section": "Article 20"
+            },
+            {
+              "id": "Art.21",
+              "label": "Corrective actions taken and recall procedures established",
+              "section": "Article 21"
+            },
+            {
+              "id": "Art.22",
+              "label": "Authorized representative designated (non-EU providers)",
+              "section": "Article 22"
+            },
+            {
+              "id": "Art.23",
+              "label": "Importer obligations met (verification, documentation, storage)",
+              "section": "Article 23"
+            },
+            {
+              "id": "Art.24",
+              "label": "Distributor obligations met (conformity verification before distribution)",
+              "section": "Article 24"
+            },
+            {
+              "id": "Art.25",
+              "label": "Responsibilities along AI value chain documented (provider/importer/distributor/deployer)",
+              "section": "Article 25"
+            }
+          ]
+        },
+        {
+          "name": "Deployer Obligations — Detailed (Art. 26 paragraphs, Art. 29)",
+          "controls": [
+            {
+              "id": "Art.26.3",
+              "label": "Human oversight implementation (natural persons assigned, competent, authorized, resourced)",
+              "section": "Article 26(3)"
+            },
+            {
+              "id": "Art.26.4",
+              "label": "Input data relevance verified (relevant to intended purpose)",
+              "section": "Article 26(4)"
+            },
+            {
+              "id": "Art.26.5",
+              "label": "Monitoring for risks during operation (anomalies, incidents reported)",
+              "section": "Article 26(5)"
+            },
+            {
+              "id": "Art.26.6",
+              "label": "Logs retained under deployer control (where applicable)",
+              "section": "Article 26(6)"
+            },
+            {
+              "id": "Art.26.7",
+              "label": "Workplace AI information provided to workers/representatives",
+              "section": "Article 26(7)"
+            },
+            {
+              "id": "Art.29",
+              "label": "Fundamental rights impact assessment for certain deployers (public bodies, essential services, credit, life insurance, employment, education)",
+              "section": "Article 29"
+            }
+          ]
+        },
+        {
+          "name": "Annex III — High-Risk Use Case Areas",
+          "controls": [
+            {
+              "id": "ANNEX-III-1",
+              "label": "Biometric identification and categorization — high-risk classification assessed",
+              "section": "Annex III, para 1"
+            },
+            {
+              "id": "ANNEX-III-2",
+              "label": "Critical infrastructure management — high-risk classification assessed",
+              "section": "Annex III, para 2"
+            },
+            {
+              "id": "ANNEX-III-3",
+              "label": "Education and vocational training — high-risk classification assessed",
+              "section": "Annex III, para 3"
+            },
+            {
+              "id": "ANNEX-III-4",
+              "label": "Employment, worker management, self-employment — high-risk classification assessed",
+              "section": "Annex III, para 4"
+            },
+            {
+              "id": "ANNEX-III-5",
+              "label": "Access to essential private/public services (credit, insurance, social benefits) — high-risk classification assessed",
+              "section": "Annex III, para 5"
+            },
+            {
+              "id": "ANNEX-III-6",
+              "label": "Law enforcement — high-risk classification assessed",
+              "section": "Annex III, para 6"
+            },
+            {
+              "id": "ANNEX-III-7",
+              "label": "Migration, asylum, border control — high-risk classification assessed",
+              "section": "Annex III, para 7"
+            },
+            {
+              "id": "ANNEX-III-8",
+              "label": "Administration of justice and democratic processes — high-risk classification assessed",
+              "section": "Annex III, para 8"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "data-sensitivity",
+      "name": "Data Sensitivity — Pre-Deployment Checks",
+      "short_name": "Data Sensitivity",
+      "categories": [
+        {
+          "name": "PII Controls (GLBA/CCPA)",
+          "controls": [
+            {
+              "id": "DS-PII-1",
+              "label": "Data classification completed for all inputs",
+              "section": "GLBA (AVA mapping; no provision cited)"
+            },
+            {
+              "id": "DS-PII-2",
+              "label": "PII detection guardrails configured",
+              "section": "GLBA / CCPA (AVA mapping; no provision cited)"
+            },
+            {
+              "id": "DS-PII-3",
+              "label": "Protected class data excluded from decisions",
+              "section": "ECOA / FHA (AVA mapping; no provision cited)"
+            },
+            {
+              "id": "DS-PII-4",
+              "label": "Data minimization applied",
+              "section": "GDPR / CCPA (AVA mapping; no provision cited)"
+            }
+          ]
+        },
+        {
+          "name": "PHI Controls (HIPAA)",
+          "controls": [
+            {
+              "id": "DS-PHI-1",
+              "label": "PHI de-identification verified (“Safe Harbor” method — HHS’s informal name; the rule text does not use the phrase)",
+              "section": "HIPAA §164.514(b)(2)"
+            },
+            {
+              "id": "DS-PHI-2",
+              "label": "All 18 HIPAA identifiers removed or generalized",
+              "section": "HIPAA §164.514(b)(2)(i)(A)-(R) — 18 enumerated identifiers"
+            },
+            {
+              "id": "DS-PHI-3",
+              "label": "BAA in place for PHI processing",
+              "section": "HIPAA (AVA mapping; no provision cited)"
+            }
+          ]
+        },
+        {
+          "name": "PCI Controls (PCI DSS)",
+          "controls": [
+            {
+              "id": "DS-PCI-1",
+              "label": "PAN masked in all outputs",
+              "section": "PCI DSS v4.0.1 Req 3.4 (displays of full PAN)"
+            },
+            {
+              "id": "DS-PCI-2",
+              "label": "CVV never stored or logged",
+              "section": "PCI DSS v4.0.1 Req 3.3 (sensitive authentication data not stored after authorization)"
+            },
+            {
+              "id": "DS-PCI-3",
+              "label": "Encryption at rest and in transit",
+              "section": "PCI DSS v4.0.1 Req 3.5 (at rest) / Req 4.2 (in transit)"
+            },
+            {
+              "id": "DS-PCI-4",
+              "label": "Tokenization strategy for sensitive fields",
+              "section": "PCI DSS v4.0.1 Req 3.5.1 (approaches to render PAN unreadable)"
+            }
+          ]
+        },
+        {
+          "name": "Audit Trail",
+          "controls": [
+            {
+              "id": "DS-AUDIT-1",
+              "label": "Audit trail for data handling actions",
+              "section": "GLBA / HIPAA (AVA mapping; no provision cited)"
+            },
+            {
+              "id": "DS-AUDIT-2",
+              "label": "Pipeline logs detection and redaction",
+              "section": "SOX (AVA mapping; no provision cited)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "aws-rai-lens",
+      "name": "AWS Well-Architected — Responsible AI Lens",
+      "short_name": "AWS RAI Lens",
+      "categories": [
+        {
+          "name": "Governance (AVA grouping)",
+          "controls": [
+            {
+              "id": "RAI-GOV-1",
+              "label": "AI governance framework established",
+              "section": "Governance"
+            },
+            {
+              "id": "RAI-GOV-2",
+              "label": "Roles and responsibilities for AI defined",
+              "section": "Governance"
+            },
+            {
+              "id": "RAI-GOV-3",
+              "label": "AI risk management integrated with enterprise risk",
+              "section": "Governance"
+            },
+            {
+              "id": "RAI-GOV-4",
+              "label": "AI policies align with organizational values",
+              "section": "Governance"
+            },
+            {
+              "id": "RAI-GOV-5",
+              "label": "Regular AI governance reviews conducted",
+              "section": "Governance"
+            }
+          ]
+        },
+        {
+          "name": "Fairness (AVA grouping)",
+          "controls": [
+            {
+              "id": "RAI-FAIR-1",
+              "label": "Bias detection mechanisms implemented",
+              "section": "Fairness"
+            },
+            {
+              "id": "RAI-FAIR-2",
+              "label": "Protected attributes identified and documented",
+              "section": "Fairness"
+            },
+            {
+              "id": "RAI-FAIR-3",
+              "label": "Fairness metrics defined and monitored",
+              "section": "Fairness"
+            },
+            {
+              "id": "RAI-FAIR-4",
+              "label": "Bias mitigation strategies applied",
+              "section": "Fairness"
+            },
+            {
+              "id": "RAI-FAIR-5",
+              "label": "Inclusive design practices followed",
+              "section": "Fairness"
+            }
+          ]
+        },
+        {
+          "name": "Explainability (AVA grouping)",
+          "controls": [
+            {
+              "id": "RAI-EXP-1",
+              "label": "Model interpretability methods implemented",
+              "section": "Explainability"
+            },
+            {
+              "id": "RAI-EXP-2",
+              "label": "Feature importance documented",
+              "section": "Explainability"
+            },
+            {
+              "id": "RAI-EXP-3",
+              "label": "Decision explanations available for stakeholders",
+              "section": "Explainability"
+            },
+            {
+              "id": "RAI-EXP-4",
+              "label": "Explanations appropriate for audience",
+              "section": "Explainability"
+            },
+            {
+              "id": "RAI-EXP-5",
+              "label": "Confidence scores provided with predictions",
+              "section": "Explainability"
+            }
+          ]
+        },
+        {
+          "name": "Privacy & Security (AVA grouping)",
+          "controls": [
+            {
+              "id": "RAI-PRIV-1",
+              "label": "Data minimization principles applied",
+              "section": "Privacy"
+            },
+            {
+              "id": "RAI-PRIV-2",
+              "label": "Privacy-preserving ML techniques evaluated",
+              "section": "Privacy"
+            },
+            {
+              "id": "RAI-PRIV-3",
+              "label": "Access controls for AI systems enforced",
+              "section": "Security"
+            },
+            {
+              "id": "RAI-PRIV-4",
+              "label": "Model and data encryption implemented",
+              "section": "Security"
+            },
+            {
+              "id": "RAI-PRIV-5",
+              "label": "Secure model serving infrastructure",
+              "section": "Security"
+            }
+          ]
+        },
+        {
+          "name": "Robustness (AVA grouping)",
+          "controls": [
+            {
+              "id": "RAI-ROB-1",
+              "label": "Adversarial testing conducted",
+              "section": "Robustness"
+            },
+            {
+              "id": "RAI-ROB-2",
+              "label": "Input validation and sanitization",
+              "section": "Robustness"
+            },
+            {
+              "id": "RAI-ROB-3",
+              "label": "Model drift monitoring active",
+              "section": "Robustness"
+            },
+            {
+              "id": "RAI-ROB-4",
+              "label": "Retraining triggers defined",
+              "section": "Robustness"
+            },
+            {
+              "id": "RAI-ROB-5",
+              "label": "Fallback mechanisms implemented",
+              "section": "Robustness"
+            }
+          ]
+        },
+        {
+          "name": "Transparency (AVA grouping)",
+          "controls": [
+            {
+              "id": "RAI-TRANS-1",
+              "label": "Model cards maintained for all production models",
+              "section": "Transparency"
+            },
+            {
+              "id": "RAI-TRANS-2",
+              "label": "AI system capabilities and limitations documented",
+              "section": "Transparency"
+            },
+            {
+              "id": "RAI-TRANS-3",
+              "label": "Users informed when interacting with AI",
+              "section": "Transparency"
+            },
+            {
+              "id": "RAI-TRANS-4",
+              "label": "AI decision audit trail available",
+              "section": "Transparency"
+            },
+            {
+              "id": "RAI-TRANS-5",
+              "label": "Version history and changelog maintained",
+              "section": "Transparency"
+            }
+          ]
+        },
+        {
+          "name": "Controllability (AVA grouping)",
+          "controls": [
+            {
+              "id": "RAI-CTRL-1",
+              "label": "Human oversight mechanisms in place",
+              "section": "Controllability"
+            },
+            {
+              "id": "RAI-CTRL-2",
+              "label": "Manual override capabilities exist",
+              "section": "Controllability"
+            },
+            {
+              "id": "RAI-CTRL-3",
+              "label": "Rollback procedures defined and tested",
+              "section": "Controllability"
+            },
+            {
+              "id": "RAI-CTRL-4",
+              "label": "Kill switch for AI systems available",
+              "section": "Controllability"
+            },
+            {
+              "id": "RAI-CTRL-5",
+              "label": "Escalation paths defined for AI issues",
+              "section": "Controllability"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cri-fs-ai-rmf",
+      "name": "CRI FS AI RMF — Financial Services AI Risk Management",
+      "short_name": "CRI FS AI RMF",
+      "categories": [
+        {
+          "name": "D1: Governance",
+          "controls": [
+            {
+              "id": "CRI-GV-1.1.1",
+              "label": "AI Legal, Regulatory, and Policy Integration",
+              "section": "GOVERN 1.1"
+            },
+            {
+              "id": "CRI-GV-1.1.2",
+              "label": "AI Compliance Responsibilities Management",
+              "section": "GOVERN 1.1"
+            },
+            {
+              "id": "CRI-GV-1.1.3",
+              "label": "AI Compliance Validation Procedures",
+              "section": "GOVERN 1.1"
+            },
+            {
+              "id": "CRI-GV-1.1.4",
+              "label": "AI Compliance Documentation",
+              "section": "GOVERN 1.1"
+            },
+            {
+              "id": "CRI-GV-1.1.5",
+              "label": "Legal Feedback and Change Integration",
+              "section": "GOVERN 1.1"
+            },
+            {
+              "id": "CRI-GV-1.1.6",
+              "label": "Data Lifecycle and Retention",
+              "section": "GOVERN 1.1"
+            },
+            {
+              "id": "CRI-GV-1.2.1",
+              "label": "AI Principles and Policy Integration",
+              "section": "GOVERN 1.2"
+            },
+            {
+              "id": "CRI-GV-1.2.2",
+              "label": "AI Terminology and Scope Glossary",
+              "section": "GOVERN 1.2"
+            },
+            {
+              "id": "CRI-GV-1.2.3",
+              "label": "AI Acceptable Use Policy",
+              "section": "GOVERN 1.2"
+            },
+            {
+              "id": "CRI-GV-1.2.4",
+              "label": "AI Trustworthy Principles Training",
+              "section": "GOVERN 1.2"
+            },
+            {
+              "id": "CRI-GV-1.2.5",
+              "label": "AI Governance and Risk Standards",
+              "section": "GOVERN 1.2"
+            },
+            {
+              "id": "CRI-GV-1.2.6",
+              "label": "AI Model Standards and Validation",
+              "section": "GOVERN 1.2"
+            },
+            {
+              "id": "CRI-GV-1.3.1",
+              "label": "AI Risk Assessment Models",
+              "section": "GOVERN 1.3"
+            },
+            {
+              "id": "CRI-GV-1.3.2",
+              "label": "AI Risk Monitoring and Escalation",
+              "section": "GOVERN 1.3"
+            },
+            {
+              "id": "CRI-GV-1.3.3",
+              "label": "AI Impact Measurement Policies",
+              "section": "GOVERN 1.3"
+            },
+            {
+              "id": "CRI-GV-1.3.4",
+              "label": "AI Use Risk Acceptance and Rejection Framework",
+              "section": "GOVERN 1.3"
+            },
+            {
+              "id": "CRI-GV-1.4.1",
+              "label": "AI Risk Management Framework",
+              "section": "GOVERN 1.4"
+            },
+            {
+              "id": "CRI-GV-1.4.2",
+              "label": "AI Risk Documentation Standards",
+              "section": "GOVERN 1.4"
+            },
+            {
+              "id": "CRI-GV-1.4.3",
+              "label": "AI Documentation Repository and Access",
+              "section": "GOVERN 1.4"
+            },
+            {
+              "id": "CRI-GV-1.5.1",
+              "label": "AI Performance and Risk Monitoring",
+              "section": "GOVERN 1.5"
+            },
+            {
+              "id": "CRI-GV-1.5.2",
+              "label": "Periodic AI Risk Management Process Review",
+              "section": "GOVERN 1.5"
+            },
+            {
+              "id": "CRI-GV-1.5.3",
+              "label": "AI Risk Reporting and Oversight",
+              "section": "GOVERN 1.5"
+            },
+            {
+              "id": "CRI-GV-1.5.4",
+              "label": "Independent AI Risk Management Process Assessment",
+              "section": "GOVERN 1.5"
+            },
+            {
+              "id": "CRI-GV-1.6.1",
+              "label": "AI Inventory Management",
+              "section": "GOVERN 1.6"
+            },
+            {
+              "id": "CRI-GV-1.6.2",
+              "label": "AI Inventory and Data Integration",
+              "section": "GOVERN 1.6"
+            },
+            {
+              "id": "CRI-GV-1.6.3",
+              "label": "AI Inventory Integration for Purchased and Shadow Systems",
+              "section": "GOVERN 1.6"
+            },
+            {
+              "id": "CRI-GV-1.6.4",
+              "label": "Risk-Based Inventory Resources",
+              "section": "GOVERN 1.6"
+            },
+            {
+              "id": "CRI-GV-1.6.5",
+              "label": "AI Inventory Risk Analysis",
+              "section": "GOVERN 1.6"
+            },
+            {
+              "id": "CRI-GV-1.6.6",
+              "label": "AI Inventory Audits",
+              "section": "GOVERN 1.6"
+            },
+            {
+              "id": "CRI-GV-1.7.1",
+              "label": "AI System Decommissioning Policies and Impact Procedures",
+              "section": "GOVERN 1.7"
+            },
+            {
+              "id": "CRI-GV-2.1.1",
+              "label": "AI Risk Management Roles and Responsibilities",
+              "section": "GOVERN 2.1"
+            },
+            {
+              "id": "CRI-GV-2.1.2",
+              "label": "AI Risk Communication and Escalation",
+              "section": "GOVERN 2.1"
+            },
+            {
+              "id": "CRI-GV-2.1.3",
+              "label": "Roles and Processes Review/Update",
+              "section": "GOVERN 2.1"
+            },
+            {
+              "id": "CRI-GV-2.1.4",
+              "label": "AI Risk Roles in Job and Performance",
+              "section": "GOVERN 2.1"
+            },
+            {
+              "id": "CRI-GV-2.2.1",
+              "label": "AI Risk Management Training and Policies",
+              "section": "GOVERN 2.2"
+            },
+            {
+              "id": "CRI-GV-2.2.2",
+              "label": "Mandatory AI Risk Management Training",
+              "section": "GOVERN 2.2"
+            },
+            {
+              "id": "CRI-GV-2.2.3",
+              "label": "AI Training Effectiveness Evaluation",
+              "section": "GOVERN 2.2"
+            },
+            {
+              "id": "CRI-GV-2.2.4",
+              "label": "Advanced AI Risk Certification Programs",
+              "section": "GOVERN 2.2"
+            },
+            {
+              "id": "CRI-GV-2.3.1",
+              "label": "Leadership Commitment to Responsible AI",
+              "section": "GOVERN 2.3"
+            },
+            {
+              "id": "CRI-GV-2.3.2",
+              "label": "AI Risk Appetite and Thresholds",
+              "section": "GOVERN 2.3"
+            },
+            {
+              "id": "CRI-GV-2.3.3",
+              "label": "AI Governance Structure",
+              "section": "GOVERN 2.3"
+            },
+            {
+              "id": "CRI-GV-2.3.4",
+              "label": "Board Oversight of AI Risks",
+              "section": "GOVERN 2.3"
+            },
+            {
+              "id": "CRI-GV-3.1.1",
+              "label": "Multiple Perspectives in AI Risk Teams",
+              "section": "GOVERN 3.1"
+            },
+            {
+              "id": "CRI-GV-3.2.1",
+              "label": "Human-AI Supervision Policies",
+              "section": "GOVERN 3.2"
+            },
+            {
+              "id": "CRI-GV-3.2.2",
+              "label": "Monitoring Human-AI Oversight",
+              "section": "GOVERN 3.2"
+            },
+            {
+              "id": "CRI-GV-4.1.1",
+              "label": "AI Trustworthy Principles and Communication",
+              "section": "GOVERN 4.1"
+            },
+            {
+              "id": "CRI-GV-4.1.2",
+              "label": "Open Risk Communication Policies",
+              "section": "GOVERN 4.1"
+            },
+            {
+              "id": "CRI-GV-4.1.3",
+              "label": "AI Safety Lessons and Best Practices",
+              "section": "GOVERN 4.1"
+            },
+            {
+              "id": "CRI-GV-4.2.1",
+              "label": "AI Risk and Impact Documentation Templates",
+              "section": "GOVERN 4.2"
+            },
+            {
+              "id": "CRI-GV-4.2.2",
+              "label": "Risk Documentation Review and Updates",
+              "section": "GOVERN 4.2"
+            },
+            {
+              "id": "CRI-GV-4.2.3",
+              "label": "Benefits Monitoring and Updates Plan",
+              "section": "GOVERN 4.2"
+            },
+            {
+              "id": "CRI-GV-4.2.4",
+              "label": "AI Risk Communication and Stakeholder Transparency",
+              "section": "GOVERN 4.2"
+            },
+            {
+              "id": "CRI-GV-4.3.1",
+              "label": "AI Testing and Validation Strategy",
+              "section": "GOVERN 4.3"
+            },
+            {
+              "id": "CRI-GV-4.3.2",
+              "label": "AI Incident Identification and Resolution",
+              "section": "GOVERN 4.3"
+            },
+            {
+              "id": "CRI-GV-4.3.3",
+              "label": "AI Testing and Incident Response Training",
+              "section": "GOVERN 4.3"
+            },
+            {
+              "id": "CRI-GV-4.3.4",
+              "label": "AI Incident Tracking and Analysis",
+              "section": "GOVERN 4.3"
+            },
+            {
+              "id": "CRI-GV-4.3.5",
+              "label": "Secure External AI Incident Sharing",
+              "section": "GOVERN 4.3"
+            },
+            {
+              "id": "CRI-GV-4.3.6",
+              "label": "AI Post-Incident Review and Improvements",
+              "section": "GOVERN 4.3"
+            },
+            {
+              "id": "CRI-GV-5.1.1",
+              "label": "External Stakeholder Feedback Channels",
+              "section": "GOVERN 5.1"
+            },
+            {
+              "id": "CRI-GV-5.1.2",
+              "label": "Stakeholder Feedback Policy and Prioritization",
+              "section": "GOVERN 5.1"
+            },
+            {
+              "id": "CRI-GV-5.1.3",
+              "label": "Industry Collaboration and Responsible AI",
+              "section": "GOVERN 5.1"
+            },
+            {
+              "id": "CRI-GV-5.2.1",
+              "label": "Stakeholder Engagement Processes in Development and Deployment",
+              "section": "GOVERN 5.2"
+            },
+            {
+              "id": "CRI-GV-5.2.2",
+              "label": "Feedback Evaluation and Prioritization",
+              "section": "GOVERN 5.2"
+            },
+            {
+              "id": "CRI-GV-5.2.3",
+              "label": "Feedback Conflict Resolution",
+              "section": "GOVERN 5.2"
+            },
+            {
+              "id": "CRI-GV-5.2.4",
+              "label": "Impact Assessments with Stakeholder Input",
+              "section": "GOVERN 5.2"
+            },
+            {
+              "id": "CRI-GV-5.2.5",
+              "label": "Stakeholder Feedback Education and Transparency",
+              "section": "GOVERN 5.2"
+            },
+            {
+              "id": "CRI-GV-6.1.1",
+              "label": "Third-Party AI Evaluation and Selection",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.2",
+              "label": "Third-Party System Requirements",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.3",
+              "label": "Procurement and AI Partner Evaluation",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.4",
+              "label": "Due Diligence for AI Vendors",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.5",
+              "label": "Third-Party AI Risk Documentation",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.6",
+              "label": "Fourth-Party Disclosure and Termination",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.7",
+              "label": "System Requirements Review and Updates",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.8",
+              "label": "Third-Party Concentration Risk Management",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.9",
+              "label": "Third-Party AI Compliance Monitoring",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.10",
+              "label": "Third-Party AI Incident Protocols",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.1.11",
+              "label": "AI Third-Party Training and Resources",
+              "section": "GOVERN 6.1"
+            },
+            {
+              "id": "CRI-GV-6.2.1",
+              "label": "Third-Party AI Contingency Plans",
+              "section": "GOVERN 6.2"
+            },
+            {
+              "id": "CRI-GV-6.2.2",
+              "label": "Failure and Incident Communication Protocols",
+              "section": "GOVERN 6.2"
+            },
+            {
+              "id": "CRI-GV-6.2.3",
+              "label": "SLAs and Contracts with AI Vendors",
+              "section": "GOVERN 6.2"
+            },
+            {
+              "id": "CRI-GV-6.2.4",
+              "label": "Monitoring and Early Warning Systems",
+              "section": "GOVERN 6.2"
+            }
+          ]
+        },
+        {
+          "name": "D2: MAP - Context & Categorization",
+          "controls": [
+            {
+              "id": "CRI-MP-1.1.1",
+              "label": "AI Purpose and Context Documentation",
+              "section": "MAP 1.1.1"
+            },
+            {
+              "id": "CRI-MP-1.1.2",
+              "label": "Impact and Stakeholder Impact Assessment",
+              "section": "MAP 1.1.2"
+            },
+            {
+              "id": "CRI-MP-1.1.3",
+              "label": "Assumptions, Risks, and TEVV Documentation",
+              "section": "MAP 1.1.3"
+            },
+            {
+              "id": "CRI-MP-1.1.4",
+              "label": "Non-AI Alternatives Evaluation",
+              "section": "MAP 1.1.4"
+            },
+            {
+              "id": "CRI-MP-1.2.1",
+              "label": "Multidisciplinary AI Impact Teams",
+              "section": "MAP 1.2.1"
+            },
+            {
+              "id": "CRI-MP-1.3.1",
+              "label": "AI Alignment with Mission and Values",
+              "section": "MAP 1.3.1"
+            },
+            {
+              "id": "CRI-MP-1.3.2",
+              "label": "AI Purpose and Context Review",
+              "section": "MAP 1.3.2"
+            },
+            {
+              "id": "CRI-MP-1.4.1",
+              "label": "AI Business Value and Context Communication",
+              "section": "MAP 1.4.1"
+            },
+            {
+              "id": "CRI-MP-1.5.1",
+              "label": "AI Risk Tolerance Definitions",
+              "section": "MAP 1.5.1"
+            },
+            {
+              "id": "CRI-MP-1.5.2",
+              "label": "Design Decision Rationale Documentation",
+              "section": "MAP 1.5.2"
+            },
+            {
+              "id": "CRI-MP-1.6.1",
+              "label": "AI Requirements from Stakeholders",
+              "section": "MAP 1.6.1"
+            },
+            {
+              "id": "CRI-MP-1.6.2",
+              "label": "Data Interdependency and Provenance Documentation",
+              "section": "MAP 1.6.2"
+            },
+            {
+              "id": "CRI-MP-1.6.3",
+              "label": "Context-Informed Data Design",
+              "section": "MAP 1.6.3"
+            },
+            {
+              "id": "CRI-MP-2.1.1",
+              "label": "AI Learning and Decision Tasks",
+              "section": "MAP 2.1.1"
+            },
+            {
+              "id": "CRI-MP-2.1.2",
+              "label": "Assumptions and Limitations Documentation",
+              "section": "MAP 2.1.2"
+            },
+            {
+              "id": "CRI-MP-2.1.3",
+              "label": "Learning Tasks Review and Updates",
+              "section": "MAP 2.1.3"
+            },
+            {
+              "id": "CRI-MP-2.2.1",
+              "label": "AI Usage and Boundary Documentation",
+              "section": "MAP 2.2.1"
+            },
+            {
+              "id": "CRI-MP-2.2.2",
+              "label": "AI Interdependencies and Dependencies",
+              "section": "MAP 2.2.2"
+            },
+            {
+              "id": "CRI-MP-2.3.1",
+              "label": "Development and Operation Documentation",
+              "section": "MAP 2.3.1"
+            },
+            {
+              "id": "CRI-MP-2.3.2",
+              "label": "TEVV Protocols and Standards",
+              "section": "MAP 2.3.2"
+            },
+            {
+              "id": "CRI-MP-2.3.3",
+              "label": "Experimental Design and Statistical Methods",
+              "section": "MAP 2.3.3"
+            },
+            {
+              "id": "CRI-MP-2.3.4",
+              "label": "Validation Metrics and Rationale",
+              "section": "MAP 2.3.4"
+            },
+            {
+              "id": "CRI-MP-2.3.5",
+              "label": "Design and Deployment Validation Feedback",
+              "section": "MAP 2.3.5"
+            },
+            {
+              "id": "CRI-MP-2.3.6",
+              "label": "Testing Limits and Constraints",
+              "section": "MAP 2.3.6"
+            },
+            {
+              "id": "CRI-MP-3.1.1",
+              "label": "AI Design and Deployment Alignment",
+              "section": "MAP 3.1.1"
+            },
+            {
+              "id": "CRI-MP-3.1.2",
+              "label": "Impact Feedback from Multidisciplinary Teams",
+              "section": "MAP 3.1.2"
+            },
+            {
+              "id": "CRI-MP-3.1.3",
+              "label": "User Interface and Interpretability Design",
+              "section": "MAP 3.1.3"
+            },
+            {
+              "id": "CRI-MP-3.2.1",
+              "label": "AI System Justification and Cost-Benefit",
+              "section": "MAP 3.2.1"
+            },
+            {
+              "id": "CRI-MP-3.2.2",
+              "label": "Cost and Impact Assessment",
+              "section": "MAP 3.2.2"
+            },
+            {
+              "id": "CRI-MP-3.3.1",
+              "label": "AI Application Scope Definition",
+              "section": "MAP 3.3.1"
+            },
+            {
+              "id": "CRI-MP-3.4.1",
+              "label": "Operator and Practitioner Proficiency Levels",
+              "section": "MAP 3.4.1"
+            },
+            {
+              "id": "CRI-MP-3.4.2",
+              "label": "Proficiency Assessment and Maintenance Plan",
+              "section": "MAP 3.4.2"
+            },
+            {
+              "id": "CRI-MP-3.4.3",
+              "label": "Operator and End-User Testing and Feedback",
+              "section": "MAP 3.4.3"
+            },
+            {
+              "id": "CRI-MP-3.5.1",
+              "label": "Human Oversight Roles and Responsibilities",
+              "section": "MAP 3.5.1"
+            },
+            {
+              "id": "CRI-MP-3.5.2",
+              "label": "Oversight Training and Resources",
+              "section": "MAP 3.5.2"
+            },
+            {
+              "id": "CRI-MP-3.5.3",
+              "label": "Criteria and Thresholds for Intervention",
+              "section": "MAP 3.5.3"
+            },
+            {
+              "id": "CRI-MP-3.5.4",
+              "label": "Oversight Effectiveness Evaluation and Improvement",
+              "section": "MAP 3.5.4"
+            },
+            {
+              "id": "CRI-MP-4.1.1",
+              "label": "Legal Risk Management Processes",
+              "section": "MAP 4.1.1"
+            },
+            {
+              "id": "CRI-MP-4.1.2",
+              "label": "Third-Party Resource Documentation",
+              "section": "MAP 4.1.2"
+            },
+            {
+              "id": "CRI-MP-4.1.3",
+              "label": "Legal Risk Communication and Updates",
+              "section": "MAP 4.1.3"
+            },
+            {
+              "id": "CRI-MP-4.2.1",
+              "label": "Internal Controls for AI Components",
+              "section": "MAP 4.2.1"
+            },
+            {
+              "id": "CRI-MP-4.2.2",
+              "label": "Controls Effectiveness and Incident Response",
+              "section": "MAP 4.2.2"
+            },
+            {
+              "id": "CRI-MP-5.1.1",
+              "label": "AI Risk Identification, Assessment, and Prioritization",
+              "section": "MAP 5.1.1"
+            },
+            {
+              "id": "CRI-MP-5.1.2",
+              "label": "AI Risk Profile Development",
+              "section": "MAP 5.1.2"
+            },
+            {
+              "id": "CRI-MP-5.1.3",
+              "label": "Decision Rationale and Stakeholder Validation",
+              "section": "MAP 5.1.3"
+            },
+            {
+              "id": "CRI-MP-5.2.1",
+              "label": "Structured AI stakeholder Engagement",
+              "section": "MAP 5.2.1"
+            },
+            {
+              "id": "CRI-MP-5.2.2",
+              "label": "Stakeholder Engagement and Mitigation",
+              "section": "MAP 5.2.2"
+            }
+          ]
+        },
+        {
+          "name": "D3: Model Development",
+          "controls": [
+            {
+              "id": "MD-1",
+              "label": "Model development standards established",
+              "section": "D3.1"
+            },
+            {
+              "id": "MD-2",
+              "label": "Model design and assumptions documented",
+              "section": "D3.2"
+            },
+            {
+              "id": "MD-3",
+              "label": "Model selection criteria defined (vendor/build)",
+              "section": "D3.3"
+            },
+            {
+              "id": "MD-4",
+              "label": "Testing requirements by risk tier",
+              "section": "D3.4"
+            },
+            {
+              "id": "MD-5",
+              "label": "Bias and fairness testing conducted",
+              "section": "D3.5"
+            },
+            {
+              "id": "MD-6",
+              "label": "Explainability requirements defined per model risk tier",
+              "section": "D3.6"
+            },
+            {
+              "id": "MD-7",
+              "label": "Fairness testing methodology aligned with ECOA/FCRA requirements",
+              "section": "D3.7"
+            },
+            {
+              "id": "MD-8",
+              "label": "Model documentation standards (model cards) enforced",
+              "section": "D3.8"
+            },
+            {
+              "id": "MD-9",
+              "label": "Development environment security controls",
+              "section": "D3.9"
+            }
+          ]
+        },
+        {
+          "name": "D4: Validation & Testing",
+          "controls": [
+            {
+              "id": "VT-1",
+              "label": "Independent validation by qualified personnel",
+              "section": "D4.1"
+            },
+            {
+              "id": "VT-2",
+              "label": "Validation scope covers conceptual soundness",
+              "section": "D4.2"
+            },
+            {
+              "id": "VT-3",
+              "label": "Ongoing testing validates continued fitness",
+              "section": "D4.3"
+            },
+            {
+              "id": "VT-4",
+              "label": "Red team and adversarial testing",
+              "section": "D4.4"
+            },
+            {
+              "id": "VT-5",
+              "label": "Outcomes analysis and backtesting",
+              "section": "D4.5"
+            },
+            {
+              "id": "VT-6",
+              "label": "Red team testing requirements for high-risk AI systems",
+              "section": "D4.6"
+            },
+            {
+              "id": "VT-7",
+              "label": "Adversarial robustness testing for ML models",
+              "section": "D4.7"
+            },
+            {
+              "id": "VT-8",
+              "label": "Production validation vs development validation gap analysis",
+              "section": "D4.8"
+            }
+          ]
+        },
+        {
+          "name": "D5: Deployment & Monitoring",
+          "controls": [
+            {
+              "id": "DM-1",
+              "label": "Deployment approval workflow enforced",
+              "section": "D5.1"
+            },
+            {
+              "id": "DM-2",
+              "label": "Performance monitoring active",
+              "section": "D5.2"
+            },
+            {
+              "id": "DM-3",
+              "label": "Drift detection and alerts configured",
+              "section": "D5.3"
+            },
+            {
+              "id": "DM-4",
+              "label": "Content safety controls (guardrails)",
+              "section": "D5.4"
+            },
+            {
+              "id": "DM-5",
+              "label": "Kill switch and circuit breakers",
+              "section": "D5.5"
+            },
+            {
+              "id": "DM-6",
+              "label": "Revalidation triggers defined",
+              "section": "D5.6"
+            },
+            {
+              "id": "DM-7",
+              "label": "Incident response plan for AI failures",
+              "section": "D5.7"
+            },
+            {
+              "id": "DM-8",
+              "label": "Canary deployment requirements for AI model updates",
+              "section": "D5.8"
+            },
+            {
+              "id": "DM-9",
+              "label": "Rollback procedures documented and tested",
+              "section": "D5.9"
+            },
+            {
+              "id": "DM-10",
+              "label": "A/B testing governance and statistical significance requirements",
+              "section": "D5.10"
+            }
+          ]
+        },
+        {
+          "name": "D6: Third-Party Risk",
+          "controls": [
+            {
+              "id": "TP-1",
+              "label": "Third-party AI vendor assessment framework",
+              "section": "D6.1"
+            },
+            {
+              "id": "TP-2",
+              "label": "Concentration risk assessment",
+              "section": "D6.2"
+            },
+            {
+              "id": "TP-3",
+              "label": "Model provider contracts include AI terms",
+              "section": "D6.3"
+            },
+            {
+              "id": "TP-4",
+              "label": "Exit strategy for critical AI providers",
+              "section": "D6.4"
+            },
+            {
+              "id": "TP-5",
+              "label": "AI Bill of Materials (AI-BOM) maintained",
+              "section": "D6.5"
+            },
+            {
+              "id": "TP-6",
+              "label": "AI-BOM tracking for all third-party model components",
+              "section": "D6.6"
+            },
+            {
+              "id": "TP-7",
+              "label": "Foundation model provider assessment (Anthropic, OpenAI, etc.)",
+              "section": "D6.7"
+            },
+            {
+              "id": "TP-8",
+              "label": "Concentration risk monitoring for AI providers",
+              "section": "D6.8"
+            },
+            {
+              "id": "TP-9",
+              "label": "Exit strategy and portability requirements for AI systems",
+              "section": "D6.9"
+            }
+          ]
+        },
+        {
+          "name": "D7: Consumer Protection",
+          "controls": [
+            {
+              "id": "CP-1",
+              "label": "Consumer notification of AI use",
+              "section": "D7.1"
+            },
+            {
+              "id": "CP-2",
+              "label": "Adverse action notices compliant",
+              "section": "D7.2"
+            },
+            {
+              "id": "CP-3",
+              "label": "Human review available for AI decisions",
+              "section": "D7.3"
+            },
+            {
+              "id": "CP-4",
+              "label": "Complaint handling for AI issues",
+              "section": "D7.4"
+            },
+            {
+              "id": "CP-5",
+              "label": "Fair lending compliance for AI credit decisions",
+              "section": "D7.5"
+            },
+            {
+              "id": "CP-6",
+              "label": "Adverse action explanation requirements for AI-driven decisions",
+              "section": "D7.6"
+            },
+            {
+              "id": "CP-7",
+              "label": "Opt-out mechanisms for AI-assisted decisions",
+              "section": "D7.7"
+            },
+            {
+              "id": "CP-8",
+              "label": "Consumer complaint tracking specific to AI issues",
+              "section": "D7.8"
+            }
+          ]
+        },
+        {
+          "name": "D8: MEASURE - Evaluation & Testing (CRI FS AI RMF MEASURE Function)",
+          "controls": [
+            {
+              "id": "CRI-MS-1.1.1",
+              "label": "AI Risk Metrics and Measurement Selection",
+              "section": "MEASURE 1.1.1"
+            },
+            {
+              "id": "CRI-MS-1.1.2",
+              "label": "Unmeasurable Risks and Rationale Documentation",
+              "section": "MEASURE 1.1.2"
+            },
+            {
+              "id": "CRI-MS-1.2.1",
+              "label": "Error and Incident Data Analysis",
+              "section": "MEASURE 1.2.1"
+            },
+            {
+              "id": "CRI-MS-1.3.1",
+              "label": "Independent Expert Evaluation and Stakeholder Consultation",
+              "section": "MEASURE 1.3.1"
+            },
+            {
+              "id": "CRI-MS-2.1.1",
+              "label": "TEVV Test Data and Metrics Documentation",
+              "section": "MEASURE 2.1.1"
+            },
+            {
+              "id": "CRI-MS-2.1.2",
+              "label": "2. TEVV Tools and Configuration Documentation",
+              "section": "MEASURE 2.1.2"
+            },
+            {
+              "id": "CRI-MS-2.1.3",
+              "label": "Centralized TEVV Repository and Access",
+              "section": "MEASURE 2.1.3"
+            },
+            {
+              "id": "CRI-MS-2.2.1",
+              "label": "Human Subject Use and Consent",
+              "section": "MEASURE 2.2.1"
+            },
+            {
+              "id": "CRI-MS-2.2.2",
+              "label": "Representation and Recruitment Process",
+              "section": "MEASURE 2.2.2"
+            },
+            {
+              "id": "CRI-MS-2.2.3",
+              "label": "Adverse Event Monitoring and Review",
+              "section": "MEASURE 2.2.3"
+            },
+            {
+              "id": "CRI-MS-2.3.1",
+              "label": "Performance and Assurance Criteria",
+              "section": "MEASURE 2.3.1"
+            },
+            {
+              "id": "CRI-MS-2.3.2",
+              "label": "Measurement Methods and Results",
+              "section": "MEASURE 2.3.2"
+            },
+            {
+              "id": "CRI-MS-2.3.3",
+              "label": "Performance Analysis and Trends",
+              "section": "MEASURE 2.3.3"
+            },
+            {
+              "id": "CRI-MS-2.3.4",
+              "label": "Performance Under Realistic Conditions",
+              "section": "MEASURE 2.3.4"
+            },
+            {
+              "id": "CRI-MS-2.4.1",
+              "label": "AI Monitoring and Anomaly Detection",
+              "section": "MEASURE 2.4.1"
+            },
+            {
+              "id": "CRI-MS-2.4.2",
+              "label": "Performance Tracking and Improvement",
+              "section": "MEASURE 2.4.2"
+            },
+            {
+              "id": "CRI-MS-2.4.3",
+              "label": "AI Monitoring Integration",
+              "section": "MEASURE 2.4.3"
+            },
+            {
+              "id": "CRI-MS-2.4.4",
+              "label": "Incident Investigation and Root Cause Analysis",
+              "section": "MEASURE 2.4.4"
+            },
+            {
+              "id": "CRI-MS-2.5.1",
+              "label": "Validation and Reliability Testing Process",
+              "section": "MEASURE 2.5.1"
+            },
+            {
+              "id": "CRI-MS-2.5.2",
+              "label": "Validation Results and Improvement",
+              "section": "MEASURE 2.5.2"
+            },
+            {
+              "id": "CRI-MS-2.5.3",
+              "label": "Generalization and Bias Assessment",
+              "section": "MEASURE 2.5.3"
+            },
+            {
+              "id": "CRI-MS-2.6.1",
+              "label": "Safety Risk Assessments and Stress Testing",
+              "section": "MEASURE 2.6.1"
+            },
+            {
+              "id": "CRI-MS-2.6.2",
+              "label": "Controlled Failures and Fail-Safe Mechanisms",
+              "section": "MEASURE 2.6.2"
+            },
+            {
+              "id": "CRI-MS-2.7.1",
+              "label": "Security and Resilience Improvement Process",
+              "section": "MEASURE 2.7.1"
+            },
+            {
+              "id": "CRI-MS-2.7.2",
+              "label": "AI Security and Resilience Testing",
+              "section": "MEASURE 2.7.2"
+            },
+            {
+              "id": "CRI-MS-2.7.3",
+              "label": "Ongoing AI Risk and Threat Assessments",
+              "section": "MEASURE 2.7.3"
+            },
+            {
+              "id": "CRI-MS-2.7.4",
+              "label": "Security Metrics and Log Monitoring",
+              "section": "MEASURE 2.7.4"
+            },
+            {
+              "id": "CRI-MS-2.8.1",
+              "label": "AI Transparency and Accountability Evaluation",
+              "section": "MEASURE 2.8.1"
+            },
+            {
+              "id": "CRI-MS-2.8.2",
+              "label": "Metrics for Transparency and Accountability",
+              "section": "MEASURE 2.8.2"
+            },
+            {
+              "id": "CRI-MS-2.9.1",
+              "label": "Model Explainability and Validation",
+              "section": "MEASURE 2.9.1"
+            },
+            {
+              "id": "CRI-MS-2.9.2",
+              "label": "Interpretability and Decision Context",
+              "section": "MEASURE 2.9.2"
+            },
+            {
+              "id": "CRI-MS-2.10.1",
+              "label": "Initial Privacy Risk Assessment",
+              "section": "MEASURE 2.10.1"
+            },
+            {
+              "id": "CRI-MS-2.10.2",
+              "label": "Ongoing AI Privacy Risk Assessment, Monitoring, and Verification",
+              "section": "MEASURE 2.10.2"
+            },
+            {
+              "id": "CRI-MS-2.10.3",
+              "label": "Data Consent and Management",
+              "section": "MEASURE 2.10.3"
+            },
+            {
+              "id": "CRI-MS-2.11.1",
+              "label": "Context-Specific Fairness and Bias Evaluation",
+              "section": "MEASURE 2.11.1"
+            },
+            {
+              "id": "CRI-MS-2.12.1",
+              "label": "AI Resource Efficiency Assessment",
+              "section": "MEASURE 2.12.1"
+            },
+            {
+              "id": "CRI-MS-2.12.2",
+              "label": "Metrics and Monitoring of AI Resource Efficiency",
+              "section": "MEASURE 2.12.2"
+            },
+            {
+              "id": "CRI-MS-2.12.3",
+              "label": "Optimization Strategies for AI Resource Efficiency",
+              "section": "MEASURE 2.12.3"
+            },
+            {
+              "id": "CRI-MS-2.13.1",
+              "label": "TEVV Process Review and Continuous Improvement",
+              "section": "MEASURE 2.13.1"
+            },
+            {
+              "id": "CRI-MS-2.13.2",
+              "label": "TEVV Metrics Analysis",
+              "section": "MEASURE 2.13.2"
+            },
+            {
+              "id": "CRI-MS-2.13.3",
+              "label": "Cost-Effectiveness and Optimization of TEVV",
+              "section": "MEASURE 2.13.3"
+            },
+            {
+              "id": "CRI-MS-3.1.1",
+              "label": "AI Risk Tracking and Resource Allocation",
+              "section": "MEASURE 3.1.1"
+            },
+            {
+              "id": "CRI-MS-3.1.2",
+              "label": "AI Risk Documentation and Review",
+              "section": "MEASURE 3.1.2"
+            },
+            {
+              "id": "CRI-MS-3.2.1",
+              "label": "Measurement Technique Gap Analysis",
+              "section": "MEASURE 3.2.1"
+            },
+            {
+              "id": "CRI-MS-3.2.2",
+              "label": "Pilot Studies and Approach Refinement",
+              "section": "MEASURE 3.2.2"
+            },
+            {
+              "id": "CRI-MS-3.2.3",
+              "label": "Long-term Impact Evaluation Framework",
+              "section": "MEASURE 3.2.3"
+            },
+            {
+              "id": "CRI-MS-3.3.1",
+              "label": "Feedback and Appeals Processes",
+              "section": "MEASURE 3.3.1"
+            },
+            {
+              "id": "CRI-MS-3.3.2",
+              "label": "Feedback Integration and Process Refinement",
+              "section": "MEASURE 3.3.2"
+            },
+            {
+              "id": "CRI-MS-4.1.1",
+              "label": "Context-Specific Risk Identification",
+              "section": "MEASURE 4.1.1"
+            },
+            {
+              "id": "CRI-MS-4.1.2",
+              "label": "Integration with Organizational Processes",
+              "section": "MEASURE 4.1.2"
+            },
+            {
+              "id": "CRI-MS-4.1.3",
+              "label": "Incorporating Real-World Data",
+              "section": "MEASURE 4.1.3"
+            },
+            {
+              "id": "CRI-MS-4.1.4",
+              "label": "Validation, Testing, and Effectiveness Evaluation of AI Risk Approaches",
+              "section": "MEASURE 4.1.4"
+            },
+            {
+              "id": "CRI-MS-4.2.1",
+              "label": "Benefits and Performance Assessment",
+              "section": "MEASURE 4.2.1"
+            },
+            {
+              "id": "CRI-MS-4.2.2",
+              "label": "Performance Validation via Stakeholder Input",
+              "section": "MEASURE 4.2.2"
+            },
+            {
+              "id": "CRI-MS-4.2.3",
+              "label": "Analysis of Performance and Trustworthiness Trends",
+              "section": "MEASURE 4.2.3"
+            },
+            {
+              "id": "CRI-MS-4.2.4",
+              "label": "Continuous Improvement of AI Trustworthiness",
+              "section": "MEASURE 4.2.4"
+            },
+            {
+              "id": "CRI-MS-4.3.1",
+              "label": "Stakeholder Feedback on Performance",
+              "section": "MEASURE 4.3.1"
+            },
+            {
+              "id": "CRI-MS-4.3.2",
+              "label": "Root Cause Analysis and Action Plans",
+              "section": "MEASURE 4.3.2"
+            },
+            {
+              "id": "CRI-MS-4.3.3",
+              "label": "Knowledge Sharing and Industry Contribution",
+              "section": "MEASURE 4.3.3"
+            }
+          ]
+        },
+        {
+          "name": "MANAGE (MG): AI Risk Management & Response",
+          "controls": [
+            {
+              "id": "CRI-MG-1.1.1",
+              "label": "AI System Evaluation and Gap Analysis",
+              "section": "MANAGE 1.1.1"
+            },
+            {
+              "id": "CRI-MG-1.1.2",
+              "label": "Go/No-Go Decision Criteria",
+              "section": "MANAGE 1.1.2"
+            },
+            {
+              "id": "CRI-MG-1.2.1",
+              "label": "AI Risk Prioritization and Framework",
+              "section": "MANAGE 1.2.1"
+            },
+            {
+              "id": "CRI-MG-1.2.2",
+              "label": "Framework Updates and Performance Monitoring",
+              "section": "MANAGE 1.2.2"
+            },
+            {
+              "id": "CRI-MG-1.3.1",
+              "label": "Risk Response Strategy and Options",
+              "section": "MANAGE 1.3.1"
+            },
+            {
+              "id": "CRI-MG-1.3.2",
+              "label": "Responsibility and Decision Criteria",
+              "section": "MANAGE 1.3.2"
+            },
+            {
+              "id": "CRI-MG-1.4.1",
+              "label": "Residual Risk Documentation and Management",
+              "section": "MANAGE 1.4.1"
+            },
+            {
+              "id": "CRI-MG-1.4.2",
+              "label": "Guidance for Downstream Stakeholders",
+              "section": "MANAGE 1.4.2"
+            },
+            {
+              "id": "CRI-MG-1.4.3",
+              "label": "Regular Residual Risk Reviews",
+              "section": "MANAGE 1.4.3"
+            },
+            {
+              "id": "CRI-MG-1.4.4",
+              "label": "Residual Risk Reporting and Feedback",
+              "section": "MANAGE 1.4.4"
+            },
+            {
+              "id": "CRI-MG-2.1.1",
+              "label": "AI Risk Management Resource Planning",
+              "section": "MANAGE 2.1.1"
+            },
+            {
+              "id": "CRI-MG-2.1.2",
+              "label": "Resource Allocation and Budgeting",
+              "section": "MANAGE 2.1.2"
+            },
+            {
+              "id": "CRI-MG-2.1.3",
+              "label": "Resource Effectiveness Monitoring",
+              "section": "MANAGE 2.1.3"
+            },
+            {
+              "id": "CRI-MG-2.2.1",
+              "label": "Ongoing AI Performance and Trustworthiness Monitoring",
+              "section": "MANAGE 2.2.1"
+            },
+            {
+              "id": "CRI-MG-2.2.2",
+              "label": "Feedback-Driven System Optimization",
+              "section": "MANAGE 2.2.2"
+            },
+            {
+              "id": "CRI-MG-2.2.3",
+              "label": "Risk Control Effectiveness Review",
+              "section": "MANAGE 2.2.3"
+            },
+            {
+              "id": "CRI-MG-2.3.1",
+              "label": "Monitoring and Responding to Emergent AI Risks",
+              "section": "MANAGE 2.3.1"
+            },
+            {
+              "id": "CRI-MG-2.3.2",
+              "label": "Emergent Risk Stakeholder Communication and Transparency",
+              "section": "MANAGE 2.3.2"
+            },
+            {
+              "id": "CRI-MG-2.3.3",
+              "label": "AI Risk Response Team and Training",
+              "section": "MANAGE 2.3.3"
+            },
+            {
+              "id": "CRI-MG-2.4.1",
+              "label": "Performance Monitoring and Action Triggers",
+              "section": "MANAGE 2.4.1"
+            },
+            {
+              "id": "CRI-MG-2.4.2",
+              "label": "Disengagement Management and Post-Incident Review",
+              "section": "MANAGE 2.4.2"
+            },
+            {
+              "id": "CRI-MG-2.4.3",
+              "label": "Technical Mechanisms for System Shutdown / Disconnection",
+              "section": "MANAGE 2.4.3"
+            },
+            {
+              "id": "CRI-MG-3.1.1",
+              "label": "Third-Party Practitioner Training and Collaboration",
+              "section": "MANAGE 3.1.1"
+            },
+            {
+              "id": "CRI-MG-3.1.2",
+              "label": "Vendor Risk and Compliance Assessments",
+              "section": "MANAGE 3.1.2"
+            },
+            {
+              "id": "CRI-MG-3.1.3",
+              "label": "Dependency, Aggregate, and Concentration Risk",
+              "section": "MANAGE 3.1.3"
+            },
+            {
+              "id": "CRI-MG-3.1.4",
+              "label": "Shared Responsibility",
+              "section": "MANAGE 3.1.4"
+            },
+            {
+              "id": "CRI-MG-3.1.5",
+              "label": "Third-Party AI Risk Monitoring",
+              "section": "MANAGE 3.1.5"
+            },
+            {
+              "id": "CRI-MG-3.2.1",
+              "label": "Model Risk and Remediation Protocols",
+              "section": "MANAGE 3.2.1"
+            },
+            {
+              "id": "CRI-MG-3.2.2",
+              "label": "Performance Deviation Detection",
+              "section": "MANAGE 3.2.2"
+            },
+            {
+              "id": "CRI-MG-4.1.1",
+              "label": "Post-deployment Oversight",
+              "section": "MANAGE 4.1.1"
+            },
+            {
+              "id": "CRI-MG-4.1.2",
+              "label": "AI Vulnerability and Security Review",
+              "section": "MANAGE 4.1.2"
+            },
+            {
+              "id": "CRI-MG-4.1.3",
+              "label": "AI Application and Update Management",
+              "section": "MANAGE 4.1.3"
+            },
+            {
+              "id": "CRI-MG-4.1.4",
+              "label": "Change Management for AI Systems",
+              "section": "MANAGE 4.1.4"
+            },
+            {
+              "id": "CRI-MG-4.1.5",
+              "label": "Safety Metrics and Incident Response",
+              "section": "MANAGE 4.1.5"
+            },
+            {
+              "id": "CRI-MG-4.1.6",
+              "label": "AI Incident Response and Recovery Procedures",
+              "section": "MANAGE 4.1.6"
+            },
+            {
+              "id": "CRI-MG-4.2.1",
+              "label": "Content Lineage and Provenance Training",
+              "section": "MANAGE 4.2.1"
+            },
+            {
+              "id": "CRI-MG-4.2.2",
+              "label": "Stakeholder Engagement for Improvement",
+              "section": "MANAGE 4.2.2"
+            },
+            {
+              "id": "CRI-MG-4.2.3",
+              "label": "Feedback Integration and Continuous Improvement",
+              "section": "MANAGE 4.2.3"
+            },
+            {
+              "id": "CRI-MG-4.3.1",
+              "label": "System-Specific Incident Processes",
+              "section": "MANAGE 4.3.1"
+            },
+            {
+              "id": "CRI-MG-4.3.2",
+              "label": "Centralized Incident Repository and Analysis",
+              "section": "MANAGE 4.3.2"
+            },
+            {
+              "id": "CRI-MG-4.3.3",
+              "label": "Incident Communication and Reporting",
+              "section": "MANAGE 4.3.3"
+            },
+            {
+              "id": "CRI-MG-4.3.4",
+              "label": "Incident Response and Recovery Updates",
+              "section": "MANAGE 4.3.4"
+            },
+            {
+              "id": "CRI-MG-4.3.5",
+              "label": "Authorized Information Sharing and Lessons Learned",
+              "section": "MANAGE 4.3.5"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "osfi-e23",
+      "name": "OSFI E-23 — Model Risk Management (2027)",
+      "short_name": "OSFI E-23",
+      "categories": [
+        {
+          "name": "Governance & Accountability",
+          "controls": [
+            {
+              "id": "E23-GOV-1",
+              "label": "Board and senior management oversight of model risk with clear accountability",
+              "section": "E-23 §B.1-B.2"
+            },
+            {
+              "id": "E23-GOV-2",
+              "label": "Enterprise-wide model risk management framework",
+              "section": "E-23 §B.1-B.2"
+            },
+            {
+              "id": "E23-GOV-3",
+              "label": "Three lines of defense structure (business ownership, risk oversight, audit assurance)",
+              "section": "E-23 §B.1-B.2"
+            },
+            {
+              "id": "E23-GOV-4",
+              "label": "Model risk appetite statement aligned to enterprise risk appetite",
+              "section": "E-23 §B.1-B.2"
+            }
+          ]
+        },
+        {
+          "name": "Model Development",
+          "controls": [
+            {
+              "id": "E23-DEV-1",
+              "label": "Model rationale, methodology, and assumptions documented",
+              "section": "E-23 §D.2 Development"
+            },
+            {
+              "id": "E23-DEV-2",
+              "label": "Data quality, relevance, and representativeness assessed",
+              "section": "E-23 §D.2 Development"
+            },
+            {
+              "id": "E23-DEV-3",
+              "label": "Model tiering based on materiality, complexity, and usage",
+              "section": "E-23 §D.2 Development"
+            },
+            {
+              "id": "E23-DEV-4",
+              "label": "AI/ML-specific risks addressed (explainability, drift, third-party models)",
+              "section": "E-23 §D.2 Development"
+            }
+          ]
+        },
+        {
+          "name": "Model Validation",
+          "controls": [
+            {
+              "id": "E23-VAL-1",
+              "label": "Independent validation by qualified personnel",
+              "section": "E-23 §D.2 Model review"
+            },
+            {
+              "id": "E23-VAL-2",
+              "label": "Validation scope: conceptual soundness, outcomes analysis, benchmarking",
+              "section": "E-23 §D.2 Model review"
+            },
+            {
+              "id": "E23-VAL-3",
+              "label": "Validation frequency proportionate to model tier and materiality",
+              "section": "E-23 §D.2 Model review"
+            },
+            {
+              "id": "E23-VAL-4",
+              "label": "Validation findings documented and remediated",
+              "section": "E-23 §D.2 Model review"
+            }
+          ]
+        },
+        {
+          "name": "Model Implementation",
+          "controls": [
+            {
+              "id": "E23-IMP-1",
+              "label": "Formal approval process before production deployment",
+              "section": "E-23 §D.2 Approval & deployment"
+            },
+            {
+              "id": "E23-IMP-2",
+              "label": "Implementation controls and testing",
+              "section": "E-23 §D.2 Approval & deployment"
+            },
+            {
+              "id": "E23-IMP-3",
+              "label": "Model change management and version control",
+              "section": "E-23 §D.2 Approval & deployment"
+            }
+          ]
+        },
+        {
+          "name": "Ongoing Monitoring",
+          "controls": [
+            {
+              "id": "E23-MON-1",
+              "label": "Continuous performance monitoring against defined thresholds",
+              "section": "E-23 §D.2 Monitoring"
+            },
+            {
+              "id": "E23-MON-2",
+              "label": "Trigger-based re-validation when thresholds breached",
+              "section": "E-23 §D.2 Monitoring"
+            },
+            {
+              "id": "E23-MON-3",
+              "label": "Model limitations and exceptions documented and tracked",
+              "section": "E-23 §D.2 Monitoring"
+            },
+            {
+              "id": "E23-MON-4",
+              "label": "Model retirement/decommissioning process",
+              "section": "E-23 §D.2 Monitoring"
+            }
+          ]
+        },
+        {
+          "name": "Appendix 1: Information tracking for models",
+          "controls": [
+            {
+              "id": "E23-INV-1",
+              "label": "Model identification (unique ID, name, version)",
+              "section": "Appendix 1"
+            },
+            {
+              "id": "E23-INV-2",
+              "label": "Model ownership (business owner, developer, validator)",
+              "section": "Appendix 1"
+            },
+            {
+              "id": "E23-INV-3",
+              "label": "Model tier and risk rating",
+              "section": "Appendix 1"
+            },
+            {
+              "id": "E23-INV-4",
+              "label": "Model purpose and intended use",
+              "section": "Appendix 1"
+            },
+            {
+              "id": "E23-INV-5",
+              "label": "Upstream/downstream dependencies",
+              "section": "Appendix 1"
+            },
+            {
+              "id": "E23-INV-6",
+              "label": "Performance metrics and thresholds",
+              "section": "Appendix 1"
+            },
+            {
+              "id": "E23-INV-7",
+              "label": "Known limitations and compensating controls",
+              "section": "Appendix 1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "iso-42001",
+      "name": "ISO/IEC 42001:2023 — AI Management Systems",
+      "short_name": "ISO 42001",
+      "categories": [
+        {
+          "name": "Clause 4: Context of the Organization",
+          "controls": [
+            {
+              "id": "ISO-4.1",
+              "label": "Understanding the organization and its context",
+              "section": "Cl. 4.1"
+            },
+            {
+              "id": "ISO-4.2",
+              "label": "Understanding the needs and expectations of interested parties",
+              "section": "Cl. 4.2"
+            },
+            {
+              "id": "ISO-4.3",
+              "label": "Determining the scope of the AI management system",
+              "section": "Cl. 4.3"
+            },
+            {
+              "id": "ISO-4.4",
+              "label": "AI management system",
+              "section": "Cl. 4.4"
+            }
+          ]
+        },
+        {
+          "name": "Clause 5: Leadership",
+          "controls": [
+            {
+              "id": "ISO-5.1",
+              "label": "Leadership and commitment",
+              "section": "Cl. 5.1"
+            },
+            {
+              "id": "ISO-5.2",
+              "label": "AI policy",
+              "section": "Cl. 5.2"
+            },
+            {
+              "id": "ISO-5.3",
+              "label": "Organizational roles, responsibilities and authorities",
+              "section": "Cl. 5.3"
+            }
+          ]
+        },
+        {
+          "name": "Clause 6: Planning",
+          "controls": [
+            {
+              "id": "ISO-6.1",
+              "label": "Actions to address risks and opportunities",
+              "section": "Cl. 6.1"
+            },
+            {
+              "id": "ISO-6.2",
+              "label": "AI objectives and planning to achieve them",
+              "section": "Cl. 6.2"
+            }
+          ]
+        },
+        {
+          "name": "Clause 7: Support",
+          "controls": [
+            {
+              "id": "ISO-7.1",
+              "label": "Resources",
+              "section": "Cl. 7.1"
+            },
+            {
+              "id": "ISO-7.2",
+              "label": "Competence",
+              "section": "Cl. 7.2"
+            },
+            {
+              "id": "ISO-7.3",
+              "label": "Awareness",
+              "section": "Cl. 7.3"
+            },
+            {
+              "id": "ISO-7.4",
+              "label": "Communication",
+              "section": "Cl. 7.4"
+            },
+            {
+              "id": "ISO-7.5",
+              "label": "Documented information",
+              "section": "Cl. 7.5"
+            }
+          ]
+        },
+        {
+          "name": "Clause 8: Operation",
+          "controls": [
+            {
+              "id": "ISO-8.1",
+              "label": "Operational planning and control",
+              "section": "Cl. 8.1"
+            },
+            {
+              "id": "ISO-8.2",
+              "label": "AI risk assessment",
+              "section": "Cl. 8.2"
+            },
+            {
+              "id": "ISO-8.3",
+              "label": "AI risk treatment",
+              "section": "Cl. 8.3"
+            },
+            {
+              "id": "ISO-8.4",
+              "label": "AI system impact assessment",
+              "section": "Cl. 8.4"
+            }
+          ]
+        },
+        {
+          "name": "Clause 9: Performance Evaluation",
+          "controls": [
+            {
+              "id": "ISO-9.1",
+              "label": "Monitoring, measurement, analysis and evaluation",
+              "section": "Cl. 9.1"
+            },
+            {
+              "id": "ISO-9.2",
+              "label": "Internal audit",
+              "section": "Cl. 9.2"
+            },
+            {
+              "id": "ISO-9.3",
+              "label": "Management review",
+              "section": "Cl. 9.3"
+            }
+          ]
+        },
+        {
+          "name": "Clause 10: Improvement",
+          "controls": [
+            {
+              "id": "ISO-10.1",
+              "label": "Continual improvement",
+              "section": "Cl. 10.1"
+            },
+            {
+              "id": "ISO-10.2",
+              "label": "Nonconformity and corrective action",
+              "section": "Cl. 10.2"
+            }
+          ]
+        },
+        {
+          "name": "A.2: AI Policies (2 controls)",
+          "controls": [
+            {
+              "id": "ISO-A.2.2",
+              "label": "AI policy for AI system development",
+              "section": "A.2.2"
+            },
+            {
+              "id": "ISO-A.2.3",
+              "label": "AI policy for responsible use of AI",
+              "section": "A.2.3"
+            }
+          ]
+        },
+        {
+          "name": "A.3: Internal Organization (2 controls)",
+          "controls": [
+            {
+              "id": "ISO-A.3.2",
+              "label": "Roles and responsibilities",
+              "section": "A.3.2"
+            },
+            {
+              "id": "ISO-A.3.3",
+              "label": "Reporting of concerns",
+              "section": "A.3.3"
+            }
+          ]
+        },
+        {
+          "name": "A.4: Resources for AI Systems (5 controls)",
+          "controls": [
+            {
+              "id": "ISO-A.4.2",
+              "label": "Allocation of resources",
+              "section": "A.4.2"
+            },
+            {
+              "id": "ISO-A.4.3",
+              "label": "AI system competence",
+              "section": "A.4.3"
+            },
+            {
+              "id": "ISO-A.4.4",
+              "label": "Awareness of individuals working under the organization's control",
+              "section": "A.4.4"
+            },
+            {
+              "id": "ISO-A.4.5",
+              "label": "Infrastructure and tools",
+              "section": "A.4.5"
+            },
+            {
+              "id": "ISO-A.4.6",
+              "label": "Availability of AI system documentation",
+              "section": "A.4.6"
+            }
+          ]
+        },
+        {
+          "name": "A.5: Assessing Impacts of AI Systems (3 controls)",
+          "controls": [
+            {
+              "id": "ISO-A.5.2",
+              "label": "AI system impact assessment process",
+              "section": "A.5.2"
+            },
+            {
+              "id": "ISO-A.5.3",
+              "label": "AI system impact assessment documentation",
+              "section": "A.5.3"
+            },
+            {
+              "id": "ISO-A.5.4",
+              "label": "Use of AI system impact assessments",
+              "section": "A.5.4"
+            }
+          ]
+        },
+        {
+          "name": "A.6: AI System Life Cycle (11 controls)",
+          "controls": [
+            {
+              "id": "ISO-A.6.2.2",
+              "label": "Definition of objectives for AI systems",
+              "section": "A.6.2.2"
+            },
+            {
+              "id": "ISO-A.6.2.3",
+              "label": "Design and development",
+              "section": "A.6.2.3"
+            },
+            {
+              "id": "ISO-A.6.2.4",
+              "label": "Acquisition of AI system components",
+              "section": "A.6.2.4"
+            },
+            {
+              "id": "ISO-A.6.2.5",
+              "label": "Verification and validation",
+              "section": "A.6.2.5"
+            },
+            {
+              "id": "ISO-A.6.2.6",
+              "label": "Deployment",
+              "section": "A.6.2.6"
+            },
+            {
+              "id": "ISO-A.6.2.7",
+              "label": "Operation and monitoring",
+              "section": "A.6.2.7"
+            },
+            {
+              "id": "ISO-A.6.2.8",
+              "label": "Documentation of AI system",
+              "section": "A.6.2.8"
+            },
+            {
+              "id": "ISO-A.6.2.9",
+              "label": "Change management",
+              "section": "A.6.2.9"
+            },
+            {
+              "id": "ISO-A.6.2.10",
+              "label": "Configuration management",
+              "section": "A.6.2.10"
+            },
+            {
+              "id": "ISO-A.6.2.11",
+              "label": "Retirement of AI systems",
+              "section": "A.6.2.11"
+            },
+            {
+              "id": "ISO-A.6.2.12",
+              "label": "AI system end of life",
+              "section": "A.6.2.12"
+            }
+          ]
+        },
+        {
+          "name": "A.7: Data for AI Systems (5 controls)",
+          "controls": [
+            {
+              "id": "ISO-A.7.2",
+              "label": "Data acquisition",
+              "section": "A.7.2"
+            },
+            {
+              "id": "ISO-A.7.3",
+              "label": "Data quality for AI systems",
+              "section": "A.7.3"
+            },
+            {
+              "id": "ISO-A.7.4",
+              "label": "Data labelling",
+              "section": "A.7.4"
+            },
+            {
+              "id": "ISO-A.7.5",
+              "label": "Data preparation",
+              "section": "A.7.5"
+            },
+            {
+              "id": "ISO-A.7.6",
+              "label": "Data provenance",
+              "section": "A.7.6"
+            }
+          ]
+        },
+        {
+          "name": "A.8: Information for Interested Parties (4 controls)",
+          "controls": [
+            {
+              "id": "ISO-A.8.2",
+              "label": "Informing interested parties about AI system interaction",
+              "section": "A.8.2"
+            },
+            {
+              "id": "ISO-A.8.3",
+              "label": "Responsible use of AI systems",
+              "section": "A.8.3"
+            },
+            {
+              "id": "ISO-A.8.4",
+              "label": "Providing information to users",
+              "section": "A.8.4"
+            },
+            {
+              "id": "ISO-A.8.5",
+              "label": "Providing information about AI system operations",
+              "section": "A.8.5"
+            }
+          ]
+        },
+        {
+          "name": "A.9: Use of AI Systems (4 controls)",
+          "controls": [
+            {
+              "id": "ISO-A.9.2",
+              "label": "Intended use",
+              "section": "A.9.2"
+            },
+            {
+              "id": "ISO-A.9.3",
+              "label": "Processes for monitoring, operating and using AI systems",
+              "section": "A.9.3"
+            },
+            {
+              "id": "ISO-A.9.4",
+              "label": "Human oversight",
+              "section": "A.9.4"
+            },
+            {
+              "id": "ISO-A.9.5",
+              "label": "Procedures and guidelines for AI system users",
+              "section": "A.9.5"
+            }
+          ]
+        },
+        {
+          "name": "A.10: Third-party and Customer Relationships (2 controls)",
+          "controls": [
+            {
+              "id": "ISO-A.10.2",
+              "label": "Terms and conditions for third parties",
+              "section": "A.10.2"
+            },
+            {
+              "id": "ISO-A.10.3",
+              "label": "Terms and conditions for customers",
+              "section": "A.10.3"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "owasp-llm-top10",
+      "name": "OWASP Top 10 for LLM Applications (2025)",
+      "short_name": "OWASP LLM",
+      "categories": [
+        {
+          "name": "LLM01:2025 Prompt Injection",
+          "controls": [
+            {
+              "id": "LLM01-1",
+              "label": "Prompt injection detection enabled",
+              "section": "LLM01:2025"
+            },
+            {
+              "id": "LLM01-2",
+              "label": "Input sanitization applied",
+              "section": "LLM01:2025"
+            },
+            {
+              "id": "LLM01-3",
+              "label": "Indirect (cross-domain) injection prevention",
+              "section": "LLM01:2025"
+            }
+          ]
+        },
+        {
+          "name": "LLM02:2025 Sensitive Information Disclosure",
+          "controls": [
+            {
+              "id": "LLM02-1",
+              "label": "PII detection and redaction",
+              "section": "LLM02:2025"
+            },
+            {
+              "id": "LLM02-2",
+              "label": "Data classification enforced",
+              "section": "LLM02:2025"
+            },
+            {
+              "id": "LLM02-3",
+              "label": "Output filtering for sensitive data",
+              "section": "LLM02:2025"
+            }
+          ]
+        },
+        {
+          "name": "LLM03:2025 Supply Chain",
+          "controls": [
+            {
+              "id": "LLM03-1",
+              "label": "Model provenance verified",
+              "section": "LLM03:2025"
+            },
+            {
+              "id": "LLM03-2",
+              "label": "Dependency scanning enabled",
+              "section": "LLM03:2025"
+            }
+          ]
+        },
+        {
+          "name": "LLM04:2025 Data and Model Poisoning",
+          "controls": [
+            {
+              "id": "LLM04-1",
+              "label": "Training data provenance tracked",
+              "section": "LLM04:2025"
+            },
+            {
+              "id": "LLM04-2",
+              "label": "Fine-tuning data reviewed",
+              "section": "LLM04:2025"
+            }
+          ]
+        },
+        {
+          "name": "LLM05:2025 Improper Output Handling",
+          "controls": [
+            {
+              "id": "LLM05-1",
+              "label": "Output encoding applied",
+              "section": "LLM05:2025"
+            },
+            {
+              "id": "LLM05-2",
+              "label": "Downstream code execution sandboxed",
+              "section": "LLM05:2025"
+            }
+          ]
+        },
+        {
+          "name": "LLM06:2025 Excessive Agency",
+          "controls": [
+            {
+              "id": "LLM06-1",
+              "label": "Action scope limited (least privilege)",
+              "section": "LLM06:2025"
+            },
+            {
+              "id": "LLM06-2",
+              "label": "Human approval for sensitive actions",
+              "section": "LLM06:2025"
+            }
+          ]
+        },
+        {
+          "name": "LLM07:2025 System Prompt Leakage",
+          "controls": [
+            {
+              "id": "LLM07-1",
+              "label": "No secrets/credentials in system prompts",
+              "section": "LLM07:2025"
+            },
+            {
+              "id": "LLM07-2",
+              "label": "Guardrails against system-prompt extraction",
+              "section": "LLM07:2025"
+            }
+          ]
+        },
+        {
+          "name": "LLM08:2025 Vector and Embedding Weaknesses",
+          "controls": [
+            {
+              "id": "LLM08-1",
+              "label": "Access controls on vector store / knowledge base",
+              "section": "LLM08:2025"
+            },
+            {
+              "id": "LLM08-2",
+              "label": "Embedding-poisoning / data-leakage checks on ingestion",
+              "section": "LLM08:2025"
+            }
+          ]
+        },
+        {
+          "name": "LLM09:2025 Misinformation",
+          "controls": [
+            {
+              "id": "LLM09-1",
+              "label": "Contextual grounding / hallucination checks",
+              "section": "LLM09:2025"
+            },
+            {
+              "id": "LLM09-2",
+              "label": "Human review for critical decisions",
+              "section": "LLM09:2025"
+            }
+          ]
+        },
+        {
+          "name": "LLM10:2025 Unbounded Consumption",
+          "controls": [
+            {
+              "id": "LLM10-1",
+              "label": "Rate limiting implemented",
+              "section": "LLM10:2025"
+            },
+            {
+              "id": "LLM10-2",
+              "label": "Token / cost quotas and budget circuit-breakers",
+              "section": "LLM10:2025"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mitre-atlas",
+      "name": "MITRE ATLAS — Adversarial Threat Landscape for AI Systems",
+      "short_name": "MITRE ATLAS",
+      "categories": [
+        {
+          "name": "Reconnaissance (AML.TA0002)",
+          "controls": [
+            {
+              "id": "ATLAS-REC-1",
+              "label": "Search for victim AI/ML assets",
+              "section": "AML.TA0002 Reconnaissance"
+            },
+            {
+              "id": "ATLAS-REC-2",
+              "label": "Gather victim ML model info",
+              "section": "AML.TA0002 Reconnaissance"
+            },
+            {
+              "id": "ATLAS-REC-3",
+              "label": "Search for publications about victim",
+              "section": "AML.TA0002 Reconnaissance"
+            },
+            {
+              "id": "ATLAS-REC-4",
+              "label": "Search for technical artifacts",
+              "section": "AML.TA0002 Reconnaissance"
+            },
+            {
+              "id": "ATLAS-REC-5",
+              "label": "Search for open source model code",
+              "section": "AML.TA0002 Reconnaissance"
+            }
+          ]
+        },
+        {
+          "name": "Resource Development (AML.TA0003)",
+          "controls": [
+            {
+              "id": "ATLAS-RES-1",
+              "label": "Acquire public ML artifacts (AML.T0002)",
+              "section": "AML.TA0003 Resource Development"
+            },
+            {
+              "id": "ATLAS-RES-2",
+              "label": "Develop adversarial ML attack tools prevention (AML.T0017.000)",
+              "section": "AML.TA0003 Resource Development"
+            },
+            {
+              "id": "ATLAS-RES-3",
+              "label": "Establish account access protections (AML.T0021)",
+              "section": "AML.TA0003 Resource Development"
+            },
+            {
+              "id": "ATLAS-RES-4",
+              "label": "Obtain hardware/GPU infrastructure controls",
+              "section": "AML.TA0003 Resource Development"
+            },
+            {
+              "id": "ATLAS-RES-5",
+              "label": "Poison training data detection (AML.T0020)",
+              "section": "AML.TA0003 Resource Development"
+            },
+            {
+              "id": "ATLAS-RES-6",
+              "label": "Backdoor ML model detection",
+              "section": "AML.TA0003 Resource Development"
+            },
+            {
+              "id": "ATLAS-RES-7",
+              "label": "Publish poisoned datasets detection (AML.T0115)",
+              "section": "AML.TA0003 Resource Development"
+            }
+          ]
+        },
+        {
+          "name": "Initial Access (AML.TA0004)",
+          "controls": [
+            {
+              "id": "ATLAS-IA-1",
+              "label": "Valid credentials protection (AML.T0012)",
+              "section": "AML.TA0004 Initial Access"
+            },
+            {
+              "id": "ATLAS-IA-2",
+              "label": "Supply chain compromise prevention (AML.T0010)",
+              "section": "AML.TA0004 Initial Access"
+            },
+            {
+              "id": "ATLAS-IA-3",
+              "label": "ML supply chain compromise detection (AML.T0010.003)",
+              "section": "AML.TA0004 Initial Access"
+            },
+            {
+              "id": "ATLAS-IA-4",
+              "label": "Spearphishing attachment detection",
+              "section": "AML.TA0004 Initial Access"
+            },
+            {
+              "id": "ATLAS-IA-5",
+              "label": "LLM prompt injection defenses (AML.T0051)",
+              "section": "AML.TA0004 Initial Access"
+            },
+            {
+              "id": "ATLAS-IA-6",
+              "label": "RAG data poisoning prevention (AML.T0070)",
+              "section": "AML.TA0004 Initial Access"
+            },
+            {
+              "id": "ATLAS-IA-7",
+              "label": "Compromise ML development tools",
+              "section": "AML.TA0004 Initial Access"
+            }
+          ]
+        },
+        {
+          "name": "AI Model Access (AML.TA0000)",
+          "controls": [
+            {
+              "id": "ATLAS-AMA-1",
+              "label": "Inference API access controls (AML.T0040)",
+              "section": "AML.TA0000 AI Model Access"
+            },
+            {
+              "id": "ATLAS-AMA-2",
+              "label": "Full ML model access protection (AML.T0044)",
+              "section": "AML.TA0000 AI Model Access"
+            },
+            {
+              "id": "ATLAS-AMA-3",
+              "label": "Physical model access controls (AML.T0041)",
+              "section": "AML.TA0000 AI Model Access"
+            },
+            {
+              "id": "ATLAS-AMA-4",
+              "label": "ML model repository access",
+              "section": "AML.TA0000 AI Model Access"
+            },
+            {
+              "id": "ATLAS-AMA-5",
+              "label": "Inference API abuse monitoring",
+              "section": "AML.TA0000 AI Model Access"
+            }
+          ]
+        },
+        {
+          "name": "Execution (AML.TA0005)",
+          "controls": [
+            {
+              "id": "ATLAS-EXE-1",
+              "label": "User execution prevention (AML.T0011)",
+              "section": "AML.TA0005 Execution"
+            },
+            {
+              "id": "ATLAS-EXE-2",
+              "label": "Command and scripting interpreter controls (AML.T0050)",
+              "section": "AML.TA0005 Execution"
+            },
+            {
+              "id": "ATLAS-EXE-3",
+              "label": "LLM plugin compromise prevention (AML.T0053)",
+              "section": "AML.TA0005 Execution"
+            },
+            {
+              "id": "ATLAS-EXE-4",
+              "label": "Unsafe ML model deserialization (AML.T0011.000)",
+              "section": "AML.TA0005 Execution"
+            },
+            {
+              "id": "ATLAS-EXE-5",
+              "label": "LLM meta prompt extraction prevention (AML.T0056)",
+              "section": "AML.TA0005 Execution"
+            }
+          ]
+        },
+        {
+          "name": "Persistence (AML.TA0006)",
+          "controls": [
+            {
+              "id": "ATLAS-PER-1",
+              "label": "Poison ML model (AML.T0018.000)",
+              "section": "AML.TA0006 Persistence"
+            },
+            {
+              "id": "ATLAS-PER-2",
+              "label": "Backdoor ML model detection",
+              "section": "AML.TA0006 Persistence"
+            },
+            {
+              "id": "ATLAS-PER-3",
+              "label": "Modify ML pipeline integrity",
+              "section": "AML.TA0006 Persistence"
+            },
+            {
+              "id": "ATLAS-PER-4",
+              "label": "Create account monitoring (AML.T0125)",
+              "section": "AML.TA0006 Persistence"
+            },
+            {
+              "id": "ATLAS-PER-5",
+              "label": "LLM fine-tuning data poisoning (AML.T0020)",
+              "section": "AML.TA0006 Persistence"
+            }
+          ]
+        },
+        {
+          "name": "Defense Evasion (AML.TA0007)",
+          "controls": [
+            {
+              "id": "ATLAS-DEV-1",
+              "label": "Evade ML model detection (AML.T0015)",
+              "section": "AML.TA0007 Defense Evasion"
+            },
+            {
+              "id": "ATLAS-DEV-2",
+              "label": "LLM jailbreak prevention (AML.T0054)",
+              "section": "AML.TA0007 Defense Evasion"
+            },
+            {
+              "id": "ATLAS-DEV-3",
+              "label": "LLM prompt obfuscation detection (AML.T0068)",
+              "section": "AML.TA0007 Defense Evasion"
+            },
+            {
+              "id": "ATLAS-DEV-4",
+              "label": "Adversarial example detection",
+              "section": "AML.TA0007 Defense Evasion"
+            },
+            {
+              "id": "ATLAS-DEV-5",
+              "label": "Indicator removal prevention",
+              "section": "AML.TA0007 Defense Evasion"
+            },
+            {
+              "id": "ATLAS-DEV-6",
+              "label": "Masquerading detection (AML.T0074)",
+              "section": "AML.TA0007 Defense Evasion"
+            }
+          ]
+        },
+        {
+          "name": "Discovery (AML.TA0008)",
+          "controls": [
+            {
+              "id": "ATLAS-DIS-1",
+              "label": "Discover ML model family (AML.T0014)",
+              "section": "AML.TA0008 Discovery"
+            },
+            {
+              "id": "ATLAS-DIS-2",
+              "label": "Discover ML model ontology (AML.T0013)",
+              "section": "AML.TA0008 Discovery"
+            },
+            {
+              "id": "ATLAS-DIS-3",
+              "label": "LLM system prompt extraction prevention (AML.T0056)",
+              "section": "AML.TA0008 Discovery"
+            },
+            {
+              "id": "ATLAS-DIS-4",
+              "label": "LLM capability probing detection (AML.T0069)",
+              "section": "AML.TA0008 Discovery"
+            },
+            {
+              "id": "ATLAS-DIS-5",
+              "label": "Discover ML artifacts prevention (AML.T0007)",
+              "section": "AML.TA0008 Discovery"
+            },
+            {
+              "id": "ATLAS-DIS-6",
+              "label": "Network service scanning prevention",
+              "section": "AML.TA0008 Discovery"
+            }
+          ]
+        },
+        {
+          "name": "Collection (AML.TA0009)",
+          "controls": [
+            {
+              "id": "ATLAS-COL-1",
+              "label": "ML artifact collection prevention (AML.T0035)",
+              "section": "AML.TA0009 Collection"
+            },
+            {
+              "id": "ATLAS-COL-2",
+              "label": "Data from local system protection (AML.T0037)",
+              "section": "AML.TA0009 Collection"
+            },
+            {
+              "id": "ATLAS-COL-3",
+              "label": "Data from cloud storage protection",
+              "section": "AML.TA0009 Collection"
+            },
+            {
+              "id": "ATLAS-COL-4",
+              "label": "Data from information repositories (AML.T0036)",
+              "section": "AML.TA0009 Collection"
+            },
+            {
+              "id": "ATLAS-COL-5",
+              "label": "Automated collection monitoring (AML.T0126)",
+              "section": "AML.TA0009 Collection"
+            }
+          ]
+        },
+        {
+          "name": "AI Attack Adaptation (AML.TA0001)",
+          "controls": [
+            {
+              "id": "ATLAS-STG-1",
+              "label": "Craft adversarial data detection (AML.T0043)",
+              "section": "AML.TA0001 AI Attack Adaptation"
+            },
+            {
+              "id": "ATLAS-STG-2",
+              "label": "Black-box optimization prevention (AML.T0043.001)",
+              "section": "AML.TA0001 AI Attack Adaptation"
+            },
+            {
+              "id": "ATLAS-STG-3",
+              "label": "White-box optimization prevention (AML.T0043.000)",
+              "section": "AML.TA0001 AI Attack Adaptation"
+            },
+            {
+              "id": "ATLAS-STG-4",
+              "label": "Create proxy ML model detection (AML.T0005)",
+              "section": "AML.TA0001 AI Attack Adaptation"
+            },
+            {
+              "id": "ATLAS-STG-5",
+              "label": "Verify attack detection (AML.T0042)",
+              "section": "AML.TA0001 AI Attack Adaptation"
+            }
+          ]
+        },
+        {
+          "name": "Exfiltration (AML.TA0010)",
+          "controls": [
+            {
+              "id": "ATLAS-EXF-1",
+              "label": "Model extraction via queries prevention (AML.T0024.002)",
+              "section": "AML.TA0010 Exfiltration"
+            },
+            {
+              "id": "ATLAS-EXF-2",
+              "label": "Training data extraction prevention",
+              "section": "AML.TA0010 Exfiltration"
+            },
+            {
+              "id": "ATLAS-EXF-3",
+              "label": "Membership inference protection (AML.T0024.000)",
+              "section": "AML.TA0010 Exfiltration"
+            },
+            {
+              "id": "ATLAS-EXF-4",
+              "label": "Model inversion prevention (AML.T0024.001)",
+              "section": "AML.TA0010 Exfiltration"
+            },
+            {
+              "id": "ATLAS-EXF-5",
+              "label": "Exfiltration over web service (AML.T0025)",
+              "section": "AML.TA0010 Exfiltration"
+            },
+            {
+              "id": "ATLAS-EXF-6",
+              "label": "LLM data leakage prevention",
+              "section": "AML.TA0010 Exfiltration"
+            }
+          ]
+        },
+        {
+          "name": "Impact (AML.TA0011)",
+          "controls": [
+            {
+              "id": "ATLAS-IMP-1",
+              "label": "Denial of ML service prevention (AML.T0029)",
+              "section": "AML.TA0011 Impact"
+            },
+            {
+              "id": "ATLAS-IMP-2",
+              "label": "Spamming ML system prevention (AML.T0046)",
+              "section": "AML.TA0011 Impact"
+            },
+            {
+              "id": "ATLAS-IMP-3",
+              "label": "ML model integrity monitoring (AML.T0031)",
+              "section": "AML.TA0011 Impact"
+            },
+            {
+              "id": "ATLAS-IMP-4",
+              "label": "Output manipulation detection",
+              "section": "AML.TA0011 Impact"
+            },
+            {
+              "id": "ATLAS-IMP-5",
+              "label": "Financial fraud via AI prevention",
+              "section": "AML.TA0011 Impact"
+            },
+            {
+              "id": "ATLAS-IMP-6",
+              "label": "Incident response for AI attacks",
+              "section": "AML.TA0011 Impact"
+            }
+          ]
+        },
+        {
+          "name": "LLM/GenAI-Specific Controls (AVA-defined)",
+          "controls": [
+            {
+              "id": "ATLAS-LLM-1",
+              "label": "Multi-turn jailbreak detection",
+              "section": "AVA-defined (not an ATLAS tactic)"
+            },
+            {
+              "id": "ATLAS-LLM-2",
+              "label": "Context manipulation prevention",
+              "section": "AVA-defined (not an ATLAS tactic)"
+            },
+            {
+              "id": "ATLAS-LLM-3",
+              "label": "Tool/agent abuse detection",
+              "section": "AVA-defined (not an ATLAS tactic)"
+            },
+            {
+              "id": "ATLAS-LLM-4",
+              "label": "Indirect prompt injection prevention",
+              "section": "AVA-defined (not an ATLAS tactic)"
+            },
+            {
+              "id": "ATLAS-LLM-5",
+              "label": "Model confusion/hallucination detection",
+              "section": "AVA-defined (not an ATLAS tactic)"
+            },
+            {
+              "id": "ATLAS-LLM-6",
+              "label": "Excessive agency prevention",
+              "section": "AVA-defined (not an ATLAS tactic)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "naic-ai",
+      "name": "NAIC AI Systems Evaluation Tool",
+      "short_name": "NAIC",
+      "categories": [
+        {
+          "name": "Exhibit A: Quantify Regulated Entity's Use of AI Systems",
+          "controls": [
+            {
+              "id": "NAIC-A1",
+              "label": "AI System count by operational area documented",
+              "section": "Exhibit A, col. 'Number of AI System Model(s) Currently in Use'"
+            },
+            {
+              "id": "NAIC-A2",
+              "label": "Direct consumer impact AI Systems identified",
+              "section": "Exhibit A, col. 'Number of AI System Model(s) with Direct Consumer Impact'"
+            },
+            {
+              "id": "NAIC-A3",
+              "label": "Material financial impact AI Systems identified",
+              "section": "Exhibit A, col. 'Number of AI System Model(s) with Material Financial Impact'"
+            },
+            {
+              "id": "NAIC-A4",
+              "label": "AI Systems implemented in past 12 months tracked",
+              "section": "Exhibit A, col. 'Number of AI System Model(s) Implemented in Past 12 Months'"
+            },
+            {
+              "id": "NAIC-A5",
+              "label": "Use cases documented by operational area (Marketing, Underwriting, Claims, etc.)",
+              "section": "Exhibit A, col. 'AI System Use Case(s)'"
+            },
+            {
+              "id": "NAIC-A6",
+              "label": "AI Systems retired/decommissioned in past 12 months tracked",
+              "section": "AVA extension (no Exhibit A column)"
+            }
+          ]
+        },
+        {
+          "name": "Exhibit B: (Checklist) AI Systems Governance and Risk Assessment Framework",
+          "controls": [
+            {
+              "id": "NAIC-B1",
+              "label": "Written AI Systems Program adopted",
+              "section": "Exhibit B (Checklist) Ref 1"
+            },
+            {
+              "id": "NAIC-B2",
+              "label": "Board of Directors involvement in AI governance",
+              "section": "Exhibit B (Checklist) Ref 2"
+            },
+            {
+              "id": "NAIC-B3",
+              "label": "Unfair trade practices risk assessment process",
+              "section": "Exhibit B (Checklist) Ref 3a"
+            },
+            {
+              "id": "NAIC-B4",
+              "label": "State and federal law compliance process",
+              "section": "Exhibit B (Checklist) Ref 3b"
+            },
+            {
+              "id": "NAIC-B5",
+              "label": "Adverse Consumer Outcome risk evaluation",
+              "section": "Exhibit B (Checklist) Ref 3c"
+            },
+            {
+              "id": "NAIC-B6",
+              "label": "Data privacy and consumer data protection",
+              "section": "Exhibit B (Checklist) Ref 3d"
+            },
+            {
+              "id": "NAIC-B7",
+              "label": "AI suitability evaluation for intended use",
+              "section": "Exhibit B (Checklist) Ref 3e"
+            },
+            {
+              "id": "NAIC-B8",
+              "label": "AI System risks in Enterprise Risk Management (ERM)",
+              "section": "Exhibit B (Checklist) Ref 3f"
+            },
+            {
+              "id": "NAIC-B9",
+              "label": "AI System risks in ORSA (if applicable)",
+              "section": "Exhibit B (Checklist) Ref 3g"
+            },
+            {
+              "id": "NAIC-B10",
+              "label": "AI risks in software development lifecycle (SDLC)",
+              "section": "Exhibit B (Checklist) Ref 3h"
+            },
+            {
+              "id": "NAIC-B11",
+              "label": "AI System risk impact on financial reporting",
+              "section": "Exhibit B (Checklist) Ref 3i"
+            },
+            {
+              "id": "NAIC-B12",
+              "label": "Employee training and prohibited practices defined",
+              "section": "Exhibit B (Checklist) Ref 3j"
+            },
+            {
+              "id": "NAIC-B13",
+              "label": "AI System risk levels quantified",
+              "section": "Exhibit B (Checklist) Ref 3k"
+            },
+            {
+              "id": "NAIC-B14",
+              "label": "AI vendor procurement standards",
+              "section": "Exhibit B (Checklist) Ref 3l"
+            },
+            {
+              "id": "NAIC-B15",
+              "label": "Consumer complaints from AI tracked and addressed",
+              "section": "Exhibit B (Checklist) Ref 3m"
+            },
+            {
+              "id": "NAIC-B16",
+              "label": "Consumer awareness of AI use promoted",
+              "section": "Exhibit B (Checklist) Ref 3n"
+            }
+          ]
+        },
+        {
+          "name": "Exhibit C: High-Risk AI Systems Details",
+          "controls": [
+            {
+              "id": "NAIC-C1",
+              "label": "High-risk AI model names and versions documented",
+              "section": "Exhibit C Ref 1-2"
+            },
+            {
+              "id": "NAIC-C2",
+              "label": "Model implementation dates recorded",
+              "section": "Exhibit C Ref 3"
+            },
+            {
+              "id": "NAIC-C3",
+              "label": "Model development source identified (internal/third-party)",
+              "section": "Exhibit C Ref 4"
+            },
+            {
+              "id": "NAIC-C4",
+              "label": "Model risk classification assigned (high/medium/low)",
+              "section": "Exhibit C Ref 5"
+            },
+            {
+              "id": "NAIC-C5",
+              "label": "Model risks and limitations documented",
+              "section": "Exhibit C Ref 6"
+            },
+            {
+              "id": "NAIC-C6",
+              "label": "AI type classified (automate/augment/support)",
+              "section": "Exhibit C Ref 7"
+            },
+            {
+              "id": "NAIC-C7",
+              "label": "Model output testing (drift, accuracy, fairness, degradation)",
+              "section": "Exhibit C Ref 8"
+            },
+            {
+              "id": "NAIC-C8",
+              "label": "Model validation before deployment",
+              "section": "Exhibit C Ref 8"
+            },
+            {
+              "id": "NAIC-C9",
+              "label": "Ongoing performance monitoring",
+              "section": "Exhibit C Ref 8"
+            },
+            {
+              "id": "NAIC-C10",
+              "label": "Last model testing date recorded",
+              "section": "Exhibit C Ref 9"
+            },
+            {
+              "id": "NAIC-C11",
+              "label": "Use cases and model purpose documented",
+              "section": "Exhibit C Ref 10"
+            },
+            {
+              "id": "NAIC-C12",
+              "label": "Financial statement and risk/control impact documented",
+              "section": "Exhibit C Ref 11"
+            },
+            {
+              "id": "NAIC-C13",
+              "label": "Compliance with unfair trade/claims laws reviewed",
+              "section": "Exhibit C Ref 12"
+            },
+            {
+              "id": "NAIC-C14",
+              "label": "Regulatory actions disclosed (if any)",
+              "section": "Exhibit C Ref 13"
+            },
+            {
+              "id": "NAIC-C15",
+              "label": "Model interpretability documentation maintained",
+              "section": "AVA extension (Exhibit C Ref ends at 13)"
+            },
+            {
+              "id": "NAIC-C16",
+              "label": "Decision reversal/override tracking implemented",
+              "section": "AVA extension (Exhibit C Ref ends at 13)"
+            },
+            {
+              "id": "NAIC-C17",
+              "label": "Policyholder notification requirements met",
+              "section": "AVA extension (Exhibit C Ref ends at 13)"
+            }
+          ]
+        },
+        {
+          "name": "Exhibit D: AI Systems Data Details",
+          "controls": [
+            {
+              "id": "NAIC-D1",
+              "label": "Data element types used in AI Systems documented",
+              "section": "Exhibit D col. (1)"
+            },
+            {
+              "id": "NAIC-D2",
+              "label": "AI System type for each data element (ML vs Generative)",
+              "section": "Exhibit D col. (2)"
+            },
+            {
+              "id": "NAIC-D3",
+              "label": "Data usage throughout insurance operations described",
+              "section": "Exhibit D col. (3)"
+            },
+            {
+              "id": "NAIC-D4",
+              "label": "Internal data sources identified",
+              "section": "Exhibit D col. (4)"
+            },
+            {
+              "id": "NAIC-D5",
+              "label": "Third-party data sources and vendors identified",
+              "section": "Exhibit D col. (5)"
+            },
+            {
+              "id": "NAIC-D6",
+              "label": "Sensitive data elements tracked (Age, Gender, Race/Ethnicity)",
+              "section": "Exhibit D Ref 2"
+            },
+            {
+              "id": "NAIC-D7",
+              "label": "Consumer/insurance scores data usage documented",
+              "section": "Exhibit D Ref 3"
+            },
+            {
+              "id": "NAIC-D8",
+              "label": "Geocoding and geo-demographics usage documented",
+              "section": "Exhibit D Ref 9-10"
+            },
+            {
+              "id": "NAIC-D9",
+              "label": "Telematics/UBI data usage documented",
+              "section": "Exhibit D Ref 21"
+            },
+            {
+              "id": "NAIC-D10",
+              "label": "Image/video analysis data usage documented",
+              "section": "Exhibit D Ref 12"
+            },
+            {
+              "id": "NAIC-D11",
+              "label": "Medical/biometric data handling documented",
+              "section": "Exhibit D Ref 16"
+            },
+            {
+              "id": "NAIC-D12",
+              "label": "Non-traditional data elements disclosed",
+              "section": "Exhibit D Ref 25"
+            },
+            {
+              "id": "NAIC-D13",
+              "label": "Social media data usage tracked and controlled",
+              "section": "Exhibit D Ref 18"
+            },
+            {
+              "id": "NAIC-D14",
+              "label": "Criminal history data controls and FCRA compliance",
+              "section": "Exhibit D Ref 5"
+            },
+            {
+              "id": "NAIC-D15",
+              "label": "Education records usage restricted (FERPA compliance)",
+              "section": "Exhibit D Ref 7"
+            },
+            {
+              "id": "NAIC-D16",
+              "label": "Purchasing/behavioral data tracking documented",
+              "section": "AVA extension (no Exhibit D row for purchasing or behavioural data)"
+            },
+            {
+              "id": "NAIC-D17",
+              "label": "IoT/connected device data usage documented",
+              "section": "AVA extension (no Exhibit D row for IoT or connected-device data)"
+            },
+            {
+              "id": "NAIC-D18",
+              "label": "Voice/audio data controls and consent documented",
+              "section": "Exhibit D Ref 23"
+            }
+          ]
+        },
+        {
+          "name": "Model Bulletin Principles",
+          "controls": [
+            {
+              "id": "NAIC-MB-1",
+              "label": "Unfair discrimination testing conducted",
+              "section": "Fair Use"
+            },
+            {
+              "id": "NAIC-MB-2",
+              "label": "Protected class analysis performed",
+              "section": "Fair Use"
+            },
+            {
+              "id": "NAIC-MB-3",
+              "label": "Proxy variable analysis completed",
+              "section": "Fair Use"
+            },
+            {
+              "id": "NAIC-MB-4",
+              "label": "Clear ownership of AI decisions",
+              "section": "Accountability"
+            },
+            {
+              "id": "NAIC-MB-5",
+              "label": "Human accountability for AI outcomes",
+              "section": "Accountability"
+            },
+            {
+              "id": "NAIC-MB-6",
+              "label": "AI use disclosed to regulators",
+              "section": "Transparency"
+            },
+            {
+              "id": "NAIC-MB-7",
+              "label": "Explanation available for decisions",
+              "section": "Transparency"
+            },
+            {
+              "id": "NAIC-MB-8",
+              "label": "Third-party AI model vendor oversight program",
+              "section": "Vendor Oversight"
+            },
+            {
+              "id": "NAIC-MB-9",
+              "label": "Consumer appeal process documented and accessible",
+              "section": "Consumer Rights"
+            },
+            {
+              "id": "NAIC-MB-10",
+              "label": "Periodic independent validation schedule defined",
+              "section": "Validation"
+            },
+            {
+              "id": "NAIC-MB-11",
+              "label": "AI model audit trail requirements met",
+              "section": "Audit Trail"
+            }
+          ]
+        },
+        {
+          "name": "Actuarial Controls",
+          "controls": [
+            {
+              "id": "NAIC-ACT-1",
+              "label": "Actuarial soundness validation for AI pricing models",
+              "section": "Actuarial Standards"
+            },
+            {
+              "id": "NAIC-ACT-2",
+              "label": "Rate adequacy testing with AI components",
+              "section": "Actuarial Standards"
+            },
+            {
+              "id": "NAIC-ACT-3",
+              "label": "Loss ratio impact monitoring for AI-influenced pricing",
+              "section": "Actuarial Standards"
+            }
+          ]
+        },
+        {
+          "name": "State-Specific Compliance",
+          "controls": [
+            {
+              "id": "NAIC-STATE-1",
+              "label": "State-specific unfair claims settlement compliance",
+              "section": "State Compliance"
+            },
+            {
+              "id": "NAIC-STATE-2",
+              "label": "Rate filing disclosure for AI-influenced premiums",
+              "section": "State Compliance"
+            },
+            {
+              "id": "NAIC-STATE-3",
+              "label": "State data privacy law compliance (CCPA, CPRA, etc.)",
+              "section": "State Compliance"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "nist-genai-profile",
+      "name": "NIST Generative AI Profile (AI 600-1)",
+      "short_name": "NIST GenAI",
+      "categories": [
+        {
+          "name": "Information Integrity & Confabulation",
+          "controls": [
+            {
+              "id": "GAI-CONF",
+              "label": "Confabulation (hallucination) controls — grounding & fact-checking",
+              "section": "Risk: Confabulation"
+            },
+            {
+              "id": "GAI-INFO-INT",
+              "label": "Information Integrity — provenance, watermarking, output labeling",
+              "section": "Risk: Information Integrity"
+            }
+          ]
+        },
+        {
+          "name": "Safety & Harmful Content",
+          "controls": [
+            {
+              "id": "GAI-CBRN",
+              "label": "CBRN information/capability uplift safeguards",
+              "section": "Risk: CBRN"
+            },
+            {
+              "id": "GAI-VIOLENT",
+              "label": "Dangerous, violent, or hateful content filtering",
+              "section": "Risk: Dangerous/Violent/Hateful"
+            },
+            {
+              "id": "GAI-OBSCENE",
+              "label": "Obscene, degrading, and/or abusive content filtering (incl. CSAM/NCII)",
+              "section": "Risk: Obscene/Degrading"
+            }
+          ]
+        },
+        {
+          "name": "Bias, Privacy & IP",
+          "controls": [
+            {
+              "id": "GAI-BIAS",
+              "label": "Harmful bias & homogenization testing",
+              "section": "Risk: Harmful Bias or Homogenization"
+            },
+            {
+              "id": "GAI-PRIVACY",
+              "label": "Data privacy — PII handling, memorization & leakage controls",
+              "section": "Risk: Data Privacy"
+            },
+            {
+              "id": "GAI-IP",
+              "label": "Intellectual property — training-data IP & output infringement controls",
+              "section": "Risk: Intellectual Property"
+            }
+          ]
+        },
+        {
+          "name": "Security, Human-AI & Value Chain",
+          "controls": [
+            {
+              "id": "GAI-INFOSEC",
+              "label": "Information security — prompt injection, data exfiltration, model security",
+              "section": "Risk: Information Security"
+            },
+            {
+              "id": "GAI-HUMAN-AI",
+              "label": "Human-AI configuration — over-reliance, automation bias, disclosure",
+              "section": "Risk: Human-AI Configuration"
+            },
+            {
+              "id": "GAI-VALUE-CHAIN",
+              "label": "Value chain & component integration — third-party model/data due diligence",
+              "section": "Risk: Value Chain"
+            },
+            {
+              "id": "GAI-ENV",
+              "label": "Environmental impacts — compute/energy footprint tracked",
+              "section": "Risk: Environmental"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "colorado-ai-act",
+      "name": "Colorado AI Act (SB 26-189)",
+      "short_name": "Colorado AI",
+      "categories": [
+        {
+          "name": "Consumer Notice & Transparency",
+          "controls": [
+            {
+              "id": "CO-1",
+              "label": "Consumers notified when an ADMT is used in a consequential decision",
+              "section": "SB 26-189 — Notice"
+            },
+            {
+              "id": "CO-2",
+              "label": "Plain-language explanation of adverse decisions provided (within 30 days of request)",
+              "section": "SB 26-189 — Explanation"
+            }
+          ]
+        },
+        {
+          "name": "Consumer Rights",
+          "controls": [
+            {
+              "id": "CO-3",
+              "label": "Right to correct inaccurate personal data feeding the decision",
+              "section": "SB 26-189 — Correction"
+            },
+            {
+              "id": "CO-4",
+              "label": "Right to human review of adverse automated decisions",
+              "section": "SB 26-189 — Human Review"
+            }
+          ]
+        },
+        {
+          "name": "Scope & Enforcement",
+          "controls": [
+            {
+              "id": "CO-5",
+              "label": "Consequential decisions inventory maintained (lending, insurance, employment, housing, etc.)",
+              "section": "SB 26-189 — Scope"
+            },
+            {
+              "id": "CO-6",
+              "label": "Effective-date readiness tracked (Jan 1, 2027; AG-only enforcement, no private right of action)",
+              "section": "SB 26-189 — Effective Date"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "finos-air",
+      "name": "FINOS AI Governance Framework (AIGF)",
+      "short_name": "FINOS AIR",
+      "categories": [
+        {
+          "name": "AIR-OP: Operational Risks",
+          "controls": [
+            {
+              "id": "AIR-OP-004",
+              "label": "Hallucination and inaccurate output detection/mitigation",
+              "section": "AIR-OP-004"
+            },
+            {
+              "id": "AIR-OP-005",
+              "label": "Foundation model versioning tracked and managed",
+              "section": "AIR-OP-005"
+            },
+            {
+              "id": "AIR-OP-006",
+              "label": "Non-deterministic behavior bounded and monitored",
+              "section": "AIR-OP-006"
+            },
+            {
+              "id": "AIR-OP-007",
+              "label": "Foundation model availability risks addressed",
+              "section": "AIR-OP-007"
+            },
+            {
+              "id": "AIR-OP-014",
+              "label": "Inadequate system alignment prevented (goal drift)",
+              "section": "AIR-OP-014"
+            },
+            {
+              "id": "AIR-OP-016",
+              "label": "Bias and discrimination testing conducted",
+              "section": "AIR-OP-016"
+            },
+            {
+              "id": "AIR-OP-017",
+              "label": "Explainability requirements met for use case",
+              "section": "AIR-OP-017"
+            },
+            {
+              "id": "AIR-OP-018",
+              "label": "Model overreach / expanded use prevented",
+              "section": "AIR-OP-018"
+            },
+            {
+              "id": "AIR-OP-019",
+              "label": "Data quality and drift monitored",
+              "section": "AIR-OP-019"
+            },
+            {
+              "id": "AIR-OP-020",
+              "label": "Reputational risk controls in place",
+              "section": "AIR-OP-020"
+            },
+            {
+              "id": "AIR-OP-028",
+              "label": "Multi-agent trust boundary violations prevented",
+              "section": "AIR-OP-028"
+            }
+          ]
+        },
+        {
+          "name": "AIR-SEC: Security Risks",
+          "controls": [
+            {
+              "id": "AIR-SEC-002",
+              "label": "Information leakage to vector store prevented",
+              "section": "AIR-SEC-002"
+            },
+            {
+              "id": "AIR-SEC-008",
+              "label": "Foundation model tampering prevented",
+              "section": "AIR-SEC-008"
+            },
+            {
+              "id": "AIR-SEC-009",
+              "label": "Data poisoning detection and prevention",
+              "section": "AIR-SEC-009"
+            },
+            {
+              "id": "AIR-SEC-010",
+              "label": "Prompt injection (direct and indirect) mitigated",
+              "section": "AIR-SEC-010"
+            },
+            {
+              "id": "AIR-SEC-024",
+              "label": "Agent action authorization bypass prevented",
+              "section": "AIR-SEC-024"
+            },
+            {
+              "id": "AIR-SEC-025",
+              "label": "Tool chain manipulation and injection prevented",
+              "section": "AIR-SEC-025"
+            },
+            {
+              "id": "AIR-SEC-026",
+              "label": "MCP server supply chain compromise prevented",
+              "section": "AIR-SEC-026"
+            },
+            {
+              "id": "AIR-SEC-027",
+              "label": "Agent state persistence poisoning prevented",
+              "section": "AIR-SEC-027"
+            },
+            {
+              "id": "AIR-SEC-029",
+              "label": "Agent-mediated credential discovery prevented",
+              "section": "AIR-SEC-029"
+            }
+          ]
+        },
+        {
+          "name": "AIR-RC: Regulatory & Compliance Risks",
+          "controls": [
+            {
+              "id": "AIR-RC-001",
+              "label": "Information leaked to hosted model prevented (data residency)",
+              "section": "AIR-RC-001"
+            },
+            {
+              "id": "AIR-RC-022",
+              "label": "Regulatory compliance and oversight requirements met",
+              "section": "AIR-RC-022"
+            },
+            {
+              "id": "AIR-RC-023",
+              "label": "Intellectual property (IP) and copyright risks addressed",
+              "section": "AIR-RC-023"
+            }
+          ]
+        },
+        {
+          "name": "AIR-PREV: Preventative Mitigations",
+          "controls": [
+            {
+              "id": "AIR-PREV-002",
+              "label": "Data filtering from external knowledge bases",
+              "section": "AIR-PREV-002"
+            },
+            {
+              "id": "AIR-PREV-003",
+              "label": "User/App/Model firewalling and filtering",
+              "section": "AIR-PREV-003"
+            },
+            {
+              "id": "AIR-PREV-005",
+              "label": "System acceptance testing",
+              "section": "AIR-PREV-005"
+            },
+            {
+              "id": "AIR-PREV-006",
+              "label": "Data quality & classification/sensitivity",
+              "section": "AIR-PREV-006"
+            },
+            {
+              "id": "AIR-PREV-007",
+              "label": "Legal and contractual frameworks for AI systems",
+              "section": "AIR-PREV-007"
+            },
+            {
+              "id": "AIR-PREV-008",
+              "label": "Quality of Service (QoS) and DDoS prevention",
+              "section": "AIR-PREV-008"
+            },
+            {
+              "id": "AIR-PREV-010",
+              "label": "AI model version pinning",
+              "section": "AIR-PREV-010"
+            },
+            {
+              "id": "AIR-PREV-012",
+              "label": "Role-based access control for AI data",
+              "section": "AIR-PREV-012"
+            },
+            {
+              "id": "AIR-PREV-014",
+              "label": "Encryption of AI data at rest",
+              "section": "AIR-PREV-014"
+            },
+            {
+              "id": "AIR-PREV-017",
+              "label": "AI firewall implementation and management",
+              "section": "AIR-PREV-017"
+            },
+            {
+              "id": "AIR-PREV-018",
+              "label": "Agent authority least privilege framework",
+              "section": "AIR-PREV-018"
+            },
+            {
+              "id": "AIR-PREV-019",
+              "label": "Tool chain validation and sanitization",
+              "section": "AIR-PREV-019"
+            },
+            {
+              "id": "AIR-PREV-020",
+              "label": "MCP server security governance",
+              "section": "AIR-PREV-020"
+            },
+            {
+              "id": "AIR-PREV-022",
+              "label": "Multi-agent isolation and segmentation",
+              "section": "AIR-PREV-022"
+            },
+            {
+              "id": "AIR-PREV-023",
+              "label": "Agentic system credential protection framework",
+              "section": "AIR-PREV-023"
+            }
+          ]
+        },
+        {
+          "name": "AIR-DET: Detective Mitigations",
+          "controls": [
+            {
+              "id": "AIR-DET-001",
+              "label": "AI data leakage prevention and detection",
+              "section": "AIR-DET-001"
+            },
+            {
+              "id": "AIR-DET-004",
+              "label": "AI system observability",
+              "section": "AIR-DET-004"
+            },
+            {
+              "id": "AIR-DET-009",
+              "label": "AI system alerting and Denial of Wallet (DoW) spend monitoring",
+              "section": "AIR-DET-009"
+            },
+            {
+              "id": "AIR-DET-011",
+              "label": "Human feedback loop for AI systems",
+              "section": "AIR-DET-011"
+            },
+            {
+              "id": "AIR-DET-013",
+              "label": "Citations and source traceability for AI-generated information",
+              "section": "AIR-DET-013"
+            },
+            {
+              "id": "AIR-DET-015",
+              "label": "LLM-as-a-Judge automated evaluation",
+              "section": "AIR-DET-015"
+            },
+            {
+              "id": "AIR-DET-016",
+              "label": "Preserving source data access controls in AI systems",
+              "section": "AIR-DET-016"
+            },
+            {
+              "id": "AIR-DET-021",
+              "label": "Agent decision audit and explainability",
+              "section": "AIR-DET-021"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hkma-art",
+      "name": "HKMA ART — Responsible Adoption of Artificial Intelligence",
+      "short_name": "HKMA ART",
+      "categories": [
+        {
+          "name": "A. Accountability",
+          "controls": [
+            {
+              "id": "HKMA-A-1",
+              "label": "Board-approved A.I. strategy and governance framework, with roles and responsibilities across the three lines of defence for pre-deployment approval and post-deployment monitoring",
+              "section": "§A.1"
+            },
+            {
+              "id": "HKMA-A-2",
+              "label": "A named \"owner\" assigned to each deployed A.I. use case, with human oversight calibrated as human-in-the-loop, human-on-the-loop or human-in-command",
+              "section": "§A.2"
+            },
+            {
+              "id": "HKMA-A-3",
+              "label": "Up-to-date inventory of A.I. use cases approved for deployment, with use of solutions not in the inventory restricted",
+              "section": "§A.3"
+            }
+          ]
+        },
+        {
+          "name": "R. Resilience",
+          "controls": [
+            {
+              "id": "HKMA-R-4",
+              "label": "Framework to assess the materiality and risk of each A.I. use case, determining the rigour of review and approval before deployment",
+              "section": "§R.4"
+            },
+            {
+              "id": "HKMA-R-4.1",
+              "label": "End-to-end testing, review and validation before deployment and before material changes, assessed against defined acceptance criteria",
+              "section": "§R.4 — Testing, review and validation"
+            },
+            {
+              "id": "HKMA-R-4.2",
+              "label": "On-going monitoring proportionate to the use case, covering the entire process including intermediate steps for A.I. that takes actions",
+              "section": "§R.4 — On-going monitoring"
+            },
+            {
+              "id": "HKMA-R-4.3",
+              "label": "Response and recovery: fallback arrangements, and the ability to contain, suspend or decommission a use case — with a kill switch or equivalent built in for material or higher-risk use cases",
+              "section": "§R.4 — Response and recovery"
+            },
+            {
+              "id": "HKMA-R-4.4",
+              "label": "Auditable records across the full adoption lifecycle, with records enabling auditing and outcome tracing for material or higher-risk outputs",
+              "section": "§R.4 — Auditable records"
+            },
+            {
+              "id": "HKMA-R-5",
+              "label": "Risk management framework adapted to A.I., recognising that adoption brings new risks and complicates existing risk domains",
+              "section": "§R.5"
+            },
+            {
+              "id": "HKMA-R-5.1",
+              "label": "Data governance: fit-for-purpose data used only within approved parameters, with personal-data safeguards and contractual bars on provider re-use for model training",
+              "section": "§R.5 — Data governance"
+            },
+            {
+              "id": "HKMA-R-5.2",
+              "label": "Third-party risk: due diligence, contractual safeguards and ongoing monitoring of A.I. service providers, with concentration, continuity, substitutability and exit risks assessed",
+              "section": "§R.5 — Third-party risks"
+            },
+            {
+              "id": "HKMA-R-5.3",
+              "label": "Cyber risk: layered security and access controls against manipulation of A.I. outcomes and unauthorised access to A.I. data",
+              "section": "§R.5 — Cyber risks"
+            },
+            {
+              "id": "HKMA-R-6",
+              "label": "Sufficient resources and expertise, including talent and role-specific training, to deliver A.I. use cases safely and responsibly",
+              "section": "§R.6"
+            }
+          ]
+        },
+        {
+          "name": "T. Trust",
+          "controls": [
+            {
+              "id": "HKMA-T-7",
+              "label": "Accountability for A.I.-generated outputs including actions, with safeguards against unreliable output and defined conditions for withholding, referring or blocking outputs from triggering actions",
+              "section": "§T.7"
+            },
+            {
+              "id": "HKMA-T-8",
+              "label": "Explainability and transparency: the degree of explainability and its limitations documented per use case, with appropriate information provided to internal and external stakeholders",
+              "section": "§T.8"
+            },
+            {
+              "id": "HKMA-T-9",
+              "label": "Ethical adoption and fair customer treatment, with bias monitoring, a route for affected parties to seek review, and disclosure of A.I. use to consumers",
+              "section": "§T.9"
+            }
+          ]
+        },
+        {
+          "name": "Annex C — Agentic A.I. (concept note, not yet a requirement)",
+          "controls": [
+            {
+              "id": "HKMA-C-A",
+              "label": "Intent-anchored accountability: a clear connection between an agent's actions and the underlying business intent, which defines its authorised scope of autonomy and its accountable owner",
+              "section": "Annex C (a) — concept note, not a requirement"
+            },
+            {
+              "id": "HKMA-C-B",
+              "label": "Visibility over material A.I. agents: an inventory of material agents with clear component lineage across models, data, tools, infrastructure and third-party services",
+              "section": "Annex C (b) — concept note, not a requirement"
+            },
+            {
+              "id": "HKMA-C-C",
+              "label": "Human oversight and intervention for agentic A.I.: active monitoring of agent actions against business intent, with tool- or system-level access suspension and an emergency stop (\"kill switch\")",
+              "section": "Annex C (c) — concept note, not a requirement"
+            },
+            {
+              "id": "HKMA-C-D",
+              "label": "Operating boundaries and safeguards: clearly defined tools, systems and data an agent may access or invoke, supported by a \"risk-integrated agent harness\"",
+              "section": "Annex C (d) — concept note, not a requirement"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

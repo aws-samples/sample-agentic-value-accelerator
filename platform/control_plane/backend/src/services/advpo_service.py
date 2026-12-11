@@ -34,6 +34,7 @@ from models.advpo import (
     ModelConfiguration,
     ModelScope,
 )
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +63,8 @@ class AdvPOService:
     def __init__(self, region: str = "us-east-1", results_bucket: str = ""):
         self.region = region
         self.results_bucket = results_bucket
-        self.bedrock_client = boto3.client("bedrock", region_name=region)
-        self.s3_client = boto3.client("s3", region_name=region)
+        self.bedrock_client = aws_clients.client("bedrock", region)
+        self.s3_client = aws_clients.client("s3", region)
 
     # --- S3 helpers ---
 

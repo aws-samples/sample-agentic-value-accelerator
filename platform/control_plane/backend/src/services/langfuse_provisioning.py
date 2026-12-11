@@ -25,6 +25,7 @@ import boto3
 import requests
 
 from core.config import settings
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,7 @@ class LangfuseProvisioningService:
         self.langfuse_host = langfuse_host.rstrip("/")
         self.langfuse_secret_name = langfuse_secret_name
         self.region = region
-        self._sm = boto3.client("secretsmanager", region_name=region)
+        self._sm = aws_clients.client("secretsmanager", region)
         self._session = None
 
     def _s2s_header(self, url: str) -> dict:

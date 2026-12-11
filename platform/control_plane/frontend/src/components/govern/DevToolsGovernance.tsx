@@ -31,7 +31,7 @@ import {
 } from './aidlcData';
 import GovernPageLayout from './GovernPageLayout';
 import UnifiedGuide, { DEV_TOOLS_GUIDE } from './UnifiedGuide';
-import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
+import { MockDataBadge, LiveDataBadge, PendingDataBadge } from './DataSourceIndicator';
 import { DataSourceInfo, getPageDataSources } from './DataSourceInfo';
 import { Icon, type IconName } from './icons';
 import ValidationPanelUI from './ValidationPanelUI';
@@ -39,6 +39,8 @@ import GovernPostureScore from './GovernPostureScore';
 import AiToolProvenancePanel from './AiToolProvenancePanel';
 import { useDataSources } from './DataSourceContext';
 import { PolicyDriftContent } from './PolicyDriftDashboard';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 import {
   governDeveloperAiApi,
   governAidlcApi,
@@ -76,6 +78,11 @@ import {
   type ComplianceEvidenceResponse,
   type ComplianceReport,
   type ComplianceEvidenceStatus,
+  type DeveloperAiUsersResponse,
+  type AgenticCodingActivity,
+  type CodingAgentInsightsResponse,
+  type CodingAgentInsightsAgent,
+  type CodingAgentUsageResponse,
 } from '../../api/client';
 
 type ViewTab = 'dashboard' | 'inventory' | 'policies' | 'detection' | 'analytics' | 'workflows' | 'compliance' | 'policy-drift';
@@ -91,7 +98,16 @@ const TABS: { id: ViewTab; label: string; icon: IconName }[] = [
   { id: 'compliance', label: 'Compliance', icon: 'clipboard-document-check' },
 ];
 
-/** Framework display names and colors for compliance tab. */
+/**
+ * Framework display names and colors for compliance tab.
+ *
+ * TOTAL on purpose — a `Record<ComplianceFramework, …>` rather than a `Partial`. This is the
+ * only compile-time guard on the whole evidence-chain framework list, and widening the union
+ * without adding a row here fails `tsc`. Keep it total.
+ *
+ * The two unmapped frameworks are deliberately SLATE, not a brand colour: a coloured chip
+ * reads as a tracked framework with a posture, and these have none.
+ */
 const FRAMEWORK_CONFIG: Record<ComplianceFramework, { name: string; color: string; bgColor: string }> = {
   'soc2': { name: 'SOC 2', color: 'text-blue-700', bgColor: 'bg-blue-50' },
   'nist-ai-rmf': { name: 'NIST AI RMF', color: 'text-purple-700', bgColor: 'bg-purple-50' },
@@ -99,6 +115,10 @@ const FRAMEWORK_CONFIG: Record<ComplianceFramework, { name: string; color: strin
   'ffiec': { name: 'FFIEC', color: 'text-amber-700', bgColor: 'bg-amber-50' },
   'pci-dss': { name: 'PCI DSS', color: 'text-rose-700', bgColor: 'bg-rose-50' },
   'gdpr-ai': { name: 'GDPR AI', color: 'text-indigo-700', bgColor: 'bg-indigo-50' },
+  'nist-sp-800-53-r5': { name: 'NIST SP 800-53 R5', color: 'text-slate-600', bgColor: 'bg-slate-100' },
+  // Name carries the disambiguation from the catalog's CRI FS AI RMF, which this product
+  // also ships. Shortening this to "CRI Profile" reintroduces a recorded conflation defect.
+  'cri-profile': { name: 'CRI Profile (cyber)', color: 'text-slate-600', bgColor: 'bg-slate-100' },
 };
 
 /** Daily cost threshold for budget alerts (USD per day, prorated from period) */
@@ -204,6 +224,108 @@ function riskBadge(score: number) {
 
 /** Glyph used for a value the backend explicitly reported as unmeasured. */
 const NOT_MEASURED = '—';
+
+// ═══════════════════════════════════════════════════════════════════════════
+// THE READ HAS FOUR STATES AND A NULL CHECK ONLY COVERS TWO OF THEM
+//
+// Every endpoint on this page answers with the honest-degrade triple
+// `live` / `source` / `note`, and `live` is a statement about THE READ, never
+// about the row count. On a server-side degrade the response still carries
+// well-typed ZEROS in every numeric field, because the Pydantic models default
+// them: measured 2026-11-20 by reading the construction sites —
+//
+//   govern_developer_ai_service.py:4264  PolicyEvaluationResult(live=False, …)
+//                                        total_evaluated / approved_count /
+//                                        blocked_count / review_count all
+//                                        default to 0 (models/…:848-851)
+//   govern_developer_ai_service.py:4784  CostAttributionResponse(live=False, …)
+//                                        total_requests 0, total_estimated_cost_usd
+//                                        0.0, by_tool/by_user/by_model []
+//   govern_developer_ai_service.py:3305  LocalAgentDiscoveryResponse(live=False, …)
+//   govern_developer_ai_service.py:3868  (and the CodeCommit arm)
+//                                        total_found / critical_count / high_count /
+//                                        medium_count all default to 0
+//   govern_aidlc_service.py:574          AidlcHarnessResponse(live=False, total_users=0)
+//
+// So `payload == null ? '—' : payload.someNumber` closes exactly ONE of the two
+// unmeasured arms — the one where the fetch itself failed — and leaves the other
+// printing a confident zero. Every one of those zeros is a governance claim: "0
+// policy violations", "0 ungoverned local agents", "$0.00 of coding-tool spend",
+// "0 outdated harnesses". Nobody measured any of them.
+//
+// A BADGE DOES NOT CLOSE THIS. `<LiveDataBadge live={false}>` degrades to the
+// Demo pill, so the provenance is labelled — and that is where the reasoning
+// used to stop. A label qualifies where a number came from; it does not stop
+// `$0.00` reading as "nothing was spent" or `0` as "nothing was found".
+//
+// Shape copied deliberately from `GovernanceEvidenceStrip.tsx`'s `measured()`,
+// which is the reference implementation for this rule in this module.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * What a read is entitled to render.
+ *
+ *  - `reading`    the request is in flight and there is no verdict at all. Not a
+ *                 Live claim and not a Demo claim — borrowing either is how a
+ *                 page tells the customer their account is disconnected for the
+ *                 first 30s of every visit.
+ *  - `no-answer`  the client never got a payload (fetch rejected, or nothing
+ *                 fetched yet and not loading). No flag exists to consult.
+ *  - `degraded`   the server answered and said `live: false`. This is the arm the
+ *                 null check misses. It gets a Demo badge *and* no number, plus
+ *                 the server's own `note` as the reason.
+ *  - `measured`   `live: true`. The figures render, INCLUDING a real zero.
+ */
+export type DevToolsReadState = 'reading' | 'no-answer' | 'degraded' | 'measured';
+
+/**
+ * Classify a read. `loading` is checked FIRST and wins, because a payload's
+ * `live` flag is stale or defaulted while a request is in flight.
+ *
+ * Note `loading` only wins when there is no payload yet: a refresh of an already
+ * answered panel must not blank the figures it is about to replace.
+ */
+export function devToolsReadState(
+  loading: boolean,
+  payload: { live: boolean } | null | undefined,
+): DevToolsReadState {
+  if (payload == null) return loading ? 'reading' : 'no-answer';
+  return payload.live === true ? 'measured' : 'degraded';
+}
+
+/**
+ * The payload, or `null` when no number from it may be rendered.
+ *
+ * The one gate every figure on this page runs through. Returning the payload
+ * rather than a boolean is deliberate: `const m = measured(p); m ? m.total : '—'`
+ * narrows the type, so the number and the gate cannot drift apart the way a
+ * separate `hasLiveX` boolean beside a `p.total` read can.
+ */
+export function measured<T extends { live: boolean }>(payload: T | null | undefined): T | null {
+  return payload != null && payload.live === true ? payload : null;
+}
+
+/**
+ * Why there is no number, in the server's own words where it has them.
+ *
+ * `note` is surfaced rather than paraphrased because it is the only actionable
+ * half: the degrade arms above carry `f"CloudTrail access failed: {e}"`,
+ * `f"CodeCommit access failed: {e}"` and `killswitch:{source}` respectively, and
+ * a hand-written "data unavailable" throws all of that away.
+ */
+export function unmeasuredReason(
+  state: DevToolsReadState,
+  payload: { note?: string | null; source?: string } | null | undefined,
+  subject: string,
+): string {
+  if (state === 'reading') return `Reading ${subject}…`;
+  if (state === 'no-answer') return `The ${subject} read did not answer, so this is unmeasured — not zero.`;
+  const note = payload?.note;
+  const src = payload?.source ? ` (source: ${payload.source})` : '';
+  return note
+    ? `Not measured${src}: ${note}`
+    : `The ${subject} read answered but reported itself not live${src}, so there is no measurement here. This is not zero.`;
+}
 
 /**
  * Largest measured value in `values`, or `null` when nothing is measured.
@@ -332,6 +454,189 @@ function describeShadowTokens(u: {
   };
 }
 
+// ───────────────────── Settled reads of the developer-AI routes ─────────────────────
+
+/**
+ * A settled read of one route. `ok: false` means the HTTP call itself failed, so there
+ * is no payload and therefore no `source` to discriminate on.
+ *
+ * Every panel below keeps its own wrapper rather than sharing one. Collapsing a failed
+ * request into an empty payload is the defect this type exists to prevent: an empty
+ * array under a neighbour's Live badge reads as a measured all-clear that nobody
+ * measured. Each read is badged on its OWN `live` / `source` / `note`, never a
+ * sibling's — see `developerAiAnomalyDerive.ts` for the write-up of that exact bug.
+ */
+type SettledRead<T> = { ok: true; payload: T } | { ok: false };
+
+/** Wrap a promise so rejection becomes an explicit `ok: false`, not an empty value. */
+function settle<T>(p: Promise<T>): Promise<SettledRead<T>> {
+  return p.then((payload): SettledRead<T> => ({ ok: true, payload }))
+    .catch((): SettledRead<T> => ({ ok: false }));
+}
+
+// ───────────────────── Coding Agent Insights: two axes, not one count ─────────────────────
+
+/**
+ * `GET /developer-ai/coding-agent-insights` reads the CloudWatch OTLP metrics store
+ * over PromQL. Its `agents: []` is produced by four materially different situations,
+ * and flattening them into "no data" destroys the only actionable one:
+ *
+ *  - the pipeline is REACHABLE and nothing is exporting into it
+ *    (`cloudwatch-promql-no-coding-agents`, `cloudwatch-promql-no-data`). The query
+ *    compiled and the store answered — so ingestion works and no coding agent has
+ *    been configured to export. That is an absence of INSTRUMENTATION with an owner
+ *    and a next step, and it is NOT a measurement of zero coding-agent usage: a tool
+ *    in daily use that was never wired for OTLP export looks exactly like this.
+ *  - the feature does not exist in the Region (`region-unsupported`) — an empty
+ *    result is a Region limitation.
+ *  - the read was refused or never happened (`access-denied`, `not-configured`,
+ *    `query-error`, `unavailable-fallback`) — telemetry is UNKNOWN and no claim about
+ *    usage can be made in either direction.
+ *  - agents really are exporting (`cloudwatch-promql`, the only live case).
+ *
+ * So the panel reports two independent axes instead of one count. Discriminating on
+ * `source` rather than on `agents.length` is the whole point: every non-live case
+ * ships the same empty array.
+ */
+type InsightsPipeline = 'reachable' | 'unsupported' | 'unknown';
+type InsightsExporters = 'observed' | 'none' | 'unknown';
+
+type CodingAgentInsightsState =
+  | { kind: 'loading' }
+  | { kind: 'unavailable' }
+  | {
+      kind: 'answered';
+      pipeline: InsightsPipeline;
+      exporters: InsightsExporters;
+      agents: CodingAgentInsightsAgent[];
+      /** This payload's OWN flag. Never a sibling read's. */
+      live: boolean;
+      source: string;
+      note: string | null;
+    };
+
+export function deriveCodingAgentInsights(
+  read: SettledRead<CodingAgentInsightsResponse> | null,
+): CodingAgentInsightsState {
+  if (read == null) return { kind: 'loading' };
+  if (!read.ok) return { kind: 'unavailable' };
+  const { payload } = read;
+  const source = payload.source || '';
+  // `=== true`, not truthiness: a response that omits `live` is not a response
+  // claiming it measured anything.
+  const live = payload.live === true;
+  const agents = payload.agents ?? [];
+
+  // Every `cloudwatch-promql*` source — including the two empty ones — means the
+  // query compiled and the store answered it. That is exactly what makes
+  // "reachable but nothing exporting" a statement rather than a shrug.
+  const pipeline: InsightsPipeline =
+    source === 'region-unsupported' ? 'unsupported'
+      : live || source.startsWith('cloudwatch-promql') ? 'reachable'
+        : 'unknown';
+
+  // Only a live read with named agents counts as observed. When the pipeline
+  // answered and nothing came back, that is a measured "none exporting"; when the
+  // pipeline itself is unknown, so is this.
+  const exporters: InsightsExporters =
+    live && agents.length > 0 ? 'observed'
+      : pipeline === 'reachable' ? 'none'
+        : 'unknown';
+
+  return { kind: 'answered', pipeline, exporters, agents, live, source, note: payload.note ?? null };
+}
+
+const PIPELINE_CHIP: Record<InsightsPipeline, { text: string; cls: string; title: string }> = {
+  reachable: {
+    text: 'Reachable',
+    cls: 'bg-emerald-100 text-emerald-700',
+    title: 'The PromQL query compiled and the CloudWatch OTLP metrics store answered it, so OTLP metrics ingestion works on this account and Region.',
+  },
+  unsupported: {
+    text: 'Not available in Region',
+    cls: 'bg-slate-200 text-slate-600',
+    title: 'CloudWatch Coding Agent Insights does not exist in the governed Region. Telemetry sent here is not collected, so an empty result is a Region limitation rather than an absence of agent usage.',
+  },
+  unknown: {
+    text: 'Unknown',
+    cls: 'bg-amber-100 text-amber-700',
+    title: 'The store was not queried successfully — denied, unreachable or unconfigured. Nothing was read, so coding-agent telemetry is unknown rather than absent.',
+  },
+};
+
+const EXPORTER_CHIP: Record<InsightsExporters, { text: string; cls: string; title: string }> = {
+  observed: {
+    text: 'Observed',
+    cls: 'bg-emerald-100 text-emerald-700',
+    title: 'At least one candidate metric name returned a time series, so these agents are measurably exporting OTel telemetry.',
+  },
+  none: {
+    text: 'None exporting',
+    cls: 'bg-amber-100 text-amber-700',
+    title: 'The store answered and no candidate metric name returned a time series. This is an absence of instrumentation, NOT an absence of coding-agent usage.',
+  },
+  unknown: {
+    text: 'Unknown',
+    cls: 'bg-slate-200 text-slate-600',
+    title: 'The pipeline itself could not be queried, so whether anything is exporting is unknown in either direction.',
+  },
+};
+
+/**
+ * The grouped-metric drill-down. A SEPARATE read from agent detection with its own
+ * triple: a PromQL sum can match nothing while detection succeeds, and the reverse,
+ * so it is badged on its own flag and never on the detection panel's.
+ */
+type CodingAgentUsageState =
+  | { kind: 'loading' }
+  | { kind: 'unavailable' }
+  | {
+      kind: 'answered';
+      series: CodingAgentUsageResponse['series'];
+      metric: string;
+      groupBy: string;
+      live: boolean;
+      source: string;
+      note: string | null;
+    };
+
+export function deriveCodingAgentUsage(
+  read: SettledRead<CodingAgentUsageResponse> | null,
+): CodingAgentUsageState {
+  if (read == null) return { kind: 'loading' };
+  if (!read.ok) return { kind: 'unavailable' };
+  const { payload } = read;
+  return {
+    kind: 'answered',
+    series: payload.series ?? [],
+    metric: payload.metric || 'claude_code.token.usage',
+    groupBy: payload.group_by || '@resource.team.id',
+    live: payload.live === true,
+    source: payload.source || 'cloudwatch-promql',
+    note: payload.note ?? null,
+  };
+}
+
+/**
+ * Label for one PromQL series. The grouped label is the only key in `metric` for a
+ * `sum by (...)` result, so read whichever key is present rather than assuming a
+ * name — and say so when the series carries no label at all.
+ */
+function seriesLabel(s: CodingAgentUsageResponse['series'][number], groupBy: string): string {
+  const direct = s.metric?.[groupBy];
+  if (direct) return direct;
+  const first = Object.values(s.metric ?? {}).find(v => !!v);
+  return first || '(no label)';
+}
+
+/** Numeric value of a PromQL instant sample, or null when it is absent/non-finite. */
+function seriesValue(s: CodingAgentUsageResponse['series'][number]): number | null {
+  const raw = s.value?.[1];
+  if (raw == null) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 export default function DevToolsGovernance() {
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab') as ViewTab | null;
@@ -370,6 +675,17 @@ export default function DevToolsGovernance() {
   const [costData, setCostData] = useState<CostAttributionResponse | null>(null);
   const [costLoading, setCostLoading] = useState(false);
 
+  // Coding Agent Insights — CloudWatch OTLP metrics store over PromQL (detection tab).
+  // Two separate reads, two separate settled wrappers: detection can succeed while the
+  // grouped sum matches nothing, so neither may borrow the other's liveness.
+  const [insightsRead, setInsightsRead] = useState<SettledRead<CodingAgentInsightsResponse> | null>(null);
+  const [agentUsageRead, setAgentUsageRead] = useState<SettledRead<CodingAgentUsageResponse> | null>(null);
+
+  // Developer roster and agentic coding activity (analytics tab). The roster is the
+  // only workforce-denominator source in this slice; see the Adoption panel below.
+  const [rosterRead, setRosterRead] = useState<SettledRead<DeveloperAiUsersResponse> | null>(null);
+  const [agenticRead, setAgenticRead] = useState<SettledRead<AgenticCodingActivity> | null>(null);
+
   // AI-DLC workflow data
   const [aidlcProjects, setAidlcProjects] = useState<AidlcProjectsResponse | null>(null);
   const [aidlcFindings, setAidlcFindings] = useState<AidlcFindingsResponse | null>(null);
@@ -407,6 +723,31 @@ export default function DevToolsGovernance() {
   const [driftSeverityFilter, setDriftSeverityFilter] = useState<DriftSeverity | 'all'>('all');
   const [driftShowResolved, setDriftShowResolved] = useState(false);
   const [driftResolving, setDriftResolving] = useState<string | null>(null);
+
+  /**
+   * ══════════════════════════════════════════════════════════════════════════════════════
+   * WHO MAY ACT HERE — TWO LEVELS, GATED PER CONTROL
+   * ══════════════════════════════════════════════════════════════════════════════════════
+   *
+   * This page's three write calls do NOT share a level, read out of the route table rather
+   * than inferred from blast radius:
+   *
+   *   `POST /govern/aidlc/killswitch`                        ADMIN     (govern_aidlc.py)
+   *   `PUT  /govern/harness-policy/{harness_type}`           ADMIN     (govern_harness_policy.py)
+   *   `POST /govern/policy-drift/findings/{id}/resolve`      OPERATOR  (govern_policy_drift.py)
+   *
+   * SO THERE ARE TWO GATES, NOT ONE. Gating the whole page at ADMIN — the tempting
+   * simplification, since ADMIN is the strongest level present — would tell an operator
+   * they cannot resolve a drift finding, which the server would happily let them do. That
+   * is the failure mode worse than no gate at all: confidently wrong rather than silent.
+   *
+   * One `useCallerRole()` read feeds both; only the required level differs.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const adminGate = roleGate(roleRead ? roleLevel : null, 'ADMIN', 'Changing a harness policy or the kill switch');
+  const operatorGate = roleGate(roleRead ? roleLevel : null, 'OPERATOR', 'Resolving a drift finding');
+  const adminBlocked = !adminGate.allowed;
+  const operatorBlocked = !operatorGate.allowed;
 
   // Compliance Evidence Chain state
   const [complianceFrameworks, setComplianceFrameworks] = useState<FrameworkListResponse | null>(null);
@@ -491,6 +832,40 @@ export default function DevToolsGovernance() {
       .then(data => { if (!cancelled) setCostData(data); })
       .catch(() => { /* Fall back gracefully */ })
       .finally(() => { if (!cancelled) setCostLoading(false); });
+    return () => { cancelled = true; };
+  }, [activeTab]);
+
+  // Coding Agent Insights when on the detection tab. Both reads are settled rather
+  // than caught-to-empty, so "the endpoint did not answer" stays distinguishable from
+  // "the endpoint answered and found nothing" — the panel renders them differently.
+  useEffect(() => {
+    if (activeTab !== 'detection') return;
+    if (insightsRead) return; // Don't refetch if we have a settled read
+    let cancelled = false;
+    Promise.all([
+      settle(governDeveloperAiApi.codingAgentInsights()),
+      settle(governDeveloperAiApi.codingAgentUsage()),
+    ]).then(([insights, usage]) => {
+      if (cancelled) return;
+      setInsightsRead(insights);
+      setAgentUsageRead(usage);
+    });
+    return () => { cancelled = true; };
+  }, [activeTab]);
+
+  // Developer roster and agentic coding activity when on the analytics tab.
+  useEffect(() => {
+    if (activeTab !== 'analytics') return;
+    if (rosterRead) return; // Don't refetch if we have a settled read
+    let cancelled = false;
+    Promise.all([
+      settle(governDeveloperAiApi.users(30)),
+      settle(governDeveloperAiApi.agenticCoding('7d')),
+    ]).then(([roster, agentic]) => {
+      if (cancelled) return;
+      setRosterRead(roster);
+      setAgenticRead(agentic);
+    });
     return () => { cancelled = true; };
   }, [activeTab]);
 
@@ -783,6 +1158,34 @@ export default function DevToolsGovernance() {
 
   const isLiveData = liveData?.live === true;
 
+  // ── THE FOUR PAYLOADS WHOSE NUMBERS REACH THE SCREEN, EACH THROUGH `measured()` ──
+  //
+  // Named once here rather than inline at each of the ~15 render sites, for two reasons
+  // this repo has paid for separately. (1) TypeScript narrows a CONST, not a call
+  // expression, so `{measured(x) && <div>{x.total}</div>}` does not typecheck and the
+  // obvious workaround is a non-null assertion — which silently restores the defect. (2) A
+  // per-site gate is a hand-kept list: the next figure added to one of these panels is
+  // ungated by default, and nothing goes red. With the payload itself replaced, the only
+  // way to render a number is to reach through the gated handle.
+  //
+  // `costData` keeps its raw handle alongside, because `period_days` and `note` are
+  // honest on BOTH arms — the failure constructor sets `period_days=days` explicitly
+  // (`govern_developer_ai_service.py:4785`) and `note` is the reason itself.
+  const policyMeasured = measured(policyEvaluation);
+  const costMeasured = measured(costData);
+  const localAgentsMeasured = measured(localAgentsData);
+  const harnessesMeasured = measured(aidlcHarnesses);
+  // ADDED AFTER A MUTATION SURVIVED. The harness-policy count was written inline as
+  // `harnessPolicies?.live === true ? \`${harnessPolicies.total} policies\` : …`, which is
+  // correct — and UNGUARDABLE, because the gate's positive assertion
+  // (`toContain('harnessPolicies?.live === true')`) was also satisfied by the `title=`
+  // attribute three lines below it, so reverting the rendered expression to a bare
+  // `harnessPolicies ?` left the test green. That is this repo's documented
+  // "a source assertion is satisfied by a sibling line" failure, in its positive form.
+  // A fifth named handle makes the property structural: the test can now assert
+  // `not.toContain('harnessPolicies.total')`, which no sibling line can satisfy.
+  const harnessPoliciesMeasured = measured(harnessPolicies);
+
   const setActiveTab = (tab: ViewTab) => {
     setSearchParams({ tab });
   };
@@ -794,10 +1197,26 @@ export default function DevToolsGovernance() {
     const sanctioned = tools.filter(t => t.status === 'sanctioned');
     const compliantRouting = activeTools.filter(t => API_ROUTING_CONFIG[t.apiRouting].compliant);
 
-    // Use live data for active users and cost when available (flat fields from backend)
-    const liveActiveUsers = liveData?.active_users;
-    const liveCost = liveData?.total_cost_usd;
-    const liveTokens = liveData?.total_tokens;
+    // THE USAGE TOTALS ARE READ THROUGH `measured()`, NOT STRAIGHT OFF `liveData`.
+    //
+    // A census flagged `liveCost != null` below as the same defect as the rest of this
+    // file: a well-typed 0 is not nullish, so a degraded read would badge a fabricated
+    // zero as Live. VERIFIED 2026-11-20 and that is NOT what happens here — this one
+    // payload is already safe on the wire. `govern_developer_ai_service.py:936`
+    // (`_usage_response`) is the SINGLE constructor for the response and it publishes
+    // `totals if (measured and measured_totals is not None) else None` with
+    // `live=measured`, so `total_cost_usd != null` and `live === true` are the same fact
+    // by construction, and a measured 0.0 correctly survives as a real $0.00.
+    //
+    // Kept anyway, and routed through the page's own gate, because the agreement is an
+    // invariant of a DIFFERENT repository's code. If that constructor ever grows a second
+    // call site — the defect its own docstring says it was written to fix, "two call sites
+    // independently deciding what `live` meant" — this file would silently resume badging
+    // zeros. Reading the flag we are actually asserting costs nothing.
+    const usage = measured(liveData);
+    const liveActiveUsers = usage?.active_users;
+    const liveCost = usage?.total_cost_usd;
+    const liveTokens = usage?.total_tokens;
 
     // Shadow AI count from live data — prefer total_shadow_events if available
     const liveShadowCount = liveData?.shadow_ai?.total_shadow_events
@@ -820,9 +1239,26 @@ export default function DevToolsGovernance() {
       totalTokens: liveTokens ?? tools.reduce((sum, t) => sum + t.tokensConsumed30d, 0),
       totalLines: tools.reduce((sum, t) => sum + t.linesShared30d, 0),
       shadowCount: liveShadowCount ?? tools.filter(t => t.status === 'unsanctioned' || t.status === 'under-review').length,
-      // Track which stats are from live data
+      // Track which stats are from live data. `hasLiveShadow` is deliberately gated on
+      // the shadow-AI count existing rather than on the page payload's `live`: when the
+      // usage read answers without a shadow_ai block, `shadowCount` silently falls back
+      // to counting seeded tool statuses, which must not be badged as a measurement.
       hasLiveUsers: liveActiveUsers != null,
       hasLiveCost: liveCost != null,
+      hasLiveShadow: liveShadowCount != null,
+      // AND `shadow_ai.live` IS A NARROWER CLAIM THAN THE COUNT, so it gets its own flag
+      // rather than being folded into `hasLiveShadow`.
+      //
+      // Measured 2026-11-20 at `govern_developer_ai_service.py:1649`: the block's `live`
+      // is `tokens.available` — the BEDROCK INVOCATION-LOG read, which only prices the
+      // findings. `total_shadow_events` and the three list lengths come from the CloudTrail
+      // sweep, which must have succeeded for the block to exist at all (the sweep's own
+      // failure arm returns `None`, `:1658`). So the COUNT is measured even when this is
+      // false, and suppressing it would throw away a real finding — but the tile's badge
+      // named "Bedrock invocation logs + CloudTrail" unconditionally, crediting a source
+      // that had contributed nothing. The count stays; the attribution narrows.
+      shadowTokensMeasured: liveData?.shadow_ai?.live === true,
+      shadowNote: liveData?.shadow_ai?.note ?? null,
     };
   }, [liveData]);
 
@@ -830,6 +1266,11 @@ export default function DevToolsGovernance() {
     if (statusFilter === 'all') return CODING_TOOL_INSTANCES;
     return CODING_TOOL_INSTANCES.filter(t => t.status === statusFilter);
   }, [statusFilter]);
+
+  // Each derived from its own settled read. Deliberately four separate values: no
+  // panel below may infer another panel's provenance from these.
+  const insights = useMemo(() => deriveCodingAgentInsights(insightsRead), [insightsRead]);
+  const agentUsage = useMemo(() => deriveCodingAgentUsage(agentUsageRead), [agentUsageRead]);
 
   const toolDistribution = useMemo(() => {
     return CODING_TOOL_INSTANCES.filter(t => t.status !== 'blocked').map(t => ({
@@ -917,10 +1358,18 @@ export default function DevToolsGovernance() {
               <div className="text-2xl font-bold text-slate-900">{stats.totalTools}</div>
               <div className="text-[10px] text-slate-500 mt-1">{stats.sanctioned} sanctioned, {stats.unsanctioned + stats.underReview} shadow</div>
             </div>
+            {/* The false branch of these three used to be NOTHING — `{cond && <green dot/>}`
+                — so in a six-tile strip where tiles 1/3/4 carry a Demo badge, the three
+                demo-sensitive figures (Active Users, Monthly Cost, Shadow Usage) silently
+                degraded to no badge at all. A viewer who sees "Demo" on three tiles
+                reasonably infers the other three are real; all six fall back to the same
+                seeded CODING_TOOL_INSTANCES. The absence of a badge is now impossible. */}
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
               <div className="flex items-center gap-1.5 mb-1">
                 <span className="text-xs font-medium text-slate-500">Active Users</span>
-                {stats.hasLiveUsers && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" title="Live data" />}
+                {stats.hasLiveUsers
+                  ? <LiveDataBadge source="CloudWatch + CloudTrail developer AI usage" />
+                  : <MockDataBadge integration="Seeded tool inventory — no OTel developer-tool usage is being exported" />}
               </div>
               <div className="text-2xl font-bold text-blue-600">{stats.activeUsers.toLocaleString()}</div>
               <div className="text-[10px] text-slate-500 mt-1">across all tools</div>
@@ -946,7 +1395,9 @@ export default function DevToolsGovernance() {
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
               <div className="flex items-center gap-1.5 mb-1">
                 <span className="text-xs font-medium text-slate-500">Monthly Cost</span>
-                {stats.hasLiveCost && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" title="Live data" />}
+                {stats.hasLiveCost
+                  ? <LiveDataBadge source="Developer AI usage cost (CloudWatch + Bedrock pricing)" />
+                  : <MockDataBadge integration="Seeded per-tool licence cost — no coding-tool billing feed is wired" />}
               </div>
               <div className="text-2xl font-bold text-emerald-600">${(stats.totalCost / 1000).toFixed(1)}K</div>
               <div className="text-[10px] text-slate-500 mt-1">all coding tools</div>
@@ -954,7 +1405,27 @@ export default function DevToolsGovernance() {
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
               <div className="flex items-center gap-1.5 mb-1">
                 <span className="text-xs font-medium text-slate-500">Shadow Usage</span>
-                {isLiveData && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" title="Live data" />}
+                {/* Gated on the shadow-AI block existing, NOT on the page payload being
+                    live: `shadowCount` falls back to counting seeded tool statuses, and
+                    a live usage read with no shadow_ai block would have badged that
+                    fallback as live. */}
+                {/* THE SOURCE STRING IS DERIVED, because it used to name a source that had
+                    contributed nothing. `shadow_ai.live` is the Bedrock invocation-log
+                    token read (`govern_developer_ai_service.py:1649` →
+                    `live=tokens.available`); the COUNT on this tile is the CloudTrail
+                    sweep, which cannot have failed or the block would be absent. So when
+                    the token read is down this badge claimed "Bedrock invocation logs +
+                    CloudTrail" over a figure only CloudTrail produced. */}
+                {stats.hasLiveShadow
+                  ? <LiveDataBadge
+                      source={stats.shadowTokensMeasured
+                        ? 'Bedrock invocation logs + CloudTrail shadow-AI detection'
+                        : 'CloudTrail shadow-AI detection'}
+                      detail={stats.shadowTokensMeasured
+                        ? 'Shadow-AI events from CloudTrail, priced from the Bedrock invocation logs.'
+                        : `Event count measured from CloudTrail. The Bedrock invocation-log read did not answer, so the shadow spend estimate beside it is a floor, not a total.${stats.shadowNote ? ` ${stats.shadowNote}` : ''}`}
+                    />
+                  : <MockDataBadge integration="Seeded tool statuses — no shadow-AI detection result for this window" />}
               </div>
               <div className={`text-2xl font-bold ${stats.shadowCount > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{stats.shadowCount}</div>
               <div className="text-[10px] text-slate-500 mt-1">ungoverned tools detected</div>
@@ -1554,29 +2025,44 @@ export default function DevToolsGovernance() {
                   </div>
                 </div>
 
-                {/* Actions */}
+                {/* Actions
+                 *
+                 * These four buttons mutate `toolStatuses`, a component-local useState
+                 * seeded from CODING_TOOL_INSTANCES. There is no write route behind them:
+                 * /govern/developer-ai exposes writes for agent POLICIES only, and the
+                 * tool inventory itself is seeded, so there is nothing to persist to.
+                 * They used to toast "Tool approved and sanctioned" / "Tool rejected and
+                 * blocked" — a claim that a tool had been enforced against, when the
+                 * change is a local status chip that a refresh discards.
+                 *
+                 * They are kept (a status triage flow is the point of this drawer) but
+                 * every message now says exactly what happened, and the standing notice
+                 * below says it BEFORE the click rather than only in a toast that fades.
+                 */}
                 <div className="flex gap-3 pt-4 border-t border-slate-200">
                   {toolStatuses[selectedToolData.id] === 'unsanctioned' && (
                     <>
                       <button
                         onClick={() => {
                           setToolStatuses(prev => ({ ...prev, [selectedToolData.id]: 'sanctioned' }));
-                          setShowActionToast('Tool sanctioned successfully');
-                          setTimeout(() => setShowActionToast(null), 3000);
+                          setShowActionToast('Marked sanctioned in this view only — no policy was applied and nothing was persisted');
+                          setTimeout(() => setShowActionToast(null), 4000);
                         }}
+                        title="Sets the status chip for this session. No policy is applied and nothing is persisted."
                         className="flex-1 px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 transition-colors"
                       >
-                        Sanction Tool
+                        Mark Sanctioned
                       </button>
                       <button
                         onClick={() => {
                           setToolStatuses(prev => ({ ...prev, [selectedToolData.id]: 'blocked' }));
-                          setShowActionToast('Tool blocked');
-                          setTimeout(() => setShowActionToast(null), 3000);
+                          setShowActionToast('Marked blocked in this view only — no tool was actually blocked and nothing was persisted');
+                          setTimeout(() => setShowActionToast(null), 4000);
                         }}
+                        title="Sets the status chip for this session. No tool is actually blocked and nothing is persisted."
                         className="flex-1 px-4 py-2 rounded-lg bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 transition-colors"
                       >
-                        Block Tool
+                        Mark Blocked
                       </button>
                     </>
                   )}
@@ -1585,48 +2071,66 @@ export default function DevToolsGovernance() {
                       <button
                         onClick={() => {
                           setToolStatuses(prev => ({ ...prev, [selectedToolData.id]: 'sanctioned' }));
-                          setShowActionToast('Tool approved and sanctioned');
-                          setTimeout(() => setShowActionToast(null), 3000);
+                          setShowActionToast('Marked sanctioned in this view only — no policy was applied and nothing was persisted');
+                          setTimeout(() => setShowActionToast(null), 4000);
                         }}
+                        title="Sets the status chip for this session. No policy is applied and nothing is persisted."
                         className="flex-1 px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 transition-colors"
                       >
-                        Approve
+                        Mark Approved
                       </button>
                       <button
                         onClick={() => {
                           setToolStatuses(prev => ({ ...prev, [selectedToolData.id]: 'blocked' }));
-                          setShowActionToast('Tool rejected and blocked');
-                          setTimeout(() => setShowActionToast(null), 3000);
+                          setShowActionToast('Marked rejected in this view only — no tool was actually blocked and nothing was persisted');
+                          setTimeout(() => setShowActionToast(null), 4000);
                         }}
+                        title="Sets the status chip for this session. No tool is actually blocked and nothing is persisted."
                         className="flex-1 px-4 py-2 rounded-lg bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 transition-colors"
                       >
-                        Reject
+                        Mark Rejected
                       </button>
                     </>
                   )}
                   {toolStatuses[selectedToolData.id] === 'sanctioned' && (
-                    <button
-                      onClick={() => {
-                        setShowActionToast('Policy configuration coming soon');
-                        setTimeout(() => setShowActionToast(null), 3000);
-                      }}
-                      className="flex-1 px-4 py-2 rounded-lg bg-slate-100 text-slate-700 text-sm font-semibold hover:bg-slate-200 transition-colors"
+                    /* Disabled rather than toast-only. "Policy configuration coming soon"
+                       behind a live-looking button is a worse answer than a button that
+                       says why it cannot run — the OpsOverview QuickActions pattern. */
+                    <span
+                      className="flex-1 inline-flex cursor-not-allowed"
+                      title="No route exists. There is no per-tool policy store in this platform — /govern/developer-ai/policies writes AGENT policies, keyed on agents rather than coding tools, so there is nothing for this button to call."
                     >
-                      Configure Policies
-                    </button>
+                      <button
+                        type="button"
+                        disabled
+                        className="w-full px-4 py-2 rounded-lg bg-slate-100 text-slate-700 text-sm font-semibold opacity-50 cursor-not-allowed"
+                      >
+                        Configure Policies
+                      </button>
+                    </span>
                   )}
                   {toolStatuses[selectedToolData.id] === 'blocked' && (
                     <button
                       onClick={() => {
                         setToolStatuses(prev => ({ ...prev, [selectedToolData.id]: 'under-review' }));
-                        setShowActionToast('Tool moved to review');
-                        setTimeout(() => setShowActionToast(null), 3000);
+                        setShowActionToast('Moved to review in this view only — nothing was persisted');
+                        setTimeout(() => setShowActionToast(null), 4000);
                       }}
+                      title="Sets the status chip for this session. Nothing is persisted."
                       className="flex-1 px-4 py-2 rounded-lg bg-amber-100 text-amber-700 text-sm font-semibold hover:bg-amber-200 transition-colors"
                     >
                       Re-evaluate
                     </button>
                   )}
+                </div>
+                {/* Said once, up front, instead of only in a toast that fades in 3s. */}
+                <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
+                  <Icon name="information-circle" className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+                  <div className="text-[11px] text-amber-800">
+                    Status changes here are <strong>local to this view</strong> — they set the
+                    chip for the current session, are discarded on refresh, and enforce
+                    nothing. No route exists to sanction or block a coding tool.
+                  </div>
                 </div>
                 {showActionToast && (
                   <div
@@ -2065,15 +2569,22 @@ export default function DevToolsGovernance() {
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
             <div className="flex items-center justify-between mb-4">
               <div className="text-sm font-semibold text-slate-900">Code Context Exclusions</div>
-              <button
-                onClick={() => {
-                  setShowActionToast('Exclusion configuration coming soon');
-                  setTimeout(() => setShowActionToast(null), 3000);
-                }}
-                className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 transition-colors"
+              {/* Disabled with the reason on hover rather than a "coming soon" toast
+                  behind a live-looking indigo button. The patterns listed below are
+                  hardcoded literals and are not on any enforcement path, so there is
+                  neither a store to add to nor an enforcer to add to it. */}
+              <span
+                className="inline-flex cursor-not-allowed"
+                title="No route exists. The exclusion patterns below are hardcoded in this component — there is no exclusion store to write to, and nothing reads them to filter code context."
               >
-                + Add Exclusion
-              </button>
+                <button
+                  type="button"
+                  disabled
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold opacity-50 cursor-not-allowed"
+                >
+                  + Add Exclusion
+                </button>
+              </span>
             </div>
             <div className="space-y-3">
               {[
@@ -2169,9 +2680,16 @@ export default function DevToolsGovernance() {
 
             {/* Jail Violation Alerts */}
             <div className="border-t border-rose-200 pt-4">
+              {/* Headings corrected, rows left as-is. These four entries are hardcoded
+                  literals with invented usernames, and the advisory disclaimer below the
+                  list already says so. But "Recent" and "Last 24 hours" are themselves
+                  measurement claims - they assert a window these rows were never drawn
+                  from - and a reader who skims the heading and the relative timestamps
+                  ("2h ago") never reaches the disclaimer. The real endpoint reports
+                  live=false / source=no-recorder because nothing publishes jail events. */}
               <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-semibold text-slate-700">Recent Jail Violations</span>
-                <span className="text-[10px] text-slate-500">Last 24 hours</span>
+                <span className="text-xs font-semibold text-slate-700">Example Jail Violations</span>
+                <span className="text-[10px] text-slate-500">Illustrative, not a measured window</span>
               </div>
               <div className="space-y-2">
                 {[
@@ -2192,23 +2710,28 @@ export default function DevToolsGovernance() {
                       </div>
                       <div className="text-[9px] text-slate-500">{v.harness} - {v.user} - {v.time}</div>
                     </div>
-                    <button
-                      onClick={() => {
-                        setShowActionToast('Violation details coming soon');
-                        setTimeout(() => setShowActionToast(null), 3000);
-                      }}
-                      className="text-[10px] text-rose-600 hover:text-rose-700 font-medium"
-                    >
-                      Review
-                    </button>
+                    {/* The "Review" link here toasted "Violation details coming soon".
+                        These four rows are hardcoded literals with invented usernames
+                        (see the heading comment above) — there is no violation record
+                        behind any of them, so there is nothing a detail view could show.
+                        Removed rather than disabled: a greyed-out Review button would
+                        still imply a record exists that is merely unreachable. */}
+                    <span className="text-[9px] text-slate-400 italic">example row</span>
                   </div>
                 ))}
               </div>
+              {/* Honesty: this said violations "are logged to CloudTrail and may trigger
+                   automated policy suspension after repeated attempts". Both halves were
+                   false. No code writes a path-jail violation to CloudTrail (the rows above
+                   are illustrative, not sourced), and nothing suspends a policy
+                   automatically. The jail patterns themselves sit on no request path, so
+                   they are advisory rather than enforcing. Say that plainly instead of
+                   raising a "Security Alert" the platform cannot back. */}
               <div className="mt-3 p-3 rounded-lg bg-amber-50 border border-amber-200">
                 <div className="flex items-start gap-2">
                   <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-600 mt-0.5" />
                   <div className="text-xs text-amber-800">
-                    <strong>Security Alert:</strong> Path jail violations are logged to CloudTrail and may trigger automated policy suspension after repeated attempts.
+                    <strong>Advisory only:</strong> These path jail rules are not on any enforcement path, so no access is blocked by them today. The violations listed above are illustrative and are not read from CloudTrail, and no policy is suspended automatically.
                   </div>
                 </div>
               </div>
@@ -2248,39 +2771,59 @@ export default function DevToolsGovernance() {
               <div className="flex items-center gap-2">
                 <Icon name="shield-check" className="w-5 h-5 text-indigo-600" />
                 <span className="text-sm font-semibold text-slate-900">Live Policy Evaluation</span>
-                {policyEvaluation?.live && <LiveDataBadge source="CloudTrail" />}
+                {/* THE FALSE ARM USED TO BE NOTHING — `{policyEvaluation?.live && <badge/>}`
+                    — which is the worst available outcome, because the four counts below
+                    rendered unconditionally. A degraded read therefore published
+                    "0 evaluated / 0 approved / 0% / 0 needs review / 0 blocked" with NO
+                    provenance mark of any kind, so there was nothing on screen to qualify
+                    it. `live={…}` degrades to the Demo pill, so the absence of a badge is
+                    now impossible. */}
+                <LiveDataBadge live={policyEvaluation?.live === true} source="CloudTrail" />
               </div>
               {policyLoading && (
                 <span className="text-xs text-slate-500 animate-pulse">Loading...</span>
               )}
             </div>
 
-            {policyEvaluation && (
+            {/* GATED ON `live`, NOT ON PRESENCE.
+                `govern_developer_ai_service.py:4264` returns
+                `PolicyEvaluationResult(live=False, source="unavailable",
+                note=f"CloudTrail access failed: {e}")` and nothing else — so all four
+                counts arrive as the model's `Field(default=0)` zeros
+                (`models/govern_developer_ai.py:848-851`). Those rendered as four
+                confident numbers: "0 blocked" on a policy-enforcement panel reads as
+                "nothing violated policy", and "0 needs review" as a clear queue. Both are
+                claims the read never supported. The percentage was worse again — the
+                `: '0%'` fallback on a zero denominator stated a measured 0% approval
+                rate where no event had been evaluated at all. */}
+            {policyMeasured && (
               <>
                 {/* Evaluation Summary */}
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-4">
                   <div className="p-4 rounded-lg bg-slate-50 border border-slate-200">
                     <div className="text-xs font-medium text-slate-500 mb-1">Events Evaluated</div>
-                    <div className="text-2xl font-bold text-slate-900">{policyEvaluation.total_evaluated}</div>
+                    <div className="text-2xl font-bold text-slate-900">{policyMeasured.total_evaluated}</div>
                     <div className="text-[10px] text-slate-400">Last 7 days</div>
                   </div>
                   <div className="p-4 rounded-lg bg-emerald-50 border border-emerald-200">
                     <div className="text-xs font-medium text-emerald-700 mb-1">Approved</div>
-                    <div className="text-2xl font-bold text-emerald-600">{policyEvaluation.approved_count}</div>
+                    <div className="text-2xl font-bold text-emerald-600">{policyMeasured.approved_count}</div>
+                    {/* A SHARE OF NOTHING IS NOT 0%. `'0%'` on a zero denominator is a
+                        fabricated rate; the em dash says there was no population. */}
                     <div className="text-[10px] text-emerald-500">
-                      {policyEvaluation.total_evaluated > 0
-                        ? `${Math.round((policyEvaluation.approved_count / policyEvaluation.total_evaluated) * 100)}%`
-                        : '0%'}
+                      {policyMeasured.total_evaluated > 0
+                        ? `${Math.round((policyMeasured.approved_count / policyMeasured.total_evaluated) * 100)}%`
+                        : `${NOT_MEASURED} no events to take a share of`}
                     </div>
                   </div>
                   <div className="p-4 rounded-lg bg-amber-50 border border-amber-200">
                     <div className="text-xs font-medium text-amber-700 mb-1">Needs Review</div>
-                    <div className="text-2xl font-bold text-amber-600">{policyEvaluation.review_count}</div>
+                    <div className="text-2xl font-bold text-amber-600">{policyMeasured.review_count}</div>
                     <div className="text-[10px] text-amber-500">Flagged for review</div>
                   </div>
                   <div className="p-4 rounded-lg bg-rose-50 border border-rose-200">
                     <div className="text-xs font-medium text-rose-700 mb-1">Blocked</div>
-                    <div className="text-2xl font-bold text-rose-600">{policyEvaluation.blocked_count}</div>
+                    <div className="text-2xl font-bold text-rose-600">{policyMeasured.blocked_count}</div>
                     <div className="text-[10px] text-rose-500">Policy violations</div>
                   </div>
                 </div>
@@ -2327,14 +2870,14 @@ export default function DevToolsGovernance() {
                 )}
 
                 {/* Violations */}
-                {policyEvaluation.violations.length > 0 && (
+                {policyMeasured.violations.length > 0 && (
                   <div className="bg-slate-50 rounded-lg border border-slate-200 overflow-hidden">
                     <div className="px-4 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
                       <span className="text-xs font-semibold text-slate-700">Policy Violations</span>
-                      <span className="text-[10px] text-slate-500">{policyEvaluation.violations.length} found</span>
+                      <span className="text-[10px] text-slate-500">{policyMeasured.violations.length} found</span>
                     </div>
                     <div className="divide-y divide-slate-200 max-h-48 overflow-y-auto">
-                      {policyEvaluation.violations.map(violation => (
+                      {policyMeasured.violations.map(violation => (
                         <div key={violation.id} className="flex items-center justify-between px-4 py-3 hover:bg-white transition-colors">
                           <div className="flex items-center gap-3 min-w-0 flex-1">
                             <span className={`w-2 h-2 rounded-full flex-shrink-0 ${
@@ -2371,22 +2914,53 @@ export default function DevToolsGovernance() {
                   </div>
                 )}
 
-                {policyEvaluation.violations.length === 0 && (
-                  <div className="text-center py-6 text-sm text-emerald-600 bg-emerald-50 rounded-lg border border-emerald-200">
-                    <Icon name="check-circle" className="w-6 h-6 mx-auto mb-2" />
-                    All activity compliant with policy
-                  </div>
+                {/* An empty violations array is only an all-clear when something was
+                    actually evaluated. `[]` is truthy and `length === 0` cannot tell
+                    "no violations found" from "nothing was looked at".
+
+                    The `policyEvaluation.live` half of this condition is now redundant —
+                    the whole block is behind `policyMeasured` — but DELETING it would be
+                    wrong in a way worth stating: it was the only correct liveness test in
+                    this panel, and the reason the all-clear tile never lied while the four
+                    counts above it did. Dropped from the condition, kept in this comment. */}
+                {policyMeasured.violations.length === 0 && (
+                  policyMeasured.total_evaluated > 0 ? (
+                    <div className="text-center py-6 text-sm text-emerald-600 bg-emerald-50 rounded-lg border border-emerald-200">
+                      <Icon name="check-circle" className="w-6 h-6 mx-auto mb-2" />
+                      All {policyMeasured.total_evaluated.toLocaleString()} evaluated events compliant with policy
+                    </div>
+                  ) : (
+                    <div className="text-center py-6 text-sm text-slate-500 bg-slate-50 rounded-lg border border-slate-200">
+                      <Icon name="information-circle" className="w-6 h-6 mx-auto mb-2 text-slate-400" />
+                      No events were evaluated in this window, so policy compliance is not measured.
+                    </div>
+                  )
                 )}
 
-                {policyEvaluation.note && (
-                  <div className="mt-3 text-[10px] text-slate-500 text-right">{policyEvaluation.note}</div>
+                {policyMeasured.note && (
+                  <div className="mt-3 text-[10px] text-slate-500 text-right">{policyMeasured.note}</div>
                 )}
               </>
             )}
 
-            {!policyEvaluation && !policyLoading && (
-              <div className="text-center py-6 text-sm text-slate-500">
-                Policy evaluation data not available
+            {/* THE DEGRADE ARM, which did not exist. The old condition was
+                `!policyEvaluation && !policyLoading`, so a response that answered
+                `live: false` fell through BOTH arms: no "unavailable" notice, and (before
+                the gate above) four zeros where the notice should have been. It now covers
+                `no-answer` and `degraded` together and carries the server's own `note`,
+                which on the real failure path is `"CloudTrail access failed: …"` — the one
+                sentence that tells an operator what to go and fix. */}
+            {!policyMeasured && !policyLoading && (
+              <div className="text-center py-6 text-sm text-slate-500 bg-slate-50 rounded-lg border border-slate-200">
+                <Icon name="information-circle" className="w-6 h-6 mx-auto mb-2 text-slate-400" />
+                <div className="font-medium text-slate-600">Policy evaluation is not measured</div>
+                <div className="text-xs mt-1 max-w-xl mx-auto">
+                  {unmeasuredReason(
+                    devToolsReadState(policyLoading, policyEvaluation),
+                    policyEvaluation,
+                    'policy evaluation',
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -2417,6 +2991,232 @@ export default function DevToolsGovernance() {
                 <div className="text-lg font-bold text-slate-900">{source.findings} <span className="text-xs font-normal text-slate-500">findings (30d)</span></div>
               </div>
             ))}
+          </div>
+
+          {/* ─── Coding Agent Telemetry Export — GET /developer-ai/coding-agent-insights ───
+              The four cards above are illustrative. This is the one measured detection
+              source in the tab, and it reports TWO independent facts that a single
+              "no data" would conflate: whether the OTLP metrics store answers at all,
+              and whether any coding agent is exporting into it.
+
+              "Reachable, none exporting" is the common real state here and it is
+              neither a broken integration nor a measurement of zero usage — it is an
+              instrumentation gap with an owner. All prose under the chips is the
+              backend's own `note`, rendered verbatim, because it is the part that
+              names the next action and distinguishes un-instrumented from unused. */}
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Icon name="signal" className="w-4 h-4 text-slate-400" />
+                  <span className="text-sm font-semibold text-slate-900">Coding Agent Telemetry Export</span>
+                </div>
+                <p className="text-xs text-slate-500 mt-1">
+                  PromQL over the CloudWatch OTLP metrics store — the source behind GenAI
+                  Observability &gt; Coding Agent Insights, and a different source from the
+                  CloudTrail reads elsewhere on this page.
+                </p>
+              </div>
+              {/* This panel's OWN provenance. A failed read gets a Pending badge, never a
+                  Live badge over an empty array. */}
+              {insights.kind === 'loading' ? (
+                <PendingDataBadge api="CloudWatch Coding Agent Insights (PromQL)" />
+              ) : insights.kind === 'unavailable' ? (
+                <PendingDataBadge api="GET /govern/developer-ai/coding-agent-insights — the read failed, so no metric name was probed" />
+              ) : (
+                <LiveDataBadge live={insights.live} source={insights.source} />
+              )}
+            </div>
+
+            {insights.kind === 'answered' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
+                {/* Axis 1: does the pipeline answer? */}
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                  <div className="text-[10px] uppercase tracking-wide text-slate-400 font-semibold">
+                    Telemetry pipeline
+                  </div>
+                  <div className="mt-1.5">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-help ${PIPELINE_CHIP[insights.pipeline].cls}`}
+                      title={PIPELINE_CHIP[insights.pipeline].title}
+                    >
+                      {PIPELINE_CHIP[insights.pipeline].text}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-1.5">
+                    Can the OTLP metrics store be queried at all?
+                  </div>
+                </div>
+                {/* Axis 2: is anything exporting into it? Independent of axis 1 — which
+                    is why they are two chips and not one status. */}
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                  <div className="text-[10px] uppercase tracking-wide text-slate-400 font-semibold">
+                    Exporting agents
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-help ${EXPORTER_CHIP[insights.exporters].cls}`}
+                      title={EXPORTER_CHIP[insights.exporters].title}
+                    >
+                      {EXPORTER_CHIP[insights.exporters].text}
+                    </span>
+                    {insights.exporters === 'observed' && (
+                      <span className="text-xs font-semibold text-slate-900">
+                        {insights.agents.length}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-1.5">
+                    Is any agent configured to export into it?
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* The backend's own prose. Re-wording it would lose both the distinction
+                and the remediation target. */}
+            {insights.kind === 'answered' && insights.note && (
+              <div className="mb-4 rounded-lg border border-slate-200/70 bg-slate-50/70 p-2.5 text-[10px] text-slate-600 flex items-start gap-1.5">
+                <Icon name="information-circle" className="w-3.5 h-3.5 text-slate-400 mt-px flex-shrink-0" />
+                <span>{insights.note}</span>
+              </div>
+            )}
+
+            {insights.kind === 'loading' ? (
+              <div className="text-center py-6 text-sm text-slate-400">Probing candidate metric names…</div>
+            ) : insights.kind === 'unavailable' ? (
+              /* Distinct from a measured empty result: nothing was probed, so no claim
+                 about export coverage can be made in either direction. */
+              <div className="text-center py-6">
+                <Icon name="exclamation-triangle" className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                <div className="text-sm font-medium text-slate-600">Export coverage unavailable</div>
+                <div className="text-[11px] text-slate-500 mt-1 max-w-md mx-auto">
+                  The insights endpoint did not answer, so no metric name was probed. This is
+                  not a finding of "no agents exporting" — it says nothing either way.
+                </div>
+              </div>
+            ) : insights.agents.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/50 p-4">
+                <div className="text-sm font-medium text-slate-700">
+                  {insights.pipeline === 'reachable'
+                    ? 'No coding agent is exporting telemetry'
+                    : 'Export coverage not determined'}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+                  {insights.pipeline === 'reachable'
+                    ? 'The store answered and no candidate metric returned a time series, so the pipeline works and nothing is wired into it. This is an instrumentation gap to close, not a measured zero — a tool in daily use that was never configured to export looks exactly like this.'
+                    : 'The store was not queried successfully, so neither adoption nor its absence can be reported from here. See the note above for what to fix.'}
+                </div>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {insights.agents.map(a => (
+                  <div key={a.agent} className="py-2.5 flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900">{a.agent}</div>
+                      <div
+                        className="text-[10px] text-slate-500 font-mono truncate cursor-help"
+                        title={a.metric_names.join(', ')}
+                      >
+                        {a.metric_names.join(', ')}
+                      </div>
+                    </div>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium shrink-0">
+                      {a.metric_count} metric{a.metric_count !== 1 ? 's' : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* ─── Grouped drill-down: GET …/coding-agent-insights/usage ───
+                A SEPARATE read with its own triple. A PromQL sum can match nothing
+                while agent detection above succeeds, and the reverse, so this is
+                badged on its own flag — never on the panel header's. */}
+            <div className="mt-4 pt-4 border-t border-slate-200">
+              <div className="flex items-start justify-between gap-3 mb-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">Token usage by team</div>
+                  <div className="text-[10px] text-slate-500 font-mono truncate">
+                    {agentUsage.kind === 'answered'
+                      ? `sum by (${agentUsage.groupBy}) of ${agentUsage.metric}`
+                      : 'sum by (@resource.team.id) of claude_code.token.usage'}
+                  </div>
+                </div>
+                {agentUsage.kind === 'loading' ? (
+                  <PendingDataBadge api="CloudWatch PromQL grouped sum" />
+                ) : agentUsage.kind === 'unavailable' ? (
+                  <PendingDataBadge api="GET /govern/developer-ai/coding-agent-insights/usage — the read failed, so no query ran" />
+                ) : (
+                  <LiveDataBadge live={agentUsage.live} source={agentUsage.source} />
+                )}
+              </div>
+
+              {agentUsage.kind === 'answered' && agentUsage.note && (
+                <div className="mb-3 rounded-lg border border-slate-200/70 bg-slate-50/70 p-2.5 text-[10px] text-slate-600 flex items-start gap-1.5">
+                  <Icon name="information-circle" className="w-3.5 h-3.5 text-slate-400 mt-px flex-shrink-0" />
+                  <span>{agentUsage.note}</span>
+                </div>
+              )}
+
+              {agentUsage.kind === 'loading' ? (
+                <div className="text-xs text-slate-400 py-3">Running grouped query…</div>
+              ) : agentUsage.kind === 'unavailable' ? (
+                <div className="text-[11px] text-slate-500 py-3">
+                  The grouped query did not run, so per-team attribution is unknown rather
+                  than empty.
+                </div>
+              ) : agentUsage.series.length === 0 ? (
+                <div className="text-[11px] text-slate-500 py-3">
+                  The query matched no time series, so there is nothing to attribute to a
+                  team. Note that organisational labels are OTel <em>resource</em>
+                  {' '}attributes: a bare <code className="font-mono">user.email</code> matches
+                  nothing even when telemetry is flowing.
+                </div>
+              ) : (() => {
+                const rows = agentUsage.series.map(s => ({
+                  label: seriesLabel(s, agentUsage.groupBy),
+                  value: seriesValue(s),
+                }));
+                // Reuses the page's existing bar helpers so an unmeasured sample
+                // renders as a dashed placeholder rather than a zero-width bar.
+                const max = maxMeasured(rows.map(r => r.value));
+                return (
+                  <div className="space-y-2.5 pt-1">
+                    {rows.map(r => {
+                      const width = barWidthPct(r.value, max);
+                      return (
+                        <div key={r.label}>
+                          <div className="flex items-center justify-between text-xs mb-1 gap-2">
+                            <span className="text-slate-600 truncate" title={r.label}>{r.label}</span>
+                            <span className="font-semibold text-slate-900 shrink-0">
+                              {r.value == null ? (
+                                <span
+                                  className="text-slate-300 cursor-help"
+                                  title="The series carried no sample value, so the total is unmeasured rather than zero."
+                                >
+                                  {NOT_MEASURED}
+                                </span>
+                              ) : formatTokens(r.value)}
+                            </span>
+                          </div>
+                          {width == null ? (
+                            <div
+                              className="h-2 rounded-full border border-dashed border-slate-300 bg-slate-100 cursor-help"
+                              title="No bar: this series has no measured value to scale."
+                            />
+                          ) : (
+                            <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
+                              <div className="h-full bg-blue-500 rounded-full" style={{ width }} />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
           </div>
 
           {/* Shadow Usage Alerts */}
@@ -2606,25 +3406,60 @@ export default function DevToolsGovernance() {
               {localAgentsLoading ? (
                 <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 animate-pulse">Scanning...</span>
               ) : (
-                <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-rose-100 text-rose-700">
-                  {localAgentsData?.total_found ?? 0} Found
-                </span>
+                /* `?? 0` rendered "0 Found" when the repository scan never answered —
+                   which on an ungoverned-agent counter reads as an all-clear.
+
+                   AND THE FIX WAS HALF A FIX: it closed the `localAgentsData == null` arm
+                   and left the `live: false` one, which is the arm the backend actually
+                   takes. `govern_developer_ai_service.py:3305` and `:3868` both return
+                   `LocalAgentDiscoveryResponse(live=False, source="…-unavailable",
+                   note="CloudTrail/CodeCommit access failed: …")` with every count on the
+                   model default of 0 (`models/govern_developer_ai.py:723-730`), and the
+                   merged response is `live = codecommit.live or cloudtrail.live` (`:3119`),
+                   so both scanners failing publishes a rose "0 Found" all-clear. The
+                   count is now gated on the flag and the rose colour goes with it —
+                   painting an unmeasured value is the same assertion by another means. */
+                localAgentsMeasured ? (
+                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-rose-100 text-rose-700">
+                    {localAgentsMeasured.total_found} Found
+                  </span>
+                ) : (
+                  <span
+                    className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-500"
+                    title={unmeasuredReason(
+                      devToolsReadState(localAgentsLoading, localAgentsData),
+                      localAgentsData,
+                      'local agent discovery',
+                    )}
+                  >
+                    {NOT_MEASURED} Not scanned
+                  </span>
+                )
               )}
             </div>
 
-            {/* Discovery Methods */}
+            {/* Discovery Methods.
+                THE SIX-ROW FALLBACK IS A PATTERN LIST, NOT A RESULT, and its `count: 0` is
+                a placeholder. Under an unmeasured read those six zeros rendered as "0
+                repos" per tool, which is six fabricated findings rather than one. The
+                patterns stay on screen — they say what the scanner looks for — but the
+                count renders as the em dash unless `live`. */}
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-4">
-              {(localAgentsData?.by_tool && localAgentsData.by_tool.length > 0
-                ? localAgentsData.by_tool
+              {/* ONE DECLARED ELEMENT TYPE for both arms. `(A[] | B[]).map(cb)` does not
+                  typecheck, and the usual escape is a cast — which would un-type `count`
+                  and defeat the whole point of widening it to `number | null`. */}
+              {((): Array<{ tool: string; file_pattern: string; count: number | null; icon: string }> =>
+                (localAgentsMeasured?.by_tool && localAgentsMeasured.by_tool.length > 0
+                ? localAgentsMeasured.by_tool
                 : [
-                    { tool: 'Claude Code', file_pattern: 'CLAUDE.md', count: 0, icon: 'CC' },
-                    { tool: 'GitHub Copilot', file_pattern: '.github/copilot-instructions.md', count: 0, icon: 'GH' },
-                    { tool: 'Cursor', file_pattern: '.cursor/rules/', count: 0, icon: 'C' },
-                    { tool: 'Kiro', file_pattern: '.kiro/steering/', count: 0, icon: 'K' },
-                    { tool: 'Q Desktop', file_pattern: '.aws/amazonq/', count: 0, icon: 'Q' },
-                    { tool: 'OpenAI Codex', file_pattern: 'AGENTS.md', count: 0, icon: 'OA' },
-                  ]
-              ).map(item => (
+                    { tool: 'Claude Code', file_pattern: 'CLAUDE.md', count: localAgentsMeasured ? 0 : null, icon: 'CC' },
+                    { tool: 'GitHub Copilot', file_pattern: '.github/copilot-instructions.md', count: localAgentsMeasured ? 0 : null, icon: 'GH' },
+                    { tool: 'Cursor', file_pattern: '.cursor/rules/', count: localAgentsMeasured ? 0 : null, icon: 'C' },
+                    { tool: 'Kiro', file_pattern: '.kiro/steering/', count: localAgentsMeasured ? 0 : null, icon: 'K' },
+                    { tool: 'Q Desktop', file_pattern: '.aws/amazonq/', count: localAgentsMeasured ? 0 : null, icon: 'Q' },
+                    { tool: 'OpenAI Codex', file_pattern: 'AGENTS.md', count: localAgentsMeasured ? 0 : null, icon: 'OA' },
+                  ])
+              )().map(item => (
                 <div key={item.file_pattern} className="p-3 rounded-lg bg-slate-50 border border-slate-200">
                   <div className="flex items-center gap-2 mb-2">
                     <div className="w-6 h-6 rounded bg-slate-200 flex items-center justify-center text-[10px] font-bold text-slate-600">
@@ -2633,8 +3468,8 @@ export default function DevToolsGovernance() {
                     <span className="text-xs font-medium text-slate-700">{item.tool}</span>
                   </div>
                   <div className="text-[10px] font-mono text-slate-500 truncate mb-1" title={item.file_pattern}>{item.file_pattern}</div>
-                  <div className={`text-lg font-bold ${item.count > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
-                    {item.count} <span className="text-[10px] font-normal text-slate-500">repos</span>
+                  <div className={`text-lg font-bold ${item.count != null && item.count > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+                    {item.count == null ? NOT_MEASURED : item.count} <span className="text-[10px] font-normal text-slate-500">repos</span>
                   </div>
                 </div>
               ))}
@@ -2644,11 +3479,25 @@ export default function DevToolsGovernance() {
             <div className="bg-slate-50 rounded-lg border border-slate-200 overflow-hidden">
               <div className="px-4 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-700">Ungoverned Local Agents</span>
-                {localAgentsData && (
+                {/* The severity census is three more numbers off the same read, so it takes
+                    the same gate. "0 critical, 0 high, 0 medium" beside a Demo badge is
+                    still three measurements nobody took. */}
+                {localAgentsMeasured ? (
                   <span className="text-[10px] text-slate-500">
-                    {localAgentsData.critical_count} critical, {localAgentsData.high_count} high, {localAgentsData.medium_count} medium
+                    {localAgentsMeasured.critical_count} critical, {localAgentsMeasured.high_count} high, {localAgentsMeasured.medium_count} medium
                   </span>
-                )}
+                ) : localAgentsData && !localAgentsLoading ? (
+                  <span
+                    className="text-[10px] text-slate-400 cursor-help"
+                    title={unmeasuredReason(
+                      devToolsReadState(localAgentsLoading, localAgentsData),
+                      localAgentsData,
+                      'local agent discovery',
+                    )}
+                  >
+                    {NOT_MEASURED} severity breakdown not measured
+                  </span>
+                ) : null}
               </div>
               <div className="divide-y divide-slate-200 max-h-64 overflow-y-auto">
                 {localAgentsLoading ? (
@@ -2699,8 +3548,16 @@ export default function DevToolsGovernance() {
                   ))
                 ) : (
                   <div className="px-4 py-8 text-center text-sm text-slate-500">
-                    {localAgentsData?.live === false
-                      ? 'CodeCommit not accessible — check AWS credentials'
+                    {/* "check AWS credentials" was a GUESS at the cause. The response says
+                        which call failed and why (`note="CodeCommit access failed: …"` /
+                        `"CloudTrail access failed: …"`), and the two have different
+                        remedies — so the server's sentence replaces the paraphrase. */}
+                    {localAgentsData != null && !localAgentsMeasured
+                      ? unmeasuredReason(
+                          devToolsReadState(localAgentsLoading, localAgentsData),
+                          localAgentsData,
+                          'repository scan',
+                        )
                       : 'No local agent configs found. Click "Scan All Repos" to search.'}
                   </div>
                 )}
@@ -2778,12 +3635,16 @@ export default function DevToolsGovernance() {
         <div className="space-y-6">
           {/* ─────────────────────── COST THRESHOLD ALERT BANNER ─────────────────────── */}
           {(() => {
-            if (costLoading || !costData) return null;
-            const periodDays = costData.period_days || 7;
+            // `costMeasured`, not `costData`. This banner can only ever APPEAR, never make
+            // an all-clear claim, so an unmeasured read was not publishing a falsehood
+            // here — but it was scanning empty arrays to decide, which is a verdict reached
+            // without evidence. Gated so the one read on this tab has one gate.
+            if (costLoading || !costMeasured) return null;
+            const periodDays = costMeasured.period_days || 7;
             const dailyThreshold = DAILY_COST_THRESHOLD_USD;
             const periodThreshold = dailyThreshold * periodDays;
-            const usersOverBudget = costData.by_user?.filter(u => u.estimated_cost_usd > periodThreshold) || [];
-            const toolsOverBudget = costData.by_tool?.filter(t => t.estimated_cost_usd > periodThreshold) || [];
+            const usersOverBudget = costMeasured.by_user?.filter(u => u.estimated_cost_usd > periodThreshold) || [];
+            const toolsOverBudget = costMeasured.by_tool?.filter(t => t.estimated_cost_usd > periodThreshold) || [];
             const totalOverspend = [
               ...usersOverBudget.map(u => u.estimated_cost_usd - periodThreshold),
               ...toolsOverBudget.map(t => t.estimated_cost_usd - periodThreshold),
@@ -2830,16 +3691,53 @@ export default function DevToolsGovernance() {
               <LiveDataBadge live={costData?.live === true} source={costData?.source || 'CloudTrail'} />
             </div>
 
-            {/* Live Stats Row */}
+            {/* THE DEGRADE REASON, ABOVE THE TILES RATHER THAN BELOW THEM.
+                `costData.note` was rendered only inside the Cost Summary card further down
+                the page (and nowhere at all on this row), so on the failure arm the most
+                prominent four figures on the tab carried no explanation while the
+                explanation existed in the payload. */}
+            {!costLoading && !costMeasured && (
+              <div className="mb-6 flex items-start gap-2 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-900">
+                <Icon name="information-circle" className="w-4 h-4 shrink-0 mt-px text-amber-500" />
+                <span>{unmeasuredReason(devToolsReadState(costLoading, costData), costData, 'cost attribution')}</span>
+              </div>
+            )}
+
+            {/* Live Stats Row.
+                ALL FOUR TILES ARE GATED ON `live`, NOT ON `costData` BEING PRESENT.
+                Measured 2026-11-20 at `govern_developer_ai_service.py:4784`: the failure
+                arm is `CostAttributionResponse(period_days=days, live=False,
+                source="unavailable", note=f"CloudTrail access failed: {e}")`, so
+                `total_requests` is 0, `total_estimated_cost_usd` is 0.0 and `by_tool` /
+                `by_user` are `[]` — all from the model defaults. The previous `costData ?`
+                guard let every one of those through: `$0.00`, `0`, `0`, `0`, under the
+                words "Real-Time Agentic Coding Intelligence".
+
+                `period_days` is the one field that stays honest on both arms, because that
+                constructor sets it explicitly from the request. It keeps rendering.
+
+                KNOWN COST OF GATING ON `live` ALONE, stated rather than hidden: the OTHER
+                non-live arm (`:4775`, `live=tokens.available`) has CloudTrail answering
+                while the Bedrock invocation-log read fails, so `total_requests` and the
+                two list lengths ARE measured there and now show as unmeasured. There is no
+                per-dimension census on this wire shape to tell the two arms apart — only
+                `source`, and keying four figures off a string is worse. Under-reporting a
+                real number is the safe direction; publishing a zero nobody measured is not.
+                Closing it properly means adding a census to the response (the shape
+                `AgentCorePostureResponse.categories_measured` already uses), not a
+                frontend heuristic. */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
               <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-4">
                 <div className="text-emerald-600 text-xs mb-1">Total Estimated Cost</div>
                 <div className="text-2xl font-bold text-slate-900">
                   {/* `|| '0.00'` used to turn a failed/absent fetch into a confident $0.00.
                       An absent total is unknown; only a measured 0 renders as $0.00. */}
-                  {costLoading ? '...' : formatUsd(costData?.total_estimated_cost_usd)}
+                  {costLoading ? '...' : formatUsd(costMeasured?.total_estimated_cost_usd)}
                 </div>
-                <div className="text-emerald-500 text-xs mt-1">Last {costData?.period_days || 7} days</div>
+                {/* `|| 7` asserted a 7-day window for a read that never answered. */}
+                <div className="text-emerald-500 text-xs mt-1">
+                  {costData ? `Last ${costData.period_days} days` : 'Window not measured'}
+                </div>
                 {/* Disclose what the server-side total excludes. The total is a sum over
                     priced models only; unpriced models contribute nothing, so the figure
                     is a floor, not a complete spend number. */}
@@ -2856,23 +3754,45 @@ export default function DevToolsGovernance() {
                   );
                 })()}
               </div>
+              {/* Every field on CostAttributionResponse is required, so `|| 0` only fired
+                  when `costData` itself was null — i.e. the CloudTrail read FAILED. These
+                  three then printed a confident "0" beside a Total Estimated Cost that had
+                  already been made honest with `formatUsd`. Same read, same verdict.
+
+                  AND THAT FIX STOPPED ONE STEP SHORT, which is the pattern this whole sweep
+                  is about: `costData ?` closes the fetch-failed arm and leaves the
+                  server-degraded arm, where the same three zeros arrive as model defaults
+                  under HTTP 200. The handle is `costMeasured` now, so there is no
+                  expression on this row that can reach a number without the flag.
+
+                  The "Detected via userAgent" pulse below also moved behind the gate: an
+                  animated emerald dot asserts a live feed on its own, independently of the
+                  figure above it. */}
               <div className="bg-amber-50 border border-amber-200 rounded-lg p-4">
                 <div className="text-amber-600 text-xs mb-1">Active Tools</div>
-                <div className="text-2xl font-bold text-slate-900">{costLoading ? '...' : costData?.by_tool?.length || 0}</div>
-                <div className="text-emerald-600 text-xs mt-1 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  Detected via userAgent
+                <div className="text-2xl font-bold text-slate-900">
+                  {costLoading ? '...' : costMeasured ? costMeasured.by_tool.length : NOT_MEASURED}
                 </div>
+                {costMeasured ? (
+                  <div className="text-emerald-600 text-xs mt-1 flex items-center gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                    Detected via userAgent
+                  </div>
+                ) : (
+                  <div className="text-slate-400 text-xs mt-1">userAgent detection not measured</div>
+                )}
               </div>
               <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
                 <div className="text-blue-600 text-xs mb-1">Active Users</div>
-                <div className="text-2xl font-bold text-slate-900">{costLoading ? '...' : costData?.by_user?.length || 0}</div>
+                <div className="text-2xl font-bold text-slate-900">
+                  {costLoading ? '...' : costMeasured ? costMeasured.by_user.length : NOT_MEASURED}
+                </div>
                 <div className="text-blue-500 text-xs mt-1">IAM principals</div>
               </div>
               <div className="bg-purple-50 border border-purple-200 rounded-lg p-4">
                 <div className="text-purple-600 text-xs mb-1">Total API Calls</div>
                 <div className="text-2xl font-bold text-slate-900">
-                  {costLoading ? '...' : (costData?.total_requests || 0).toLocaleString()}
+                  {costLoading ? '...' : costMeasured ? costMeasured.total_requests.toLocaleString() : NOT_MEASURED}
                 </div>
                 <div className="text-purple-500 text-xs mt-1">Bedrock InvokeModel</div>
               </div>
@@ -2889,15 +3809,15 @@ export default function DevToolsGovernance() {
                 <div className="space-y-2">
                   {costLoading ? (
                     <div className="text-xs text-slate-400 text-center py-4">Loading...</div>
-                  ) : costData?.by_tool && costData.by_tool.length > 0 ? (
+                  ) : costMeasured?.by_tool && costMeasured.by_tool.length > 0 ? (
                     // Scale hoisted out of the row loop: `Math.max(...)` inside `.map()`
                     // recomputed it per row, and the `|| [1]` fallback fabricated a
                     // denominator of 1. maxMeasured returns null when there is no
                     // positive scale, and barWidthPct guards the division.
                     (() => {
-                    const maxCost = maxMeasured(costData.by_tool.map(t => t.estimated_cost_usd));
-                    return costData.by_tool.map((tool, i) => {
-                      const periodDays = costData.period_days || 7;
+                    const maxCost = maxMeasured(costMeasured.by_tool.map(t => t.estimated_cost_usd));
+                    return costMeasured.by_tool.map((tool, i) => {
+                      const periodDays = costMeasured.period_days || 7;
                       const periodThreshold = DAILY_COST_THRESHOLD_USD * periodDays;
                       const isOverBudget = tool.estimated_cost_usd != null && tool.estimated_cost_usd > periodThreshold;
                       const overspend = isOverBudget ? tool.estimated_cost_usd - periodThreshold : 0;
@@ -2953,7 +3873,13 @@ export default function DevToolsGovernance() {
                     });
                     })()
                   ) : (
-                    <div className="text-xs text-slate-400 text-center py-4">No tool activity detected</div>
+                    /* "No tool activity detected" is a MEASURED NEGATIVE and was reached by
+                       an unmeasured read: on the failure arm `by_tool` is `[]`, so this
+                       asserted that no coding tool had called Bedrock. Same for the Users
+                       and Models lists below. */
+                    <div className="text-xs text-slate-400 text-center py-4">
+                      {costMeasured ? 'No tool activity detected' : `${NOT_MEASURED} tool activity not measured`}
+                    </div>
                   )}
                 </div>
               </div>
@@ -2967,12 +3893,12 @@ export default function DevToolsGovernance() {
                 <div className="space-y-2">
                   {costLoading ? (
                     <div className="text-xs text-slate-400 text-center py-4">Loading...</div>
-                  ) : costData?.by_user && costData.by_user.length > 0 ? (
+                  ) : costMeasured?.by_user && costMeasured.by_user.length > 0 ? (
                     // Scale hoisted; `|| [1]` fabricated denominator removed.
                     (() => {
-                    const maxCost = maxMeasured(costData.by_user.map(u => u.estimated_cost_usd));
-                    return costData.by_user.map((user, i) => {
-                      const periodDays = costData.period_days || 7;
+                    const maxCost = maxMeasured(costMeasured.by_user.map(u => u.estimated_cost_usd));
+                    return costMeasured.by_user.map((user, i) => {
+                      const periodDays = costMeasured.period_days || 7;
                       const periodThreshold = DAILY_COST_THRESHOLD_USD * periodDays;
                       const isOverBudget = user.estimated_cost_usd != null && user.estimated_cost_usd > periodThreshold;
                       const overspend = isOverBudget ? user.estimated_cost_usd - periodThreshold : 0;
@@ -3024,7 +3950,9 @@ export default function DevToolsGovernance() {
                     });
                     })()
                   ) : (
-                    <div className="text-xs text-slate-500 text-center py-4">No user activity detected</div>
+                    <div className="text-xs text-slate-500 text-center py-4">
+                      {costMeasured ? 'No user activity detected' : `${NOT_MEASURED} user activity not measured`}
+                    </div>
                   )}
                 </div>
               </div>
@@ -3038,7 +3966,7 @@ export default function DevToolsGovernance() {
                 <div className="space-y-2">
                   {costLoading ? (
                     <div className="text-xs text-slate-400 text-center py-4">Loading...</div>
-                  ) : costData?.by_model && costData.by_model.length > 0 ? (
+                  ) : costMeasured?.by_model && costMeasured.by_model.length > 0 ? (
                     // estimated_cost_usd is nullable here (no published per-1K rate, or no
                     // measured tokens). Verified against live data: the old code threw
                     // `TypeError: Cannot read properties of null (reading 'toFixed')` on the
@@ -3047,10 +3975,10 @@ export default function DevToolsGovernance() {
                     // 0-width bar that reads as "cheapest". When every row is unpriced,
                     // `Math.max` returned 0 and `null / 0` gave a NaN% width.
                     (() => {
-                    const maxCost = maxMeasured(costData.by_model.map(m => m.estimated_cost_usd));
-                    const unpriced = costData.by_model.filter(m => m.estimated_cost_usd == null).length;
+                    const maxCost = maxMeasured(costMeasured.by_model.map(m => m.estimated_cost_usd));
+                    const unpriced = costMeasured.by_model.filter(m => m.estimated_cost_usd == null).length;
                     return (<>
-                    {costData.by_model.map((model, i) => {
+                    {costMeasured.by_model.map((model, i) => {
                       const shortName = model.model.split('/').pop()?.replace(/v\d+:\d+$/, '').replace('us.anthropic.', '').replace('us.amazon.', '') || model.model;
                       const barWidth = barWidthPct(model.estimated_cost_usd, maxCost);
                       const tokenView = describeTokenPair(model.input_tokens, model.output_tokens);
@@ -3092,7 +4020,7 @@ export default function DevToolsGovernance() {
                       <div className="text-[10px] text-amber-700 pt-1 flex items-start gap-1.5">
                         <Icon name="exclamation-triangle" className="w-3 h-3 flex-shrink-0 mt-0.5" />
                         <span>
-                          {unpriced} of {costData.by_model.length} model{costData.by_model.length !== 1 ? 's' : ''} unpriced — excluded from the
+                          {unpriced} of {costMeasured.by_model.length} model{costMeasured.by_model.length !== 1 ? 's' : ''} unpriced — excluded from the
                           ranking and from the total above (unknown, not $0).
                         </span>
                       </div>
@@ -3100,7 +4028,9 @@ export default function DevToolsGovernance() {
                     </>);
                     })()
                   ) : (
-                    <div className="text-xs text-slate-400 text-center py-4">No model usage detected</div>
+                    <div className="text-xs text-slate-400 text-center py-4">
+                      {costMeasured ? 'No model usage detected' : `${NOT_MEASURED} model usage not measured`}
+                    </div>
                   )}
                 </div>
               </div>
@@ -3203,8 +4133,13 @@ export default function DevToolsGovernance() {
                 <div className="text-sm font-semibold text-slate-900">Daily Cost Trend</div>
                 {costData?.live ? <LiveDataBadge source="CloudTrail" /> : <MockDataBadge integration="CloudTrail" />}
               </div>
+              {/* THE SERIES IS READ THROUGH THE GATE, and the empty-state sentence now
+                  distinguishes its two causes. An unmeasured read sends `trend: []`, which
+                  drew a chart frame with a dollar-formatted Y axis and no series — a chart
+                  that renders nothing reads as "nothing happened", and "No trend data
+                  available" was ambiguous between that and a failed read. */}
               <ResponsiveContainer width="100%" height={240}>
-                <AreaChart data={costData?.trend?.map(t => ({
+                <AreaChart data={costMeasured?.trend?.map(t => ({
                   date: t.date.split('T')[0].slice(5), // MM-DD
                   cost: t.estimated_cost_usd,
                   requests: t.requests,
@@ -3216,15 +4151,21 @@ export default function DevToolsGovernance() {
                   <Area type="monotone" dataKey="cost" stroke="#10B981" fill="#10B981" fillOpacity={0.6} />
                 </AreaChart>
               </ResponsiveContainer>
-              {!costData?.trend?.length && !costLoading && (
-                <div className="text-xs text-slate-400 text-center py-8">No trend data available</div>
+              {!costMeasured?.trend?.length && !costLoading && (
+                <div className="text-xs text-slate-400 text-center py-8 max-w-md mx-auto">
+                  {costMeasured
+                    ? 'No daily cost datapoints in this window.'
+                    : unmeasuredReason(devToolsReadState(costLoading, costData), costData, 'cost attribution')}
+                </div>
               )}
             </div>
 
             {/* Cost Summary */}
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
               <div className="flex items-center justify-between mb-4">
-                <div className="text-sm font-semibold text-slate-900">Cost Summary (Last {costData?.period_days || 7} Days)</div>
+                <div className="text-sm font-semibold text-slate-900">
+                  {costData ? `Cost Summary (Last ${costData.period_days} Days)` : 'Cost Summary (window not measured)'}
+                </div>
                 {costData?.live ? <LiveDataBadge source="CloudTrail" /> : <MockDataBadge integration="CloudTrail" />}
               </div>
               <div className="space-y-3">
@@ -3236,8 +4177,12 @@ export default function DevToolsGovernance() {
                     </div>
                     <span className="text-sm font-bold text-emerald-700">
                       {/* An absent total is unknown, not $0.00. `?.toFixed(2) || '0.00'`
-                          used to present a failed fetch as a confident zero. */}
-                      {costLoading ? '...' : formatUsd(costData?.total_estimated_cost_usd)}
+                          used to present a failed fetch as a confident zero — and the
+                          `costData?` form that replaced it still presented a SERVER-degraded
+                          read as one, because `total_estimated_cost_usd` defaults to 0.0
+                          (`models/govern_developer_ai.py:1020`). Three figures on this card,
+                          one read, one gate. */}
+                      {costLoading ? '...' : formatUsd(costMeasured?.total_estimated_cost_usd)}
                     </span>
                   </div>
                   <div className="text-[10px] text-emerald-600 mt-1">
@@ -3257,7 +4202,8 @@ export default function DevToolsGovernance() {
                       <span className="text-xs font-medium text-blue-800">Total Requests</span>
                     </div>
                     <span className="text-sm font-bold text-blue-700">
-                      {costLoading ? '...' : (costData?.total_requests || 0).toLocaleString()}
+                      {/* `|| 0` turned a failed CloudTrail read into "0 requests". */}
+                      {costLoading ? '...' : costMeasured ? costMeasured.total_requests.toLocaleString() : NOT_MEASURED}
                     </span>
                   </div>
                   <div className="text-[10px] text-blue-600 mt-1">Bedrock InvokeModel calls</div>
@@ -3269,11 +4215,16 @@ export default function DevToolsGovernance() {
                       <span className="text-xs font-medium text-purple-800">Models Used</span>
                     </div>
                     <span className="text-sm font-bold text-purple-700">
-                      {costLoading ? '...' : costData?.by_model?.length || 0}
+                      {costLoading ? '...' : costMeasured ? costMeasured.by_model.length : NOT_MEASURED}
                     </span>
                   </div>
+                  {/* "No models detected" was the `||` fallback for an EMPTY join, which an
+                      unmeasured read produces as surely as a genuinely idle window — so a
+                      failed CloudTrail read asserted that no model had been called. */}
                   <div className="text-[10px] text-purple-600 mt-1">
-                    {costData?.by_model?.map(m => m.model.split('/').pop()?.replace(/v\d+:\d+$/, '').replace('us.anthropic.', '').replace('us.amazon.', '').slice(0, 20)).join(', ') || 'No models detected'}
+                    {costMeasured
+                      ? (costMeasured.by_model.map(m => m.model.split('/').pop()?.replace(/v\d+:\d+$/, '').replace('us.anthropic.', '').replace('us.amazon.', '').slice(0, 20)).join(', ') || 'No models detected')
+                      : 'Models in use not measured'}
                   </div>
                 </div>
               </div>
@@ -3342,12 +4293,12 @@ export default function DevToolsGovernance() {
               </div>
               {costLoading ? (
                 <div className="text-xs text-slate-400 text-center py-8">Loading...</div>
-              ) : costData?.by_user && costData.by_user.length > 0 ? (
+              ) : costMeasured?.by_user && costMeasured.by_user.length > 0 ? (
                 <>
                   <div className="space-y-3">
-                    {/* Spread before sort: `costData.by_user` is React state and
+                    {/* Spread before sort: `costMeasured.by_user` is React state and
                         `Array.prototype.sort` mutates in place. */}
-                    {[...costData.by_user]
+                    {[...costMeasured.by_user]
                       .sort((a, b) => b.estimated_cost_usd - a.estimated_cost_usd)
                       .slice(0, 5)
                       .map((user, i) => {
@@ -3397,14 +4348,18 @@ export default function DevToolsGovernance() {
                       })}
                   </div>
                   <div className="mt-4 pt-3 border-t border-slate-200 text-[10px] text-slate-400 leading-relaxed">
-                    Top 5 of {costData.by_user.length} principal{costData.by_user.length !== 1 ? 's' : ''} by
-                    measured cost over {costData.period_days} days. Principals are IAM identities, not people.
+                    Top 5 of {costMeasured.by_user.length} principal{costMeasured.by_user.length !== 1 ? 's' : ''} by
+                    measured cost over {costMeasured.period_days} days. Principals are IAM identities, not people.
                   </div>
                 </>
               ) : (
-                <div className="text-xs text-slate-500 text-center py-8">
-                  No principal-level cost activity measured
-                  {costData?.period_days ? ` in the last ${costData.period_days} days` : ''}.
+                /* "No principal-level cost activity measured" used the word MEASURED about
+                   a read that may not have run. The window clause made it worse: it named a
+                   period, which reads as "we looked over 7 days and found nothing". */
+                <div className="text-xs text-slate-500 text-center py-8 max-w-md mx-auto">
+                  {costMeasured
+                    ? `No principal-level cost activity measured in the last ${costMeasured.period_days} days.`
+                    : unmeasuredReason(devToolsReadState(costLoading, costData), costData, 'cost attribution')}
                 </div>
               )}
             </div>
@@ -3413,12 +4368,16 @@ export default function DevToolsGovernance() {
                 WAS: hardcoded `412 / 746`, `623 / 746`, `4.2`, `12.4K`, `+18%` MoM
                 and `92%` Retention, with literal `style={{ width: '55%' }}` bars —
                 and NO badge at all. Every one of those numbers was invented: the
-                only user-roster source (`/developer-ai/users`) returns
-                `live: false` with zero users, so there was never a real 746
+                only user-roster source (`/developer-ai/users`) supplies no
                 denominator to divide by.
                 Kept: the three metrics that have a real numerator AND a real
                 denominator. Dropped: DAU/WAU, sessions and retention — a ratio
-                with a fabricated denominator is still fabricated. */}
+                with a fabricated denominator is still fabricated.
+
+                That roster claim used to live only in this comment. It is now an
+                actual read, rendered by the Developer Roster panel below, so the
+                denominator's state is whatever the route reports rather than what
+                this comment asserts. */}
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
               <div className="flex items-center justify-between mb-4">
                 <div className="text-sm font-semibold text-slate-900">Adoption & Engagement</div>
@@ -3426,24 +4385,44 @@ export default function DevToolsGovernance() {
               </div>
               {costLoading ? (
                 <div className="text-xs text-slate-400 text-center py-8">Loading...</div>
-              ) : costData == null ? (
-                <div className="text-xs text-slate-500 text-center py-8">
-                  Adoption metrics unavailable — the cost-attribution source did not respond.
+              ) : costMeasured == null ? (
+                /* `costData == null` covered only the fetch-failed arm. On the
+                   server-degraded arm `by_user` and `trend` arrive as `[]` and
+                   `period_days` as the requested window, so this panel published
+                   "Distinct principals (7d): 0", "0 / 0" and "0 / 7" with two 0%-filled
+                   tracks — four adoption measurements from a read that measured nothing.
+                   The reason is now the server's own. */
+                <div className="text-xs text-slate-500 text-center py-8 max-w-xl mx-auto">
+                  {unmeasuredReason(devToolsReadState(costLoading, costData), costData, 'cost attribution')}
                 </div>
               ) : (() => {
-                const periodDays = costData.period_days;
+                const periodDays = costMeasured.period_days;
                 // Distinct principals actually observed. `== null` is not needed
                 // here: by_user is a non-nullable array in the DTO, and an empty
                 // array is a measured zero, not an unmeasured value.
-                const principals = new Set(costData.by_user.map(u => u.user)).size;
+                const principals = new Set(costMeasured.by_user.map(u => u.user)).size;
                 // CloudTrail events and invocation-log records are counted
                 // independently (the payload's own `note` says so), so a principal
                 // can legitimately have tokens but 0 attributed requests. This
                 // surfaces that split rather than hiding it.
-                const withRequests = costData.by_user.filter(u => u.requests > 0).length;
-                const activeDays = costData.trend.length;
-                const requestShare = barWidthPct(withRequests, principals || null);
-                const activeDayShare = barWidthPct(activeDays, periodDays || null);
+                const withRequests = costMeasured.by_user.filter(u => u.requests > 0).length;
+                const activeDays = costMeasured.trend.length;
+                // THE "NO BAR" BRANCHES BELOW WERE UNREACHABLE, and the two dashed tracks
+                // they render had never appeared on screen.
+                //
+                // `barWidthPct` returns `null` only when the VALUE is nullish
+                // (`barWidthPct` at the top of this file, first line of the body); when the
+                // value is fine and the MAX is null it returns `'0%'`, which is correct for
+                // a measured row with no scale. But `withRequests` and `activeDays` are
+                // `Array.length` — never nullish — so `requestShare` and `activeDayShare`
+                // could never be null, and a zero denominator rendered a real, 0%-filled
+                // blue/emerald track instead of the "nothing to scale against" track. A
+                // 0%-filled bar reads as a measured zero share.
+                //
+                // So the denominator is tested HERE, where it is known, rather than being
+                // laundered through a helper whose null contract is about the numerator.
+                const requestShare = principals > 0 ? barWidthPct(withRequests, principals) : null;
+                const activeDayShare = periodDays > 0 ? barWidthPct(activeDays, periodDays) : null;
                 return (
                   <div className="space-y-4">
                     <div>
@@ -3510,7 +4489,7 @@ export default function DevToolsGovernance() {
                         {
                           label: 'Daily / weekly active users',
                           reason:
-                            'Not measured. The daily trend carries request and cost totals but no identity dimension, so distinct users per day cannot be recovered. There is also no workforce denominator: the user-roster endpoint reports live: false with zero users.',
+                            'Not measured. The daily trend carries request and cost totals but no identity dimension, so distinct users per day cannot be recovered. A workforce denominator would have to come from the roster endpoint — see the Developer Roster panel below for what it currently reports.',
                         },
                         {
                           label: 'Avg sessions / day',
@@ -3543,6 +4522,286 @@ export default function DevToolsGovernance() {
                       ))}
                     </div>
                   </div>
+                );
+              })()}
+            </div>
+          </div>
+
+          {/* ─────────────────────── ROSTER & AGENTIC ACTIVITY ─────────────────────── */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* ─── Developer Roster — GET /developer-ai/users ───
+                The Adoption panel above documents this route as the only user-roster
+                source and then never called it, so the claim "it reports live: false
+                with zero users" was an assertion in a comment. It is now a read, and
+                it renders whatever the route actually says.
+
+                Critically: `total_count: 0` under `live: false` is an unconfigured
+                OTel export, NOT a measured workforce of zero. Rendering it as a
+                population would manufacture the denominator this page correctly
+                refuses to invent. */}
+            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
+              <div className="flex items-start justify-between gap-3 mb-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <Icon name="user-group" className="w-4 h-4 text-slate-400" />
+                    <span className="text-sm font-semibold text-slate-900">Developer Roster</span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    The only workforce-roster source in this slice. Every adoption ratio on
+                    this page needs its denominator.
+                  </p>
+                </div>
+                {rosterRead == null ? (
+                  <PendingDataBadge api="CloudWatch OTel user discovery" />
+                ) : !rosterRead.ok ? (
+                  <PendingDataBadge api="GET /govern/developer-ai/users — the read failed, so no roster was discovered" />
+                ) : (
+                  <LiveDataBadge live={rosterRead.payload.live === true} source={rosterRead.payload.source} />
+                )}
+              </div>
+
+              {/* The route's own prose. It names the remediation (configure OTel export). */}
+              {rosterRead?.ok && rosterRead.payload.note && (
+                <div className="mb-4 rounded-lg border border-slate-200/70 bg-slate-50/70 p-2.5 text-[10px] text-slate-600 flex items-start gap-1.5">
+                  <Icon name="information-circle" className="w-3.5 h-3.5 text-slate-400 mt-px flex-shrink-0" />
+                  <span>{rosterRead.payload.note}</span>
+                </div>
+              )}
+
+              {rosterRead == null ? (
+                <div className="text-center py-6 text-sm text-slate-400">Discovering developers…</div>
+              ) : !rosterRead.ok ? (
+                <div className="text-center py-6">
+                  <Icon name="exclamation-triangle" className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                  <div className="text-sm font-medium text-slate-600">Roster unavailable</div>
+                  <div className="text-[11px] text-slate-500 mt-1 max-w-sm mx-auto">
+                    The roster endpoint did not answer. No roster was discovered, which is
+                    not the same as a roster of nobody.
+                  </div>
+                </div>
+              ) : rosterRead.payload.live !== true ? (
+                /* The state the Adoption panel's comment described. Now measured rather
+                   than asserted — and deliberately NOT rendered as "0 developers". */
+                <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/50 p-4">
+                  <div className="text-sm font-medium text-slate-700">No roster measured</div>
+                  <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+                    The route returned <code className="font-mono">live: false</code> from{' '}
+                    <span className="font-mono">{rosterRead.payload.source}</span>, so no
+                    identity was discovered. There is no workforce population behind this,
+                    so no adoption, DAU/WAU or seat-coverage percentage on this page has a
+                    real denominator — which is why none is shown.
+                  </div>
+                  <div className="mt-3 flex items-center gap-2 text-[11px] text-slate-400">
+                    <Icon name="information-circle" className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Not a measured zero: an unconfigured OTel export and a workforce that
+                      uses no AI tooling produce this identical response.
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-3 gap-3 mb-4">
+                    {[
+                      { label: 'Discovered', value: rosterRead.payload.total_count, cls: 'text-slate-900' },
+                      { label: 'Approved', value: rosterRead.payload.approved_count, cls: 'text-emerald-600' },
+                      { label: 'Unapproved', value: rosterRead.payload.unapproved_count, cls: 'text-amber-600' },
+                    ].map(t => (
+                      <div key={t.label} className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className={`text-xl font-bold ${t.cls}`}>{t.value.toLocaleString()}</div>
+                        <div className="text-[10px] text-slate-600 mt-0.5">{t.label}</div>
+                      </div>
+                    ))}
+                  </div>
+                  {rosterRead.payload.users.length === 0 ? (
+                    /* Reached only when the route reported live, so this is a measured
+                       empty roster rather than an absent one. */
+                    <div className="text-[11px] text-slate-500 py-2">
+                      The roster read reported live and returned no identities — a measured
+                      zero for this window.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
+                      {rosterRead.payload.users.slice(0, 25).map(u => (
+                        <div key={`${u.user_id}-${u.tool}`} className="py-2 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-slate-900 truncate" title={u.email || u.user_id}>
+                              {u.email || u.user_id}
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate">
+                              {u.tool}
+                              {u.team_id ? ` · ${u.team_id}` : ''}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-[10px] text-slate-500" title={usdTitle(u.total_cost_usd, u.email || u.user_id)}>
+                              {formatUsd(u.total_cost_usd)}
+                            </span>
+                            <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded uppercase ${
+                              u.approved ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
+                            }`}>
+                              {u.approved ? 'approved' : 'unapproved'}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                      {rosterRead.payload.users.length > 25 && (
+                        <div className="pt-2 text-[10px] text-slate-400">
+                          Showing 25 of {rosterRead.payload.users.length} discovered identities.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* ─── Agentic Coding Activity — GET /developer-ai/agentic-coding ───
+                The autonomous half of the picture: tasks, commits and PRs made by
+                agents, plus the governance risk those actions carry.
+
+                The honesty problem this panel exists to handle: the route emits every
+                counter as 0 even when its own `note` says the underlying signal is
+                structurally invisible. When `live` is false, commits, PRs and autonomy
+                level are not in CloudTrail at all — so the counters are rendered as
+                unmeasured em-dashes, and no "low risk" or "compliant" verdict is
+                shown. A green risk badge over an unmeasured 0 is the exact false
+                all-clear to avoid. */}
+            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
+              {(() => {
+                const a = agenticRead?.ok ? agenticRead.payload : null;
+                // `=== true`, not truthiness: an omitted flag is not a claim of measurement.
+                const measured = a?.live === true;
+                const reason = a
+                  ? `Reported as 0 by ${a.source}, but unmeasured — see the note above. Unknown, not zero.`
+                  : 'Not measured.';
+                return (
+                  <>
+                    <div className="flex items-start justify-between gap-3 mb-4">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <Icon name="cpu-chip" className="w-4 h-4 text-slate-400" />
+                          <span className="text-sm font-semibold text-slate-900">
+                            Agentic Coding Activity
+                          </span>
+                          {a?.period && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
+                              {a.period}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 mt-1">
+                          What autonomous agents did on their own — and whether those actions
+                          were reviewed.
+                        </p>
+                      </div>
+                      {agenticRead == null ? (
+                        <PendingDataBadge api="Agentic coding telemetry" />
+                      ) : !agenticRead.ok ? (
+                        <PendingDataBadge api="GET /govern/developer-ai/agentic-coding — the read failed, so nothing was scanned" />
+                      ) : (
+                        <LiveDataBadge live={measured} source={a?.source || 'cloudwatch-otel'} />
+                      )}
+                    </div>
+
+                    {a?.note && (
+                      <div className="mb-4 rounded-lg border border-slate-200/70 bg-slate-50/70 p-2.5 text-[10px] text-slate-600 flex items-start gap-1.5">
+                        <Icon name="information-circle" className="w-3.5 h-3.5 text-slate-400 mt-px flex-shrink-0" />
+                        <span>{a.note}</span>
+                      </div>
+                    )}
+
+                    {agenticRead == null ? (
+                      <div className="text-center py-6 text-sm text-slate-400">Loading agentic telemetry…</div>
+                    ) : !agenticRead.ok || a == null ? (
+                      <div className="text-center py-6">
+                        <Icon name="exclamation-triangle" className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                        <div className="text-sm font-medium text-slate-600">Agentic activity unavailable</div>
+                        <div className="text-[11px] text-slate-500 mt-1 max-w-sm mx-auto">
+                          The endpoint did not answer, so no autonomous activity was scanned.
+                          Commits or PRs made by agents in this window would be unreported
+                          either way.
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+                          {[
+                            { label: 'Tasks', value: a.total_tasks },
+                            { label: 'Commits', value: a.total_commits },
+                            { label: 'PRs opened', value: a.total_prs },
+                            { label: 'Repos', value: a.unique_repos },
+                          ].map(t => (
+                            <div key={t.label} className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                              <div className="text-xl font-bold text-slate-900">
+                                {measured ? t.value.toLocaleString() : (
+                                  <span className="text-slate-300 cursor-help" title={reason}>{NOT_MEASURED}</span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-600 mt-0.5">{t.label}</div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Governance verdict, or an explicit refusal to issue one. */}
+                        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                          <div className="flex items-center justify-between gap-2 mb-2">
+                            <span className="text-xs font-semibold text-slate-900">Governance risk</span>
+                            {measured ? (
+                              <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded uppercase ${
+                                a.governance_risk.risk_level === 'critical' ? 'bg-rose-100 text-rose-700'
+                                  : a.governance_risk.risk_level === 'high' ? 'bg-orange-100 text-orange-700'
+                                    : a.governance_risk.risk_level === 'medium' ? 'bg-amber-100 text-amber-700'
+                                      : 'bg-emerald-100 text-emerald-700'
+                              }`}>
+                                {a.governance_risk.risk_level} · {a.governance_risk.risk_score.toFixed(0)}
+                              </span>
+                            ) : (
+                              /* No green "low" badge here. The score is 0 because the
+                                 signal is absent, not because the fleet is clean. */
+                              <span
+                                className="text-[9px] font-semibold px-1.5 py-0.5 rounded uppercase bg-slate-200 text-slate-600 cursor-help"
+                                title="No verdict issued. The risk score is emitted as 0 because the underlying actions are not visible in this source — that is unmeasured, not compliant."
+                              >
+                                not measured
+                              </span>
+                            )}
+                          </div>
+                          <div className="space-y-1.5">
+                            {[
+                              { label: 'Commits without review', value: a.governance_risk.unapproved_commits },
+                              { label: 'PRs opened without approval', value: a.governance_risk.unapproved_prs_created },
+                              { label: 'Sensitive file changes', value: a.governance_risk.sensitive_file_changes },
+                              { label: 'Full autonomy on prod repos', value: a.governance_risk.high_autonomy_on_prod_repos },
+                            ].map(r => (
+                              <div key={r.label} className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="text-slate-600 truncate">{r.label}</span>
+                                {measured ? (
+                                  <span className={`font-semibold shrink-0 ${r.value > 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+                                    {r.value.toLocaleString()}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-300 shrink-0 cursor-help" title={reason}>
+                                    {NOT_MEASURED}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                          {measured && a.governance_risk.top_risks.length > 0 && (
+                            <ul className="mt-2.5 pt-2.5 border-t border-slate-200 space-y-1">
+                              {a.governance_risk.top_risks.map(r => (
+                                <li key={r} className="text-[10px] text-slate-600 flex items-start gap-1.5">
+                                  <Icon name="exclamation-triangle" className="w-3 h-3 text-amber-500 mt-px shrink-0" />
+                                  <span>{r}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </>
                 );
               })()}
             </div>
@@ -3757,9 +5016,13 @@ export default function DevToolsGovernance() {
                   </>
                 ) : killswitchStatus?.disabled ? (
                   <>
+                    {/* Honesty: this said "Harness Operations Disabled". The kill switch
+                        writes one DynamoDB row and makes the harness inventory read
+                        (GET /govern/aidlc/harnesses) return an empty list. No operation is
+                        disabled by it, so name the thing it really suppresses. */}
                     <div className="w-3 h-3 rounded-full bg-rose-500 animate-pulse" />
                     <div>
-                      <span className="text-sm font-semibold text-rose-800">Harness Operations Disabled</span>
+                      <span className="text-sm font-semibold text-rose-800">Harness Discovery Suppressed</span>
                       <span className="mx-2 text-rose-400">|</span>
                       <span className="text-xs text-rose-600">
                         Source: {killswitchStatus.source === 'env_var' ? 'Environment Variable' :
@@ -3776,9 +5039,15 @@ export default function DevToolsGovernance() {
                   </>
                 ) : (
                   <>
+                    {/* Honesty: the sub-label read "All governance controls active", which
+                        nothing supports. This banner reflects exactly one flag: the harness
+                        discovery kill switch. `require_harness_enabled`, the decorator that
+                        would return 503 on other routes, is applied to zero routes, so no
+                        other control is gated by this state. Describe the flag, not a
+                        fleet-wide posture. */}
                     <div className="w-3 h-3 rounded-full bg-emerald-500" />
-                    <span className="text-sm font-semibold text-emerald-800">Harness Operations Enabled</span>
-                    <span className="text-xs text-emerald-600 ml-2">All governance controls active</span>
+                    <span className="text-sm font-semibold text-emerald-800">Harness Discovery Enabled</span>
+                    <span className="text-xs text-emerald-600 ml-2">Kill switch not engaged: the harness inventory read returns results</span>
                   </>
                 )}
               </div>
@@ -3793,7 +5062,16 @@ export default function DevToolsGovernance() {
                     </span>
                   </div>
                 )}
-                {/* Emergency disable button (only for admins, only when enabled, only when DynamoDB can be toggled) */}
+                {/* Emergency disable button, shown only when DynamoDB is the source that can
+                    be toggled.
+
+                    THIS COMMENT USED TO SAY "only for admins" AND NOTHING MADE THAT TRUE.
+                    `POST /govern/aidlc/killswitch` has always been `require_role(Role.ADMIN)`
+                    server-side, but the control was offered to every role and the 403 was
+                    the first a read-only user heard of it — the comment described an
+                    intention, not the code, which is exactly the shape this repo keeps
+                    getting caught by. It is true now: the toggle below carries
+                    `adminBlocked`. */}
                 {!killswitchLoading && !killswitchStatus?.env_var_active && !killswitchStatus?.sentinel_file_active && (
                   <details className="relative">
                     <summary className={`cursor-pointer px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
@@ -3805,13 +5083,19 @@ export default function DevToolsGovernance() {
                       {killswitchStatus?.disabled ? 'Re-enable Harnesses' : 'Emergency Disable'}
                     </summary>
                     <div className="absolute right-0 top-full mt-2 w-80 p-4 bg-white rounded-xl shadow-xl border border-slate-200 z-50">
+                      {/* Honesty: this promised to "immediately disable all AI harness
+                          operations" (and, on the way back, that "governance controls will
+                          resume"). The switch does neither. It writes one DynamoDB row that
+                          makes a single read-only endpoint return an empty list; it stops no
+                          agent, session or invocation, and gates no other route. Tell the
+                          operator exactly what the button does before they click it. */}
                       <div className="text-sm font-semibold text-slate-900 mb-2">
-                        {killswitchStatus?.disabled ? 'Re-enable Harness Operations' : 'Disable All Harness Operations'}
+                        {killswitchStatus?.disabled ? 'Restore Harness Discovery' : 'Suppress Harness Discovery'}
                       </div>
                       <p className="text-xs text-slate-600 mb-3">
                         {killswitchStatus?.disabled
-                          ? 'This will re-enable all AI harness operations. Harness discovery and governance controls will resume.'
-                          : 'This will immediately disable all AI harness operations. Use this for governance emergencies only.'}
+                          ? 'This restores harness discovery: the inventory read (GET /govern/aidlc/harnesses) returns results again. No agent, session or invocation is started or stopped by it.'
+                          : 'This suppresses harness discovery only: while the flag is set, the inventory read (GET /govern/aidlc/harnesses) returns an empty list. It does not stop any running agent, session or invocation.'}
                       </p>
                       <input
                         type="text"
@@ -3820,11 +5104,22 @@ export default function DevToolsGovernance() {
                         onChange={(e) => setKillswitchReason(e.target.value)}
                         className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg mb-3 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
+                      {/* The blocker inside the popover, not only on the button: this panel
+                          IS the explanation surface for the act, and the page banner behind
+                          it is not what the operator is looking at. A `div`, not a `<p>`. */}
+                      {adminGate.reason && (
+                        <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-2 text-[10px] text-amber-900 flex items-start gap-1.5">
+                          <Icon name="lock-closed" className="w-3.5 h-3.5 mt-px flex-shrink-0" />
+                          <span>{adminGate.reason}</span>
+                        </div>
+                      )}
                       <div className="flex gap-2">
                         <button
                           onClick={handleKillswitchToggle}
-                          disabled={killswitchToggling}
-                          className={`flex-1 px-3 py-2 rounded-lg text-xs font-semibold text-white transition-colors ${
+                          // ADMIN, and the in-flight guard is kept as the other conjunct.
+                          disabled={killswitchToggling || adminBlocked}
+                          title={adminGate.reason ?? undefined}
+                          className={`flex-1 px-3 py-2 rounded-lg text-xs font-semibold text-white transition-colors disabled:cursor-not-allowed ${
                             killswitchStatus?.disabled
                               ? 'bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400'
                               : 'bg-rose-600 hover:bg-rose-700 disabled:bg-rose-400'
@@ -3896,8 +5191,25 @@ export default function DevToolsGovernance() {
                   ) : null;
                 })()}
                 <div className="text-right">
-                  <div className="text-lg font-bold text-slate-900">{aidlcLoading ? '...' : aidlcHarnesses?.total_users || 0}</div>
-                  <div className="text-[10px] text-slate-500">active users</div>
+                  {/* `|| 0` published "0 active users" for a harness read that failed, and
+                      the `aidlcHarnesses ?` form that replaced it still does on the
+                      server-degraded arm: `govern_aidlc_service.py:574` returns
+                      `AidlcHarnessResponse(..., total_users=0, live=False,
+                      source=f"killswitch:{status.source.value}")` when the AI-DLC kill
+                      switch is engaged, so a DELIBERATELY SUSPENDED read published "0
+                      active users" — which on a harness-adoption counter reads as "nobody
+                      is using these tools". */}
+                  <div className="text-lg font-bold text-slate-900">
+                    {aidlcLoading ? '...' : harnessesMeasured ? harnessesMeasured.total_users : NOT_MEASURED}
+                  </div>
+                  <div
+                    className="text-[10px] text-slate-500"
+                    title={harnessesMeasured ? undefined : unmeasuredReason(
+                      devToolsReadState(aidlcLoading, aidlcHarnesses), aidlcHarnesses, 'harness discovery',
+                    )}
+                  >
+                    {!aidlcLoading && !harnessesMeasured ? 'active users not measured' : 'active users'}
+                  </div>
                 </div>
               </div>
             </div>
@@ -4143,7 +5455,20 @@ export default function DevToolsGovernance() {
                 <p className="text-xs text-slate-500 mt-1">Tiered tool access governance per harness type (READ_ONLY / READ_WRITE / FULL)</p>
               </div>
               <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-500">{harnessPolicies?.total || 0} policies</span>
+                {/* `|| 0` read as "no policies exist" when the Policy Engine never answered,
+                    and `harnessPolicies ?` still does whenever it answers `live: false`:
+                    `HarnessPolicyListResponse.total` is a required non-nullable number
+                    beside its own `live` flag, so a degrade publishes `0` here while the
+                    badge two lines up correctly degrades to Demo. "0 policies" on a tiered
+                    tool-access control is the most load-bearing zero on this tab. */}
+                <span
+                  className="text-xs text-slate-500"
+                  title={harnessPoliciesMeasured ? undefined : (harnessPolicies?.note ?? undefined)}
+                >
+                  {harnessPoliciesMeasured
+                    ? `${harnessPoliciesMeasured.total} policies`
+                    : `${NOT_MEASURED} policy count not measured`}
+                </span>
               </div>
             </div>
 
@@ -4266,7 +5591,12 @@ export default function DevToolsGovernance() {
                               setSelectedHarnessPolicy(policy);
                               setHarnessPolicyEditing(true);
                             }}
-                            className="text-xs text-indigo-600 hover:text-indigo-700 font-medium"
+                            // Opening the drawer writes nothing, but its only purpose is the
+                            // ADMIN `PUT`, so a viewer is not walked into a form whose save
+                            // is dead.
+                            disabled={adminBlocked}
+                            title={adminGate.reason ?? undefined}
+                            className="text-xs text-indigo-600 hover:text-indigo-700 font-medium disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-indigo-600"
                           >
                             Edit
                           </button>
@@ -4418,6 +5748,16 @@ export default function DevToolsGovernance() {
                   </label>
                 </div>
 
+                {/* WHY THE TICKS ARE DEAD, at OPERATOR and not at ADMIN. Separate from the
+                    kill switch's notice on purpose: an operator sees nothing here and the
+                    admin notice above, which is the whole point of two gates. */}
+                {operatorGate.reason && (
+                  <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
+                    <Icon name="lock-closed" className="w-4 h-4 mt-px flex-shrink-0" />
+                    <span>{operatorGate.reason}</span>
+                  </div>
+                )}
+
                 {/* Findings Table */}
                 <div className="overflow-x-auto">
                   <table className="w-full text-[12px]">
@@ -4496,9 +5836,13 @@ export default function DevToolsGovernance() {
                                 {!f.resolved && (
                                   <button
                                     onClick={() => handleResolveDriftFinding(f.finding_id)}
-                                    disabled={driftResolving === f.finding_id}
-                                    className="p-1 rounded hover:bg-emerald-100 text-slate-400 hover:text-emerald-600 transition-colors disabled:opacity-50"
-                                    title="Mark as resolved"
+                                    // OPERATOR, NOT ADMIN. This is the one act on the page an
+                                    // operator is entitled to, so it must not inherit the
+                                    // kill switch's level. The per-row in-flight guard stays
+                                    // as the other conjunct.
+                                    disabled={driftResolving === f.finding_id || operatorBlocked}
+                                    className="p-1 rounded hover:bg-emerald-100 text-slate-400 hover:text-emerald-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-400"
+                                    title={operatorGate.reason ?? 'Mark as resolved'}
                                   >
                                     <Icon name="check" className="w-3.5 h-3.5" />
                                   </button>
@@ -4654,6 +5998,15 @@ export default function DevToolsGovernance() {
                   </div>
                 </div>
 
+                {/* Said inside the drawer as well: it is an overlay, so the page banner is
+                    not visible behind it and a dead Save would be unexplained. */}
+                {adminGate.reason && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
+                    <Icon name="lock-closed" className="w-4 h-4 mt-px flex-shrink-0" />
+                    <span>{adminGate.reason}</span>
+                  </div>
+                )}
+
                 {/* Actions */}
                 <div className="flex gap-3 pt-4 border-t border-slate-200">
                   <button
@@ -4673,8 +6026,10 @@ export default function DevToolsGovernance() {
                       require_human_approval: selectedHarnessPolicy.require_human_approval,
                       enabled: selectedHarnessPolicy.enabled,
                     })}
-                    disabled={harnessPolicySaving}
-                    className="flex-1 px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors disabled:opacity-50"
+                    // ADMIN, with the in-flight guard kept as the other conjunct.
+                    disabled={harnessPolicySaving || adminBlocked}
+                    title={adminGate.reason ?? undefined}
+                    className="flex-1 px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-indigo-600"
                   >
                     {harnessPolicySaving ? 'Saving...' : 'Save Changes'}
                   </button>
@@ -5122,8 +6477,22 @@ export default function DevToolsGovernance() {
                 </div>
                 <p className="text-xs text-slate-500 mt-1">Tool capabilities and restrictions per backend provider</p>
               </div>
-              <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-100 text-indigo-700">
-                {backendLoading ? '...' : `${backendComparison?.backends.length || 0} backends`}
+              {/* `|| 0` printed "0 backends" directly above a table that was still
+                  rendering the static reference set below — the header contradicted the
+                  rows. When the read did not answer, say that instead of counting zero. */}
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                  backendLoading || backendComparison ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-500'
+                }`}
+                title={!backendLoading && !backendComparison
+                  ? 'The backend-capability read did not answer. The table below is the static reference set, not a measurement of this estate.'
+                  : undefined}
+              >
+                {backendLoading
+                  ? '...'
+                  : backendComparison
+                    ? `${backendComparison.backends.length} backends`
+                    : 'reference set — not measured'}
               </span>
             </div>
 
@@ -5574,8 +6943,37 @@ export default function DevToolsGovernance() {
             )}
           </div>
 
+          {/* MODELLED, NOT MAPPED — replaces the four tiles entirely rather than zeroing them.
+              A framework with no control mappings returns all-zero counts, and the tiles below
+              would draw that as a RED 0% dial, "0 of 0 controls", and a "Coverage Gaps: 0"
+              tile reading as "no gaps" when in truth nothing is mapped at all. Every one of
+              those asserts a measured compliance failure over an estate that was never
+              assessed. Same reasoning as `Percent`'s "no denominator" arm in
+              operations/OpsCompliance.tsx; this surface had no equivalent guard. */}
+          {frameworkCoverage && frameworkCoverage.mapped === false && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-5">
+              <div className="flex items-start gap-3">
+                <Icon name="information-circle" className="w-5 h-5 text-slate-400 flex-shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Modelled, not mapped — no coverage is claimed
+                  </h3>
+                  <p className="text-[12px] text-slate-600 mt-1 leading-relaxed">
+                    {frameworkCoverage.unmapped_reason
+                      || 'AVA holds no control mappings for this framework, so there is nothing to measure coverage over.'}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-2 leading-relaxed">
+                    No percentage is shown because there is no denominator. This is not a 0%
+                    result: AVA does not assess this framework, and the absence of a crosswalk
+                    is deliberate rather than a gap in collection.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Coverage Overview */}
-          {frameworkCoverage && (
+          {frameworkCoverage && frameworkCoverage.mapped !== false && (
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
               {/* Coverage Donut */}
               <div className="bg-white rounded-xl border border-slate-200 p-5">
@@ -5642,7 +7040,8 @@ export default function DevToolsGovernance() {
                 Control Mappings - {FRAMEWORK_CONFIG[selectedFramework]?.name || selectedFramework}
               </h3>
               <span className="text-sm text-slate-500">
-                {controlMappings?.total || 0} controls
+                {/* `|| 0` claimed "0 controls" for a mapping read that never answered. */}
+                {controlMappings ? `${controlMappings.total} controls` : `${NOT_MEASURED} control count not measured`}
               </span>
             </div>
 

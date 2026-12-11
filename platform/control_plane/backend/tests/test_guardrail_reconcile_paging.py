@@ -67,6 +67,10 @@ def _service(templates, client=None):
     svc.bedrock_client = client or _bedrock()
     svc.table = _RecordingTable()
     svc.list_templates = lambda auto_sync=True: templates
+    # The store ANSWERED. reconcile_orphans now aborts when it did not, so leaving this
+    # unset would abort every case here for a reason this file is not about. The
+    # unreadable case is tests/test_guardrail_store_absence_is_not_a_zero.py.
+    svc._store_error = None
     return svc
 
 

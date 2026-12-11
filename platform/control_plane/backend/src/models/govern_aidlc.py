@@ -182,12 +182,31 @@ class AidlcAuditEntry(BaseModel):
 
 # Response models
 
+# ─────────────────────────────────────────────────────────────────────────────
+# AI-DLC RESPONSES
+#
+# EACH CARRIES THE HONEST-DEGRADE TRIPLE `live` / `source` / `note`, which these four
+# were missing. Without `note`, an empty list cannot say WHY it is empty -- and the two
+# reasons mean opposite things: "CodeCommit was scanned and no repository contains an
+# aidlc-docs/ directory" is a MEASURED ZERO, while "CodeCommit could not be read" is an
+# UNKNOWN. Both render as an empty list, so the note is the only thing distinguishing
+# them.
+#
+# `source` DEFAULTS TO "mock" AND THAT DEFAULT IS A HAZARD, left in place deliberately
+# rather than silently changed: every producer here now sets it explicitly, so the
+# default is unreachable from this service. It is called out because a future response
+# that forgets `source` would claim to be fabricated data while carrying real
+# measurements -- the inverse of the usual danger and just as misleading.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
 class AidlcProjectsResponse(BaseModel):
     """List of AI-DLC projects."""
     projects: List[AidlcProject]
     total: int
     live: bool = False
     source: str = "mock"
+    note: Optional[str] = None
 
 
 class AidlcFindingsResponse(BaseModel):
@@ -198,6 +217,7 @@ class AidlcFindingsResponse(BaseModel):
     by_status: dict = {}
     live: bool = False
     source: str = "mock"
+    note: Optional[str] = None
 
 
 class AidlcMetricsResponse(BaseModel):
@@ -205,6 +225,7 @@ class AidlcMetricsResponse(BaseModel):
     metrics: List[AidlcEvaluatorMetrics]
     live: bool = False
     source: str = "mock"
+    note: Optional[str] = None
 
 
 class AidlcAuditResponse(BaseModel):
@@ -213,6 +234,7 @@ class AidlcAuditResponse(BaseModel):
     total: int
     live: bool = False
     source: str = "mock"
+    note: Optional[str] = None
 
 
 # Harness monitoring models

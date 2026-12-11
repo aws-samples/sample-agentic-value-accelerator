@@ -1,4 +1,93 @@
 # ============================================================================
+# Scope attribution indexes — READ THE ROUTING NOTE FIRST
+# ============================================================================
+# Three tables below carry an index on a scope-join attribute:
+#
+#   business-cases  scope-use-case-index  hash scope_use_case_id
+#   deployments     scope-use-case-index  hash scope_use_case_id
+#   prioritization  foundry-slug-index    hash foundry_slug
+#
+# ROUTING: THESE ARE NOT THE TABLES THE BACKEND READS. Nothing shipped can reach
+# the three indexes below, and that is the first thing to know about them.
+#
+# This module is instantiated exactly once, by `module "dynamodb"` in
+# infrastructure/main.tf, which passes
+# name_prefix = "${var.project_name}-cp-${var.environment}-<account6>". So every
+# table declared here is named ava-cp-<env>-<acct>-prioritization,
+# ava-cp-<env>-<acct>-business-cases, ava-cp-<env>-<acct>-deployments, and so on.
+#
+# The names the backend actually resolves are the fsi-control-plane-* set. They
+# are the defaults in backend/src/core/config.py (PRIORITIZATION_TABLE_NAME,
+# BUSINESS_CASES_TABLE_NAME, DEPLOYMENTS_TABLE_NAME, ...) and the deployed dev ECS
+# task definition sets the same env vars to the same fsi-control-plane-* values.
+# Those tables are declared INLINE in environments/dev/main.tf -
+# aws_dynamodb_table.deployments, plus business_cases and prioritization inside
+# the aws_dynamodb_table.control_plane for_each over local.control_plane_tables -
+# and every one of them declares pk/sk only, with no global_secondary_index at
+# all. environments/dev/main.tf does not call this module; it sources only
+# modules/litellm and modules/bastion.
+#
+# Why that matters more than it looks: a Phase 1 read that names one of these
+# indexes against a live table, e.g.
+#   Query(TableName="fsi-control-plane-prioritization", IndexName="foundry-slug-index")
+# gets ValidationException "The table does not have the specified index". The
+# scope resolver classifies any such failure as outcome 4 (live=false,
+# source="unavailable"), which is the correct degradation and therefore a SILENT
+# one: every scope lookup would report attribution as permanently UNKNOWN while
+# Terraform reports three healthy indexes, provisioned and billed on tables no
+# reader touches. Do not add an IndexName= Query for any of these three until the
+# index exists on the table that Query literally names.
+#
+# Two further scope indexes that Phase 0 called for exist NOWHERE, because their
+# tables are not declared in this module in any form: fsi-control-plane-govern-operations
+# (incidents, changes, SLAs) and fsi-control-plane-finops-spend. Both are inline in
+# environments/dev/main.tf. Carrying all five indexes over to that root is
+# outstanding work, not work this file can do - consistent with README.md in the
+# infrastructure directory, which already records that no Govern table is declared
+# in this module.
+#
+# Everything below this line describes the indexes as declared here, and applies
+# unchanged to the fsi-control-plane-* copies once they are added.
+#
+# EVERY ONE OF THEM IS SPARSE, AND THAT IS DELIBERATE. DynamoDB projects an item
+# into a GSI only when the item carries every attribute in that index's key
+# schema. The backend omits these attributes entirely rather than writing null or
+# "" when the value is unknown (a null or empty string in a GSI key attribute is
+# rejected outright by PutItem, and a sentinel in a join key is a fabricated
+# join). So each index holds ATTRIBUTED ROWS ONLY. Absent from it are:
+#   - every record written before the attribute existed, which picks it up only
+#     the next time its normal update path re-puts it (there is no backfill and
+#     none is planned), and
+#   - every record whose scope genuinely could not be resolved.
+#
+# CONSEQUENCE FOR READING CODE, wherever a given one of these indexes ends up
+# existing: a Query against it is NOT a population. It returns 200 and an
+# empty result set both when an initiative truly has no rows and when its rows
+# were simply never re-saved, and those two facts are unrecoverable from the
+# response alone. Any count, rate or cost derived from one of these indexes must
+# therefore be labelled as a count of attributed rows and must publish the
+# unattributed remainder beside it (obtainable as the full-partition total minus
+# the indexed rows), and must not be published as measured coverage of the table.
+# Rendering "0 incidents" for an initiative that has sixteen is worse than
+# rendering nothing.
+#
+# Shape decisions, uniform across all three:
+#   - Hash key only, no range key, matching the sibling status-index. The sort key
+#     on all three tables is a constant ("LATEST" for business cases and
+#     prioritization, "META" for deployments), so a range key would add no
+#     ordering and would only make the key schema harder to change later.
+#   - projection_type = "ALL", matching the sibling status-index, and here it is
+#     also the only projection that pays for itself: all three services rehydrate
+#     the domain object from the `data` JSON blob (or, for deployments, from the
+#     whole splatted item), so KEYS_ONLY or INCLUDE would force a fetch-back to
+#     the base table for every hit while saving almost no storage, since `data` is
+#     substantially the entire item.
+#   - No read_capacity / write_capacity. Every table in this module is
+#     PAY_PER_REQUEST, which the index inherits; setting index capacity on an
+#     on-demand table fails the apply.
+# ============================================================================
+
+# ============================================================================
 # App Factory Submissions Table
 # ============================================================================
 
@@ -171,9 +260,27 @@ resource "aws_dynamodb_table" "deployments" {
     type = "S"
   }
 
+  attribute {
+    name = "scope_use_case_id"
+    type = "S"
+  }
+
   global_secondary_index {
     name            = "status-index"
     hash_key        = "status"
+    projection_type = "ALL"
+  }
+
+  # Deployment -> the uc- registered use case it was deployed for. SPARSE, but with
+  # no legacy tail to catch up: this table holds no deployment records, so the index
+  # is complete from its first write onward - for deployments whose scope actually
+  # resolved. (The emptiness is true of the live fsi-control-plane-deployments table
+  # too; neither has ever held a row.) See the scope attribution preamble at the top
+  # of this file, and note especially that this index is NOT the one a backend Query
+  # would hit - the live table has no such index yet.
+  global_secondary_index {
+    name            = "scope-use-case-index"
+    hash_key        = "scope_use_case_id"
     projection_type = "ALL"
   }
 
@@ -303,9 +410,36 @@ resource "aws_dynamodb_table" "prioritization" {
     type = "S"
   }
 
+  attribute {
+    name = "foundry_slug"
+    type = "S"
+  }
+
   global_secondary_index {
     name            = "status-index"
     hash_key        = "status"
+    projection_type = "ALL"
+  }
+
+  # Foundry slug -> the uc- use case that claims it. This is the shape the scope
+  # resolver wants, so that resolving a slug stops meaning scan-the-whole-table -
+  # but it does NOT serve the resolver today, because the resolver reads
+  # fsi-control-plane-prioritization, declared in environments/dev/main.tf, which
+  # has no index. That is why slug_map() is specified as a Scan with a
+  # begins_with("USECASE#") filter and not a Query: the Scan is correct against
+  # both tables, and switching it to IndexName="foundry-slug-index" before the live
+  # table has that index turns every lookup into a permanent live=false. See the
+  # routing note in the preamble at the top of this file.
+  # SPARSE: only use cases that have declared a slug appear, so a slug absent from
+  # this index is "claimed by nobody", NOT "no such slug" - and a read failure is
+  # neither. The resolver must keep those three outcomes distinct. Note the index
+  # cannot enforce one-slug-one-use-case: a GSI has no uniqueness constraint, so a
+  # Query can legitimately return two claimants and the resolver has to refuse to
+  # pick. Uniqueness, if wanted, needs a UCSLUG#<slug> marker item written with a
+  # conditional put. See the scope attribution preamble at the top of this file.
+  global_secondary_index {
+    name            = "foundry-slug-index"
+    hash_key        = "foundry_slug"
     projection_type = "ALL"
   }
 
@@ -391,9 +525,24 @@ resource "aws_dynamodb_table" "business_cases" {
     type = "S"
   }
 
+  attribute {
+    name = "scope_use_case_id"
+    type = "S"
+  }
+
   global_secondary_index {
     name            = "status-index"
     hash_key        = "status"
+    projection_type = "ALL"
+  }
+
+  # Business case -> the uc- registered use case it justifies. Business cases have
+  # had no foreign key to anything until now, so on day one this index holds none
+  # of the existing rows. See the scope attribution preamble at the top of this
+  # file before publishing any per-initiative figure read from it.
+  global_secondary_index {
+    name            = "scope-use-case-index"
+    hash_key        = "scope_use_case_id"
     projection_type = "ALL"
   }
 

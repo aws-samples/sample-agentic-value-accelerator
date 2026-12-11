@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import type { BusinessCase, BusinessCaseCreate } from '../api/client';
 import { businessCaseStore, type Source } from './business_cases/store';
 import { decisionColor, riskColor, fmtMoney, fmtPct } from './business_cases/scoring';
@@ -13,6 +13,7 @@ import { buildBusinessCaseReport } from './business_cases/report';
 type SortKey = 'npv' | 'irr' | 'risk' | 'updated' | 'name';
 
 export default function BusinessCases() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [items, setItems] = useState<BusinessCase[]>([]);
   const [source, setSource] = useState<Source>('api');
   const [loading, setLoading] = useState(true);
@@ -46,6 +47,32 @@ export default function BusinessCases() {
 
   const handleCreate = () => { setEditing(null); setDrawerOpen(true); };
   const handleEdit = (b: BusinessCase) => { setEditing(b); setDrawerOpen(true); };
+
+  /**
+   * Open the record named by `?record=<business_case_id>`.
+   *
+   * `EntityDetail.tsx:130` navigates here with that param immediately after creating a
+   * business case, and this page NEVER READ IT — so "build business case" dropped the user
+   * on an unfiltered list with no indication which row was theirs, and the url looked like
+   * it had done something. Measured 2026-11-20 by `test_deep_links_resolve`.
+   *
+   * Runs on `items` so it fires once the list has loaded, not before. The param is CLEARED
+   * after opening: it names a one-time destination, and leaving it in the url would reopen
+   * the drawer on every refresh and on back-navigation. An id that matches nothing is
+   * cleared too rather than retried forever — a deleted record is a normal outcome here.
+   */
+  useEffect(() => {
+    const wanted = searchParams.get('record');
+    if (!wanted || items.length === 0) return;
+    const match = items.find((b) => b.business_case_id === wanted);
+    if (match) {
+      setEditing(match);
+      setDrawerOpen(true);
+    }
+    const next = new URLSearchParams(searchParams);
+    next.delete('record');
+    setSearchParams(next, { replace: true });
+  }, [items, searchParams, setSearchParams]);
 
   const handleSubmit = async (req: BusinessCaseCreate, id?: string) => {
     if (id) {
@@ -291,7 +318,10 @@ function BCCard({ bc, onEdit, onDelete }: { bc: BusinessCase; onEdit: () => void
         <div className="grid grid-cols-3 gap-3 mb-3">
           <div>
             <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">NPV</div>
-            <div className="text-lg font-bold tabular-nums text-slate-800">{fmtMoney(fin?.npv ?? 0)}</div>
+            {/* '—' when there is no computed block, matching IRR/ROI (which route through
+                `fmtPct(… ?? null)`) and the decision chip above. `?? 0` printed "$0K" — a
+                confident break-even NPV for a case nothing had run. A computed 0 prints "$0K". */}
+            <div className="text-lg font-bold tabular-nums text-slate-800">{fin ? fmtMoney(fin.npv) : '—'}</div>
           </div>
           <div>
             <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">IRR</div>
@@ -311,12 +341,15 @@ function BCCard({ bc, onEdit, onDelete }: { bc: BusinessCase; onEdit: () => void
           </div>
           <div>
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mr-1">B/C</span>
-            <span className="font-bold tabular-nums text-slate-700">{(fin?.benefit_cost_ratio ?? 0).toFixed(2)}</span>
+            <span className="font-bold tabular-nums text-slate-700">{fin ? fin.benefit_cost_ratio.toFixed(2) : '—'}</span>
           </div>
           <div className="ml-auto flex items-center gap-1.5">
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Risk</span>
-            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${riskColor(risk?.level || '')}`}>
-              {(risk?.composite ?? 0).toFixed(2)} · {(risk?.level || '').split(' ')[0]}
+            {/* No computed risk is NEUTRAL slate, not the amber that `riskColor('')` fell
+                through to: amber asserted a MODERATE risk finding over a scorecard nothing
+                had evaluated, and the "0.00" beside it invented the composite. */}
+            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${risk ? riskColor(risk.level) : 'text-slate-500 bg-slate-50 border-slate-200'}`}>
+              {risk ? `${risk.composite.toFixed(2)} · ${risk.level.split(' ')[0]}` : '—'}
             </span>
           </div>
         </div>

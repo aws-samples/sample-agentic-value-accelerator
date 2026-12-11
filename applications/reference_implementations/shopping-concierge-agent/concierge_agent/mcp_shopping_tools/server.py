@@ -21,7 +21,7 @@ if not REGION:
 
 # Create MCP server
 mcp = FastMCP(
-    "Shopping Tools", host="0.0.0.0", stateless_http=True
+    "Shopping Tools", host="0.0.0.0", port=8080, stateless_http=True
 )  # nosec B104:standard pattern for containerized MCP servers
 
 

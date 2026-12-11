@@ -162,8 +162,27 @@ def test_enforcement_gate_evaluates_table_free(audit):
     decision = svc.evaluate(req, dry_run=True)  # dry-run: no persistence
     assert decision.disposition.value in {"allow", "pause", "deny"}
     assert decision.matched_by == "ladder-gate"
-    # list_decisions must not raise even though the table is absent
-    assert svc.list_decisions() == []
+    # `list_decisions` must not raise even though the table is absent -- AND it must now
+    # SAY that it could not read, which is a strictly stronger property.
+    #
+    # RE-POINTED 2026-11-12. This asserted `svc.list_decisions() == []`, which was the
+    # right intent (do not raise) expressed as the one assertion that could not tell the
+    # two outcomes apart: the service caught every exception and returned `[]`, so this
+    # test passed identically whether the read failed or the log was genuinely empty. It
+    # was pinning the ambiguity, on the enforcement audit trail, where "nothing was
+    # decided" and "we could not find out" are opposite claims to a reviewer.
+    log = svc.list_decisions()
+    # The original property, kept FIRST and unchanged in meaning: no exception escaped.
+    assert log.records == []
+    assert log.total == 0
+    # The new property: the failure is REPORTED. With no table, this must be UNKNOWN and
+    # must not be readable as a measured zero.
+    assert log.decisions_measured is False, "a failed read must not claim to be measured"
+    assert log.live is False
+    assert log.note is not None and "did not answer" in log.note
+    # And the note must not invite the zero reading. Guards the sentence, not just its
+    # presence, because the whole point of the field is what it SAYS.
+    assert "NOT zero" in log.note
 
 
 def test_enforcement_persisted_evaluate_does_not_raise_table_free(audit):

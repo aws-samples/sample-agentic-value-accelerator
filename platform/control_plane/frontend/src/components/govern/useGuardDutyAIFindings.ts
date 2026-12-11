@@ -27,6 +27,13 @@ export interface GuardDutyAISummary {
   high: number;
   medium: number;
   low: number;
+  /**
+   * Findings GuardDuty returned with no `Severity` member. They are inside `total` but in
+   * none of the four bands above, so `critical + high + medium + low + severityUnknown`
+   * is the only sum that reaches `total`. Exposed rather than hidden because a consumer
+   * rendering the four bands alone would silently drop these rows.
+   */
+  severityUnknown: number;
   byCategory: Record<string, number>;
 }
 
@@ -164,6 +171,11 @@ const MOCK_RESPONSE: GuardDutyAIFindingsResponse = {
     { category: 'credential_access', count: 1 },
     { category: 'model_abuse', count: 1 },
   ],
+  // Zero is correct for this fixture: every one of the six MOCK_FINDINGS carries a real
+  // severity label, so `sum(by_severity) === total` and nothing is unbanded. If a mock
+  // finding is ever added with `severity: null`, this must move in step with it or the
+  // fixture stops satisfying the response invariant it is meant to stand in for.
+  severity_unknown: 0,
   live: false,
   source: 'mock',
   note: 'Demo data - enable GuardDuty AI Protection for live findings',
@@ -211,12 +223,15 @@ export function useGuardDutyAIFindings(limit = 50): GuardDutyAIFindingsResult {
 
   const summary = useMemo<GuardDutyAISummary>(() => {
     if (!data) {
-      return { total: 0, critical: 0, high: 0, medium: 0, low: 0, byCategory: {} };
+      return { total: 0, critical: 0, high: 0, medium: 0, low: 0, severityUnknown: 0, byCategory: {} };
     }
 
+    // `by_severity` only ever carries real GuardDuty labels, so this reduce stays a
+    // four-key fold. The unbanded findings come from the response's own
+    // `severity_unknown` below, never from a fifth synthetic key here.
     const bySeverity = data.by_severity.reduce(
       (acc, { severity, count }) => {
-        const key = severity.toLowerCase() as keyof Omit<GuardDutyAISummary, 'total' | 'byCategory'>;
+        const key = severity.toLowerCase() as keyof typeof acc;
         if (key in acc) {
           acc[key] = count;
         }
@@ -236,6 +251,7 @@ export function useGuardDutyAIFindings(limit = 50): GuardDutyAIFindingsResult {
     return {
       total: data.total,
       ...bySeverity,
+      severityUnknown: data.severity_unknown ?? 0,
       byCategory,
     };
   }, [data]);

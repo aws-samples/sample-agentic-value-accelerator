@@ -9,9 +9,9 @@ This document describes how the AVA platform aligns with the [AWS Well-Architect
 AVA is an open-source platform for building, deploying, and managing AI agents for financial services on AWS. The platform consists of:
 
 - **Control Plane** — React frontend, FastAPI backend on ECS Fargate, Terraform infrastructure
-- **FSI Foundry** — 34 multi-agent use cases deployed to Amazon Bedrock AgentCore
+- **FSI Foundry** — 35 multi-agent use cases deployed to Amazon Bedrock AgentCore
 - **CI/CD Pipeline** — CodeBuild-based automated deployment with Step Functions orchestration
-- **Per-Use-Case Frontend UIs** — 34 React applications served via CloudFront + S3
+- **Per-Use-Case Frontend UIs** — 35 React applications served via CloudFront + S3
 - **Observability** — Langfuse integration for agent tracing and monitoring
 
 ### Architecture Diagram
@@ -95,7 +95,7 @@ AVA implements a fully automated deployment pipeline:
 
 ### Deployment Automation
 
-- **One-Click Deployment** — Users deploy any of 34 use cases from the Control Plane UI; the backend packages source code, uploads to S3, and triggers the CodeBuild pipeline
+- **One-Click Deployment** — Users deploy any of 35 use cases from the Control Plane UI; the backend packages source code, uploads to S3, and triggers the CodeBuild pipeline
 - **Automated Sample Data Upload** — Deployment scripts automatically upload sample data from `data/samples/{USE_CASE_ID}/` to the provisioned S3 bucket
 - **Runtime Config Injection** — API endpoints are injected into frontend `runtime-config.json` during build, ensuring the UI connects to the correct backend
 - **CloudFront Cache Invalidation** — Automated `/*` invalidation after every frontend deployment ensures users see the latest version
@@ -252,11 +252,11 @@ The Sustainability pillar focuses on minimizing environmental impact of cloud wo
 
 - **Compressed Storage** — Frontend build assets are minified and gzip-compressed by CloudFront. Vite production builds optimize bundle sizes through tree-shaking and code splitting
 - **TTL-Based Cleanup** — DynamoDB session records and deployment artifacts include TTL for automatic expiration, preventing indefinite storage accumulation
-- **Shared Infrastructure** — Foundation templates (VPC, Observability) deployed once and shared across all 34 use cases, minimizing duplicate resource provisioning
+- **Shared Infrastructure** — Foundation templates (VPC, Observability) deployed once and shared across all 35 use cases, minimizing duplicate resource provisioning
 
 ### Development Efficiency
 
-- **Shared Foundations** — Common base classes, adapters, Terraform modules, and Docker configurations shared across all 34 use cases, reducing code duplication and maintenance overhead
+- **Shared Foundations** — Common base classes, adapters, Terraform modules, and Docker configurations shared across all 35 use cases, reducing code duplication and maintenance overhead
 - **Template Reuse** — 8 starter templates enable teams to start with pre-optimized configurations rather than building from scratch
 - **Automated Deployment** — One-click deployment from the Control Plane UI eliminates manual provisioning steps, reducing time and potential for misconfigured resources
 

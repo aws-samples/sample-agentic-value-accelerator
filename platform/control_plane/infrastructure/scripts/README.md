@@ -16,11 +16,40 @@ Shell and Python scripts for deploying, tearing down, and seeding the Control Pl
 ## Prerequisites
 
 - AWS credentials configured (via `~/.aws/credentials`, env vars, or IAM role)
-- Terraform ≥ 1.5
+- Terraform ≥ 1.5. Note this is a safe floor rather than the declared one: the root these
+  scripts drive declares `required_version = ">= 1.0"` (`../main.tf:2`), while
+  `../environments/dev` declares `>= 1.5` (`environments/dev/providers.tf:2`). Install 1.5+
+  and both roots are satisfied.
 - Docker with buildx (for `deploy-full.sh`)
 - Node.js ≥ 22 (for `deploy-full.sh`)
 - Python 3.11+ with `boto3` (auto-installed by `seed-codecommit.sh` if missing)
 - `jq`
+
+### Which Terraform root these scripts drive — and which one prompts
+
+Every script here resolves `INFRA_DIR="$SCRIPT_DIR/.."` and runs Terraform against the
+**`infrastructure/` root**, not against `infrastructure/environments/dev/`. The two are
+separate roots with separate state and separate variables, and the distinction matters for
+one reason:
+
+| Root | Variables with no `default` | Consequence |
+|---|---|---|
+| `infrastructure/` (these scripts) | **none** | `terraform plan` never prompts for a variable, so `deploy-full.sh` runs unattended up to its apply confirmation |
+| `infrastructure/environments/dev/` | **`govern_aws_region`** | `plan`/`apply` **prompt**, and `-input=false` **fails** naming the variable |
+
+Verified 2026-10-26 by scanning both `variables.tf` files for blocks lacking a `default`.
+So **the region prompt documented in
+[`../environments/dev/README.md`](../environments/dev/README.md) does not apply to anything
+in this directory** — do not add `TF_VAR_govern_aws_region` to a CI job that only runs
+`deploy-full.sh` expecting it to matter. It is required for the `environments/dev` root:
+
+```bash
+export TF_VAR_govern_aws_region=us-east-1   # or empty: "same region as aws_region"
+```
+
+> **Git Bash:** prefix any `aws logs` call with `MSYS_NO_PATHCONV=1`, or a log group name
+> beginning with `/` is rewritten to a local filesystem path and the API returns a
+> misleading `AccessDeniedException` about a path you never named.
 
 ---
 
@@ -232,6 +261,18 @@ Or non-interactively:
 ./setup-dockerhub-auth.sh --username myuser --token dckr_pat_xxx --region us-east-1
 ```
 
+> **Prefer the interactive prompt.** The non-interactive form puts a live Docker Hub
+> access token in your shell history, in the process list while the script runs, and in
+> any CI log that echoes its command line. If you must script it, read the token from a
+> file or a pipe rather than an argv position, and use a **read-only** token
+> (step 2 of "Setup steps" above) so a leak cannot be used to push.
+>
+> This is the only script in this directory that handles a credential. Nothing here reads
+> a secret value back: the script *writes* `dockerhub-credentials` and the foundation
+> stack's Terraform consumes it at build time. Do not add a
+> `secretsmanager get-secret-value` call to a workflow to "verify" it — resolve it at
+> runtime instead, so the value never enters a log or a terminal.
+
 **What it does**
 
 1. Verifies the credentials work against Docker Hub
@@ -252,6 +293,14 @@ Or non-interactively:
 
 **"Template not found" when deploying from Git** — The CodeCommit repo doesn't exist yet. Run `./seed-codecommit.sh init` once, or `sync` if it was deleted manually.
 
-**Foundation stack 503 / "toomanyrequests" from Docker Hub** — The Langfuse deployment pulls images from Docker Hub, which rate-limits unauthenticated pulls. Run `./setup-dockerhub-auth.sh` to store Docker Hub credentials, then redeploy. Alternatively, push images manually: `docker tag langfuse/langfuse:3.161.0 <ECR_URL>:3.161.0 && docker push <ECR_URL>:3.161.0` (repeat for langfuse-worker and clickhouse).
+**Foundation stack 503 / "toomanyrequests" from Docker Hub** — The Langfuse deployment pulls images from Docker Hub, which rate-limits unauthenticated pulls. Run `./setup-dockerhub-auth.sh` to store Docker Hub credentials, then redeploy. Alternatively, push images manually: `docker tag langfuse/langfuse:4.79.0 <ECR_URL>:4.79.0 && docker push <ECR_URL>:4.79.0` (repeat for langfuse-worker, and for clickhouse using the `clickhouse_version` tag).
 
-**Git push to a seeded repo doesn't trigger a deployment** — Check the EventBridge rule `codecommit-push` for that repo is enabled, the `trigger_branches` list in `terraform.tfvars` includes your branch, and Step Functions has a valid target mapping. CloudWatch Logs on Step Functions will show the event payload if it fired but failed to start.
+**Git push to a seeded repo doesn't trigger a deployment** — Check the EventBridge rule `codecommit-push` for that repo is enabled, that **`codecommit_trigger_branches`** in `terraform.tfvars` includes your branch, and that Step Functions has a valid target mapping. CloudWatch Logs on Step Functions will show the event payload if it fired but failed to start.
+
+> **The variable name here used to read `trigger_branches`, which does not work.**
+> `trigger_branches` is the name *inside* `modules/codecommit`
+> (`modules/codecommit/variables.tf:44`); the root passes it through as
+> `trigger_branches = var.codecommit_trigger_branches` (`../main.tf:626`). The name a
+> deployer sets in `terraform.tfvars` is **`codecommit_trigger_branches`**
+> (`../variables.tf:237`) — setting `trigger_branches` there is an undeclared variable and
+> is silently ignored by `terraform.tfvars` parsing rather than changing any branch.

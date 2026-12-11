@@ -36,7 +36,11 @@ def get_service() -> GovernVerifiedPermissionsService:
     return _svc
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/stores", response_model=VerifiedPermissionsStoresResponse)
-async def list_policy_stores(_=Depends(require_role(Role.VIEWER))):
+def list_policy_stores(_=Depends(require_role(Role.VIEWER))):
     """Cedar authZ policy stores with per-store permit/forbid counts, schema, and identity sources."""
     return get_service().get_stores()

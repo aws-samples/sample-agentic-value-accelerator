@@ -1,0 +1,19 @@
+{
+  "auth": {
+    "domain": "${COGNITO_DOMAIN}",
+    "clientId": "${COGNITO_CLIENT_ID}",
+    "redirectUri": "${REDIRECT_URI}",
+    "scopes": ["openid", "email", "profile"],
+    "region": "${COGNITO_REGION}",
+    "userPoolId": "${COGNITO_USER_POOL_ID}"
+  },
+  "api": {
+    "agentcoreEndpoint": "${AGENTCORE_ENDPOINT}",
+    "wsSignEndpoint": "${WS_SIGN_ENDPOINT}",
+    "adminEndpoint": "${ADMIN_ENDPOINT}"
+  },
+  "runtime": {
+    "maxAuthRetries": 2,
+    "cookieExpirationMinutes": 15
+  }
+}

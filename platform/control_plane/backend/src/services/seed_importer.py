@@ -105,6 +105,51 @@ _LIBRARY_ATTRS: Dict[str, List[str]] = {
 }
 
 
+# A FIXED NAMESPACE, so a seed ref maps to the same id on every machine and in every
+# container. Any constant UUID works; this one is arbitrary and must never change, because
+# changing it is equivalent to going back to random ids for every existing seed.
+_SEED_ID_NAMESPACE = uuid.UUID("6f1a9c4e-5b23-4d7a-9e81-0c3f7a2b5d64")
+
+
+def _seed_id_suffix(slug: str, ref: Optional[str]) -> str:
+    """Return the id suffix for a seeded entity, derived from its seed ref.
+
+    WHY THIS IS NOT ``uuid4``, which is what it was until 2026-12-07. Catalog
+    relationships are resolved by ``_resolve_relationships``, which orders related
+    entities ``ORDER BY id`` and whose callers then take ``[0]``. With a random id
+    that ORDER BY is a shuffle, so ``solutions[0]`` and ``domains[0]`` were a fresh
+    draw on every import rather than a stable-but-arbitrary choice.
+
+    MEASURED 2026-12-07, six independent fresh seed imports: the resolved
+    ``domains[0]`` moved for **67 of 68** catalog use cases, 39-50 changing per
+    trial against an exact expectation of 45.3. The three on-disk catalog copies
+    reproduce the same spread (42 / 46 / 41), so what looked like three databases
+    disagreeing was one generator drawing three times.
+
+    WHY IT BITES IN PRODUCTION RATHER THAN ONLY IN TESTS. The deployed task
+    definition sets no ``DATABASE_URL``, so the relative default resolves against
+    the container's CWD, no image layer carries a database there, and startup
+    seeds a fresh one per task. Several tasks started at different times therefore
+    held differently-shuffled catalogs, and two identical preseed requests could
+    resolve different business domains - and different composite scores, since the
+    domain feeds seven score sub-criteria.
+
+    ``uuid5`` over (slug, ref) makes the id a pure function of the seed document,
+    so the ordering is a property of the data rather than of the import. Truncated
+    to 10 hex characters to keep the existing id shape; 40 bits over a few hundred
+    entities is a collision probability around 6e-8, and a collision would surface
+    immediately as a primary-key violation at import rather than silently.
+
+    FALLS BACK TO ``uuid4`` WHEN THERE IS NO REF, because a row with no
+    ``source_ref`` has nothing stable to derive from. That is the honest degrade:
+    such a row keeps the old random behaviour rather than being given a
+    deterministic-looking id that is really a hash of nothing.
+    """
+    if ref is None:
+        return uuid.uuid4().hex[:10]
+    return uuid.uuid5(_SEED_ID_NAMESPACE, f"{slug}:{ref}").hex[:10]
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
@@ -125,7 +170,7 @@ class SeedImporter:
             logger.warning("Transformation seed not found at %s — skipping import",
                            self.seed_path)
             return None
-        with self.seed_path.open() as f:
+        with self.seed_path.open(encoding="utf-8") as f:
             return json.load(f)
 
     # -- dependency closure -------------------------------------------------
@@ -232,7 +277,7 @@ class SeedImporter:
                         id_maps[slug][ref] = existing.id
                         skipped += 1
                         continue
-                entity_id = f"{spec.id_prefix}-{uuid.uuid4().hex[:10]}"
+                entity_id = f"{spec.id_prefix}-{_seed_id_suffix(slug, ref)}"
                 now = _now()
                 obj = spec.orm(
                     id=entity_id,

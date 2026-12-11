@@ -71,7 +71,7 @@ def _covered(i):
 def _svc(client):
     """A service whose only AWS client is the stubbed one.
 
-    `_fetch_vulnerabilities` builds its own client via boto3.client, so the constructor is
+    `_fetch_vulnerabilities` builds its own client via core.aws_clients, so the factory is
     patched at the module level by the fixture below rather than on the instance.
     """
     svc = GovernSecurityService(region="us-east-1")
@@ -80,18 +80,22 @@ def _svc(client):
 
 @pytest.fixture
 def stubbed(monkeypatch):
-    """Yield (service, Stubber) with boto3.client('inspector2') pinned to the stubbed client."""
+    """Yield (service, Stubber) with the inspector2 client pinned to the stubbed one.
+
+    Patched on `core.aws_clients.client`, the scoped-role factory the service builds
+    through, rather than on `boto3.client` underneath it.
+    """
     client = _client()
     import services.govern_security_service as mod
 
-    real = boto3.client
+    real = mod.aws_clients.client
 
-    def fake(service_name, **kw):
+    def fake(service_name, region=None, **kw):
         if service_name == "inspector2":
             return client
-        return real(service_name, **kw)
+        return real(service_name, region, **kw)
 
-    monkeypatch.setattr(mod.boto3, "client", fake)
+    monkeypatch.setattr(mod.aws_clients, "client", fake)
     s = Stubber(client)
     s.activate()
     try:

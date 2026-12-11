@@ -1,6 +1,6 @@
 """Guardrail template CRUD API routes"""
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from typing import Optional, List
 import logging
 
@@ -15,7 +15,9 @@ from models.guardrail import (
 from services.guardrail_service import GuardrailService
 from core.aws_paging import paginate_bounded
 from core.config import settings
-from core.rbac import Role, require_role
+from core.security_utils import mask_account_id, mask_arn_in_text
+from core.rbac import Role, audit_actor, require_role
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/guardrails", tags=["guardrails"])
@@ -26,25 +28,27 @@ router = APIRouter(prefix="/guardrails", tags=["guardrails"])
 _GUARDRAIL_PAGE = 1000
 _GUARDRAIL_MAX_ITEMS = 2000
 
-_svc = None
-
 
 def get_service() -> GuardrailService:
-    global _svc
-    if _svc is None:
+    def _build() -> GuardrailService:
         # No region argument: GuardrailService resolves two regions per tier - the
         # template table in the control-plane region, Bedrock and its CloudWatch
         # metrics in the governed region. Passing settings.AWS_REGION here (as this
         # site used to) sent the DynamoDB lookup and the Bedrock calls to the same
         # region, so a split deployment returned an empty 200 from both.
-        _svc = GuardrailService(table_name=settings.GUARDRAILS_TABLE_NAME)
-    return _svc
+        return GuardrailService(table_name=settings.GUARDRAILS_TABLE_NAME)
+
+    return aws_clients.process_cached("guardrails:get_service", _build)
 
 
 # --- Presets ---
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/presets", response_model=List[GuardrailPreset])
-async def list_presets(_=Depends(require_role(Role.VIEWER))):
+def list_presets(_=Depends(require_role(Role.VIEWER))):
     """Get pre-built guardrail configuration presets"""
     svc = get_service()
     return svc.get_presets()
@@ -53,7 +57,7 @@ async def list_presets(_=Depends(require_role(Role.VIEWER))):
 # --- Discovery (must be before parameterized routes) ---
 
 @router.post("/discover")
-async def discover_guardrails(_=Depends(require_role(Role.OPERATOR))):
+def discover_guardrails(_=Depends(require_role(Role.OPERATOR))):
     """Discover and sync Bedrock Guardrails from AWS account.
 
     Lists all guardrails in the connected AWS account and imports any that
@@ -65,7 +69,7 @@ async def discover_guardrails(_=Depends(require_role(Role.OPERATOR))):
 
 
 @router.get("/aws-summary")
-async def get_aws_guardrails_summary(_=Depends(require_role(Role.VIEWER))):
+def get_aws_guardrails_summary(_=Depends(require_role(Role.VIEWER))):
     """Get a summary of guardrails in the AWS account vs tracked inventory.
 
     NOTE: Guardrails are automatically synced from AWS:
@@ -85,6 +89,22 @@ async def get_aws_guardrails_summary(_=Depends(require_role(Role.VIEWER))):
         # counting it as tracked kept reporting the same orphan forever and made the
         # reconcile endpoint look ineffective.
         all_rows = svc.list_templates(auto_sync=False)
+        # AN ABSENT TABLE AND AN EMPTY ONE BOTH ARRIVE HERE AS `[]`.
+        #
+        # That is deliberate in the service - `list_templates` is typed `List[...]` and
+        # callers depend on it - and the reason is kept on the service instead
+        # (services/guardrail_service.py:248, served as `reachable`/`note` by
+        # GET /guardrails/store-status). This handler is where that list becomes
+        # PUBLISHED NUMBERS and an `in_sync` VERDICT, so it is the handler that has to
+        # ask. Measured 2026-12-07: `fsi-control-plane-guardrails` exists in none of the
+        # 12 probed regions, and without this read the response said `tracked_total: 0`,
+        # `untracked_in_aws: <every guardrail in the account>`, `orphaned_templates: 0`,
+        # `in_sync: false`, and a drift_note stating that N guardrails "exist in AWS with
+        # no template row" - every one of those a measured-looking claim about a control
+        # plane store that nothing could read. Same treatment as a failed Bedrock
+        # listing below: null, not 0, and no verdict.
+        store_error = svc.store_failure()
+        store_reachable = store_error is None
         tracked = [t for t in all_rows if str(getattr(t.status, "value", t.status)) != "deleted"]
         tracked_ids = {t.guardrail_id for t in tracked if t.guardrail_id}
         closed_rows = len(all_rows) - len(tracked)
@@ -124,13 +144,18 @@ async def get_aws_guardrails_summary(_=Depends(require_role(Role.VIEWER))):
         # quoted here: they name live guardrails in the reference account, and this repo is
         # published. `GET /guardrails/aws-summary` returns them as `orphaned_ids` at runtime,
         # which is where an id belongs - a comment cannot go stale safely.
-        untracked = aws_ids - tracked_ids
+        #
+        # BOTH directions need a readable STORE as well as a complete LISTING. `untracked`
+        # survives a truncated listing (see below) but it does NOT survive an unreadable
+        # store: with no rows to compare against, every guardrail in the account reads as
+        # "created outside the platform", which is the fabrication rather than a floor.
+        untracked = (aws_ids - tracked_ids) if store_reachable else set()
         # `orphaned` is only computable from a COMPLETE listing. On a truncated read the
         # unread tail is indistinguishable from absent, so every guardrail past the bound
         # would be reported as an orphaned row. `untracked` survives truncation: an id that
         # did come back from AWS with no template row is untracked whether or not more ids
         # exist beyond the bound, so it is a floor rather than a fabrication.
-        orphaned = (tracked_ids - aws_ids) if read.complete else set()
+        orphaned = (tracked_ids - aws_ids) if (read.complete and store_reachable) else set()
 
         import time
         from services.guardrail_service import GuardrailService
@@ -148,28 +173,48 @@ async def get_aws_guardrails_summary(_=Depends(require_role(Role.VIEWER))):
             # True means aws_total is a FLOOR, not a total: read it with listing_note.
             "aws_total_is_floor": read.truncated or read.timed_out,
             "listing_note": listing_note,
-            "tracked_total": len(tracked),
+            # The template store's own provenance, carried on the same payload as the
+            # numbers derived from it. `reachable: false` means every store-derived field
+            # below is null because the table could not be read - not because it is empty.
+            "store_reachable": store_reachable,
+            "store_note": store_error,
+            # null, not 0, when the store could not be read: a 0 here is an artifact of
+            # the failure and nothing downstream could tell it apart from an account with
+            # no template rows. Exactly the treatment `aws_total` already gets above.
+            "tracked_total": len(tracked) if store_reachable else None,
             # Rows closed by reconciliation - reported so the count difference between
             # tracked_total and the raw row count is explained rather than puzzling.
-            "closed_rows": closed_rows,
-            "tracked_with_bedrock_id": len(tracked_ids),
-            "untracked_in_aws": len(untracked),
+            "closed_rows": closed_rows if store_reachable else None,
+            "tracked_with_bedrock_id": len(tracked_ids) if store_reachable else None,
+            "untracked_in_aws": len(untracked) if store_reachable else None,
             # A template row pointing at a guardrail that is not in AWS. The row typically
             # still says status=active, so anything counting rows over-reports enforcement.
             # null, not 0, on an incomplete listing: 0 would assert there are none.
-            "orphaned_templates": len(orphaned) if read.complete else None,
+            "orphaned_templates": (
+                len(orphaned) if (read.complete and store_reachable) else None
+            ),
             "orphaned_ids": sorted(orphaned),
             # Requires BOTH directions clean. Previously `len(untracked) == 0` alone, which
             # is why 11 rows against 7 guardrails still reported in_sync. null when the
-            # listing did not complete, because neither True nor False is knowable then.
+            # listing did not complete or the store could not be read, because neither
+            # True nor False is knowable then - and `false` would be the worse guess here,
+            # since it names drift as the finding when the finding is an unreadable store.
             "in_sync": (
-                (len(untracked) == 0 and len(orphaned) == 0) if read.complete else None
+                (len(untracked) == 0 and len(orphaned) == 0)
+                if (read.complete and store_reachable) else None
             ),
             "untracked_ids": list(untracked),
             "drift_note": (
                 "; ".join(
                     filter(None, [
                         listing_note,
+                        # FIRST, because it invalidates every store-derived clause after
+                        # it - a reader who sees only "0 template rows" draws the wrong
+                        # conclusion, and the right one is actionable (apply the
+                        # control-plane Terraform, or point the backend at the region
+                        # that holds the table).
+                        f"Template-row comparison is withheld: {store_error}"
+                        if store_error else None,
                         f"{len(untracked)} guardrail(s) exist in AWS with no template row"
                         if untracked else None,
                         f"{len(orphaned)} template row(s) reference a guardrail that no longer "
@@ -188,7 +233,11 @@ async def get_aws_guardrails_summary(_=Depends(require_role(Role.VIEWER))):
                     "id": g.get("id"),
                     "name": g.get("name"),
                     "status": g.get("status"),
-                    "tracked": g.get("id") in tracked_ids,
+                    # null, not false, when the store could not be read. `false` on every
+                    # row is how an unreadable table renders as "nothing is governed by
+                    # the platform" per guardrail, which is the same invention as the
+                    # counts above, one row at a time.
+                    "tracked": (g.get("id") in tracked_ids) if store_reachable else None,
                 }
                 for g in aws_guardrails
             ],
@@ -199,7 +248,7 @@ async def get_aws_guardrails_summary(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.post("/reconcile-orphans")
-async def reconcile_orphans(
+def reconcile_orphans(
     dry_run: bool = Query(default=True, description="Report what would change without changing it"),
     _=Depends(require_role(Role.ADMIN)),
 ):
@@ -224,7 +273,7 @@ async def reconcile_orphans(
 
 
 @router.get("/store-status")
-async def get_store_status(_=Depends(require_role(Role.VIEWER))):
+def get_store_status(_=Depends(require_role(Role.VIEWER))):
     """Provenance for the guardrail template store: which table, which region, reachable.
 
     `GET /guardrails` returns a bare list, and a list cannot distinguish "this account
@@ -243,15 +292,17 @@ async def get_store_status(_=Depends(require_role(Role.VIEWER))):
 # --- CRUD ---
 
 @router.post("", response_model=GuardrailTemplate, status_code=201)
-async def create_guardrail(
+def create_guardrail(
     req: GuardrailTemplateCreate,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=Depends(require_role(Role.OPERATOR)),
 ):
     """Create a new guardrail template and provision it in Bedrock
 
-    `created_by` comes from the `x-user-email` header, or `"unknown"` when absent -
-    `require_role` returns only a Role, never a principal.
+    `created_by` comes from the VERIFIED token's `email` claim, falling back to the
+    `x-user-email` header (which only carries an identity under the dev-auth bypass),
+    then `"unknown"` - `require_role` returns only a Role, never a principal.
     """
     # Bedrock requires at least one policy — fail fast with a clear message
     # instead of a 502 from the CreateGuardrail call (and avoid orphan records).
@@ -281,71 +332,146 @@ async def create_guardrail(
     svc = get_service()
     # Not the literal "user": created_by="user" reads like a real principal, so a
     # guardrail template with no captured author looked fully attributed.
-    template = svc.create_template(req, created_by=x_user_email or "unknown")
+    template = svc.create_template(req, created_by=audit_actor(request, x_user_email))
     if template.status == GuardrailStatus.FAILED:
         raise HTTPException(
             status_code=502,
             detail=f"Guardrail creation failed: {template.status_history[-1].message if template.status_history else 'Unknown error'}"
         )
-    return template
+    return _mask_egress(template)
+
+
+def _mask_egress(template: GuardrailTemplate) -> GuardrailTemplate:
+    """Mask the account id out of `guardrail_arn` on the way OUT.
+
+    Masking belongs here and NOT at the two assignment sites in
+    services/guardrail_service.py (`:292` on create, `:761` on AWS discovery): that ARN
+    is persisted and handed to Bedrock, so masking it at rest would break every call
+    that uses it. Store real, mask on egress.
+
+    Measured 2026-10-22: GET /api/v1/guardrails returned the account id in the clear in
+    11 places via `guardrail_arn`, while the sibling service
+    (govern_guardrails_service.py:438) already masked the same field - so this was a
+    consistency gap between two readers of one table, not an oversight about whether
+    masking was wanted.
+
+    model_copy, so the cached/stored object keeps the usable ARN.
+    """
+    if not template.guardrail_arn:
+        return template
+    return template.model_copy(update={
+        "guardrail_arn": mask_account_id(mask_arn_in_text(template.guardrail_arn)),
+    })
+
+
+def _store_unreadable_detail(svc: GuardrailService) -> Optional[str]:
+    """The reason the LAST store call failed, or None if the store answered.
+
+    Call immediately after the store call it describes - `GuardrailService.store_failure`
+    carries the outcome of the most recent one.
+
+    Exists because `get_template()` returns `None` for BOTH "no such row" and "no such
+    table", and the handlers below published the first over both: a 404 reading
+    "Guardrail template not found" is a measured claim that the row is absent, and an
+    absent TABLE makes every id in the account 404 identically. A failed read and a
+    measured absence are different answers, so the unreadable case is a 503 naming the
+    table and region instead.
+    """
+    return svc.store_failure()
 
 
 @router.get("", response_model=List[GuardrailTemplate])
-async def list_guardrails(status: Optional[str] = Query(default=None), _=Depends(require_role(Role.VIEWER))):
+def list_guardrails(status: Optional[str] = Query(default=None), _=Depends(require_role(Role.VIEWER))):
     """List all guardrail templates, optionally filtered by status"""
     svc = get_service()
     status_filter = GuardrailStatus(status) if status else None
-    return svc.list_templates(status=status_filter)
+    return [_mask_egress(t) for t in svc.list_templates(status=status_filter)]
 
 
 @router.get("/{template_id}", response_model=GuardrailTemplate)
-async def get_guardrail(template_id: str, _=Depends(require_role(Role.VIEWER))):
-    """Get a single guardrail template by ID"""
+def get_guardrail(template_id: str, _=Depends(require_role(Role.VIEWER))):
+    """Get a single guardrail template by ID.
+
+    503, not 404, when the template store itself could not be read - see
+    `_store_unreadable_detail`.
+    """
     svc = get_service()
     template = svc.get_template(template_id)
     if not template:
+        unreadable = _store_unreadable_detail(svc)
+        if unreadable:
+            raise HTTPException(status_code=503, detail=unreadable)
         raise HTTPException(status_code=404, detail="Guardrail template not found")
-    return template
+    return _mask_egress(template)
 
 
 @router.put("/{template_id}", response_model=GuardrailTemplate)
-async def update_guardrail(template_id: str, req: GuardrailTemplateUpdate, _=Depends(require_role(Role.OPERATOR))):
-    """Update a guardrail template configuration"""
+def update_guardrail(template_id: str, req: GuardrailTemplateUpdate, _=Depends(require_role(Role.OPERATOR))):
+    """Update a guardrail template configuration.
+
+    A FAILED Bedrock update is a 502, matching `create_guardrail`. It used to be a 200
+    carrying `status: "failed"` in the body, which mattered more than it sounds: until
+    `_update_bedrock_guardrail` was fixed, EVERY call down this path raised
+    ParamValidationError, and this route reported each one as success. A caller had to
+    read `status_history[-1].message` to discover the update had not happened.
+    """
     svc = get_service()
     template = svc.update_template(template_id, req)
     if not template:
         raise HTTPException(status_code=404, detail="Guardrail template not found")
-    return template
+    if template.status == GuardrailStatus.FAILED:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "Guardrail update failed: "
+                f"{template.status_history[-1].message if template.status_history else 'Unknown error'}"
+            ),
+        )
+    return _mask_egress(template)
 
 
 @router.delete("/{template_id}", response_model=GuardrailTemplate)
-async def delete_guardrail(template_id: str, _=Depends(require_role(Role.OPERATOR))):
-    """Delete a guardrail template and its Bedrock resource"""
+def delete_guardrail(template_id: str, _=Depends(require_role(Role.OPERATOR))):
+    """Delete a guardrail template and its Bedrock resource.
+
+    Deliberately NOT given the FAILED -> 502 treatment that create and update have: a
+    failed Bedrock delete still closes the control-plane row, so the response is the
+    operator's only record of the orphan that is now in AWS. Turning it into a 502 would
+    discard the body that names it. Recorded as a known asymmetry; `publish_guardrail`
+    below has the same shape.
+    """
     svc = get_service()
     template = svc.delete_template(template_id)
     if not template:
         raise HTTPException(status_code=404, detail="Guardrail template not found")
-    return template
+    return _mask_egress(template)
 
 
 @router.post("/{template_id}/publish", response_model=GuardrailTemplate)
-async def publish_guardrail(template_id: str, _=Depends(require_role(Role.OPERATOR))):
+def publish_guardrail(template_id: str, _=Depends(require_role(Role.OPERATOR))):
     """Publish a new version of the guardrail in Bedrock"""
     svc = get_service()
     template = svc.publish_version(template_id)
     if not template:
         raise HTTPException(status_code=404, detail="Guardrail template not found or has no Bedrock resource")
-    return template
+    return _mask_egress(template)
 
 
 # --- Observability ---
 
 @router.get("/{template_id}/metrics", response_model=GuardrailMetrics)
-async def get_guardrail_metrics(template_id: str, hours: int = Query(default=24, ge=1, le=168), _=Depends(require_role(Role.VIEWER))):
-    """Get observability metrics for a guardrail"""
+def get_guardrail_metrics(template_id: str, hours: int = Query(default=24, ge=1, le=168), _=Depends(require_role(Role.VIEWER))):
+    """Get observability metrics for a guardrail.
+
+    503, not 404, when the template store itself could not be read - see
+    `_store_unreadable_detail`.
+    """
     svc = get_service()
     template = svc.get_template(template_id)
     if not template:
+        unreadable = _store_unreadable_detail(svc)
+        if unreadable:
+            raise HTTPException(status_code=503, detail=unreadable)
         raise HTTPException(status_code=404, detail="Guardrail template not found")
     if not template.guardrail_id:
         raise HTTPException(status_code=400, detail="Guardrail has no Bedrock resource (still in draft)")

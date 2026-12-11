@@ -286,13 +286,18 @@ function StatCard({ label, value, accent }: { label: string; value: string; acce
 
 function DesignCard({ m, onOpen, onEdit, onDelete }: { m: OrganizationDesign; onOpen: () => void; onEdit: () => void; onDelete: () => void }) {
   const c = m.computed;
-  const composite = c?.composite ?? 0;
+  // No `composite ?? 0`: the dimension sliders are 1-5 and seeded at 4, so a composite of
+  // 0.00 is not a value this model can produce. It only ever meant "no computed block",
+  // and it rendered as a confident score beside an H:AI and Layers pair that already
+  // said '—' for the same absence.
   return (
     <div className="bg-white rounded-2xl border border-slate-200 hover:shadow-lg hover:-translate-y-0.5 transition-all overflow-hidden">
       <div className="px-5 pt-4 pb-3">
         <div className="flex items-start justify-between gap-2 mb-1">
           <h3 className="text-base font-semibold text-slate-900 truncate flex-1 cursor-pointer" onClick={onOpen}>{m.name}</h3>
-          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border whitespace-nowrap ${archetypeColor(c?.archetype ?? '')}`}>
+          {/* `archetypeColor('')` falls through to the amber arm, so the '—' used to wear the
+              same colour as a real "Emerging" verdict. An absence is slate. */}
+          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border whitespace-nowrap ${c ? archetypeColor(c.archetype) : 'bg-slate-50 text-slate-500 border-slate-200'}`}>
             {c?.archetype ?? '—'}
           </span>
         </div>
@@ -307,49 +312,60 @@ function DesignCard({ m, onOpen, onEdit, onDelete }: { m: OrganizationDesign; on
 
         {/* KPI row */}
         <div className="grid grid-cols-4 gap-2 mb-3">
-          <Kpi label="Composite" value={composite.toFixed(2)} />
-          <Kpi label="Agents"    value={String(c?.total_ai_agents ?? 0)} />
+          <Kpi label="Composite" value={c ? c.composite.toFixed(2) : '—'} />
+          <Kpi label="Agents"    value={c ? String(c.total_ai_agents) : '—'} />
           <Kpi label="H:AI"      value={c?.effective_ratio ?? '—'} />
           <Kpi label="Layers"    value={c ? `${c.current_layers}→${c.target_layers}` : '—'} />
         </div>
 
-        {/* Sub/peer split */}
-        <div className="mb-2 flex items-center gap-2 text-[11px]">
-          <span className="text-slate-400 font-bold uppercase tracking-wider">Agents</span>
-          <span className="text-blue-700 font-semibold tabular-nums">{c?.total_agents_subordinate ?? 0} sub</span>
-          <span className="text-slate-300">·</span>
-          <span className="text-emerald-700 font-semibold tabular-nums">{c?.total_agents_peer ?? 0} peer</span>
-        </div>
-        <div className="flex h-1.5 rounded-full overflow-hidden mb-3">
-          <div className="bg-blue-500" style={{ width: `${(c?.total_agents_subordinate ?? 0) / Math.max(1, c?.total_ai_agents ?? 1) * 100}%` }} />
-          <div className="bg-emerald-500" style={{ width: `${(c?.total_agents_peer ?? 0) / Math.max(1, c?.total_ai_agents ?? 1) * 100}%` }} />
-        </div>
+        {/* Agent counts, gates and dimension bars are WITHHELD when there is no computed
+            block rather than drawn from zeros. The gate pill is the reason this matters:
+            `gateColor(c?.all_gates_passed ?? false)` is the RED arm, so a design nothing had
+            evaluated advertised "✗ Gates not met" — a failure finding invented from an
+            absence, which is as dishonest as a reassuring pass. */}
+        {c && (
+          <>
+            {/* Sub/peer split */}
+            <div className="mb-2 flex items-center gap-2 text-[11px]">
+              <span className="text-slate-400 font-bold uppercase tracking-wider">Agents</span>
+              <span className="text-blue-700 font-semibold tabular-nums">{c.total_agents_subordinate} sub</span>
+              <span className="text-slate-300">·</span>
+              <span className="text-emerald-700 font-semibold tabular-nums">{c.total_agents_peer} peer</span>
+            </div>
+            <div className="flex h-1.5 rounded-full overflow-hidden mb-3">
+              <div className="bg-blue-500" style={{ width: `${c.total_agents_subordinate / Math.max(1, c.total_ai_agents) * 100}%` }} />
+              <div className="bg-emerald-500" style={{ width: `${c.total_agents_peer / Math.max(1, c.total_ai_agents) * 100}%` }} />
+            </div>
 
-        {/* Gate status pill */}
-        <div className="flex items-center gap-2 mb-3">
-          <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border ${gateColor(c?.all_gates_passed ?? false)}`}>
-            {c?.all_gates_passed ? '✓ All gates passed' : '✗ Gates not met'}
-          </span>
-          <span className="text-[11px] text-slate-500 italic truncate">{c?.recommended_structure ?? '—'}</span>
-        </div>
+            {/* Gate status pill */}
+            <div className="flex items-center gap-2 mb-3">
+              <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border ${gateColor(c.all_gates_passed)}`}>
+                {c.all_gates_passed ? '✓ All gates passed' : '✗ Gates not met'}
+              </span>
+              <span className="text-[11px] text-slate-500 italic truncate">{c.recommended_structure}</span>
+            </div>
 
-        {/* Dimension mini bars */}
-        <div className="space-y-1 mt-2">
-          {DIMENSIONS.slice(0, 4).map((d) => {
-            const dr = c?.dimensions?.[d.key];
-            const avg = dr?.score ?? 0;
-            const accent = DIM_ACCENTS[d.key];
-            return (
-              <div key={d.key} className="flex items-center gap-2 text-[10px]">
-                <span className="w-32 truncate text-slate-500">{d.label}</span>
-                <div className="flex-1 h-1 bg-slate-100 rounded-full overflow-hidden">
-                  <div className={`h-full bg-gradient-to-r ${accent.bar}`} style={{ width: `${(avg / 5) * 100}%` }} />
-                </div>
-                <span className="w-6 text-right tabular-nums text-slate-700 font-semibold">{avg}</span>
-              </div>
-            );
-          })}
-        </div>
+            {/* Dimension mini bars */}
+            <div className="space-y-1 mt-2">
+              {DIMENSIONS.slice(0, 4).map((d) => {
+                const dr = c.dimensions?.[d.key];
+                const accent = DIM_ACCENTS[d.key];
+                return (
+                  <div key={d.key} className="flex items-center gap-2 text-[10px]">
+                    <span className="w-32 truncate text-slate-500">{d.label}</span>
+                    <div className="flex-1 h-1 bg-slate-100 rounded-full overflow-hidden">
+                      <div className={`h-full bg-gradient-to-r ${accent.bar}`} style={{ width: `${((dr?.score ?? 0) / 5) * 100}%` }} />
+                    </div>
+                    <span className="w-6 text-right tabular-nums text-slate-700 font-semibold">{dr ? dr.score : '—'}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+        {!c && (
+          <p className="mb-3 text-[11px] text-slate-400 italic">Not scored yet — open the design to rate the eight dimensions.</p>
+        )}
       </div>
 
       <div className="border-t border-slate-100 px-5 py-2.5 flex items-center justify-between bg-slate-50/40">

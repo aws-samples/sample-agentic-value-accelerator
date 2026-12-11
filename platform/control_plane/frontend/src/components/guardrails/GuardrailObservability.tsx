@@ -110,15 +110,16 @@ export default function GuardrailObservability() {
               <p className="text-[10px] text-slate-500 uppercase mt-1">Total Invocations</p>
             </div>
             <div className="card text-center">
-              <p className="text-2xl font-bold text-red-600">{metrics.blocked_count.toLocaleString()}</p>
+              {/* Em dash, not 0: refusals are unmeasured (no InvocationsBlocked metric). */}
+              <p className={`text-2xl font-bold ${metrics.blocked_count === null ? 'text-slate-300' : 'text-red-600'}`} title={metrics.blocked_count === null ? 'Not measured: AWS publishes no InvocationsBlocked metric. This is not zero.' : undefined}>{metrics.blocked_count === null ? '—' : metrics.blocked_count.toLocaleString()}</p>
               <p className="text-[10px] text-slate-500 uppercase mt-1">Blocked</p>
             </div>
             <div className="card text-center">
-              <p className="text-2xl font-bold text-emerald-600">{metrics.allowed_count.toLocaleString()}</p>
+              <p className={`text-2xl font-bold ${metrics.allowed_count === null ? 'text-slate-300' : 'text-emerald-600'}`} title={metrics.allowed_count === null ? 'Not measured: "allowed" is not reported by CloudWatch and cannot be derived by subtracting interventions, since a masked invocation was both acted on and answered.' : undefined}>{metrics.allowed_count === null ? '—' : metrics.allowed_count.toLocaleString()}</p>
               <p className="text-[10px] text-slate-500 uppercase mt-1">Allowed</p>
             </div>
             <div className="card text-center">
-              <p className="text-2xl font-bold text-amber-600">{metrics.block_rate}%</p>
+              <p className={`text-2xl font-bold ${metrics.block_rate === null ? 'text-slate-300' : 'text-amber-600'}`} title={metrics.block_rate === null ? 'Not measured — see Blocked.' : undefined}>{metrics.block_rate === null ? '—' : `${metrics.block_rate}%`}</p>
               <p className="text-[10px] text-slate-500 uppercase mt-1">Block Rate</p>
             </div>
           </div>

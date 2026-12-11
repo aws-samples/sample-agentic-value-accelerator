@@ -7,7 +7,7 @@
  * Tool's RAG analysis.
  */
 
-import { useState, useEffect } from 'react';
+import { Fragment, useState, useEffect } from 'react';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell,
 } from 'recharts';
@@ -177,9 +177,21 @@ function LiveRagEvals() {
                   const completed = j.status.toLowerCase() === 'completed';
                   const isOpen = openJob === j.name;
                   return (
-                    <>
+                    /* KEY ON THE FRAGMENT, NOT THE FIRST ROW. Fixed 2026-11-11, same
+                       defect and same fix as `safety/LiveBedrockEvals.tsx`. Each job
+                       renders TWO siblings (the row plus its expanded scores row), so the
+                       fragment is the list child React reconciles; a key on the inner
+                       `<tr>` is invisible to it.
+
+                       THIS ONE LOGGED NOTHING, which is why it was found by a static scan
+                       of the module rather than from the console: the warning only fires
+                       when the path actually renders, and this table is often short or
+                       collapsed. Without the key React reconciles by POSITION, so the
+                       auto-refresh reordering jobs can carry `openJob`'s expanded scores
+                       onto a different job's row — the wrong RAG evaluation's numbers
+                       under the right job's name. */
+                    <Fragment key={j.name || i}>
                       <tr
-                        key={j.name || i}
                         className={`${i > 0 ? 'border-t border-slate-100' : ''} ${completed ? 'cursor-pointer hover:bg-slate-50/60' : ''}`}
                         onClick={completed ? () => setOpenJob(isOpen ? null : j.name) : undefined}
                       >
@@ -198,7 +210,7 @@ function LiveRagEvals() {
                           <td colSpan={4} className="px-2"><RagJobScores jobName={j.name} /></td>
                         </tr>
                       )}
-                    </>
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -241,8 +253,15 @@ export default function RagEvaluations({ modelId, onNavigateTab }: { modelId?: s
     <div className="space-y-6">
       {/* Page intro */}
       <div>
-        <h2 className="text-sm font-semibold text-slate-900">RAG Evaluations</h2>
-        <p className="text-[11px] text-slate-500">Retrieval-augmented generation quality via Bedrock LLM-as-a-judge: faithfulness, context relevance, context coverage, and citation coverage over an FSI knowledge base.</p>
+        {/* The judge, the four metrics and the corpus moved onto the heading they
+            describe; the metrics themselves are named again on every tile below, so the
+            page was carrying the list twice. */}
+        <h2
+          className="text-sm font-semibold text-slate-900 w-fit cursor-help"
+          title="Retrieval-augmented generation quality via Bedrock LLM-as-a-judge: faithfulness, context relevance, context coverage, and citation coverage over an FSI knowledge base."
+        >
+          RAG Evaluations
+        </h2>
       </div>
 
       {/* Cross-link: RAG faithfulness/hallucination feed the gate */}
@@ -306,11 +325,22 @@ export default function RagEvaluations({ modelId, onNavigateTab }: { modelId?: s
 
       {/* Metric breakdown */}
       <div className={card}>
-        <div className="flex items-center justify-between mb-1">
-          <h3 className="text-sm font-semibold text-slate-900">Metric Breakdown</h3>
+        <div className="flex items-center justify-between mb-3">
+          {/* The load-bearing half of the old paragraph — that the weighted Overall and the
+              pass rule are OURS and not a Bedrock output — stays on screen as a chip, so a
+              reader cannot mistake the composite for a vendor score. The full method is on
+              the hover. */}
+          <div
+            className="flex items-center gap-1.5 cursor-help"
+            title="Bedrock reports per-metric scores; the weighted Overall and pass rule are this platform's governance overlay, not a Bedrock output."
+          >
+            <h3 className="text-sm font-semibold text-slate-900">Metric Breakdown</h3>
+            <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200/70">
+              Overall is our overlay, not Bedrock
+            </span>
+          </div>
           <span className="text-[10px] text-slate-400">{run.totalQueries} queries · avg latency {(run.cases.reduce((s, c) => s + c.latency, 0) / run.cases.length).toFixed(1)}s</span>
         </div>
-        <p className="text-[10px] text-slate-400 mb-3">Bedrock reports per-metric scores; the weighted <span className="font-medium">Overall</span> and pass rule are this platform's governance overlay, not a Bedrock output.</p>
         <div className="space-y-2.5">
           {RAG_METRICS.map(m => {
             const pct = metricPct(run, m.id);

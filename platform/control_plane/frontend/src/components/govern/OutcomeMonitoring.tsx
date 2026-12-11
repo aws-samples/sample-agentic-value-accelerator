@@ -222,18 +222,18 @@ const ALERTS: OutcomeAlert[] = [
     threshold: 0.05,
     current: 0.072,
     timestamp: new Date(Date.now() - 1800000).toISOString(),
-    regulatoryRef: 'OSFI E-23 Section 4.3',
+    regulatoryRef: 'OSFI E-23 §D.2 Model monitoring (AVA threshold)',
   },
 ];
 
 const DEFAULT_THRESHOLDS: AlertThreshold[] = [
   { metric: 'demographicParityGap', label: 'Demographic Parity Gap', operator: 'gt', warning: 0.10, critical: 0.20, unit: '', regulatoryRef: 'ECOA four-fifths rule' },
   { metric: 'appealRate', label: 'Appeal Rate', operator: 'gt', warning: 0.03, critical: 0.05, unit: '%', regulatoryRef: 'CRI FS AI RMF' },
-  { metric: 'overrideRate', label: 'Override Rate', operator: 'gt', warning: 0.02, critical: 0.04, unit: '%', regulatoryRef: 'OSFI E-23' },
+  { metric: 'overrideRate', label: 'Override Rate', operator: 'gt', warning: 0.02, critical: 0.04, unit: '%', regulatoryRef: 'OSFI E-23 §D.2 Model monitoring (AVA threshold)' },
   { metric: 'complaintRate', label: 'Complaint Rate', operator: 'gt', warning: 0.003, critical: 0.005, unit: '%', regulatoryRef: 'CFPB guidance' },
   { metric: 'falsePositiveRate', label: 'False Positive Rate', operator: 'gt', warning: 0.05, critical: 0.08, unit: '%', regulatoryRef: 'CRI FS AI RMF' },
   { metric: 'falseNegativeRate', label: 'False Negative Rate', operator: 'gt', warning: 0.04, critical: 0.07, unit: '%', regulatoryRef: 'SR 11-7' },
-  { metric: 'driftScore', label: 'Model Drift', operator: 'gt', warning: 0.03, critical: 0.05, unit: '', regulatoryRef: 'OSFI E-23 Section 4.3' },
+  { metric: 'driftScore', label: 'Model Drift', operator: 'gt', warning: 0.03, critical: 0.05, unit: '', regulatoryRef: 'OSFI E-23 §D.2 Model monitoring (AVA threshold)' },
 ];
 
 /* ───────── Utility Functions ───────── */
@@ -815,9 +815,16 @@ export default function OutcomeMonitoring() {
           </div>
           <div className="p-3 bg-sky-50 rounded-lg border border-sky-100">
             <div className="text-xs font-semibold text-sky-800 mb-1">OSFI E-23</div>
+            {/* FACT-CHECKED 2026-10-23; full record in ./osfiE23Provenance.ts. These read
+                "Section 4.3" and "Section 4.4". E-23 has no such headings — it numbers
+                A.1-A.5, B.1-B.3, C.1-C.3, D.1-D.2 plus Appendix 1. Both lines described
+                monitoring, which lives in §D.2 Model monitoring. The numeric bands this
+                page enforces (2%/4% override, 3%/5% drift) are AVA's: E-23 is
+                principles-based and publishes no thresholds. */}
             <div className="text-[10px] text-sky-700">
-              Section 4.3 — Model outcomes monitoring aligned via appeal/override tracking.
-              Section 4.4 — Performance drift detection with automated alerting.
+              §D.2 Model monitoring — model outcomes monitoring aligned via appeal/override tracking,
+              and performance drift detection with automated alerting. The numeric thresholds are
+              AVA's; E-23 is principles-based and sets none.
             </div>
           </div>
           <div className="p-3 bg-amber-50 rounded-lg border border-amber-100">

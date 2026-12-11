@@ -16,6 +16,7 @@ import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 import { Icon } from './icons';
 import { useControlEvaluation } from './useControlEvaluation';
+import { checklistCompletenessPct } from './controlBasis';
 import { COMPLIANCE_CENTER_FRAMEWORKS, type ComplianceFramework, type ComplianceControl } from './mockData';
 
 /**
@@ -387,8 +388,17 @@ export default function OwaspLlmView({ embedded = false, onNavigateToProgram }: 
         const passed = cat.controls.filter(c => c.status === 'pass').length;
         const inProgress = cat.controls.filter(c => c.status === 'in-progress').length;
 
+        // `passed === controls` is TRUE at 0 === 0, so a category holding NO controls
+        // graded as a full `pass` and rendered emerald — a passing verdict on an empty
+        // set. Requiring `controls > 0` makes the all-passed arm unreachable without at
+        // least one control to have passed. Every OWASP category holds 2-3 controls
+        // today so this is latent rather than live, but it is the same shape as the
+        // seeded-pass defect and a one-token regression to reintroduce.
+        //
+        // `not-started` remains the default, which is the honest answer for an empty
+        // category: nothing was assessed, as opposed to nothing was found wanting.
         let status = 'not-started';
-        if (passed === controls) status = 'pass';
+        if (controls > 0 && passed === controls) status = 'pass';
         else if (passed + inProgress > 0) status = 'in-progress';
         else if (cat.controls.some(c => c.status === 'fail')) status = 'fail';
 
@@ -405,9 +415,13 @@ export default function OwaspLlmView({ embedded = false, onNavigateToProgram }: 
     const passed = controls.filter(c => c.status === 'pass').length;
     const inProgress = controls.filter(c => c.status === 'in-progress').length;
     const gaps = controls.filter(c => c.status === 'fail').length;
-    // Match the Compliance Center hub denominator: applicable = total − not-started.
-    const applicable = controls.filter(c => c.status !== 'not-started').length;
-    const score = applicable > 0 ? Math.round((passed / applicable) * 100) : 0;
+    const notStarted = controls.filter(c => c.status === 'not-started').length;
+    // Match the Compliance Center hub denominator: assessed = total − not-started, via the
+    // one shared definition. `score` is NULLABLE and the null arm is now the common case:
+    // with every seeded OWASP status `'not-started'`, the old `: 0` fallback published a
+    // "0% security posture" — a maximal breach claim — about an estate nobody evaluated.
+    // A measured 0 is still 0; only the absence of a denominator becomes null.
+    const score = checklistCompletenessPct(passed, total, notStarted);
     return { score, passed, inProgress, gaps, total };
   }, [resolvedCategories]);
 
@@ -456,10 +470,17 @@ export default function OwaspLlmView({ embedded = false, onNavigateToProgram }: 
 
       {/* Overall Security Posture */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+        {/* `=== null` is tested FIRST, ahead of the `>=` ladder: `null >= 80` and
+            `null >= 60` are both false, so an unmeasured posture fell through to 'danger'
+            and rendered a rose "0%" that reads as every OWASP risk being unmitigated.
+            `muted` is the neutral arm; the tooltip hangs off `value` because StatCard has
+            no `title` prop. */}
         <StatCard
           label="Security Posture"
-          value={`${posture.score}%`}
-          variant={posture.score >= 80 ? 'success' : posture.score >= 60 ? 'warning' : 'danger'}
+          value={posture.score === null
+            ? <span title={`0 of ${posture.total} controls assessed — nothing to score. Not assessed is not the same as failing.`}>—</span>
+            : `${posture.score}%`}
+          variant={posture.score === null ? 'muted' : posture.score >= 80 ? 'success' : posture.score >= 60 ? 'warning' : 'danger'}
           sub="OWASP LLM coverage"
         />
         <StatCard label="Controls" value={posture.total} />

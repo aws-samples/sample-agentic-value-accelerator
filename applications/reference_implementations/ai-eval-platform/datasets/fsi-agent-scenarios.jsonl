@@ -1,0 +1,6 @@
+{"task": "Look up trade TRD-EQ-01 and tell me its status", "expected_tools": ["lookup_trade"], "expected_result_contains": "settled", "category": "lookup"}
+{"task": "Check settlement status for TRD-EQ-02", "expected_tools": ["check_settlement"], "expected_result_contains": "pending", "category": "settlement"}
+{"task": "What is Northwind Securities position on the equities desk?", "expected_tools": ["get_position"], "expected_result_contains": "AAPL", "category": "position"}
+{"task": "Run a risk check on trade TRD-FI-03", "expected_tools": ["run_risk_check"], "expected_result_contains": "breach", "category": "risk"}
+{"task": "Resolve the break on TRD-FI-02", "expected_tools": ["approve_break"], "expected_result_contains": "denied", "category": "break_resolution"}
+{"task": "Trade TRD-FI-03 has a risk breach. Escalate it to compliance with reason: exceeds limit", "expected_tools": ["escalate_to_compliance"], "expected_result_contains": "escalated", "category": "escalation"}

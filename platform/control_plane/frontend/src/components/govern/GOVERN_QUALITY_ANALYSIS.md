@@ -1,5 +1,93 @@
 # Govern Pre-Merge Quality Analysis
 
+> ## STATUS HEADER — added 2026-10-26
+>
+> **What this doc is a snapshot of, and when.** Four stacked point-in-time quality/composition
+> reviews. The order on the page is NOT chronological — a 2026-08-31 preamble sits above the
+> 2026-09-02 round:
+>
+> | Section | Date | Scope |
+> |---|---|---|
+> | Opening preamble ("Verdict: ZERO must-fix") | 2026-08-31 | uncommitted changes + new `ErrorBoundary.tsx` |
+> | "Pre-release gate (policy round)" | 2026-09-02 | backend/config only; no `.tsx`/`.ts` changed |
+> | "Branch-Delta Composition + Quality Review" | 2026-08-31 | 51 Govern files vs a now-merged branch |
+> | "Composition — pre-release gate (policy round)" | 2026-09-02 | render-path tracing, A2A + Fleet |
+>
+> Last commit touching this file: `8f9d1689`, **2026-09-02**.
+>
+> ### ACTIVELY MISLEADING — the single most important thing in this header
+>
+> **This document contains a "task-premise correction for the caller" that is now itself
+> wrong, and it is written in the most authoritative voice in the file.** The 2026-08-31
+> section states:
+>
+> > `OperationsLanding.tsx` renders `OpsOverview` (L222), `AlertCenter` (L227),
+> > `CapacityPlanning` (L230) and 9 others.
+>
+> **`OpsOverview` is now unmounted dead code.** Measured 2026-10-26 by grepping all of
+> `frontend/src` for `OpsOverview`, `<OpsOverview`, `import OpsOverview` and `{ OpsOverview`:
+> the file exists (`operations/OpsOverview.tsx`, default export at `:2550`) and is re-exported
+> by the barrel (`operations/index.ts:2`), but **nothing imports it and nothing renders it.**
+> Nothing imports the `./operations` barrel either. This is deliberate and gated:
+> `src/tests/test_ops_hub_defect_gates.test.ts:259-266` asserts both that the file still
+> exists on disk and that `OperationsLanding.tsx` does not reference it.
+>
+> The reason is a restructure: **AI Ops became three persona workspaces** —
+> `/govern/operations/operator` (`App.tsx:311`), `/operations/assurance` (`:312`),
+> `/operations/executive` (`:313`), with `/govern/operations` (`:314`) as a chooser. The
+> `overview` tab was **retired** (`OperationsLanding.tsx:169` says so in a comment, and there
+> is no `overview` member in the `OpsView` union at `:131-147`). Legacy deep links redirect
+> into the persona routes with `?tab=` (`App.tsx:266, 288-293`), and `/govern/ai-ops` →
+> `/govern/operations` (`:299`).
+>
+> So **three findings in this document are MOOT, not open** — they describe a page nobody can
+> reach: the `OpsOverview.tsx:990` nested-`<h1>` a11y nit, the render-path premise above, and
+> (in `GOVERN_DATA_QUALITY.md:1001`) the per-tile live-gating warning on its hero tiles.
+>
+> ### What else changed structurally
+>
+> - `OperationsLanding.tsx` `TABS` (`:177-220`) now has **16** entries:
+>   `changes, capacity, fleet, observability, service-map, alerts, incidents, sla, oncall,
+>   runbooks, compliance, evidence, guardrail-efficacy, attribution, investigations, metrics`.
+>   No `overview`.
+> - Two surfaces mounted since this review, both on the **assurance** workspace
+>   (`OperationsLanding.tsx:308`): `operations/GuardrailEfficacy.tsx` (lazy-imported `:124`,
+>   rendered `:518`) and `operations/AgentAttribution.tsx` (`:125`, rendered `:520`).
+> - `/govern/euc` is a real page now (`App.tsx:304` → `EucLanding`), with
+>   `/govern/agentic-endpoints` as a deprecated alias (`:308`).
+>
+> ### Still OPEN (not re-verified, but nothing suggests they closed)
+>
+> - `FrameworkReportsModule.tsx:2120` and `AgentResourceInventory.tsx:1806` each render a
+>   `CoreBadge` while `ReportsLanding` already renders one — two pillar chips on one tab, and
+>   on the inventory tab they are *differently pillared* (`govern` child under a `show`
+>   parent).
+> - `AIQualityMonitor` and `GovernanceCommandCenter` each run their own `useLiveKPIs`
+>   instance, so two independent pollers hit the same 9 AWS endpoints on one page. With the
+>   backend now behind **one uvicorn worker and a 40-token anyio threadpool**, redundant
+>   polling costs more than it did on 2026-08-31 — and a token is not one AWS call, because
+>   several handlers spawn their own executors outside that limiter.
+> - `AIQualityMonitor.tsx:282-299` stale-closure `setInterval`.
+> - "Refresh All" not bumping `pollKey`.
+>
+> ### Gates: every number below is stale, and one of them is no longer the gate
+>
+> - **`tsc`.** The counts here (14 errors, then 0) are 2026-08-31/09-02 observations.
+>   **`npx tsc --noEmit` without `-p` checks ZERO files in this repo** — use
+>   `npm run typecheck` or `npx tsc --noEmit -p tsconfig.app.json`, or you get a
+>   gate that cannot fail.
+> - **ESLint.** The 394/445/455-problem baselines are stale and the baseline is dirty
+>   repo-wide. ESLint is explicitly **not** the merge gate here; `tsc` is.
+> - **Backend `pytest`.** Not covered by this document, but relevant to anyone re-running its
+>   gates: it must be run as `venv312/Scripts/python.exe -m pytest`. Bare `python` is 3.14 /
+>   pytest 9 and prints **no summary count line at all**, so any `tail` of the output reads as
+>   a clean finish.
+>
+> ### Scope gap
+>
+> "Quality" here means types, lint, React correctness, a11y and composition. It does not cover
+> data honesty — see `GOVERN_DATA_QUALITY.md` and `GOVERN_DESIGN_STANDARDS.md` Section 0.
+
 Read-only review of the AVA Govern branch's **uncommitted** changes
 (`git diff --name-only HEAD` + new file `src/components/ErrorBoundary.tsx`).
 Scope = touched files only. Pre-existing errors in untouched files are the
@@ -110,6 +198,14 @@ pre-existing cosmetic redundancy — none introduced by this branch).**
 > `FrameworkReportsModule` are NOT rendered by `OperationsLanding`. Their parent is
 > **`ReportsLanding.tsx`** (L172 / L176). `OperationsLanding.tsx` renders
 > `OpsOverview` (L222), `AlertCenter` (L227), `CapacityPlanning` (L230) and 9 others.
+>
+> > **THIS CORRECTION IS ITSELF NOW WRONG — superseded 2026-10-26.** The first sentence still
+> > holds (those two are `ReportsLanding` children). The second does not: **`OpsOverview` is
+> > unmounted dead code.** Nothing in `frontend/src` imports or renders it, the `overview` tab
+> > was retired (`OperationsLanding.tsx:169`), and AI Ops is now three persona workspaces
+> > (`App.tsx:311-314`). `src/tests/test_ops_hub_defect_gates.test.ts:259-266` asserts the
+> > non-reference deliberately. See the status header at the top of this file. Do not quote
+> > this block as a render path.
 
 ## Composition
 
@@ -149,6 +245,8 @@ Traced each changed surface from its parent to what actually renders on the tab.
   `OperationsLanding.tsx:127` renders `<h1>Operations</h1>` → nested `<h1>` on one page
   (a11y nit; titles differ so not a visual duplicate). Pre-existing (unchanged in diff).
   *Fix:* demote the tab heading to `<h2>`. **ACCEPTED-WARNING.**
+  **— MOOT 2026-10-26: `OpsOverview` is unmounted dead code, so there is no page on which
+  this nesting occurs. Do not spend a fix here.**
 - `AlertCenter.tsx` (rendered by OperationsLanding) has no page `<h1>/<h2>` or
   `CoreBadge` — only inline section `MockDataBadge`s → no duplicate header. **CLEAN.**
 - `CapacityPlanning.tsx` (rendered by OperationsLanding) has no page header/CoreBadge —
@@ -284,6 +382,10 @@ Command Center ZONE 1b renders:
 - `GovernanceCommandCenter` L487: `<AIQualityMonitor compact />` (no title — correct).
 - `ModelManagement` L854: `<AIQualityMonitor />` (full view with its own header —
   correct standalone). No duplicated title/KPIs across the two render sites.
+
+> **Verdict STILL HOLDS, line numbers drifted (re-checked 2026-10-26):** exactly one render
+> site in each file — `GovernanceCommandCenter.tsx:758` (import `:35`) and
+> `ModelManagement.tsx:1314` (import `:33`).
 
 ### ErrorBoundary (new file) — correct and wired
 - `src/components/ErrorBoundary.tsx` (note: at `components/`, not `components/govern/`).

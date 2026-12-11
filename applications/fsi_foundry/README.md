@@ -1,6 +1,6 @@
 # FSI Foundry
 
-A collection of multi-agent POC implementations for financial services — 34 use cases across 7 domains, all built on one shared foundation of infrastructure and backend code.
+A collection of multi-agent POC implementations for financial services — 35 use cases across 7 domains, all built on one shared foundation of infrastructure and backend code.
 
 ---
 
@@ -19,7 +19,7 @@ graph TB
         Adapters --> Registry
     end
 
-    subgraph UseCases["Use Cases (34)"]
+    subgraph UseCases["Use Cases (35)"]
         Banking["Banking (8)"]
         Payments["Payments (3)"]
         Risk["Risk and Compliance (5)"]
@@ -45,7 +45,7 @@ graph TB
 
 ## Use Cases
 
-34 use cases across 7 FSI domains. Each use case includes LangGraph/LangChain and Strands implementations with sample data.
+35 use cases across 7 FSI domains. Each use case includes LangGraph/LangChain and Strands implementations with sample data.
 
 <details>
 <summary>Banking (8)</summary>

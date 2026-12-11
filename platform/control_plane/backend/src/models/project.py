@@ -42,7 +42,19 @@ class Project(Base):
     # S3 storage
     s3_url = Column(Text, nullable=False)
     s3_key = Column(String(500), nullable=False)
-    expires_at = Column(DateTime, nullable=False)
+    #: When `s3_url` stops being honoured, when that is MEASURED - nullable on purpose.
+    #:
+    #: It was NOT NULL and the only writer filled it with `now + 7 days`, derived from a
+    #: constant and never from the credentials that signed the URL. S3 stops accepting a
+    #: presigned URL the moment those credentials expire, so under an assumed role
+    #: (~1 hour) the stored date overstated the truth by about two orders of magnitude -
+    #: and because it was persisted, the record went on asserting it long after the link
+    #: had died. A NOT NULL column forced that fabrication: there was no way to record
+    #: "the signing credentials' expiry is not measurable here", which is the honest
+    #: answer on the ambient path. NULL now means exactly that, and is distinguishable
+    #: from a measured expiry rather than indistinguishable from one.
+    #: See `core.aws_clients.PresignLifetime` and migrations/003_presign_expiry_nullable.sql.
+    expires_at = Column(DateTime, nullable=True)
 
     # Metadata
     created_by = Column(String(255), nullable=False)  # User ID from Cognito

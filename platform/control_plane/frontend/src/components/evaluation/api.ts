@@ -3,13 +3,15 @@
 // is a real answer and is surfaced as `error` — never masked with demo data,
 // because a module about earned trust must not fabricate its own results.
 
-import type { EvalCase, EvaluatedApp, EvalRun, OptimizationRec, PairwiseResult, StoredSuite } from './types';
+import type {
+  EvalCase, EvaluatedApp, EvalRun, OptimizationRec, PairwiseResult, StartRunRequest, StoredSuite,
+} from './types';
 import { DEMO_APPS, DEMO_RUNS } from './demoData';
 
 // Platform convention (see components/memory/api.ts): the deployed frontend
 // reaches the backend via the URL baked in at build time; local dev talks to
 // the local backend directly (CORS is enabled platform-wide).
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_BASE = import.meta.env.VITE_API_URL || '';
 const BASE = `${API_BASE}/api/v1/evaluations`;
 
 // Cognito JWT + dev-user-email — same headers the shared axios client sends,
@@ -119,13 +121,37 @@ export const evaluationApi = {
     }
   },
 
-  async startRun(deploymentId: string): Promise<ApiResult<{ runId: string } | null>> {
+  /**
+   * Start an evaluation run, optionally ATTRIBUTED to a registered use case.
+   *
+   * `scopeUseCaseId` is what makes the run evidence for an initiative rather than just
+   * evidence about a deployment. The key is OMITTED from the body when nothing was
+   * chosen — never sent as `null` or `''` — so an unattributed run stores no attribute at
+   * all. That sparseness is the backend's contract (see `_scope_attrs`): a null in a join
+   * key would make an unattributed run look like a run attributed to nothing in
+   * particular, and it becomes a hard ValidationException the day a GSI is keyed on it.
+   *
+   * A malformed id is a 422 from the backend and surfaces as `error` through the
+   * HttpError arm below, which is correct — it must NOT be silently dropped, because a
+   * dropped attribution reads downstream as "never attributed" with nothing to show the
+   * operator's choice was discarded. The picker is a select over the registry, so the
+   * happy path cannot produce one.
+   */
+  async startRun(
+    deploymentId: string,
+    scopeUseCaseId?: string,
+  ): Promise<ApiResult<{ runId: string } | null>> {
+    const scope = (scopeUseCaseId ?? '').trim();
+    const body: StartRunRequest = {
+      deployment_id: deploymentId,
+      ...(scope ? { scope_use_case_id: scope } : {}),
+    };
     try {
       return {
         data: await tryFetch<{ runId: string }>('/runs', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ deployment_id: deploymentId }),
+          body: JSON.stringify(body),
         }),
         demo: false,
       };

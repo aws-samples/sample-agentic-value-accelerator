@@ -12,14 +12,18 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from core.aws_paging import paginate_bounded
 from core.config import settings
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_capacity import (
     AlertsResponse,
     CapacityAlert,
@@ -33,8 +37,128 @@ from models.govern_capacity import (
 
 logger = logging.getLogger(__name__)
 
-# Cache TTL: 5 minutes for quota data (doesn't change frequently)
-_QUOTA_TTL = 300
+# ── THE RATE LIMIT, AND WHY THIS ENDPOINT USED TO FAIL COMPLETELY ────────────────────
+#
+# Documented ceiling (Service Quotas User Guide, "Service quotas for Service Quotas",
+# docs.aws.amazon.com/servicequotas/latest/userguide/reference_limits.html, read
+# 2026-10-23): `ListServiceQuotas` 10 requests per second, plus 10 additional in one
+# burst. Per account, PER REGION. It is listed as NOT adjustable. Siblings this file
+# also calls: `GetServiceQuota` 5/s, `GetAWSDefaultServiceQuota` 5/s,
+# `ListRequestedServiceQuotaChangeHistoryByQuota` 5/s, `RequestServiceQuotaIncrease` 3/s.
+#
+# A 10/s ceiling sounds like it could not possibly be a problem for a five-element loop,
+# and that is exactly why this took so long to find. THE LOOP WAS NEVER FIVE CALLS.
+# `paginate_bounded` / the raw paginator sends one HTTP request per PAGE, and nothing was
+# setting a page size, so Service Quotas chose one — and it chooses a very small one.
+# Measured against us-east-1 on 2026-10-23, one cold call to /govern/capacity/quotas:
+#
+#     service      quotas   pages @ default   pages @ PageSize=100
+#     bedrock        1107        135                   27
+#     sagemaker      2420        126                   26
+#     lambda           74         11                    3
+#     monitoring       57          6                    2
+#     iam              23          3                    1
+#     TOTAL          3681        281                   59      (+25 CloudWatch calls)
+#
+# 281 requests, 45.0s wall clock, inside ONE HTTP request at a concurrency of one. That
+# averages 6.2/s with bursts well past 10/s, against a 10/s ceiling shared with every
+# other consumer of this account — so it throttles whenever anything else is reading.
+#
+# ── AND THE RETRIES EVERYONE ASSUMED WERE RUNNING WERE NEVER RUNNING ─────────────────
+#
+# `aws_clients.default_config()` sets timeouts and a derived connection pool size (it was
+# timeouts only until 2026-12-04) and leaves the retry mode at
+# botocore's default, which is LEGACY. Legacy mode decides retryability from
+# `botocore/data/_retry.json`, whose throttling rules match these and only these:
+#
+#     Throttling / ThrottlingException / ThrottledException / RequestThrottledException
+#     ... each at HTTP 400, plus any HTTP 429 and any HTTP 509.
+#
+# Service Quotas does not return any of those. It returns `TooManyRequestsException`,
+# and — measured, not inferred — at **HTTP 400**, which matches no legacy rule. So
+# `ResponseMetadata.RetryAttempts` was **0** on every throttle: 40 logical calls produced
+# exactly 40 HTTP attempts. The built-in retries were not "exhausted", they never fired.
+#
+# botocore's STANDARD mode decides from `botocore/retries/standard.py`, whose
+# `_THROTTLED_ERROR_CODES` does include `TooManyRequestsException`. Same 40-call probe,
+# only the mode changed:
+#
+#     mode                      logical   HTTP attempts   succeeded   throttled
+#     legacy (the old default)     40           40            26         14
+#     standard, max_attempts=5     40           60            40          0
+#
+# That is the whole fix for the error itself: exponential backoff with jitter, which also
+# self-paces far better than a fixed `sleep()` because it costs nothing when the account
+# is quiet and backs off hard exactly when it is not. PageSize=100 then removes 4.8x of
+# the demand that provokes it in the first place.
+#
+# `max_attempts` IS RETRIES, NOT ATTEMPTS — verified on botocore 1.43.118, which resolves
+# `{"mode": "standard", "max_attempts": 5}` to `total_max_attempts: 6`. This repo has
+# already been burned by reading it the other way: `max_attempts: 1` means ONE retry and
+# measurably broke a working read. Never set it to 1.
+#
+# NOT `adaptive` mode: it adds a client-side rate limiter on top of standard, and AWS
+# documents it as suitable only when a client can tolerate being slowed down a lot. The
+# measurement above shows standard is already sufficient at 0 of 40, so adaptive would be
+# unmeasured extra latency. It is the escalation if the shared account gets busier.
+#
+# NO BULK OPERATION EXISTS to collapse the five services into fewer calls — checked
+# against the service model: `ListServiceQuotas` and `ListAWSDefaultServiceQuotas` both
+# take exactly one required `ServiceCode`, and `ListServices` enumerates service codes
+# rather than their quotas. Five walks is the floor; the page count was the defect.
+SERVICE_QUOTAS_PAGE_SIZE = 100   # the operation's documented maximum (MaxResults max=100)
+
+#: Per-service wall-clock budget for one quota walk. Bedrock, the slowest, measured 9.5s
+#: at PageSize=100 on a quiet account; this leaves room for standard-mode backoff without
+#: letting five services compound into a multi-minute request. Reaching it marks that one
+#: service UNMEASURED and excludes it — never a partial row set.
+SERVICE_QUOTAS_BUDGET_S = 20.0
+
+#: Item ceiling per service. SageMaker is the largest at 2420, so this is ~2x headroom;
+#: exceeding it is disclosed as truncation (from the paginator's resume_token) and the
+#: service is excluded rather than reported short.
+SERVICE_QUOTAS_MAX_ITEMS = 6000
+
+
+def service_quotas_config() -> Config:
+    """botocore Config for a `service-quotas` client: the default timeouts, plus retries.
+
+    Shared with `govern_service_quotas_service`, which reads the same API in the same
+    region and therefore competes for the same 10/s budget. It is one constant rather
+    than two copies on purpose — a retry profile this load-bearing, duplicated, drifts.
+
+    See the block comment above for the measurement behind every value.
+    """
+    return Config(
+        connect_timeout=settings.AVA_AWS_CONNECT_TIMEOUT_SECONDS,
+        read_timeout=settings.AVA_AWS_READ_TIMEOUT_SECONDS,
+        # mode MUST be set explicitly. The default is legacy, which has no rule matching
+        # TooManyRequestsException at HTTP 400 and so retries Service Quotas throttles
+        # ZERO times.
+        retries={"mode": "standard", "max_attempts": 5},
+    )
+
+
+#: AWS answered definitively that this service has no quotas in this region. That is a
+#: MEASURED fact contributing zero quotas, not a failed read — see QuotasResponse. Keeping
+#: it out of the unmeasured bucket is what lets a region legitimately missing a service
+#: still produce a cacheable `live=True` response.
+_ABSENT_CODE = "NoSuchResourceException"
+
+# Cache TTL for quota data. Raised from 300s after measuring the cold read at 13.6-45.0s:
+# a five-minute TTL on a read that expensive means the surface is cold for a large share
+# of its life. 900s is justified by what the data actually is, not by convenience:
+#
+#   * The LIMIT half moves only when AWS approves an increase, which is an AWS Support
+#     case measured in hours to days.
+#   * The USAGE half is read from CloudWatch at `Period=3600` (see _get_quota_usage), so
+#     a 15-minute cache entry CANNOT be staler than the one-hour metric resolution the
+#     number already has. This is the part that makes 900 honest rather than merely cheap.
+#
+# The age is disclosed either way: `_quota_cache_note` stamps "Cached Ns ago" on every hit
+# past 2s, and `get_or_load` sets the expiry on a FRESH LOAD ONLY, so a hit does not
+# extend it.
+_QUOTA_TTL = 900
 
 # AI-relevant services to monitor. `code` is a Service Quotas ServiceCode, which is
 # NOT always the obvious name: CloudWatch is "monitoring". It was "cloudwatch" here,
@@ -127,6 +251,161 @@ def _usage_statistic(usage_metric: Optional[dict]) -> str:
     return recommended if recommended in _CW_STATISTICS else "Maximum"
 
 
+# Seconds per Service Quotas `QuotaPeriod.PeriodUnit`. The seven keys are the complete
+# enum, read from botocore's own service model
+# (`botocore/data/service-quotas/2019-06-24/service-2.json.gz`, shape `PeriodUnit`) rather
+# than from memory, because a unit this code does not recognise must fall into the
+# not-assessed arm and not silently become a comparable number.
+_PERIOD_UNIT_SECONDS = {
+    "MICROSECOND": 1e-6,
+    "MILLISECOND": 1e-3,
+    "SECOND": 1.0,
+    "MINUTE": 60.0,
+    "HOUR": 3600.0,
+    "DAY": 86400.0,
+    "WEEK": 604800.0,
+}
+
+# CloudWatch's finest usable resolution for the AWS/Usage metrics Service Quotas points
+# at. MEASURED, not assumed, against us-east-1 on 2026-10-26: requesting
+# `Period=1` for AWS/Usage CallCount over a 10-minute window returns datapoints stamped on
+# exact MINUTE boundaries (:52:00, :55:00, :59:00) with values identical to the same window
+# at `Period=60`. Three calls arriving in one bucket cannot be told apart from one call in
+# each of three seconds, so the per-second peak these rate quotas are enforced on is simply
+# not observable. (Over a one-hour window `Period=1` does not even return: 3599 datapoints
+# exceeds GetMetricStatistics' 1440-datapoint cap.)
+_CW_MIN_PERIOD_S = 60
+
+# Default window for a point-in-time gauge. Unchanged: `Maximum` of a gauge over an hour is
+# the peak extant count in that hour, which IS directly comparable to a resource limit.
+_GAUGE_PERIOD_S = 3600
+
+
+@dataclass(frozen=True)
+class _UsageBasis:
+    """Whether a quota's CloudWatch usage can be divided by its limit, and on what basis.
+
+    Built from the two things AWS supplies on the SAME `ListServiceQuotas` page, so
+    honouring them costs no additional API call:
+
+      * `UsageMetric.MetricStatisticRecommendation` - the metric's SHAPE. `Sum` means it
+        accumulates over the requested window; `Maximum` means it is a point-in-time
+        gauge.
+      * `Period` on the quota - the DENOMINATOR the limit is expressed in, e.g.
+        `{PeriodValue: 1, PeriodUnit: SECOND}` for "9 DescribeAlarms requests per second".
+
+    The rule the old code was missing: a `Sum` metric is comparable to its limit only when
+    the CloudWatch period equals the quota's period. Ask for 3600s and divide by a
+    per-second limit and you get an hour of traffic expressed as a share of one second -
+    1180%, rendered red on a dashboard.
+    """
+
+    #: CloudWatch Statistic to request.
+    statistic: str
+    #: CloudWatch Period to request, in seconds. One call per quota either way.
+    period_s: int
+    #: May `usage` be divided by the limit?
+    comparable: bool
+    #: What the number IS, when it is comparable. Published as `usage_basis`.
+    basis: Optional[str] = None
+    #: Why it is not, when it is not. A `{bound}` placeholder, if present, is filled in by
+    #: the caller once the measurement is in hand - the sound inference available for a
+    #: rate quota depends on the value read.
+    reason: Optional[str] = None
+
+
+def _quota_period_seconds(quota_period: Optional[dict]) -> Optional[float]:
+    """A quota's `Period` in seconds, or None if absent or not interpretable.
+
+    None is returned rather than a guess. A rate quota with no declared period is NOT
+    assumed to be per-second just because its name says "per second" - the name is prose
+    and this comparison has to stand on a field.
+    """
+    if not quota_period:
+        return None
+    unit = _PERIOD_UNIT_SECONDS.get(str(quota_period.get("PeriodUnit") or "").strip().upper())
+    value = quota_period.get("PeriodValue")
+    if unit is None or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return float(value) * unit
+
+
+def _usage_basis(usage_metric: Optional[dict], quota_period: Optional[dict]) -> _UsageBasis:
+    """Classify one quota's usage metric into "comparable" or "not assessed", with a reason.
+
+    Three arms, decided per quota on its OWN statistic and period rather than globally:
+
+    1. `Sum` with a period CloudWatch can resolve (>= 60s) -> comparable, read at exactly
+       that period. A "600 requests per minute" quota is read as the peak 60s Sum and
+       divided by 600, which is a true utilisation.
+    2. `Sum` with a sub-resolution or undeclared period -> NOT comparable. Still read, at
+       the finest resolution available, so the row carries a true number and a stated
+       window instead of a blank; just never divided.
+    3. `Maximum` on a gauge -> comparable at the existing hourly window, unchanged.
+
+    Anything else AWS might recommend (`Average`, `Minimum`, `SampleCount`) is treated as
+    not comparable rather than guessed at. None are present in us-east-1 today, and the
+    conservative arm is the one that cannot invent a percentage.
+    """
+    statistic = _usage_statistic(usage_metric)
+    limit_period_s = _quota_period_seconds(quota_period)
+
+    if statistic == "Sum":
+        if limit_period_s is not None and limit_period_s >= _CW_MIN_PERIOD_S:
+            period_s = int(limit_period_s)
+            return _UsageBasis(
+                statistic="Sum",
+                period_s=period_s,
+                comparable=True,
+                basis=(
+                    f"Peak Sum over a {period_s}s CloudWatch period, matching this "
+                    f"quota's own declared period of {period_s}s, so the count and the "
+                    "limit share a denominator."
+                ),
+            )
+        declared = (
+            f"a period of {limit_period_s:g}s"
+            if limit_period_s is not None
+            else "no Period field at all"
+        )
+        return _UsageBasis(
+            statistic="Sum",
+            period_s=_CW_MIN_PERIOD_S,
+            comparable=False,
+            reason=(
+                f"AWS recommends the Sum statistic for this quota, which accumulates over "
+                f"whatever CloudWatch period is requested, and the quota declares "
+                f"{declared}. CloudWatch publishes this metric at "
+                f"{_CW_MIN_PERIOD_S}s resolution, so the rate the limit is enforced on "
+                f"cannot be derived from it. {{bound}} Dividing the "
+                f"{_CW_MIN_PERIOD_S}s figure by the limit would not be a utilisation."
+            ),
+        )
+
+    if statistic == "Maximum":
+        return _UsageBasis(
+            statistic="Maximum",
+            period_s=_GAUGE_PERIOD_S,
+            comparable=True,
+            basis=(
+                f"Maximum of a point-in-time gauge over a {_GAUGE_PERIOD_S}s window - the "
+                "peak count extant in that window, which is the same quantity the limit "
+                "caps. Window-independent, so no normalisation is needed."
+            ),
+        )
+
+    return _UsageBasis(
+        statistic=statistic,
+        period_s=_GAUGE_PERIOD_S,
+        comparable=False,
+        reason=(
+            f"AWS recommends the {statistic} statistic for this quota. That is neither a "
+            "point-in-time gauge nor a count over the quota's own period, so what share "
+            "of the limit it represents is not defined here rather than guessed at."
+        ),
+    )
+
+
 def _quota_cache_note(result, cached_at: float):
     """Stamp an honest 'cached as of' age onto a live quota response."""
     if not getattr(result, "live", False):
@@ -174,8 +453,39 @@ def _trend(values: List[float]) -> str:
     return "stable"
 
 
+def _fmt_usage(usage: Optional[float]) -> str:
+    """A usage figure for prose, or the words for its absence.
+
+    `f"{None:g}"` is a TypeError, and `f"{usage or 0:g}"` would print a confident 0 for a
+    quota nobody measured - which is the defect this whole change is about, reappearing in
+    a sentence.
+    """
+    return "not measured" if usage is None else f"{usage:g}"
+
+
+def _primary_choice_note(selected_by_usage: bool) -> str:
+    """Disclose when the trended quota was NOT chosen on usage.
+
+    The chart header says "highest-usage quota". When no quota in the service has a usage
+    measurement to rank by, one is still chosen so the limit can be shown - and that has
+    to be stated, or the header makes a claim the selection did not support.
+    """
+    if selected_by_usage:
+        return ""
+    return (
+        " No quota in this service has a usage measurement comparable to its limit, so "
+        "this quota was chosen by quota code, not because it is the highest-usage one."
+    )
+
+
 def _get_status(usage_pct: float) -> str:
-    """Determine status based on usage percentage."""
+    """Determine status based on usage percentage.
+
+    Callers must never pass None. An undefined percentage maps to `not_assessed`, which is
+    decided at the call site precisely so this function cannot be the place a missing
+    measurement acquires a verdict - `None >= 90` is a TypeError but `(None or 0) >= 90`
+    is a silent, reassuring False.
+    """
     if usage_pct >= 90:
         return "critical"
     elif usage_pct >= 80:
@@ -216,15 +526,26 @@ class GovernCapacityService:
         self._cw_client = None
 
     def _sq(self):
-        """Lazy Service Quotas client."""
+        """Lazy Service Quotas client, built with the retry profile this API needs.
+
+        `config=` is NOT optional here. Without it `aws_clients.client` applies
+        `default_config()`, which sets timeouts and a derived connection pool size and
+        leaves the retry mode at botocore's legacy default — and legacy mode does not retry
+        `TooManyRequestsException` at all. (A caller's own config is used VERBATIM, so this
+        one does not inherit that pool size either; derive it the same way if it ever
+        matters here.)
+        See the block comment at the top of this module for the measurement.
+        """
         if self._sq_client is None:
-            self._sq_client = boto3.client("service-quotas", region_name=self.region)
+            self._sq_client = aws_clients.client(
+                "service-quotas", self.region, config=service_quotas_config()
+            )
         return self._sq_client
 
     def _cw(self):
         """Lazy CloudWatch client."""
         if self._cw_client is None:
-            self._cw_client = boto3.client("cloudwatch", region_name=self.region)
+            self._cw_client = aws_clients.client("cloudwatch", self.region)
         return self._cw_client
 
     def get_quotas(self) -> QuotasResponse:
@@ -236,111 +557,329 @@ class GovernCapacityService:
         )
         return _quota_cache_note(result, cached_at)
 
+    def _read_service_quotas(self, service_code: str):
+        """One bounded walk of `ListServiceQuotas` for one service code.
+
+        Returns the `PageResult` from `core.aws_paging`, which is what carries the three
+        facts this surface needs and a hand-rolled paginator loop cannot supply:
+
+          * `failed` + `error_code` — the AWS error CODE, so the note can say
+            `TooManyRequestsException on servicequotas:ListServiceQuotas` instead of
+            committing to none of three possible causes.
+          * `truncated` from the paginator's own `resume_token`, never from comparing a
+            length against the cap. A manual `break` leaves `resume_token` None, so a
+            hand-bounded walk cannot tell "read everything" from "stopped early".
+          * `timed_out` separately from `truncated` — a walk that ran out of budget cannot
+            even say how much it missed.
+
+        `page_size` is the load-bearing argument. Omitting it lets Service Quotas pick,
+        and it picks ~8-19 items per page, which turned this five-service read into 281
+        HTTP requests against a 10/s ceiling.
+        """
+        return paginate_bounded(
+            self._sq(),
+            "list_service_quotas",
+            "Quotas",
+            page_size=SERVICE_QUOTAS_PAGE_SIZE,
+            max_items=SERVICE_QUOTAS_MAX_ITEMS,
+            budget_s=SERVICE_QUOTAS_BUDGET_S,
+            ServiceCode=service_code,
+        )
+
     def _fetch_quotas(self) -> QuotasResponse:
-        """Fetch quotas from AWS Service Quotas API."""
-        quotas = []
-        # `reached` separates "Service Quotas answered and this region genuinely has no
-        # matching quota" from "every call failed". Both used to produce quotas == [] and
-        # therefore live=False, which badged a real measurement as unavailable. A reachable
-        # API that returns nothing is live data; only an unreachable one is a fallback.
-        reached = False
-        failures: List[str] = []
-        # Quotas whose usage AWS does not publish a metric for. They render as 0% and the
-        # note has to say why, or an unmeasurable quota looks like an idle one.
-        unmeasured = 0
-        try:
-            for svc in AI_SERVICES:
-                try:
-                    # List applied quotas (includes default and any increases)
-                    paginator = self._sq().get_paginator("list_service_quotas")
-                    for page in paginator.paginate(ServiceCode=svc["code"]):
-                        reached = True
-                        for q in page.get("Quotas", []):
-                            quota_name = q.get("QuotaName", "")
-                            # Filter to focus quotas if we have a list
-                            focus_list = SERVICE_QUOTA_FOCUS.get(svc["code"], [])
-                            if focus_list and not any(f.lower() in quota_name.lower() for f in focus_list):
-                                continue
+        """Fetch quotas from AWS Service Quotas, one independent read per service.
 
-                            value = q.get("Value", 0)
-                            # None means AWS publishes no usage metric for this quota (or
-                            # CloudWatch had nothing), which is not the same as zero usage.
-                            measured = self._get_quota_usage(
-                                svc["code"], q.get("QuotaCode", ""), q.get("UsageMetric")
-                            )
-                            if measured is None:
-                                unmeasured += 1
-                            usage = measured if measured is not None else 0.0
-                            usage_pct = (usage / value * 100) if value > 0 else 0
+        THE PARTITION IS THE POINT. Each of the five services is read on its own, and a
+        service is either MEASURED (walked to completion, or reported absent from this
+        region by AWS) or UNMEASURED (threw, timed out, or truncated). An unmeasured
+        service is EXCLUDED: its rows are dropped, it is not zeroed, and it is not
+        counted in `total_monitored`.
 
-                            quotas.append(ServiceQuota(
-                                service_code=svc["code"],
-                                service_name=svc["name"],
-                                quota_code=q.get("QuotaCode", ""),
-                                quota_name=quota_name,
-                                value=value,
-                                unit=q.get("Unit", "None"),
-                                usage=usage,
-                                usage_pct=round(usage_pct, 1),
-                                adjustable=q.get("Adjustable", False),
-                                global_quota=q.get("GlobalQuota", False),
-                                status=_get_status(usage_pct),
-                            ))
-                except (BotoCoreError, ClientError) as e:
-                    # Per-service failure is survivable (a service may not exist in this
-                    # region), but it is recorded so the response can say which services
-                    # are missing instead of silently reporting a short list as complete.
-                    logger.warning("Failed to fetch quotas for %s: %s", svc["code"], e)
-                    failures.append(svc["code"])
+        Dropping the rows is deliberate and it is the correction that matters most here.
+        The previous shape appended quotas page by page and only noticed the failure
+        afterwards, so a walk that died partway through Bedrock kept the 14 quotas it had
+        already collected out of Bedrock's 1107 — and then listed Bedrock as unreadable
+        in the same note. Bedrock was in both buckets at once, `total_monitored` said 14,
+        `at_risk_count` said 0, and `live` said true. A 0.4% sample of the estate rendered
+        as a complete and healthy capacity posture. A fragment of a service is not a
+        measurement of that service.
+        """
+        quotas: List[ServiceQuota] = []
+        measured_services: List[str] = []
+        unmeasured_services: List[str] = []
+        # Services AWS reports as having no quotas in this region. MEASURED (AWS answered)
+        # but contributing nothing, so they are named separately from a real failure.
+        absent_services: List[str] = []
+        # Quotas whose usage could not be compared to their limit. The COUNT drives the
+        # response fields; the CAUSES drive the note, because four different situations
+        # reach this state and an operator does something different about each.
+        usage_unmeasured = 0
+        not_assessed_causes: List[str] = []
+
+        for svc in AI_SERVICES:
+            code = svc["code"]
+            read = self._read_service_quotas(code)
+
+            if read.failed and read.error_code == _ABSENT_CODE:
+                # AWS answered definitively: this service has no quotas here. Service
+                # Quotas is per-region and this is the normal answer for a service that is
+                # not offered in the region, so it is a measurement of zero, not a failure.
+                logger.info(
+                    "Service Quotas reports no %s quotas in %s (%s); counted as measured "
+                    "with zero quotas.", code, self.region, _ABSENT_CODE,
+                )
+                measured_services.append(code)
+                absent_services.append(code)
+                continue
+
+            if not read.complete:
+                # failed, timed_out or truncated. Every one of these means the row set in
+                # hand is a FRAGMENT, so it is discarded rather than mixed in. The reason
+                # names the AWS error code where AWS gave one.
+                reason = read.failure_reason or (
+                    f"stopped at its {SERVICE_QUOTAS_BUDGET_S:.0f}s budget"
+                    if read.timed_out
+                    else f"exceeded the {SERVICE_QUOTAS_MAX_ITEMS}-quota bound"
+                )
+                logger.warning(
+                    "Quotas for %s in %s are UNMEASURED (%s); %d partial row(s) "
+                    "discarded rather than reported as a short list.",
+                    code, self.region, reason, len(read.items),
+                )
+                unmeasured_services.append(f"{code} ({reason})")
+                continue
+
+            measured_services.append(code)
+            for q in read.items:
+                quota_name = q.get("QuotaName", "")
+                # Filter to focus quotas if we have a list
+                focus_list = SERVICE_QUOTA_FOCUS.get(code, [])
+                if focus_list and not any(f.lower() in quota_name.lower() for f in focus_list):
                     continue
 
-            if not reached:
-                logger.warning(
-                    "Service Quotas returned nothing for any of %s in %s; treating as unavailable.",
-                    ", ".join(s["code"] for s in AI_SERVICES), self.region,
-                )
-                return self._mock_quotas_response()
-
-            # Sort by usage percentage (critical first)
-            quotas.sort(key=lambda q: q.usage_pct, reverse=True)
-
-            at_risk = sum(1 for q in quotas if q.usage_pct >= 80)
-            critical = sum(1 for q in quotas if q.usage_pct >= 90)
-
-            notes: List[str] = []
-            if not quotas:
-                notes.append(
-                    f"Service Quotas answered for {self.region} but no quota matched the "
-                    "monitored set (see SERVICE_QUOTA_FOCUS)."
-                )
-            if failures:
-                notes.append(
-                    f"Quotas for {', '.join(sorted(failures))} could not be read in "
-                    f"{self.region}, so those services are not represented."
-                )
-            if unmeasured:
-                notes.append(
-                    f"{unmeasured} of {len(quotas)} quotas show 0% because AWS publishes "
-                    "no CloudWatch usage metric for them, not because they are idle."
+                value = q.get("Value", 0)
+                usage_metric = q.get("UsageMetric")
+                # AWS supplies the metric's SHAPE and the limit's DENOMINATOR on this same
+                # page, so classifying the row costs nothing extra. See _usage_basis.
+                basis = _usage_basis(usage_metric, q.get("Period"))
+                # None means AWS publishes no usage metric for this quota (or
+                # CloudWatch had nothing), which is not the same as zero usage.
+                measured = self._get_quota_usage(
+                    code, q.get("QuotaCode", ""), usage_metric, basis
                 )
 
-            return QuotasResponse(
-                quotas=quotas,
-                total_monitored=len(quotas),
-                at_risk_count=at_risk,
-                critical_count=critical,
-                # Reached the API: the count is measured, including a measured zero.
-                live=True,
-                source="service-quotas",
-                note=" ".join(notes) or None,
+                # FOUR distinct ways a usage percentage can be undefined, each of which
+                # used to arrive as a confident 0.0 and a status of "ok". They are kept
+                # separate because an operator does something different about each one,
+                # and because a dashboard that cannot tell them apart invites exactly the
+                # wrong conclusion in every case.
+                usage: Optional[float] = measured
+                usage_window: Optional[int] = None
+                usage_pct: Optional[float] = None
+                usage_basis_text: Optional[str] = None
+                reason: Optional[str] = None
+
+                cause = ""
+                if not usage_metric:
+                    cause = "no CloudWatch usage metric published by AWS"
+                    reason = (
+                        "AWS publishes no CloudWatch usage metric for this quota, so its "
+                        "utilisation is unknown - not zero."
+                    )
+                elif measured is None:
+                    cause = "a usage metric that returned no CloudWatch datapoint"
+                    reason = (
+                        f"AWS names {usage_metric.get('MetricNamespace')}/"
+                        f"{usage_metric.get('MetricName')} as this quota's usage metric, "
+                        f"but CloudWatch returned no {basis.statistic} datapoint over the "
+                        f"last {max(basis.period_s, _GAUGE_PERIOD_S)}s, so utilisation is "
+                        "unknown - not zero."
+                    )
+                elif not basis.comparable:
+                    cause = (
+                        "a rate limit whose period is finer than CloudWatch's "
+                        f"{_CW_MIN_PERIOD_S}s resolution"
+                    )
+                    usage_window = basis.period_s
+                    # The sound inference available here depends on the number just read,
+                    # so the reason is completed now rather than in the classifier. Note
+                    # what this deliberately does NOT do: where the bound proves no breach
+                    # it still does not mint an "ok" status, because a proof of
+                    # non-breach is not a utilisation and the column it would colour is a
+                    # percentage.
+                    if value > 0 and measured <= value:
+                        bound = (
+                            f"The peak was {measured:g} call(s) in a {basis.period_s}s "
+                            f"window, which is at or below the limit of {value:g}, so no "
+                            "single period inside it can have breached - but that is a "
+                            "proof of non-breach, not a utilisation."
+                        )
+                    elif value > 0:
+                        bound = (
+                            f"The peak was {measured:g} call(s) in a {basis.period_s}s "
+                            f"window against a limit of {value:g}; whether any single "
+                            "enforced period exceeded it cannot be determined at this "
+                            "resolution."
+                        )
+                    else:
+                        bound = (
+                            f"The peak was {measured:g} call(s) in a {basis.period_s}s "
+                            "window."
+                        )
+                    reason = (basis.reason or "").replace("{bound}", bound)
+                elif value <= 0:
+                    cause = "a published limit of 0, so a share of it is undefined"
+                    usage_window = basis.period_s
+                    reason = (
+                        f"AWS publishes a limit of {value:g} for this quota, so a share of "
+                        "it is undefined. The usage figure beside it is measured."
+                    )
+                else:
+                    usage_window = basis.period_s
+                    usage_pct = round(measured / value * 100, 1)
+                    usage_basis_text = basis.basis
+
+                if usage_pct is None:
+                    usage_unmeasured += 1
+                    not_assessed_causes.append(cause)
+
+                quotas.append(ServiceQuota(
+                    service_code=code,
+                    service_name=svc["name"],
+                    quota_code=q.get("QuotaCode", ""),
+                    quota_name=quota_name,
+                    value=value,
+                    unit=q.get("Unit", "None"),
+                    usage=usage,
+                    usage_pct=usage_pct,
+                    usage_window_seconds=usage_window,
+                    usage_basis=usage_basis_text,
+                    not_assessed_reason=reason,
+                    adjustable=q.get("Adjustable", False),
+                    global_quota=q.get("GlobalQuota", False),
+                    # `not_assessed` for every undefined arm. NOT "ok" (which asserts
+                    # headroom nobody measured) and NOT "critical" (which is the false red
+                    # this whole change exists to remove).
+                    status=_get_status(usage_pct) if usage_pct is not None else "not_assessed",
+                ))
+
+        attempted = len(AI_SERVICES)
+        n_measured = len(measured_services)
+        n_unmeasured = len(unmeasured_services)
+        # The partition is an invariant, not an aspiration: every service takes exactly one
+        # branch above. Asserting it here means a future branch that forgets to classify
+        # one cannot silently shrink the denominator and make the surface read 100%.
+        assert n_measured + n_unmeasured == attempted, (
+            f"capacity quota buckets do not partition: {n_measured} measured + "
+            f"{n_unmeasured} unmeasured != {attempted} attempted"
+        )
+
+        if n_measured == 0:
+            # Nothing was measured at all. Not a short list - an absence of data.
+            logger.warning(
+                "Service Quotas measured 0 of %d services in %s: %s",
+                attempted, self.region, "; ".join(unmeasured_services),
+            )
+            return self._unavailable_quotas_response(unmeasured_services, attempted)
+
+        # Sort assessed rows first, worst-first within them; unassessed rows after, by
+        # name. A single `key=usage_pct, reverse=True` cannot express this: with the old
+        # fabricated 0.0 an unassessed quota sorted as the HEALTHIEST row on the page, and
+        # a unit-mismatched 1180% sorted as the worst. Neither position was earned.
+        quotas.sort(
+            key=lambda q: (
+                q.usage_pct is None,
+                -q.usage_pct if q.usage_pct is not None else 0.0,
+                q.quota_name,
+            )
+        )
+
+        # Counted over ASSESSED rows only. An unassessed quota is in neither bucket - it is
+        # not at risk, and it is not part of the healthy remainder either.
+        assessed = [q for q in quotas if q.usage_pct is not None]
+        not_assessed = len(quotas) - len(assessed)
+        at_risk = sum(1 for q in assessed if q.usage_pct >= 80)
+        critical = sum(1 for q in assessed if q.usage_pct >= 90)
+
+        # The row-level partition, asserted for the same reason the service-level one is:
+        # a future arm that forgets to classify a row must not be able to shrink the
+        # denominator silently. `usage_unmeasured` is incremented once per undefined row in
+        # the loop above, so it must agree with the partition computed here.
+        assert usage_unmeasured == not_assessed, (
+            f"not-assessed row count disagrees: loop counted {usage_unmeasured}, "
+            f"partition counted {not_assessed}"
+        )
+
+        notes: List[str] = []
+        if n_unmeasured:
+            # FIRST, because it is the fact that reframes every number after it. Naming
+            # the count AND the codes: a reader needs to know the denominator is short,
+            # and an operator needs to know whether to grant a permission or wait out a
+            # throttle.
+            notes.append(
+                f"{n_measured} of {attempted} monitored services measured. Quotas for "
+                f"{', '.join(unmeasured_services)} could not be read in {self.region}, so "
+                f"those services are EXCLUDED - not counted as zero. The "
+                f"{len(quotas)} quota(s) below are a floor on the estate, not a total."
+            )
+        if absent_services:
+            notes.append(
+                f"AWS reports no quotas for {', '.join(sorted(absent_services))} in "
+                f"{self.region} ({_ABSENT_CODE}); that is a measured zero, not a failed "
+                "read."
+            )
+        if not quotas:
+            notes.append(
+                f"Service Quotas answered for {self.region} but no quota matched the "
+                "monitored set (see SERVICE_QUOTA_FOCUS)."
+            )
+        if usage_unmeasured:
+            # The old sentence here said all of these "show 0% because AWS publishes no
+            # CloudWatch usage metric for them". That was one cause stated for four, and
+            # wrong for most of them: measured in us-east-1, 67 of 88 had no usage metric,
+            # 19 had one that returned no datapoint, and 5 are rate quotas CloudWatch
+            # cannot resolve. They no longer show 0% at all, so the sentence has to say
+            # what they DO show and why the counts beside them are short.
+            by_cause: dict = {}
+            for c in not_assessed_causes:
+                by_cause[c] = by_cause.get(c, 0) + 1
+            breakdown = "; ".join(
+                f"{n} with {cause}"
+                for cause, n in sorted(by_cause.items(), key=lambda kv: (-kv[1], kv[0]))
+            )
+            notes.append(
+                f"{usage_unmeasured} of {len(quotas)} quotas are NOT ASSESSED - their "
+                f"usage could not be compared to their limit ({breakdown}). They carry no "
+                "percentage rather than 0%, and they are excluded from the at-risk and "
+                "critical counts, which are therefore counted over "
+                f"{len(assessed)} quota(s). Each row names its own cause."
             )
 
-        except (BotoCoreError, ClientError) as e:
-            logger.warning("Service Quotas unavailable: %s", e)
-            return self._mock_quotas_response()
+        return QuotasResponse(
+            quotas=quotas,
+            total_monitored=len(quotas),
+            at_risk_count=at_risk,
+            critical_count=critical,
+            quotas_usage_assessed=len(assessed),
+            quotas_usage_not_assessed=not_assessed,
+            services_attempted=attempted,
+            services_measured=n_measured,
+            services_unmeasured=n_unmeasured,
+            unmeasured_services=unmeasured_services,
+            # A FLOOR, not "something answered". True only on a complete read, so a
+            # partial one is badged as degraded and - via should_cache - is not pinned in
+            # the shared cache for a full TTL.
+            live=n_unmeasured == 0,
+            source="service-quotas",
+            note=" ".join(notes) or None,
+        )
 
     def _get_quota_usage(
-        self, service_code: str, quota_code: str, usage_metric: Optional[dict]
+        self,
+        service_code: str,
+        quota_code: str,
+        usage_metric: Optional[dict],
+        basis: Optional[_UsageBasis] = None,
     ) -> Optional[float]:
         """Current usage for a quota from CloudWatch, or None if it cannot be measured.
 
@@ -348,9 +887,18 @@ class GovernCapacityService:
         publishes no UsageMetric for (most of Bedrock's) reported usage 0.0, which the
         UI drew as 0% of limit under a live badge - indistinguishable from a genuinely
         idle quota. The caller counts the Nones and says so in the response note.
+
+        `basis` supplies the statistic AND the period, both decided from what AWS says
+        about this specific quota (see `_usage_basis`). The period is the part that was
+        wrong: it was hardcoded to 3600s for every quota, including rate quotas whose
+        limit is per-second, which is how an hour of traffic came to be reported as 1180%
+        of a one-second ceiling. It is still exactly ONE `get_metric_statistics` call per
+        quota - the period changes, the call count does not.
         """
         if not usage_metric:
             return None
+
+        resolved = basis if basis is not None else _usage_basis(usage_metric, None)
 
         try:
             namespace = usage_metric.get("MetricNamespace")
@@ -362,14 +910,13 @@ class GovernCapacityService:
 
             cw_dimensions = [{"Name": k, "Value": v} for k, v in dimensions.items()]
 
+            statistic = resolved.statistic
+            period_s = resolved.period_s
+            # The window must hold at least one whole bucket, or CloudWatch has nothing to
+            # aggregate; beyond that, a longer window only adds buckets to take the peak
+            # over. max() keeps a DAY-period quota readable without a second call.
             end_time = datetime.now(timezone.utc)
-            start_time = end_time - timedelta(hours=1)
-
-            # Service Quotas tells us which statistic actually represents usage for this
-            # quota (MetricStatisticRecommendation, e.g. "Maximum" for Lambda concurrent
-            # executions, "Sum" for some rate quotas). Hardcoding Maximum reads the wrong
-            # number for the latter without failing, so honor the recommendation.
-            statistic = _usage_statistic(usage_metric)
+            start_time = end_time - timedelta(seconds=max(period_s, _GAUGE_PERIOD_S))
 
             response = self._cw().get_metric_statistics(
                 Namespace=namespace,
@@ -377,14 +924,20 @@ class GovernCapacityService:
                 Dimensions=cw_dimensions,
                 StartTime=start_time,
                 EndTime=end_time,
-                Period=3600,
+                Period=period_s,
                 Statistics=[statistic],
             )
 
             datapoints = response.get("Datapoints", [])
             if datapoints:
-                # A datapoint that exists and reads 0 IS a measurement of zero usage,
-                # so this returns 0.0 rather than None.
+                # The PEAK bucket, not the total across buckets. For a gauge that is the
+                # high-water mark; for a Sum at the quota's own period it is the busiest
+                # period, which is the one the limit would have bitten in.
+                #
+                # `or 0.0` is load-bearing and is NOT the defective kind: it covers a
+                # datapoint dict that lacks the requested statistic key, which cannot
+                # happen for a statistic CloudWatch was asked for. A datapoint that exists
+                # and reads 0 IS a measurement of zero usage and is returned as 0.0.
                 return float(max(dp.get(statistic) or 0.0 for dp in datapoints))
 
         except (BotoCoreError, ClientError) as e:
@@ -404,22 +957,59 @@ class GovernCapacityService:
     def _fetch_alerts(self) -> AlertsResponse:
         """Fetch quotas that are approaching limits."""
         # get_quotas(), not _fetch_quotas(): alerts are a pure projection of the quota
-        # list, so they must read through the same 5-minute cache. Calling the fetcher
-        # directly re-ran the whole Service Quotas + CloudWatch fan-out on every alerts
-        # request and could disagree with /quotas rendered on the same screen.
+        # list, so they must read through the same cache entry (_QUOTA_TTL). Calling the
+        # fetcher directly re-ran the whole Service Quotas + CloudWatch fan-out on every
+        # alerts request and could disagree with /quotas rendered on the same screen.
         quotas_resp = self.get_quotas()
         if not quotas_resp.live:
+            # `live=False` on the quota read now means EITHER nothing was measured OR some
+            # services were. Those need different sentences: "Service Quotas unavailable"
+            # was the only wording here, and on a partial read it is false - four of five
+            # services may have answered perfectly. What is true in both cases is that
+            # at-risk cannot be DETERMINED, because a service nobody could read is exactly
+            # where an unnoticed breach would be hiding.
+            if quotas_resp.services_measured:
+                note = (
+                    f"Only {quotas_resp.services_measured} of "
+                    f"{quotas_resp.services_attempted} monitored services could be read in "
+                    f"{self.region} ({', '.join(quotas_resp.unmeasured_services)}), so "
+                    "at-risk quotas cannot be determined. An empty alert list here would "
+                    "assert an all-clear over services that were never measured."
+                )
+            else:
+                note = (
+                    f"Service Quotas could not be read for any of the "
+                    f"{quotas_resp.services_attempted} monitored services in {self.region} "
+                    f"({', '.join(quotas_resp.unmeasured_services)}), so at-risk quotas "
+                    "cannot be determined. This is not an all-clear."
+                )
             return AlertsResponse(
                 alerts=[],
                 warning_count=0,
                 critical_count=0,
+                # The split is carried as FIELDS, not just inside `note`. This is the
+                # path where it matters most: `alerts: []` with a non-zero
+                # services_unmeasured is an incomplete read, and a consumer has to be
+                # able to compute that rather than parse a sentence for it.
+                services_attempted=quotas_resp.services_attempted,
+                services_measured=quotas_resp.services_measured,
+                services_unmeasured=quotas_resp.services_unmeasured,
+                unmeasured_services=list(quotas_resp.unmeasured_services),
                 live=False,
                 source="unavailable-fallback",
-                note="Service Quotas unavailable — cannot determine at-risk quotas.",
+                note=note,
             )
 
         alerts = []
         for q in quotas_resp.quotas:
+            # `usage_pct is None` must be skipped EXPLICITLY and before the threshold.
+            # `None < 70` is a TypeError in Python 3, so this is the line that would have
+            # turned the not-assessed arm into a 500 - but the reason it is written as an
+            # explicit skip rather than a `(q.usage_pct or 0) < 70` guard is that the
+            # falsy-coalescing form would silently file every unassessed quota under
+            # "below 70%", which is the all-clear this surface exists to refuse.
+            if q.usage_pct is None:
+                continue
             if q.usage_pct < 70:
                 continue
 
@@ -443,10 +1033,23 @@ class GovernCapacityService:
 
         notes: List[str] = []
         if not alerts:
+            # The denominator here USED TO BE total_monitored, which asserted an all-clear
+            # over every monitored quota including the ones whose usage was never compared
+            # to anything. Measured in us-east-1 that was 92 claimed against 4 actually
+            # evaluated. The assessed count is the only honest denominator for "below
+            # 70%", and the remainder is named rather than absorbed.
             notes.append(
-                f"All {quotas_resp.total_monitored} monitored quotas in {self.region} are "
-                "below 70% of their limit."
+                f"All {quotas_resp.quotas_usage_assessed} ASSESSED quotas in "
+                f"{self.region} are below 70% of their limit."
             )
+            if quotas_resp.quotas_usage_not_assessed:
+                notes.append(
+                    f"The other {quotas_resp.quotas_usage_not_assessed} of "
+                    f"{quotas_resp.total_monitored} monitored quotas could not be compared "
+                    "to their limit at all, so no alert could be computed for them. That "
+                    "is not an all-clear over them - see /capacity/quotas, where each row "
+                    "names its own cause."
+                )
         # Carry the quota response's own caveat (partial read failure, empty match) so
         # "no alerts" is not read as "nothing is at risk" when a service could not be read.
         inherited = _strip_cache_stamp(quotas_resp.note)
@@ -457,6 +1060,16 @@ class GovernCapacityService:
             alerts=alerts,
             warning_count=warning_count,
             critical_count=critical_count,
+            # Propagated from the quota response rather than hardcoded to
+            # (attempted, attempted, 0). `live=True` upstream does currently imply
+            # services_unmeasured == 0, so the honest values here happen to be complete -
+            # but writing the implication out as a literal would make this surface lie the
+            # moment that definition of `live` is loosened, and it would be lying in the
+            # reassuring direction. Carrying the numbers means it cannot.
+            services_attempted=quotas_resp.services_attempted,
+            services_measured=quotas_resp.services_measured,
+            services_unmeasured=quotas_resp.services_unmeasured,
+            unmeasured_services=list(quotas_resp.unmeasured_services),
             live=True,
             source="service-quotas",
             note=" ".join(notes) or None,
@@ -490,7 +1103,7 @@ class GovernCapacityService:
         service_name: str,
         source: str,
         note: str,
-        current_usage: float = 0.0,
+        current_usage: Optional[float] = None,
         current_limit: float = 0.0,
     ) -> UsageHistoryResponse:
         """A history response with no series, always live=False.
@@ -536,18 +1149,32 @@ class GovernCapacityService:
                 + ", ".join(s["code"] for s in AI_SERVICES) + ".",
             )
 
-        # get_quotas(), not _fetch_quotas(): read through the shared 5-minute cache so
-        # the chart cannot contradict the quota table rendered beside it, and so one
-        # chart per service does not re-run the whole quota fan-out.
+        # get_quotas(), not _fetch_quotas(): read through the shared cache entry so the
+        # chart cannot contradict the quota table rendered beside it, and so one chart
+        # per service does not re-run the whole quota fan-out.
         quotas_resp = self.get_quotas()
-        if not quotas_resp.live:
+        # NOT gated on `quotas_resp.live`. `live` is a floor over all five services, so a
+        # throttle on SageMaker used to blank the Bedrock chart as well - one service's
+        # failure borrowed as a verdict on a different payload. What this chart actually
+        # needs is whether THIS service was measured, which the per-service rows answer
+        # directly: a measured service has rows, an unmeasured one has none (its partial
+        # rows are discarded upstream).
+        service_quotas = [q for q in quotas_resp.quotas if q.service_code == code]
+        if not service_quotas and not quotas_resp.live:
+            # No rows for this service AND the read was degraded: this specific service is
+            # one of the unmeasured ones, so say that rather than "no quotas exist".
+            unmeasured = next(
+                (u for u in quotas_resp.unmeasured_services if u.startswith(f"{code} ")),
+                None,
+            )
             return self._empty_history(
                 code, svc_info["name"], "unavailable-fallback",
-                f"Service Quotas is unavailable in {self.region}, so the quota to trend "
-                "cannot be identified.",
+                f"{svc_info['name']} quotas could not be read in {self.region}"
+                + (f": {unmeasured[len(code) + 2:-1]}" if unmeasured else "")
+                + f". {quotas_resp.services_measured} of "
+                f"{quotas_resp.services_attempted} monitored services were measured, so "
+                "the quota to trend cannot be identified - this is not a flat usage line.",
             )
-
-        service_quotas = [q for q in quotas_resp.quotas if q.service_code == code]
         if not service_quotas:
             return self._empty_history(
                 code, svc_info["name"], "no-quotas",
@@ -555,7 +1182,20 @@ class GovernCapacityService:
             )
 
         # Highest-usage quota: the one whose trend actually matters for capacity planning.
-        primary_quota = max(service_quotas, key=lambda q: q.usage_pct)
+        #
+        # Selected among ASSESSED rows only. `max(..., key=lambda q: q.usage_pct)` over the
+        # raw list raises TypeError the moment any row is not assessed, and in us-east-1
+        # that is 88 of 92 rows - so the None-safety here is not defensive padding, it is
+        # the common case. When nothing in the service is assessed there is no
+        # "highest-usage" quota to speak of, so one is chosen DETERMINISTICALLY by quota
+        # code and the note says the choice was not made on usage.
+        assessed_quotas = [q for q in service_quotas if q.usage_pct is not None]
+        if assessed_quotas:
+            primary_quota = max(assessed_quotas, key=lambda q: q.usage_pct or 0.0)
+            primary_selected_by_usage = True
+        else:
+            primary_quota = min(service_quotas, key=lambda q: q.quota_code)
+            primary_selected_by_usage = False
         measured = {"current_usage": primary_quota.usage, "current_limit": primary_quota.value}
 
         quota, describe_error, _ = self._describe_quota(code, primary_quota.quota_code)
@@ -568,8 +1208,9 @@ class GovernCapacityService:
                 code, svc_info["name"], "no-usage-metric",
                 f"AWS publishes no CloudWatch usage metric for '{primary_quota.quota_name}' "
                 f"({primary_quota.quota_code}), so no usage history exists to trend. The "
-                f"limit ({primary_quota.value:g}) and current usage ({primary_quota.usage:g}) "
-                f"are live from Service Quotas in {self.region}.{detail}",
+                f"limit ({primary_quota.value:g}) is live from Service Quotas in "
+                f"{self.region}; current usage is {_fmt_usage(primary_quota.usage)}."
+                f"{detail}{_primary_choice_note(primary_selected_by_usage)}",
                 **measured,
             )
 
@@ -633,6 +1274,24 @@ class GovernCapacityService:
             f"is the quota applied now ({primary_quota.value:g}); Service Quotas does not "
             "expose historical limits."
         ]
+        choice = _primary_choice_note(primary_selected_by_usage)
+        if choice:
+            notes.append(choice.strip())
+        history_period_s = _quota_period_seconds((quota or {}).get("Period"))
+        if statistic == "Sum" and (
+            history_period_s is None or history_period_s < _CW_MIN_PERIOD_S
+        ):
+            # The chart draws a DAILY Sum against a per-second limit line. The two are not
+            # on the same scale and the limit line is therefore not a threshold this series
+            # can cross meaningfully - said here rather than left for the reader to infer
+            # from a series that sits far above or below a flat line.
+            notes.append(
+                f"AWS recommends the Sum statistic for this quota and its limit is a rate "
+                f"over a period finer than CloudWatch's {_CW_MIN_PERIOD_S}s resolution "
+                f"({'undeclared' if history_period_s is None else f'{history_period_s:g}s'}), "
+                "so the limit line is NOT comparable to the daily totals plotted beside "
+                "it; read the series for shape, not for proximity to the limit."
+            )
         if len(data_points) < days:
             notes.append(
                 f"{len(data_points)} of {days} days have datapoints - CloudWatch omits "
@@ -934,97 +1593,62 @@ class GovernCapacityService:
             source="service-quotas",
         )
 
-    def _mock_quotas_response(self) -> QuotasResponse:
-        """Return mock data when Service Quotas is unavailable."""
-        mock_quotas = [
-            ServiceQuota(
-                service_code="bedrock",
-                service_name="Amazon Bedrock",
-                quota_code="L-BEDROCK-001",
-                quota_name="Concurrent model invocations",
-                value=100,
-                unit="Count",
-                usage=78,
-                usage_pct=78.0,
-                adjustable=True,
-                global_quota=False,
-                status="attention",
-            ),
-            ServiceQuota(
-                service_code="bedrock",
-                service_name="Amazon Bedrock",
-                quota_code="L-BEDROCK-002",
-                quota_name="Provisioned throughput units",
-                value=10,
-                unit="Count",
-                usage=9,
-                usage_pct=90.0,
-                adjustable=True,
-                global_quota=False,
-                status="critical",
-            ),
-            ServiceQuota(
-                service_code="sagemaker",
-                service_name="Amazon SageMaker",
-                quota_code="L-SAGEMAKER-001",
-                quota_name="ml.g5.xlarge for endpoint usage",
-                value=20,
-                unit="Count",
-                usage=15,
-                usage_pct=75.0,
-                adjustable=True,
-                global_quota=False,
-                status="attention",
-            ),
-            ServiceQuota(
-                service_code="lambda",
-                service_name="AWS Lambda",
-                quota_code="L-LAMBDA-001",
-                quota_name="Concurrent executions",
-                value=1000,
-                unit="Count",
-                usage=450,
-                usage_pct=45.0,
-                adjustable=True,
-                global_quota=False,
-                status="ok",
-            ),
-            ServiceQuota(
-                service_code="cloudwatch",
-                service_name="Amazon CloudWatch",
-                quota_code="L-CW-001",
-                quota_name="Custom metrics",
-                value=5000,
-                unit="Count",
-                usage=1200,
-                usage_pct=24.0,
-                adjustable=True,
-                global_quota=False,
-                status="ok",
-            ),
-            ServiceQuota(
-                service_code="iam",
-                service_name="AWS IAM",
-                quota_code="L-IAM-001",
-                quota_name="Roles per account",
-                value=1000,
-                unit="Count",
-                usage=234,
-                usage_pct=23.4,
-                adjustable=True,
-                global_quota=True,
-                status="ok",
-            ),
-        ]
+    def _unavailable_quotas_response(
+        self, unmeasured_services: List[str], attempted: int
+    ) -> QuotasResponse:
+        """Nothing was measured: an EMPTY response that says so, naming the AWS codes.
 
-        mock_quotas.sort(key=lambda q: q.usage_pct, reverse=True)
+        ── THIS USED TO RETURN SIX FABRICATED QUOTAS ────────────────────────────────────
 
+        `_mock_quotas_response` built an illustrative estate — "Concurrent model
+        invocations 78/100", "Provisioned throughput units 9/10 (critical)" — and returned
+        it with `at_risk_count=2, critical_count=1` and a note offering to "grant
+        servicequotas:* permissions". The honesty gating meant the page drew a
+        MockDataBadge, so the invented rows were disclosed as illustrative. The three KPI
+        TILES were not: they rendered 6 / 2 / 1 as plain numbers, so a total read failure
+        produced a specific, wrong, numeric claim about this account's capacity risk —
+        including a quota at 90% that does not exist.
+
+        It also made the failure unfalsifiable from the data: a reader cannot tell "AWS
+        refused us" from "AWS answered and here is a 6-quota estate" by looking at the
+        rows, because the rows look identical in shape to real ones. That is the exact
+        defect class this codebase keeps removing, so the fabrication is gone rather than
+        re-badged.
+
+        What replaces it is absence: no rows, `total_monitored=0` because zero were
+        MEASURED, `services_measured=0`, and every attempted service named with the AWS
+        error code that stopped it. `live=False` keeps it out of the shared cache, so the
+        next caller retries rather than inheriting a pinned failure.
+
+        `at_risk_count` and `critical_count` are 0 here and that is honest only because
+        `services_measured=0` sits beside them: they are counts over the measured set, and
+        the measured set is empty. They are not a claim that nothing is at risk.
+        """
         return QuotasResponse(
-            quotas=mock_quotas,
-            total_monitored=len(mock_quotas),
-            at_risk_count=2,
-            critical_count=1,
+            quotas=[],
+            total_monitored=0,
+            at_risk_count=0,
+            critical_count=0,
+            # Stated rather than left to the field defaults, so the row-level partition
+            # (assessed + not_assessed == total_monitored) is visibly satisfied on this
+            # path too: 0 + 0 == 0. There are no rows to assess, which is different from
+            # rows that were assessed and found healthy.
+            quotas_usage_assessed=0,
+            quotas_usage_not_assessed=0,
+            services_attempted=attempted,
+            services_measured=0,
+            services_unmeasured=len(unmeasured_services),
+            unmeasured_services=unmeasured_services,
             live=False,
             source="unavailable-fallback",
-            note="Service Quotas unavailable — showing illustrative data. Grant servicequotas:* permissions to see real quotas.",
+            note=(
+                f"Service Quotas could not be read for any of the {attempted} monitored "
+                f"services in {self.region}: {', '.join(unmeasured_services)}. No quota "
+                "is reported rather than a zero or an illustrative estate - this is an "
+                "absence of measurement, not a finding of no capacity risk. "
+                f"{_ABSENT_CODE} would mean the service is absent from this region; "
+                "TooManyRequestsException is the documented 10 req/s ListServiceQuotas "
+                "rate quota and clears on retry; AccessDeniedException needs "
+                "servicequotas:ListServiceQuotas granted."
+            ),
         )

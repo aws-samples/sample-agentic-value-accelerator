@@ -326,7 +326,11 @@ const FSI_TEMPLATES: FSITemplate[] = [
       'Require adverse action reason codes for all denials',
       'Log all credit decision factors for fair lending analysis',
       'Conduct regular disparate impact testing',
-      'Maintain model documentation per SR 11-7/SR 26-2',
+      // Previously 'Maintain model documentation per SR 11-7/SR 26-2', which offered a
+      // superseded letter and its own replacement as two live obligations. SR 26-2
+      // supersedes and replaces SR 11-7 (2011) in full — verified against the Federal
+      // Reserve letter, see ../govern/sr26Provenance — so only SR 26-2 is cited.
+      'Maintain model documentation per SR 26-2',
     ],
     warnings: [
       'Ensure adverse action notices are generated within required timeframes',

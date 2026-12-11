@@ -18,7 +18,8 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from core.ttl_cache import get_or_load
-from core.security_utils import mask_arn, sanitize_finding_title
+from core.security_utils import mask_account_id, mask_aws_error, sanitize_finding_title
+from core import aws_clients
 from models.govern_guardduty_ai import (
     GuardDutyAIFinding,
     GuardDutyAIFindingsResponse,
@@ -84,8 +85,25 @@ _SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 _SEVERITY_RANK = {s: i for i, s in enumerate(_SEVERITY_ORDER)}
 
 
-def _map_severity(gd_severity: float) -> str:
-    """Map GuardDuty numeric severity (0-10) to label."""
+def _map_severity(gd_severity: float | int | None) -> Optional[str]:
+    """Map GuardDuty numeric severity (0-10) to a label, or None when there is none.
+
+    `None` in, `None` out. `Severity` is not a required member of the GuardDuty finding
+    shape, and the caller used to read it as `f.get("Severity", 0)`, so a finding that
+    declared no severity scored 0.0 and fell through to "LOW" - a fabricated verdict, in
+    the reassuring direction. An unlabelled finding was being reported as a low-severity
+    finding, which is the one reading the evidence cannot support.
+
+    A MEASURED 0.0 still maps to "LOW" and must: a real zero is a measurement, and only the
+    absence of the member is unmeasured. That distinction is the whole point of the change,
+    so it is `f.get("Severity")` at the call site, never a default.
+
+    Matches the sibling precedent in `govern_security_hub_ai_service`, where an ACTIVE
+    finding with no `Severity.Label` counts toward `total` and toward `with_findings` but
+    not toward `critical_high`, and stays None rather than becoming "LOW".
+    """
+    if gd_severity is None:
+        return None
     if gd_severity >= 7.0:
         return "CRITICAL"
     elif gd_severity >= 4.0:
@@ -148,7 +166,7 @@ class GovernGuardDutyAIService:
 
     def _client(self):
         if self._gd is None:
-            self._gd = boto3.client("guardduty", region_name=self.region)
+            self._gd = aws_clients.client("guardduty", self.region)
         return self._gd
 
     def _get_detector_id(self) -> Optional[str]:
@@ -163,7 +181,10 @@ class GovernGuardDutyAIService:
                 self._detector_id = detector_ids[0]
                 return self._detector_id
         except (ClientError, BotoCoreError) as e:
-            logger.warning("Failed to list GuardDuty detectors: %s", e)
+            # Masked. A log is not exempt: a denied ListDetectors quotes the caller's own
+            # assumed-role ARN, so the account id reached the log line. ARN first, then
+            # bare account id - `mask_aws_error` enforces that order.
+            logger.warning("Failed to list GuardDuty detectors: %s", mask_aws_error(str(e)))
 
         return None
 
@@ -245,16 +266,26 @@ class GovernGuardDutyAIService:
             # Parse findings
             parsed: list[GuardDutyAIFinding] = []
             severity_counts: dict[str, int] = {s: 0 for s in _SEVERITY_ORDER}
+            # Findings that matched the AI test but declared no GuardDuty severity. Counted
+            # here rather than bucketed into `severity_counts`, so `by_severity` only ever
+            # carries labels GuardDuty actually assigned and the partition stays exact:
+            # sum(by_severity) + severity_unknown == total.
+            severity_unknown = 0
             category_counts: dict[str, int] = {}
 
             for f in ai_findings[:limit]:
                 finding_type = f.get("Type", "")
                 title = f.get("Title", "")
                 description = f.get("Description", "")
-                severity = _map_severity(f.get("Severity", 0))
+                # `.get("Severity")` with NO default. A default of 0 mapped an absent
+                # member to "LOW" and invented a verdict; see `_map_severity`.
+                severity = _map_severity(f.get("Severity"))
                 category = _infer_ai_category(finding_type, title, description)
 
-                severity_counts[severity] = severity_counts.get(severity, 0) + 1
+                if severity is None:
+                    severity_unknown += 1
+                else:
+                    severity_counts[severity] = severity_counts.get(severity, 0) + 1
                 category_counts[category] = category_counts.get(category, 0) + 1
 
                 resource = f.get("Resource", {})
@@ -276,6 +307,11 @@ class GovernGuardDutyAIService:
                     if buckets:
                         resource_id = buckets[0].get("Name", "")
 
+                # Whatever branch produced it, the id can carry an account id in the NAME:
+                # AWS bakes one into generated bucket names (SageMaker defaults, CDK asset
+                # buckets), and that is the shape that published the real 12-digit id.
+                resource_id = mask_account_id(resource_id) or ""
+
                 # Build console URL
                 account_id = f.get("AccountId", "")
                 finding_id = f.get("Id", "")
@@ -284,12 +320,24 @@ class GovernGuardDutyAIService:
                     f"region={self.region}#/findings?fId={finding_id}"
                 ) if finding_id else None
 
-                # Mask account ID: show first 4 + "****" + last 4 (account IDs are not ARNs)
-                masked_account_id = None
-                if account_id and len(account_id) >= 8:
-                    masked_account_id = f"{account_id[:4]}****{account_id[-4:]}"
-                elif account_id:
-                    masked_account_id = account_id
+                # The canonical helper, not a partial mask. This used to publish
+                # `<first 4>****<last 4>`, which keeps 8 of the 12 digits - enough to
+                # identify an account, and worse than useless as a mask: the repo's own
+                # secret scanner (scripts/scan-staged-secrets.sh) matches a 12-digit RUN,
+                # so a partially masked id slips past the gate that exists to catch it. A
+                # mask that defeats the detector buys false confidence.
+                masked_account_id = mask_account_id(account_id) or None
+
+                # No default. `Confidence` is not a required member either, and 50 is a
+                # fabricated middling score for a finding GuardDuty scored not at all. A
+                # measured 0 is still a measurement and survives as 0.
+                raw_confidence = f.get("Confidence")
+                confidence = (
+                    int(raw_confidence)
+                    if isinstance(raw_confidence, (int, float))
+                    and not isinstance(raw_confidence, bool)
+                    else None
+                )
 
                 parsed.append(GuardDutyAIFinding(
                     id=_hash_id(finding_id),
@@ -304,7 +352,7 @@ class GovernGuardDutyAIService:
                     created_at=f.get("CreatedAt", ""),
                     updated_at=f.get("UpdatedAt", ""),
                     ai_category=category,
-                    confidence=int(f.get("Confidence", 50)),
+                    confidence=confidence,
                     account_id=masked_account_id,
                     investigate_url=investigate_url,
                 ))
@@ -319,18 +367,32 @@ class GovernGuardDutyAIService:
                 for c, n in sorted(category_counts.items(), key=lambda x: -x[1])
             ]
 
+            if not parsed:
+                note = "No AI-related findings detected."
+            elif severity_unknown:
+                # A split that silently omits findings is the same dishonesty one level up,
+                # so the gap is stated rather than left to be inferred from the arithmetic.
+                note = (
+                    f"{severity_unknown} of {len(parsed)} finding(s) carried no GuardDuty "
+                    "severity and are counted in `total` but excluded from `by_severity` "
+                    "rather than assigned a label."
+                )
+            else:
+                note = None
+
             return GuardDutyAIFindingsResponse(
                 findings=parsed,
                 total=len(parsed),
                 by_severity=by_severity,
+                severity_unknown=severity_unknown,
                 by_category=by_category,
                 live=True,
                 source="guardduty",
-                note=None if parsed else "No AI-related findings detected.",
+                note=note,
             )
 
         except (ClientError, BotoCoreError) as e:
-            logger.warning("GuardDuty unavailable: %s", e)
+            logger.warning("GuardDuty unavailable: %s", mask_aws_error(str(e)))
             return GuardDutyAIFindingsResponse(
                 findings=[], total=0, by_severity=[], by_category=[],
                 live=False, source="guardduty",

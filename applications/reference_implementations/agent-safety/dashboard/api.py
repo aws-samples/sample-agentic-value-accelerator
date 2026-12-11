@@ -406,6 +406,21 @@ async def auth_middleware(request: Request, call_next):
     if getattr(request.state, "ava_authenticated", False):
         return await call_next(request)
 
+    # AVA SSO is the primary auth path, but this Cognito middleware is
+    # registered LAST and therefore runs OUTERMOST — i.e. BEFORE
+    # ava_sso_middleware. When Cognito is also configured (AUTH_ENABLED),
+    # that ordering makes this middleware 401 every /api/* call and
+    # 302-bounce the `?ava_token=` handoff to the Cognito/AVA-login path
+    # before ava_sso_middleware ever sees the token or cookie — so the
+    # ava_session cookie never gets set and the dashboard stays empty.
+    # Guard against that: if a valid AVA handoff token or session cookie is
+    # present, pass the request through so the (inner) ava_sso_middleware
+    # can set the cookie / attach identity and complete authentication.
+    if AVA_SSO_ENABLED and request.url.path != "/api/health":
+        _ava_tok = request.query_params.get("ava_token") or request.cookies.get("ava_session")
+        if _ava_tok and verify_ava_session(_ava_tok):
+            return await call_next(request)
+
     if not AUTH_ENABLED:
         # Auth disabled — pass through
         response = await call_next(request)

@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Optional
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from core.ttl_cache import get_or_load
 from core.security_utils import mask_account_id
+from core import aws_clients
 from models.govern_bedrock_assets import (
     BedrockAssetsOverviewResponse,
     FlowDetail,
@@ -47,7 +47,7 @@ class GovernBedrockAssetsService:
         self.region = region
 
     def _bedrock_agent(self):
-        return boto3.client("bedrock-agent", region_name=self.region)
+        return aws_clients.client("bedrock-agent", self.region)
 
     # ─────────────────── Flows ───────────────────
 

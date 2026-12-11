@@ -35,8 +35,13 @@ export default function TemplateCard({ template, onViewDetails }: TemplateCardPr
     }
   };
 
-  const tier = template.tier || 'starter';
-  const includes = template.includes || { infra: false, agent_code: false, ui: false, tests: false };
+  // NO SUBSTITUTION. These both used to fall back to a plausible-looking value —
+  // `|| 'starter'` and `|| { infra: false, ... }` — which turned "this template declares
+  // nothing" into "this template is a starter that ships nothing". An undeclared value is
+  // rendered as undeclared.
+  const tier = template.tier;
+  const declaredIncludes =
+    template.includes && Object.keys(template.includes).length > 0 ? template.includes : null;
 
   const frameworkNames: string[] = template.frameworks_list || [];
   const iacNames: string[] = template.iac_options || [];
@@ -44,11 +49,13 @@ export default function TemplateCard({ template, onViewDetails }: TemplateCardPr
   return (
     <div className="card hover:border-blue-200 transition-all h-full flex flex-col group">
       <div className="flex items-center gap-2 mb-3">
-        <span className={`inline-block px-2 py-0.5 text-[10px] font-bold uppercase rounded-full ${
-          tier === 'infrastructure' ? 'bg-slate-100 text-slate-600' : tier === 'code' ? 'bg-purple-100 text-purple-700' : 'bg-blue-100 text-blue-700'
-        }`}>
-          {tier}
-        </span>
+        {tier && (
+          <span className={`inline-block px-2 py-0.5 text-[10px] font-bold uppercase rounded-full ${
+            tier === 'infrastructure' ? 'bg-slate-100 text-slate-600' : tier === 'code' ? 'bg-purple-100 text-purple-700' : 'bg-blue-100 text-blue-700'
+          }`}>
+            {tier}
+          </span>
+        )}
         {template.category && (
           <span className="inline-block px-2 py-0.5 text-[10px] font-semibold rounded-full border bg-slate-50 text-slate-600 border-slate-200">
             {template.category.replace('_', ' ').toUpperCase()}
@@ -66,21 +73,27 @@ export default function TemplateCard({ template, onViewDetails }: TemplateCardPr
         {template.description}
       </p>
 
-      {/* Includes row */}
-      <div className="flex gap-3 mb-4">
-        {([['infra', 'Infra'], ['agent_code', 'Agent'], ['ui', 'UI'], ['tests', 'Tests']] as const).map(([key, label]) => (
-          <div key={key} className={`flex items-center gap-1 text-xs font-medium ${
-            includes[key] ? 'text-emerald-600' : 'text-slate-300'
-          }`}>
-            {includes[key] ? (
-              <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" /></svg>
-            ) : (
-              <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M18 12H6" /></svg>
-            )}
-            <span className="capitalize">{label}</span>
-          </div>
-        ))}
-      </div>
+      {/* Includes row. A template that declares no `includes` gets one honest line, not
+          four check/minus icons: rendering all four as minus would assert it ships
+          nothing, and the reference implementations that declare nothing ship plenty. */}
+      {declaredIncludes ? (
+        <div className="flex gap-3 mb-4">
+          {([['infra', 'Infra'], ['agent_code', 'Agent'], ['ui', 'UI'], ['tests', 'Tests']] as const).map(([key, label]) => (
+            <div key={key} className={`flex items-center gap-1 text-xs font-medium ${
+              declaredIncludes[key] ? 'text-emerald-600' : 'text-slate-300'
+            }`}>
+              {declaredIncludes[key] ? (
+                <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" /></svg>
+              ) : (
+                <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M18 12H6" /></svg>
+              )}
+              <span className="capitalize">{label}</span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="mb-4 text-xs font-medium text-slate-400">Contents not declared</div>
+      )}
 
       {/* Tags: frameworks + IaC */}
       <div className="flex flex-wrap gap-1.5 mt-auto mb-4">

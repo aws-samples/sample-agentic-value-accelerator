@@ -1,7 +1,7 @@
 {
   "id": "foundation-stack",
   "name": "Foundation Stack \u2014 Langfuse Observability",
-  "description": "Deploys Langfuse v3 observability platform on ECS Fargate with Aurora PostgreSQL, ClickHouse, Redis, CloudFront, and VPC networking. Deploy once per account/region \u2014 all agents send traces here.",
+  "description": "Deploys Langfuse v4 observability platform on ECS Fargate with Aurora PostgreSQL, ClickHouse, Redis, CloudFront, and VPC networking. Deploy once per account/region \u2014 all agents send traces here.",
   "version": "1.0.0",
   "tier": "infrastructure",
   "category": "observability",
@@ -37,14 +37,6 @@
   ],
   "frameworks_list": [],
   "built_with": [],
-  "frameworks": [
-    {
-      "id": "infrastructure",
-      "name": "Infrastructure Only",
-      "path": "src/infrastructure",
-      "description": "No agent framework \u2014 infrastructure only"
-    }
-  ],
   "deployment_patterns": [
     {
       "id": "terraform",
@@ -115,7 +107,7 @@
   "resources": [
     {
       "name": "ECS Fargate (Langfuse + Worker)",
-      "description": "Langfuse v3 web app and background worker"
+      "description": "Langfuse v4 web app and background worker"
     },
     {
       "name": "Aurora PostgreSQL",

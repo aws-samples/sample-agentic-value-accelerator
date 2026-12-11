@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.multiregion import as_dict, is_live, live_region_count, merge_note, provenance, run_over_regions
 from core.rbac import Role, require_role
 from core.region_config import get_governed_regions
@@ -29,7 +29,6 @@ router = APIRouter(prefix="/govern/risk-posture", tags=["govern-risk-posture"])
 REGION_SCOPE = region_scope.declare("govern_risk_posture", region_scope.MULTI_REGION, prefix="/govern/risk-posture")
 
 # One service instance per region (preserves each region's internal TTL cache).
-_svcs: Dict[str, GovernRiskPostureService] = {}
 
 _SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFORMATIONAL"]
 _SEVERITY_RANK = {s: i for i, s in enumerate(_SEVERITY_ORDER)}
@@ -38,9 +37,9 @@ Results = List[Tuple[str, object]]
 
 
 def _svc_for(region: str) -> GovernRiskPostureService:
-    if region not in _svcs:
-        _svcs[region] = GovernRiskPostureService(region=region)
-    return _svcs[region]
+    return aws_clients.process_cached(
+        f"govern_risk_posture:svc_for:{region}", lambda: GovernRiskPostureService(region=region)
+    )
 
 
 def _aggregation_region(regions: List[str]) -> Optional[str]:
@@ -107,8 +106,12 @@ def _merge_posture(results: Results, scan: int, base_note: Optional[str] = None)
     )
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/security-hub", response_model=RiskPostureResponse)
-async def get_security_hub_posture(scan: int = Query(default=200, ge=10, le=500), _=Depends(require_role(Role.VIEWER))):
+def get_security_hub_posture(scan: int = Query(default=200, ge=10, le=500), _=Depends(require_role(Role.VIEWER))):
     """Security Hub risk posture — severity roll-up + top open findings (securityhub:GetFindings).
 
     Aggregated across governed regions, unless the account aggregates findings itself

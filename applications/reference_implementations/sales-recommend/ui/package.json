@@ -6,7 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "tsc --noEmit"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-agentcore": "^3.700.0",
@@ -14,7 +14,7 @@
     "@aws-sdk/lib-dynamodb": "^3.1126.0",
     "highlight.js": "^11.10.0",
     "lucide-react": "^0.456.0",
-    "next": "14.2.18",
+    "next": "16.4.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^9.0.1",

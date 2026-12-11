@@ -50,8 +50,10 @@ from botocore.exceptions import BotoCoreError, ClientError
 from pydantic import BaseModel, Field
 
 from core.config import settings
+from core.macie_classification import class_color, detection_class
 from core.security_utils import mask_account_id, sanitize_finding_title
 from core.ttl_cache import get_or_load
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -63,19 +65,22 @@ _BUCKET_STATS_SIZE = 1000  # group-by size to count all affected buckets
 
 # ─────────────────── Classification model (PII / PCI / PHI-style) ───────────────────
 
-# Colors mirror the existing SensitivityBucket palette used by DataTaxonomy.
-_CLASS_COLORS = {
-    "PII": "#8b5cf6",           # violet
-    "PHI": "#ef4444",           # red
-    "PCI/Financial": "#f59e0b", # amber
-    "Credentials": "#dc2626",   # red-600
-    "Custom": "#3b82f6",        # blue
-    "Multiple": "#0ea5e9",      # cyan
-    "Other": "#94a3b8",         # slate
-}
+# The palette, the category table and the PHI refinement all live in
+# core/macie_classification.py now. They used to be duplicated here and
+# contradicted by a THIRD copy in govern_data_sensitivity_service.py, which
+# classified by substring match on the detection type name and filed 5 of Macie's
+# 9 CREDENTIALS identifiers (including every private-key type) as "Other" — grey,
+# beside this card's correct red "Credentials" for the same finding. See that
+# module's header for the measurement. Import, never re-copy.
 
 # Macie SensitiveData finding-type suffix → data class. These are the full-account
 # groupings we can count from GetFindingStatistics(groupBy=type).
+#
+# This one is NOT a detection classifier and deliberately stays local: its input
+# is a finding TYPE ("SensitiveData:S3Object/Personal"), not a
+# `sensitiveData[].category`, and the statistics API gives us nothing finer. Its
+# "Other" is therefore an honest "this finding type is not one of the five Macie
+# publishes", not a dumping ground for detections whose category we failed to read.
 _FINDING_TYPE_CLASS = {
     "Personal": "PII",
     "Financial": "PCI/Financial",
@@ -84,35 +89,11 @@ _FINDING_TYPE_CLASS = {
     "Multiple": "Multiple",
 }
 
-# Macie managed-data-identifier category → data class (for sample detail refinement).
-_MACIE_CATEGORY_CLASS = {
-    "PERSONAL_INFORMATION": "PII",
-    "PERSONAL_IDENTIFICATION": "PII",
-    "PERSONAL_HEALTH_INFORMATION": "PHI",
-    "PROTECTED_HEALTH_INFORMATION": "PHI",
-    "FINANCIAL_INFORMATION": "PCI/Financial",
-    "CREDENTIALS": "Credentials",
-    "CUSTOM_IDENTIFIER": "Custom",
-}
-
-# Health-indicating managed-identifier keywords → PHI, even when Macie files the
-# detection under its broader "Personal" finding type.
-_PHI_KEYWORDS = ("HEALTH", "MEDICAL", "MEDICARE", "MEDICAID", "PATIENT", "DIAGNOSIS",
-                 "DRUG_ENFORCEMENT", "HCPCS", "NPI", "DEA_", "INSURANCE_CLAIM")
-
 
 def _finding_type_class(finding_type: str) -> str:
     """Map a Macie SensitiveData finding type to a PII/PCI/PHI-style class."""
     suffix = finding_type.rsplit("/", 1)[-1] if finding_type else ""
     return _FINDING_TYPE_CLASS.get(suffix, "Other")
-
-
-def _detection_class(category: str, det_type: str) -> str:
-    """Fine-grained class for one managed-data-identifier detection (sample)."""
-    dt = (det_type or "").upper()
-    if any(k in dt for k in _PHI_KEYWORDS):
-        return "PHI"
-    return _MACIE_CATEGORY_CLASS.get((category or "").upper(), "Other")
 
 
 def _iso(v) -> Optional[str]:
@@ -192,7 +173,7 @@ class GovernMacieService:
         self.region = region or settings.GOVERN_AWS_REGION
 
     def _client(self):
-        return boto3.client("macie2", region_name=self.region)
+        return aws_clients.client("macie2", self.region)
 
     def get_data_sensitivity(self) -> MacieDataSensitivityResponse:
         result, cached_at = get_or_load(
@@ -339,10 +320,13 @@ class GovernMacieService:
                         det_types.append(det_type)
                         type_counter[det_type] += 1
                         # Refine example placement using the fine detection class.
-                        cls = _detection_class(sd_category, det_type)
-                        class_examples.setdefault(cls, [])
-                        if det_type not in class_examples[cls]:
-                            class_examples[cls].append(det_type)
+                        # None means Macie published no category for this detection:
+                        # UNCLASSIFIED, so it seeds no class rather than seeding "Other".
+                        cls = detection_class(sd_category, det_type)
+                        if cls:
+                            class_examples.setdefault(cls, [])
+                            if det_type not in class_examples[cls]:
+                                class_examples[cls].append(det_type)
                         # Also seed the finding-type-derived class so its examples fill.
                         ftcls = _finding_type_class(ftype)
                         class_examples.setdefault(ftcls, [])
@@ -365,7 +349,7 @@ class GovernMacieService:
                 SensitivityClass(
                     category=cls,
                     count=count,
-                    color=_CLASS_COLORS.get(cls, _CLASS_COLORS["Other"]),
+                    color=class_color(cls),
                     examples=class_examples.get(cls, [])[:3],
                 )
                 for cls, count in class_counts.most_common()

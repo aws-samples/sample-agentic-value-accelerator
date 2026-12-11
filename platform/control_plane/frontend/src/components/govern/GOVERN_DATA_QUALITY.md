@@ -1,5 +1,169 @@
 # Govern — Pre-Merge Data-Honesty Review
 
+> ## STATUS HEADER — added 2026-10-26
+>
+> **What this doc is a snapshot of, and when.** An append-only log of fourteen dated
+> data-honesty rounds, first pass **2026-08-31**, bulk of the content **2026-09-14/15**, last
+> commit `be29ae1a` on **2026-10-22**. It is the module's most valuable document and the one
+> most likely to be misquoted, because the rounds are interleaved rather than strictly
+> chronological and the "OPEN as of 2026-09-15" section at the end is six weeks old.
+>
+> **The doctrine it established is now the module standard** and is stated normatively in
+> `GOVERN_DESIGN_STANDARDS.md` Section 0. Read that for the rules; read this for the evidence
+> and the reasoning behind each one.
+>
+> ### Re-verified status of the "OPEN as of 2026-09-15" section
+>
+> Checked against source on 2026-10-26. Verdicts carry the file read, not a report about it.
+>
+> | Open item | Verdict 2026-10-26 | Evidence |
+> |---|---|---|
+> | All assessed controls are existence probes, not efficacy tests | **PARTIALLY FIXED — a real efficacy probe now exists, in a different service** | `GET /govern/controls/guardrail-efficacy` (`routes/govern_controls.py:287-288`, scope at `:42-44`) drives `bedrock-runtime:ApplyGuardrail` over a frozen corpus (`:298-299`), implemented in `services/govern_guardrail_efficacy_service.py`. **`govern_controls_service.py` itself is unchanged in kind** — still existence/configuration probes (`:10`, `:780`, `:889`, `:917`). So the caveat still applies to `overall_coverage_pct`; it no longer applies to the module as a whole. |
+> | Alert **rule** mutations are failing stubs; routes do not exist | **PARTIALLY FIXED** | Routes still GET+POST only: `routes/govern_operations.py:372`, `:382`. No PATCH/DELETE/toggle. **But the payload mismatch is FIXED** — `api/client.ts:8825-8838` now matches `models/govern_operations.py:626-639` field for field, and `client.ts:9930-9939` rejects the legacy `{condition, threshold}` shape locally instead of posting it. The UI discloses the gap honestly: `AlertCenter.tsx:2057` renders `PendingDataBadge api="PATCH / DELETE / enable-disable on /operations/alerts/rules/{id}"`. |
+> | 36 of 155 control-mapping references resolve to no control | **IMPROVED; the figure below is STALE** | Source records two later revisions: `ComplianceCenter.tsx:209-210` → **33 of 155** (OSFI E-23 repaired to 7/7), then `:219-221` → **26 of 156** (CRI repaired to 16/16). `:244-249` confirms the remaining 26 = EU AI Act 18 + OWASP Agentic 6 + OWASP LLM 1 + NIST 1. **Quote 26 of 156, not 36 of 155.** An independent recount is UNVERIFIED: resolution runs through `splitControlRefs` / `CONTROL_REF_INDEX` (`:196-198`), which matches on control id *or* a section naming exactly one control, and that uniqueness join cannot be reproduced with grep. |
+> | No `OWASP Agentic` framework exists in the catalog | **STILL OPEN** | Absent from `FRAMEWORK_COLORS` keys (`ComplianceCenter.tsx:2002-2010`) and `FRAMEWORK_METADATA` keys (`:2077-2104`), while still used as a mapping `framework` value (`:678`, `:692`). `:202` records it as 6/6 unresolvable. |
+> | `FRAMEWORK_META` control counts disagree with the frontend | **FIXED** (already marked so, 2026-10-22) | Current: **15 frameworks / 826 controls**, independently confirmed. The genuinely separate half — the Governance Assessment wizard's `REGULATORY_FRAMEWORKS` being a second inventory of 11 with only 7 ids overlapping — was **not** re-verified on 2026-10-26 and should be assumed still open. |
+> | Posture score excludes SLA breaches on a `live=false` read | **PARTIALLY FIXED — narrowed exactly as this section proposed** | The drop still exists (`services/govern_posture_score_service.py:1054-1062`) but its trigger narrowed, because `get_sla_breaches` is now tri-state: "query succeeded, 0 rows → live=True" (`govern_operations_service.py:3085-3088`). So a **measured zero is now included** and the exclusion fires only for not-configured or query-failed. Rationale at `govern_posture_score_service.py:1048-1049`; the exclusion is now disclosed to the caller via a note at `:1100-1101`. |
+> | `AgentCorePostureResponse.live` is `any(c.live …)` | **PARTIALLY FIXED — unchanged semantics, now disclosed** | `services/govern_agentcore_service.py:1895-1897` is `measured = [c for c in categories if c.live]; live = bool(measured)` — still `any()`, and the comment at `:1891` now says so deliberately ("`live` stays the floor (>= 1 category answered)"). What was added is the **count**: `categories_measured` / `categories_total` at `:1913`, plus a note naming the unread categories at `:1900-1904`. That is the doctrine's "`live` is a FLOOR and should carry a count" resolution, not the `all()` this section was hesitating over. Treat it as decided. |
+> | Eight stale template test modules | **7 of 8 exist** | `test_iac_filtering_standalone.py` is **gone**; the other seven are still in `backend/tests/`. The "25 failed, 4 errors" figure is **UNVERIFIED** — pytest was not run for this header. If you re-run it, use `venv312/Scripts/python.exe -m pytest`; bare `python` is 3.14 / pytest 9 and prints **no summary count line at all**, so a `tail` of the output reads as a clean finish over a failing suite. |
+> | Compliance responses carry no `live`/`source`/`note` triple | **STILL OPEN — the one unambiguous doctrine hole left in this list** | `models/govern_compliance.py:92-131` (`FrameworkSummary`) and `:134-167` (`CompliancePosture`) have no such field; the only `source` in the module is `AutoDetectionResult.source` at `:175`. `services/govern_compliance_service.py:1055-1066` builds `CompliancePosture(...)` with none of the three. `/posture` still cannot say whether its numbers came from DynamoDB or from `_mem_attestations`. |
+> | 3 of 93 auto-detectable controls name a source with no evaluator | **STILL OPEN, both halves; and the denominator does not reconcile** | Dispatch table `govern_controls_service.py:474-494` still lacks `secrets-manager`, `cost-explorer` and `api-gateway`; all three are still declared in `mockData.ts:3651`, `:3672`, `:3673`. The batch contagion is also still there: `govern_controls_service.py:500-511` sets `all_live = False` for an unmapped source, feeding `live = all_live and sources_live` at `:549`. **The numerator is right and the denominator is wrong: it is 3 of 47, not 3 of 93.** `autoDetectSource: '…'` appears **47 times, all in `mockData.ts`** (predicate: `autoDetectSource: ['"]` over `frontend/src/`); the file's own prose says 46 (`mockData.ts:2106`, against `:2108` "the 780 with neither" — 46 + 780 = 826), so there is a 1-off between comment and literals and nothing near 93. The three are independently corroborated by control id at `frontend/src/tests/test_control_basis.test.ts:216-219` (LLM07-1/`secrets-manager`, LLM10-1/`api-gateway`, LLM10-2/`cost-explorer`, each returning `{status:'unknown', confidence:0}` against the live backend on 2026-10-21). **The mismatch also runs the other way:** `cloudwatch` (7 declarations), `config` and `glue` are dispatch keys, and `config`/`glue` have no declaring control in the catalog at all. |
+> | `AIR-D-002` is intentionally unmapped | **NOT RE-VERIFIED** |
+> | ~56 service constructors default `region` to `"us-east-1"` | **WORSE, not better: 70** | Predicate: `region[:=][^,)\n]*"us-east-1"` over `backend/src/services/**/*.py` → **70 occurrences across 61 files**, all the exact form `region: str = "us-east-1"`. Worst offenders `multicloud_connector_service.py` (6), `govern_agent_killswitch_service.py` (3), `govern_pagerduty_service.py` (3). A broader pattern returns 71; the extra is a comparison, not a default (`deployment_service.py:145`). The section's analysis — traps for the next change, not present defects — was not re-tested per caller. |
+> | Response-model tidiness | **NOT RE-VERIFIED** |
+> | 9 orphaned attestation rows | **Both 9 and 10 are in the repo; they are different measurements, not a contradiction** | **9** is the 2026-10-23 count: `backend/tests/test_govern_compliance_orphaned_attestations.py:7-11`. **10 of 52** is the 2026-10-26 count: `services/govern_compliance_service.py:1003-1008` ("auto_detected_count=52 against total_assessed=50 … the surplus was exactly the 10 orphaned attestations — 3 on nist-ai-rmf keyed by SECTION STRING, 7 on finos-air keyed by retired `AIR-D-*` / `AIR-P-*` ids"), restated at the test file `:143-149`. **No test asserts either number** — assertions are per-fixture (`:67`, `:78`, `:180`). Quote 10 of 52 with its date. |
+> | PITR declared in Terraform but disabled on both live tables | **NOT RE-VERIFIED** (requires an AWS call) |
+>
+> ### Items in this document that are now MOOT, not open
+>
+> - **`operations/OpsOverview.tsx` (line 1001 of this file)** — per-tile live gating on its hero
+>   tiles. **`OpsOverview` is unmounted dead code**: nothing in `frontend/src` imports or
+>   renders it, the `overview` tab was retired (`OperationsLanding.tsx:169`), and
+>   `src/tests/test_ops_hub_defect_gates.test.ts:259-266` asserts the non-reference
+>   deliberately. There is no page on which this defect is visible. Do not fix it.
+> - **`ControlPlanePillars.tsx` (line 1050)** — the file was **DELETED**, superseded by
+>   `FleetPostureSection.tsx` (see its header comment at `:7`). Its sibling in the same bullet,
+>   **`FleetRiskPosture.tsx`, is STILL dead code and that bullet is STILL accurate** — its
+>   only two references in the tree are comments (`autonomyLadder.ts:16`,
+>   `FleetPostureSection.tsx:4`), both of which read as though it participates in a render
+>   path. It does not. Do not collapse the two halves of that bullet into one verdict.
+>
+> ### Numbers to distrust, and what to use instead
+>
+> - **"17 of 11,526 invocations are agent-attributable" does not appear in this repo and never
+>   did.** `Grep` for `11,526`, `11526`, `15,290` and `15290` over the whole
+>   `platform/control_plane` tree returns **zero matches**, confirmed independently twice. If
+>   you see it anywhere, it came from a narrative, not a measurement. The real figure is in
+>   source: `services/govern_invocations_service.py:213-221` records **15 of 16,158**
+>   invocations over 30 days as fleet-origin (0.093%). **Carry its predicate**: fleet-origin
+>   means the STS **session name** begins `BedrockAgentCore-`. A *role*-name predicate reports
+>   26 against a true 15, because one role appears with both a fleet session and an AgentCore
+>   `snapstart-build` warm-up.
+> - **"0 invocations are attributable to a named fleet agent" is false and is no longer in the
+>   code.** `AGENT_ATTRIBUTION_NOTE` (`govern_invocations_service.py:213-221`) now states the
+>   opposite: "Agent attribution is possible but partial: the execution role in `identity.arn`
+>   names the agent for CDK-created runtimes." The premise (no agent-id *field* in either
+>   schema shape) is true; the conclusion did not follow.
+>   `backend/tests/test_invocation_fleet_origin.py:274-280` is the gate, and it asserts the
+>   string does **not** contain "0 invocations are attributable".
+> - ~~**"Nothing writes the use-case tag, so shadow-AI equals total" is false.** That claim dates
+>   from a 2026-10-21 memory entry and was later disproved: **30 of 38** agents already carried
+>   the tag, and the real gap was a READ grant. If any round below implies shadow-AI is total,
+>   it is wrong.~~
+>   **THIS ENTRY HAS INVERTED AND IS THE SHARPEST ENTRY IN THIS SECTION BECAUSE OF IT.** The
+>   `30 of 38` reading was real when taken (2026-11-24, two agreeing methods — see
+>   `README.md` under "The joins, and the state each one is in" for both predicates). It is
+>   **not reproducible in us-east-1**. Re-measured live on **2026-11-29** by paginating
+>   `bedrock-agentcore-control:ListAgentRuntimes` and calling `ListTagsForResource` on every
+>   runtime: **55 runtimes, 0 carrying the tag, 0 reads denied or errored.** The runtimes were
+>   recreated between the two reads; `backend/src/models/govern_use_case_portfolio.py:281-283`
+>   records that drift verbatim, and `backend/src/services/use_case_agent_join.py:225-243`
+>   records the same 0-of-55 answer on 2026-11-25 with an explicit instruction not to restate
+>   `30 of 38`. A gate enforces it on the response note
+>   (`backend/tests/test_govern_use_case_build_posture.py:550`,
+>   `assert "30 of 38" not in note`).
+>   - **So for the agent-tag join, "shadow-AI equals total" is now the MEASURED answer**, and a
+>     round below implying it is **right**. Two clauses of the retraction still fail, though, and
+>     they are the reason this is not simply a reinstatement of the 2026-10-21 claim: the gap is
+>     **not** a READ grant (0 reads were denied, so the read is complete and the zero is a
+>     property of the estate), and nothing here establishes the "nothing *writes* the tag" half —
+>     `backend/scripts/backfill_use_case_tags.py` exists and has written it before. **0 tagged
+>     with 0 unreadable is a finding about the fleet; it is not a floor and not a permissions
+>     problem.** Keep that distinction: it is exactly the one the original entry got wrong in
+>     the other direction.
+> - **Inventory gate: 23 in-inventory / 8 absent / 7 unreadable.** The three-bucket shape is
+>   enforced in code — `models/govern_inventory_gate.py:272`, `:279`, `:286`, with a
+>   `partitions` self-check at `:297-302` asserting
+>   `in_inventory + measured_absence + unreadable == total`. **The 7 unreadable are a MISSING
+>   ARN, not an access denial**: all 7 are classic `bedrock-agent` with
+>   `scope_source: "tags-no-arn"` (`models/govern_inventory_gate.py:211`, `:215`;
+>   `core/use_case_scope.py:197`), and `services/govern_inventory_gate_service.py:28-31`
+>   records that all 7 do in fact carry a valid `ava:use-case-id`. `/govern/fleet/summary`
+>   reports the same estate as 30/8/0 because it pays an extra `GetAgent` per agent. Both are
+>   right; they are different reads. 31 AgentCore + 7 Bedrock = 38.
+>   - **EVERY COUNT IN THIS BULLET IS A READING OF THE SAME SUPERSEDED ESTATE, and two of its
+>     citations have drifted.** `23/8/7`, `30/8/0` and `31 + 7 = 38` all date from on or before
+>     2026-11-24; the 2026-11-29 re-measure found **55 runtimes with 0 tagged**, so do not quote
+>     any of them as current. **The structural claim is the part worth keeping and it still
+>     holds at `HEAD`** — the three buckets are declared (`total` `:282`, `in_inventory` `:285`,
+>     `measured_absence` `:292`, `unreadable` `:299`) with the `partitions` self-check at
+>     `:310-314` asserting `in_inventory + measured_absence + unreadable == total`. Note the
+>     cited coordinates `:272`, `:279`, `:286`, `:297-302` **no longer point at those fields**
+>     (`:272` is prose), which is this file's own rule in miniature: re-grep a citation rather
+>     than trusting it. The "7 unreadable are a MISSING ARN, not an access denial" distinction
+>     is also unaffected by the estate change and is still the important half.
+> - **Guardrail efficacy: absence is the DOMINANT state, not an edge case.** The empty-store
+>   arm is explicit in code (`govern_guardrail_efficacy_service.py:1800-1822`): `run=None`,
+>   `age_seconds=None`, `cumulative_runs=0`, `persisted=False`, `live=False`, and a note
+>   reading *"No probe run is stored. The suite is billable, so it is opt-in and off by
+>   default"* + *"Absence of a run is NOT a pass rate of 0: nothing has been measured."* The
+>   two partitions are `GUARDRAIL_PROBE_RUN` (`:186`) and `GUARDRAIL_MECHANISM_RUN` (`:200`) on
+>   `GOVERN_OPERATIONS_TABLE_NAME` (`:649-650`, default `fsi-control-plane-govern-operations`,
+>   `core/config.py:228-229`). **That both partitions currently return Count 0 is a claim I did
+>   not verify** — it requires an AWS call. The code shape is verified; the live count is not.
+>
+> ### Changes to the substrate that this document predates
+>
+> - **Bedrock prompt/completion capture was turned OFF on 2026-10-24.** Pre-existing log
+>   objects hold bodies; nothing after that date does. Any round below that reasons about
+>   invocation-log *contents* is reasoning about a frozen window.
+>   **And it was not done through this codebase**: `PutModelInvocationLoggingConfiguration` has
+>   no call site anywhere in `platform/control_plane` — the only hits are a prose comment at
+>   `services/govern_developer_ai_service.py:515` and `GOVERN_SECURITY_ANALYSIS.md:103-105`. So
+>   the change is not reproducible from source and not covered by any test.
+> - **Audit feed provenance.** The three-way split (`measured zero` vs `failed read` vs
+>   `seeded`) is now enforced by `backend/tests/test_govern_audit_feed_provenance.py`, which
+>   asserts `feed.seeded + feed.measured == feed.total` (`:168`) and that a failed read with an
+>   empty buffer is not a measured zero (`:171-188`). Its `is_seeded_event` requires **both**
+>   markers because a token-only predicate misclassified 16 genuine `attestation-update` rows
+>   (`:385-408`) — a worked example of this document's own thesis. The specific
+>   `seeded=20, measured=1` → `seeded=4, measured=17` transition I was told about is **not
+>   asserted in the test** (its assertions are per-fixture, `:359-360`), so I could not verify
+>   those figures.
+> - **The backend's binding limit moved.** Route handlers that were `async def` with no
+>   `await` over blocking boto3 were converted to plain `def`, which moves them onto the
+>   threadpool instead of blocking the event loop. Measured 2026-10-26 over
+>   `backend/src/api/routes/` (predicate: `@router.(get|post|put|patch|delete)` decorators,
+>   then a 3-line window for the handler's `def`): **662 route decorators, of which ~607
+>   handlers are plain `def` and ~52 are `async def`.** (The 3-line window does not resolve
+>   every stacked decorator, hence the tilde.) **How many were *converted* is UNVERIFIED** —
+>   that needs git history, not a grep of the current tree; a figure of "532 of 660" was
+>   relayed to me and I could not reproduce it.
+>   The consequence is what matters: the limiter is now a **40-token anyio threadpool behind
+>   ONE uvicorn worker** (`BACKEND_THREADPOOL_SIZE`; no `--workers` in the Dockerfile). A
+>   token is **not** one AWS call — several handlers spawn their own executors outside that
+>   limiter, so real AWS pressure is `tokens x fan-out`. This matters to several rounds below
+>   that recommend paging or re-reading. Diagnostics: `/ping` is async on purpose and answers
+>   while the pool is saturated; `/health` is sync and does DB + S3 I/O so it cannot;
+>   `/health/threadpool` reports `in_use` / `capacity` / `queue_depth`. `/ping` 200 plus
+>   `/health` timeout means busy, not down.
+>
+> ### Reading rule for everything below
+>
+> Every `file:line` in this document is a 2026-08-31 / 09-14 / 09-15 coordinate. Spot-checks
+> show drift of hundreds of lines. **Re-grep before acting on any citation**, and prefer the
+> code comment at the fix site over this log — the fixes carry their own rationale in place.
+
 Read-only review of the branch delta vs origin.
 Scope: `git diff --name-only origin/gsorrels/feature/govern-audit-backend...HEAD`, restricted to
 `govern/*`, `govern/operations/*`, `govern/finops/*`, `govern/risk/*`, `govern/data/*` `.tsx`,
@@ -8,9 +172,10 @@ Theme: **"no mock-as-live"** — every green Live badge/label/pulse must sit ove
 `.live` flag is true; mock/illustrative data must be Demo-badged; pooled rates must be recomputed
 from summed numerator/denominator; dead controls must be honest.
 
-- First pass: 2026-08-31 · **Last updated: 2026-09-14** (MUST-FIX count 9 → 0; see the OPEN
-  section at the end for what remains, and read that section before quoting any figure from this
-  document to a third party)
+- First pass: 2026-08-31 · content through **2026-09-15** · one correction **2026-10-22**
+  (`be29ae1a`) · **status header and OPEN-section re-verification 2026-10-26** (MUST-FIX
+  count 9 → 0; read the STATUS HEADER at the top of this file, then the OPEN section at the
+  end, before quoting any figure from this document to a third party)
 - Frontend root: `platform/control_plane/frontend`
 - Real API contract: `src/api/client.ts` (every backend response type carries `live: boolean`;
   control eval carries a per-source `sources: Record<string,{live}>` map at client.ts:3147-3151)
@@ -184,6 +349,34 @@ frontend's `mockData`. They do not — the frontend's authoritative total is **8
 per-framework counts disagree (e.g. `cri-fs-ai-rmf` 45 vs 274). `assessed_pct` is therefore a ratio over
 the backend's own control inventory, not the UI's. Reconciling the two inventories is a larger change than
 this fix.
+
+> **RESOLVED 2026-10-22 — this finding is closed; the figures above are historical.**
+> The two inventories were reconciled. The frontend catalog is now the single source of
+> truth and the backend DERIVES from it through a generated artifact
+> (`backend/src/data/compliance_catalog.json`, produced by
+> `frontend/scripts/generate-compliance-catalog.mjs`, which loads the real TS module
+> through Vite's SSR pipeline so the artifact cannot disagree with what the UI renders;
+> `--check` exits 1 when stale). `FRAMEWORK_META` is now a comprehension over that
+> artifact — **there are no hand-maintained integers left to drift.**
+>
+> Current figures: **15 frameworks / 826 controls** (the 806 above predates the 20
+> HKMA ART controls). `/posture` therefore reports `total_controls` 281 → **826** and
+> `overall_assessed_pct` 8.0 → **2.9**; `nist-ai-rmf` goes from 3/15 = 20% to
+> 3/62 = 4.8%. The percentages FELL, and that is the point — they now divide by the
+> inventory the rendered checklist always implied.
+>
+> Anti-drift is enforced by tests on both sides, verified to actually fail by removing a
+> single control from the artifact. The **control-id contract is now executable**: a test
+> AST-reads every `(framework_id, control_id)` pair the auto-detector writes and asserts
+> the catalog contains each — that contract had been a comment with nothing behind it.
+>
+> Attestation resolution is **unchanged at 14 of 24 stored**, deliberately. Three
+> `nist-ai-rmf` orphans could be section-matched, but auto-resolving them would raise
+> reported coverage without anyone deciding to; instead `/catalog/reconciliation` reports
+> them with a `matches_section_of` hint and `list_attestations` logs a WARNING naming them.
+> The alias-exclusion mechanism described above is retained, and alias entries are now
+> *copies* of their canonical entry, so the shared-`name` invariant is structural rather
+> than a comment.
 
 ## Resolved 2026-09-14 — a completed assessment was visible only in the tab that computed it
 
@@ -793,6 +986,32 @@ framework, so the mapping was already naming the published subcategory and only 
 wrong. Ambiguous sections resolve to nothing by design, verified: SR 26-2 `'§IV.A'` and OWASP
 `'LLM01:2025'` each own several controls and produce no accidental match.
 
+> **CORRECTION 2026-10-26 — "ambiguous" understates the SR 26-2 half.** The lookup behaviour
+> described above is right: `'§IV.A'` is shared by several controls, so it resolves to nothing
+> and causes no accidental match. But **`§IV.A` is not an ambiguous section, it is a
+> non-existent one.** `sr26Provenance.ts:175-179` (`SR26_NO_LETTERED_SUBSECTIONS`) states that
+> SR 26-2 "has seven top-level sections numbered I–VII … and its sub-headings are named only.
+> It contains no lettered subsection (**no §IV.A**), no decimal subsection (no 4.1), no
+> section VIII, and no appendices." The real sub-headings of section IV are
+> `['Model Development', 'Model Use']` (`:166`).
+>
+> So the catalog is citing a subsection the Federal Reserve never published —
+> `mockData.ts:1534` still carries
+> `'SR 26-2 (US Fed)': { controlId: 'DEV-1', section: '§IV.A', required: true }`, and
+> `compliance/AISecurityControlsPanel.tsx:442` carries `name: 'IV.A - Development'`. The
+> resolver failing safe is luck, not correctness: a fabricated citation that resolves to
+> nothing still renders as a citation. **Open defect, handed off 2026-10-26** — neither file
+> is owned by this document.
+>
+> **The one-place rule applies here.** SR 26-2 facts live in exactly one module,
+> `sr26Provenance.ts`. Import from it; do not restate them in prose or in a control record.
+> For the record of what is actually in scope: footnote 3 of the **attachment**
+> (`SR2602a1.pdf`, not the `.htm` cover note) places generative and agentic AI expressly
+> **outside** SR 26-2's scope (`sr26Provenance.ts:138-139`), so AVA's agent framing is an
+> extension past a carve-out, not an inference from silence. **Do not generalise that to other
+> instruments** — OSFI E-23's AI/ML scope genuinely is the regulator's own
+> (`osfiE23Provenance.ts:50-52`). Verify per instrument.
+
 Measured user-visible effect: default selection 24 → **23** obligations and 46% → **43%** reduction;
 all 11 frameworks 143 → **109** and 87% → **83%**. The mapping *data* was not edited, and the 36
 that still resolve to nothing are now **disclosed rather than silently counted**, per framework, in
@@ -973,6 +1192,10 @@ duplicate a real Support case.
 - **operations/OpsOverview.tsx (hero tiles ~296-345, header ~995-999)** — page "Live (Operations APIs)"
   badge is gated on `anyLive`, but SLA/Incidents/MTTR/Alerts tiles fall back to mock with no per-tile
   Demo marker. (Fleet/on-call sections carry correct per-source dots.) Fix: per-tile live gating.
+  **— MOOT 2026-10-26: `OpsOverview` is unmounted dead code. Nothing imports or renders it,
+  the `overview` tab was retired (`OperationsLanding.tsx:169`), and
+  `src/tests/test_ops_hub_defect_gates.test.ts:259-266` asserts the non-reference on purpose.
+  There is no page on which this is visible. Do not fix it.**
 - **GovernanceCommandCenter.tsx:578,582** — Security Findings Critical/High `?? 0` read as "0 live
   findings" when Security Hub is unavailable (Medium/Low correctly show `—` at 586,590). Fix: `—` when `!riskLive`.
 - **GovernanceCommandCenter.tsx:937-943** — anomaly count falls back to `summary.costAnomalies`
@@ -1022,6 +1245,12 @@ duplicate a real Support case.
 - **ControlPlanePillars.tsx:142-144 (+46-92,114-116)** and **FleetRiskPosture.tsx:81 (+42,107)** —
   unconditional Live pill/badge + fabricated defaults, but **neither component is imported/rendered
   anywhere** (latent, not user-facing). Fix: gate on a real live flag + drop fabricated defaults, or delete.
+  **— SPLIT VERDICT 2026-10-26. `ControlPlanePillars.tsx` was DELETED** (superseded by
+  `FleetPostureSection.tsx`, see its header comment at `:7`) — the "or delete" branch was
+  taken, so this half is closed. **`FleetRiskPosture.tsx` is STILL dead code and this half is
+  STILL accurate:** its only two references in the tree are comments (`autonomyLadder.ts:16`,
+  `FleetPostureSection.tsx:4`), both of which read as though it participates in a render path.
+  It does not. Do not treat the deletion of one as closing the bullet.
 - **AgentLifecyclePolicies.tsx:756,762,826,854** — Edit/Enable-Disable/Override/Export fire `showToast`
   on a Mock-badged (535) demo surface. Fix: disable with a Demo label.
 
@@ -1194,9 +1423,14 @@ remaining** — the single most reassuring value in the field's range — for th
 number does not stop the number being read.**
 
 The field is now `Optional[float] = None` and the service forwards the `None` through, so "not
-measured" is expressible rather than approximated. Where the schema still forces a number
-(`overall_compliance_pct=0.0`), the note now says in words that it is a placeholder required by the
-schema and not a finding.
+measured" is expressible rather than approximated.
+
+**Follow-up (2026-09-26):** `overall_compliance_pct` on the same response — and on
+`SLAListResponse`, which it is forwarded from — was the last field in that model still forced to a
+number. The note beside it said in words that `0.0` was a schema-required placeholder, which is the
+same defect one layer down: 0% compliance is the most *alarming* value in the range and it stood in
+for "there is nothing to comply with". Both are now `Optional[float] = None`, `_fetch_slas` computes
+`None` when `compliances` is empty, and the note no longer has a number to excuse.
 
 ### 2. The same headline, biased upward on the frontend — the more serious of the two
 
@@ -1714,6 +1948,13 @@ this branch's central defect class reproduced *inside the thing built to warn ab
 
 # OPEN as of 2026-09-15 (known, deliberately not fixed — flagged rather than hidden)
 
+> **EVERY ITEM IN THIS SECTION WAS RE-VERIFIED 2026-10-26.** The results are tabulated in the
+> STATUS HEADER at the top of this file, with a per-item verdict and `path:line` evidence.
+> Summary: 1 fixed, 4 partially fixed, 4 still open, 2 moot, 4 not re-verified, and **two
+> figures below are stale in AVA's favour or against it** — "36 of 155" is now 26 of 156, and
+> "~56 service constructors" is now 70. Read the header before quoting anything from this
+> section.
+
 Ordered by how much a reader could be misled.
 
 ### Assessment depth: all 24 assessed controls are existence probes, not efficacy tests
@@ -1730,7 +1971,15 @@ POST only; there is no PATCH, DELETE, or toggle, and `createAlertRule`'s payload
 `AlertRuleCreate`. The blanket honesty comment that used to cover the whole file was replaced with a
 narrow one covering only these, verified against the route table.
 
-### 36 of 155 control-mapping references resolve to no control
+### ~~36 of 155~~ **26 of 156** control-mapping references resolve to no control
+
+> **SUPERSEDED — corrected 2026-10-26.** The code records two later repairs this section
+> predates: `ComplianceCenter.tsx:209-210` drops it to **33 of 155** (OSFI E-23 repaired to
+> 7/7) and `:219-221` to **26 of 156** (CRI repaired to 16/16). The two unrepaired families
+> are EU AI Act 18 and OWASP Agentic 6, plus OWASP LLM 1 and NIST 1 (`:244-249`). **Quote 26
+> of 156.** The breakdown below is the 2026-09-14 state; its OSFI 3 and CRI FS 7 rows are no
+> longer true.
+
 Disclosed in the UI (above) but not repaired in the data. Breakdown, each checked against the real
 id families rather than guessed: **EU AI Act 18 of 18** (mapping uses `EU-TRANS-1`-style ids, the
 checklist uses article ids like `EU-ART-9`; mapping a control to an article is a legal judgement),
@@ -1740,13 +1989,20 @@ from both `FRAMEWORK_COLORS` and `FRAMEWORK_METADATA`), **CRI FS 7**, **OSFI 3**
 **NIST 1**. The EU AI Act row means EU AI Act mappings currently contribute nothing to any overlap
 figure.
 
-### `FRAMEWORK_META` control counts disagree with the frontend inventory
+### ~~`FRAMEWORK_META` control counts disagree with the frontend inventory~~ — FIXED 2026-10-22
 The backend's comment claims they match `mockData`. They do not: the frontend's authoritative total
 is **806** against the backend's 281, and 11 of 14 per-framework counts differ (e.g. `cri-fs-ai-rmf`
 45 vs 274). `assessed_pct` is therefore a ratio over the backend's own inventory, not the UI's.
-Related and separate: **Compliance Center counts 14 frameworks / 281 controls while the Governance
-Assessment wizard's `REGULATORY_FRAMEWORKS` has exactly 11**, and only 7 ids overlap. A "frameworks"
-figure is only correct with respect to one of these two inventories, so it must say which.
+
+**Fixed.** The frontend catalog is now authoritative and `FRAMEWORK_META` is a comprehension over a
+generated artifact, so no hand-maintained integer can drift. Current: **15 frameworks / 826 controls**;
+`/posture` reports 826 and `overall_assessed_pct` 2.9. Anti-drift tests on both sides, proven to fail
+on a single removed control. See the RESOLVED block earlier in this document for the full detail.
+
+**Still open, and genuinely separate:** the Compliance Center and the Governance Assessment wizard's
+`REGULATORY_FRAMEWORKS` remain two different inventories — the wizard has exactly **11** frameworks
+and only 7 ids overlap with the catalog's 15. The catalog reconciliation did NOT touch the wizard. So
+a "frameworks" figure is still only correct with respect to one of the two, and must say which.
 
 ### Posture score still excludes SLA breaches on a `live=false` read
 `GovernPostureScoreService._calc_incident_response` drops SLA breaches from its denominator whenever
@@ -1781,7 +2037,18 @@ The compliance models are the one Govern family without the honest-degrade tripl
 cannot report that its numbers came from process memory rather than from DynamoDB. Every other
 Govern endpoint can.
 
-### 3 of 93 auto-detectable controls name a source with no evaluator
+### ~~3 of 93~~ **3 of 47** auto-detectable controls name a source with no evaluator
+
+> **DENOMINATOR CORRECTED 2026-10-26. The finding itself is STILL OPEN and still accurate.**
+> `autoDetectSource: '…'` appears **47 times, all in `mockData.ts`**; its own prose says 46
+> (`mockData.ts:2106`, with `:2108` "the 780 with neither" — 46 + 780 = 826 catalog controls).
+> There is no basis for 93. The three affected controls are LLM07-1 (`secrets-manager`),
+> LLM10-1 (`api-gateway`) and LLM10-2 (`cost-explorer`), corroborated against the live backend
+> at `frontend/src/tests/test_control_basis.test.ts:216-219`. The dispatch table is
+> `govern_controls_service.py:474-494` and the `UNKNOWN` + `all_live = False` path is `:502-510`.
+> **A second mismatch, running the opposite way, was not previously recorded:** `config` and
+> `glue` are dispatch keys with no declaring control in the catalog.
+
 `secrets-manager`, `cost-explorer` and `api-gateway` are declared as `autoDetectSource` in the
 frontend but absent from `govern_controls_service.py`'s dispatch table. The handling is **honest** —
 `EvaluationStatus.UNKNOWN`, `confidence=0.0`, and evidence naming the unknown source — so this is
@@ -1796,7 +2063,18 @@ because it looked like a dead key.)
 See the attestation section above for why both available shortcuts were rejected. This is a coverage
 gap awaiting a decision, not an oversight.
 
-### ~56 service constructors still default `region` to `"us-east-1"`
+### ~~~56~~ **70** service constructors still default `region` to `"us-east-1"`
+
+> **COUNT CORRECTED 2026-10-26, and it went UP.** Predicate:
+> `region[:=][^,)\n]*"us-east-1"` over `backend/src/services/**/*.py` → **70 occurrences
+> across 61 files**, all the exact form `region: str = "us-east-1"`. Worst offenders:
+> `multicloud_connector_service.py` (6), `govern_agent_killswitch_service.py` (3),
+> `govern_pagerduty_service.py` (3). A broader pattern returns 71; the extra hit is a
+> comparison, not a default (`deployment_service.py:145`). **The "none is currently reached"
+> half of this item was NOT re-tested** — that sweep requires tracing every caller, and a
+> count going up while the reachability claim goes unverified is precisely the trap this item
+> describes.
+
 The sweep recorded above confirms **none is currently reached** — every caller passes a region
 explicitly, and the single live defect it found (`GovernPolicyDriftService`) is fixed. So these are
 traps for the next change rather than present defects, and they are listed here rather than counted as
@@ -1823,9 +2101,127 @@ than in `models/`. Not a bug; noted so it is not mistaken for one.
   the one that will actually apply — the gap is specific to tables that predate the state file.
 - **9 orphaned attestation rows** remain under the pre-rename control ids. Harmless but they inflate
   a raw row count.
+  > **UPDATED 2026-10-26: the current count is 10 of 52, and 9 was never wrong — it is an
+  > older measurement.** 9 is the 2026-10-23 count
+  > (`backend/tests/test_govern_compliance_orphaned_attestations.py:7-11`). 10 is the
+  > 2026-10-26 count: `services/govern_compliance_service.py:1003-1008` records
+  > `auto_detected_count=52` against `total_assessed=50`, the surplus being exactly 10 — 3 on
+  > `nist-ai-rmf` keyed by SECTION STRING, 7 on `finos-air` keyed by retired `AIR-D-*` /
+  > `AIR-P-*` ids. **No test asserts either number** (assertions are per-fixture, `:67`,
+  > `:78`, `:180`), so neither is defended against drift. Always quote the figure with its
+  > date. Note also that `_apply_auto_detection` upserts without deleting, so a re-scan alone
+  > does not clear these rows.
 
 Both were left to the operator by explicit choice; the exact commands were supplied and not run.
 
 ---
 
 ## MUST-FIX COUNT: 0 (was 9 — 6 fixed, 3 never real; see the table above)
+
+---
+
+## Resolved 2026-11-12 — a staleness disclosure nothing rendered, and a missing price whose absence was unexplained
+
+Two independent rounds in the model module. Neither invents a number; both are about saying
+what a number is worth.
+
+### 1. `cached_age_seconds` was on the wire and off the screen
+
+`a1c05a91` added `cached_age_seconds` to `ModelOnboardingResponse` and a `Cached Ns ago` stamp
+to `note` from 2 seconds, after a measured defect: an operator recorded a real approval for
+`amazon.nova-micro-v1:0` (HTTP 201, then a 200 reading back `status: "approved"`), re-read
+`GET /govern/models/onboarding` seconds later, saw `approved: false` and `in_use_unapproved: 9`
+unchanged, and concluded **the write had failed**. It had not — the response came from a
+600-second process cache and did not say it predated the action.
+
+**No component rendered the field**, so nothing had changed for anyone reading the UI. Five
+surfaces now disclose it, each beside the provenance badge it already had:
+`models/DashboardKpis.tsx`, `ModelRegistry.tsx`, `approvals/ModelApprovalPanel.tsx`,
+`DeploymentGate.tsx`, `evals/RunProbeAction.tsx`. The derive and the inline note live in
+`models/ReadFreshness.tsx`, which encodes three rules:
+
+- **`0` and `null` are different claims and neither may render as the other.** `0` means THIS
+  request measured the reads; `null`/absent means nobody stamped an age, which is UNKNOWN.
+  `null` rendering as `0` would publish the strongest available freshness claim over no
+  evidence at all. That is the LIVE arm today: the backend container has no source mount and
+  has not been rebuilt since `a1c05a91`, so absence is what the browser actually receives.
+- **A fresh read does not shout.** `now` and `fresh` render nothing visible and put the age in
+  the tooltip the badge already carries; only `stale` (>= 60s) and `unknown` reach the page.
+  The 60-second bar is derived from the defect rather than picked for roundness — a model
+  decision write invalidates this cache, so any non-zero age also means no decision has been
+  recorded in this process since that load.
+- **Not a new badge.** Inline text, deliberately. A fourth pill beside `LiveDataBadge` /
+  `MockDataBadge` / `PendingDataBadge` would read as a fourth provenance verdict, and the age
+  QUALIFIES a live read rather than replacing its verdict.
+
+Gated by `frontend/src/tests/test_model_read_freshness.test.ts`. Its first block RENDERS the
+component through `react-dom/server` rather than reading source, because "null must never
+display as 0" is a claim about MARKUP that a `toContain` cannot see. Its last block derives the
+population from the import graph — every file under `components/govern` that reads this endpoint
+must sit in exactly one of two lists with a stated reason — so a new consumer cannot arrive
+without someone deciding whether it discloses the age.
+
+**Two of those reasons were wrong on first writing, and writing them down is what caught it.**
+`DeploymentGate.tsx` was filed as "gate verdicts, not approval state" — its TALLY is gate
+verdicts, but every row badges `APPROVAL_META[approvalState(r)]`, so a stale read shows a
+recorded approval as absent at row level. `evals/RunProbeAction.tsx` was filed as "a picker,
+publishes no count" — `resolveScope` renders `N of M models - in production with no approval` on
+its scope banner, which is the defect's own number, on a screen that spends money. Both moved
+into the disclosing set.
+
+STILL UNCOVERED, named rather than hidden: `ModelManagement.tsx` (renders `approvedCount` /
+`inProductionCount` / `attentionTally` off this read) and `loop/useModelControlLoop.ts` (the
+Overview board's per-stage counts). Both were owned by concurrent sessions and not edited.
+
+### 2. `us.anthropic.claude-haiku-5-5` has no published rate, and the surface now says why
+
+`GET /govern/evals/automation-plan` reports `cost_usd: null` with
+`max_cost_usd_per_firing: 8.0516`, because 5 of the 6 models the live weekly schedule names
+have a published rate ($4.36 between them) and one does not. Re-measured 2026-11-12 by driving
+`_estimate_firing_cost` against the real schedule: all three figures confirmed, 150 dataset
+records, bound priced at `claude-3-opus` ($15/$75 per 1M, verified).
+
+`cost_basis` used to end: *"No rate for `us.anthropic.claude-haiku-5-5` in
+`core/model_pricing.py` -- add one with its provenance; do not infer a price from a sibling
+model."* The second clause is a good rule and it stays. **The first clause was a false
+instruction on a cost surface**: it told the reader the number was one commit away.
+
+It is not, and **no rate was added**. Measured 2026-11-12:
+
+1. `pricing:GetAttributeValues(ServiceCode=AmazonBedrock, AttributeName=usagetype)` in
+   us-east-1, paginated in full: **13,279 usage types**, of which exactly TWO mention Haiku and
+   both are Claude 3 (`USE1-Claude3Haiku-input-tokens`, `USW2-Claude3Haiku-input-tokens`).
+   **Zero** of the 13,279 contain the string `anthropic`; the only five Claude stems are
+   Claude2.0, Claude2.1, Claude3Haiku, Claude3Sonnet, ClaudeInstant.
+2. The AWS model card
+   (`docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html`)
+   says the model is "offered and billed through AWS Marketplace" and "For pricing, see the
+   Amazon Bedrock Pricing page" — a circular reference. That page emits no Anthropic table in
+   static markup while Cohere, DeepSeek, Google, MiniMax and Mistral all emit theirs, so the
+   absence is specific to Anthropic and not a parser failure.
+3. **The fact that settles it, which the 2026-11-10 pass did not have:** the same model card
+   states Claude Haiku 5.5 uses **TIERED long-context pricing** — prompts of 100,000 tokens or
+   fewer at the standard rates, prompts above that at higher rates for input, output, cache read
+   AND cache write, in a separate "Claude Haiku 5.5 - Long Context" row. `ModelRate` carries ONE
+   input/output pair and has no tier concept, so **this table could not hold a correct entry
+   even with the numbers in hand** — and which tier applies depends on per-request prompt length
+   that `price_tokens` never sees, because it is handed aggregate token counts.
+4. The one citable figure is Anthropic's FIRST-PARTY API rate ($0.10/$0.50 per 1M up to
+   100K-token prompts, $0.50/$2.50 above). Anthropic's own documentation says Bedrock is
+   partner-operated with separate pricing, so entering it in a Bedrock table would be an
+   inference across PLATFORMS — the same class of error as inferring from a sibling MODEL, which
+   is exactly what the clause above forbids.
+
+So the absence is recorded as DATA instead: `core.model_pricing.NO_PUBLISHED_RATE`, beside the
+table it is about, carrying the search, the date and the reason a correct entry is impossible.
+`unpublished_rate()` distinguishes "AWS does not publish this" from "nobody has looked";
+`_unpriced_clause` publishes the first and keeps the original instruction for the second,
+because for an unexamined model that instruction is correct. The finding previously lived in a
+comment inside ONE CONSUMER (`govern_eval_automation_service`) rather than in the module whose
+own docstring claims to be "the one place model token rates are defined", so every reader re-ran
+the same search.
+
+Gated by `backend/tests/test_model_pricing_unpublished_rate.py`. The assertion that matters most
+is the STALE-ENTRY direction: a key in `NO_PUBLISHED_RATE` must NOT be priceable by
+`rate_for_model`, so the day AWS publishes a rate and somebody adds it, the registry entry
+cannot go on claiming no rate exists.

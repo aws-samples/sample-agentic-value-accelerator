@@ -154,7 +154,7 @@ module "ecs" {
   vpc_id                  = module.networking.vpc_id
   private_subnet_ids      = module.networking.ecs_subnet_ids
   public_subnet_ids       = module.networking.public_subnet_ids
-  ui_image_uri            = "${module.ecr.ui_repo_url}:latest"
+  ui_image_uri            = var.ui_image_uri != "" ? var.ui_image_uri : "${module.ecr.ui_repo_url}:latest"
   task_execution_role_arn = module.iam.ecs_task_execution_role_arn
   task_role_arn           = module.iam.ecs_task_role_arn
   agent_runtime_arn       = module.agentcore.agent_runtime_arn

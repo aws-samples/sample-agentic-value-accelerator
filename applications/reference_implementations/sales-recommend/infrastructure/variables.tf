@@ -29,6 +29,21 @@ variable "environment" {
   default     = "prod"
 }
 
+variable "ui_image_uri" {
+  description = <<-EOT
+    Immutable ECR image URI for the UI (repository@sha256:digest). deploy.sh sets
+    this after pushing and resolving the image digest. Empty is retained only for
+    backward-compatible direct Terraform use and falls back to :latest.
+  EOT
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.ui_image_uri == "" || can(regex("^[^@]+@sha256:[0-9a-f]{64}$", var.ui_image_uri))
+    error_message = "ui_image_uri must be empty or an immutable ECR repository@sha256:digest reference."
+  }
+}
+
 variable "knowledge_base_id" {
   description = <<-EOT
     DEPRECATED / UNUSED. The Knowledge Base is now created by the

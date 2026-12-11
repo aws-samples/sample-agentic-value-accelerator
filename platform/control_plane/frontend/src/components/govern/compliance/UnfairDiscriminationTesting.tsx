@@ -1,27 +1,52 @@
 /**
  * UnfairDiscriminationTesting - NAIC Model Bulletin Unfair Discrimination Testing
  *
- * Implements statistical fairness analysis for insurance AI systems per NAIC Model
- * Bulletin requirements. Tests for disparate impact across protected classes and
- * identifies potential proxy variable issues.
+ * WHAT THIS PANEL MEASURES, AND WHAT IT DOES NOT.
  *
- * Key features:
- * - Disparate Impact Ratio (80% / four-fifths rule)
- * - Statistical Parity Difference
- * - Protected class testing (Age, Gender, Race, Marital Status, Geography, Credit Score)
- * - Proxy variable correlation analysis
- * - Remediation recommendations
- * - Test history and trend visualization
- * - Export for regulatory filing
+ * This page used to render authored disparate-impact statistics on protected classes —
+ * four-fifths ratios, confidence intervals, sample sizes, approval-rate splits and a
+ * six-month "improvement" trend — behind a single Demo badge. On a NAIC / fair-lending
+ * surface that is the worst place in the module for a fabricated number: a reviewer
+ * skimming ratios reads them as a test result, and the badge does not travel with a
+ * screenshot or an export.
+ *
+ * The measured answer is now the headline. `GET /govern/sagemaker/clarify-jobs` is a real
+ * read (SageMaker `ListProcessingJobs`, filtered to clarify/bias/explainability jobs). At
+ * the time of writing it returns `live: true` with zero jobs, which is a genuine finding:
+ * **no fairness test has been run against any model in this account.** That names the gap a
+ * reviewer has to close, which is strictly more useful than an invented pass rate.
+ *
+ * Three states, never two:
+ *   - live + jobs    -> the real job inventory (names, status, timestamps, failure reasons)
+ *   - live + zero    -> "no fairness test has been run" (a measured answer, amber/slate)
+ *   - read failed    -> "could not read" (rose, with retry) — NEVER collapsed into "none found"
+ *
+ * Note the ceiling even in the populated case: the Clarify job list carries job *metadata*
+ * only. The per-class bias metrics live in `analysis.json` in each job's S3 output, which
+ * AVA does not read yet. So a DI ratio is not claimable from this endpoint at any job count,
+ * and the capability map below says which Clarify capability would produce each statistic.
+ *
+ * What survives as seeded content, and why:
+ *   - Proxy watchlist     — numeric columns REMOVED. Features + what they may proxy for +
+ *                           recommended treatment is domain knowledge; the correlation
+ *                           coefficients were not computed by anything. Now an honest to-do.
+ *   - Remediation playbook — kept as reference guidance, with the fabricated ratios stripped
+ *                           out of the descriptions. Demo-badged.
+ *   - Worked example      — the per-class table is retained ONCE, collapsed, inside a dashed
+ *                           container, never adjacent to a measured figure.
+ *   - Test history        — REMOVED outright. A dated six-month trend of a score that was
+ *                           never measured is a fabricated audit trail, and unlike the
+ *                           per-class table it teaches a reviewer nothing about output shape.
  *
  * Based on NAIC 2023 Model Bulletin on the Use of AI Systems by Insurers.
  */
 
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import { Icon, type IconName } from '../icons';
-import { MockDataBadge } from '../DataSourceIndicator';
+import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
 import { sampleExportBanner, sampleExportFooter, sampleFilename } from './exportProvenance';
 import StatCard from '../StatCard';
+import { governSageMakerApi, type AwsClarifyJobsResponse } from '../../../api/client';
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -45,21 +70,25 @@ interface ProtectedClassTest {
   note?: string;
 }
 
+/** A feature worth testing for proxy effects. Deliberately carries NO coefficient:
+ *  nothing in AVA has computed a correlation between a model feature and a protected
+ *  attribute, so `correlationCoeff` / `influenceOnDecision` were removed rather than
+ *  relabelled. `priorRisk` is an explicit prior from the NAIC/fair-lending literature,
+ *  not a measurement, and is labelled as such in the table header. */
 interface ProxyVariable {
   feature: string;
   correlatedWith: string;
-  correlationCoeff: number;
-  influenceOnDecision: number;
-  riskLevel: 'high' | 'medium' | 'low';
+  priorRisk: 'high' | 'medium' | 'low';
   recommendation: string;
 }
 
-interface TestHistoryEntry {
-  date: string;
-  overallScore: number;
-  testsRun: number;
-  testsPassed: number;
-  failedClasses: string[];
+/** One row of the capability map: which SageMaker Clarify capability would compute a
+ *  statistic this page used to simply assert, and where the value lands. */
+interface StatisticProvenance {
+  statistic: string;
+  producedBy: string;
+  landsIn: string;
+  available: boolean;
 }
 
 interface RemediationRecommendation {
@@ -73,7 +102,12 @@ interface RemediationRecommendation {
   regulatoryRef: string;
 }
 
-// ─────────────────────────── Mock Data ───────────────────────────
+// ───────────── Worked-example data (NOT a measurement of anything) ─────────────
+//
+// PROTECTED_CLASS_TESTS below is the illustrative scenario only. Every ratio, interval,
+// sample size and approval rate in it is a literal in this file. It is rendered in exactly
+// one place — the collapsed "Worked example" container at the bottom — and never beside a
+// figure read from AWS. Do not promote any of it into a summary tile or a header.
 
 const USE_CASE_LABELS: Record<UseCase, string> = {
   underwriting: 'Underwriting Decisions',
@@ -463,73 +497,110 @@ const PROTECTED_CLASS_TESTS: Record<UseCase, ProtectedClassTest[]> = {
   ],
 };
 
+/** Features to TEST for proxy effects — not findings. The coefficients that used to sit in
+ *  this table (ZIP Code ↔ Race 0.72, and so on) were authored, and a correlation between a
+ *  rating variable and a protected attribute is the single most consequential number on a
+ *  fair-lending page. They are gone. What remains is the watchlist an insurer actually needs:
+ *  which feature, what it is suspected of standing in for, and the recommended treatment. */
 const PROXY_VARIABLES: ProxyVariable[] = [
   {
     feature: 'ZIP Code',
     correlatedWith: 'Race/Ethnicity',
-    correlationCoeff: 0.72,
-    influenceOnDecision: 0.18,
-    riskLevel: 'high',
+    priorRisk: 'high',
     recommendation: 'Replace with loss-experience-based territory factors; document actuarial justification.',
   },
   {
     feature: 'Education Level',
     correlatedWith: 'Race/Ethnicity, Income',
-    correlationCoeff: 0.65,
-    influenceOnDecision: 0.12,
-    riskLevel: 'high',
+    priorRisk: 'high',
     recommendation: 'Remove from model inputs unless actuarially justified for the specific line of business.',
   },
   {
     feature: 'Occupation Code',
     correlatedWith: 'Gender, Race',
-    correlationCoeff: 0.48,
-    influenceOnDecision: 0.09,
-    riskLevel: 'medium',
+    priorRisk: 'medium',
     recommendation: 'Group occupations to reduce granularity; validate against loss experience.',
   },
   {
     feature: 'Credit-Based Insurance Score',
     correlatedWith: 'Race/Ethnicity',
-    correlationCoeff: 0.54,
-    influenceOnDecision: 0.22,
-    riskLevel: 'high',
+    priorRisk: 'high',
     recommendation: 'Review per state regulations; some states prohibit credit-based pricing.',
   },
   {
     feature: 'Vehicle Age',
     correlatedWith: 'Income',
-    correlationCoeff: 0.41,
-    influenceOnDecision: 0.08,
-    riskLevel: 'low',
+    priorRisk: 'low',
     recommendation: 'Actuarially justified for auto insurance; monitor for indirect effects.',
   },
   {
     feature: 'Home Ownership',
     correlatedWith: 'Race, Marital Status',
-    correlationCoeff: 0.52,
-    influenceOnDecision: 0.11,
-    riskLevel: 'medium',
+    priorRisk: 'medium',
     recommendation: 'Validate loss correlation independently of demographic proxies.',
   },
 ];
 
-const TEST_HISTORY: TestHistoryEntry[] = [
-  { date: '2026-07-20', overallScore: 72, testsRun: 24, testsPassed: 17, failedClasses: ['Race/Ethnicity', 'Geographic Location'] },
-  { date: '2026-06-20', overallScore: 68, testsRun: 24, testsPassed: 15, failedClasses: ['Race/Ethnicity', 'Geographic Location', 'Credit Score'] },
-  { date: '2026-05-20', overallScore: 65, testsRun: 24, testsPassed: 14, failedClasses: ['Race/Ethnicity', 'Geographic Location', 'Credit Score', 'Age'] },
-  { date: '2026-04-20', overallScore: 62, testsRun: 24, testsPassed: 13, failedClasses: ['Race/Ethnicity', 'Geographic Location', 'Credit Score', 'Age'] },
-  { date: '2026-03-20', overallScore: 58, testsRun: 24, testsPassed: 12, failedClasses: ['Race/Ethnicity', 'Geographic Location', 'Credit Score', 'Age', 'Gender'] },
-  { date: '2026-02-20', overallScore: 55, testsRun: 24, testsPassed: 11, failedClasses: ['Race/Ethnicity', 'Geographic Location', 'Credit Score', 'Age', 'Gender'] },
+/** The replacement for the numbers this page used to invent: for each statistic a NAIC
+ *  reviewer expects, the SageMaker capability that would actually compute it and where the
+ *  value lands. `available: false` marks a statistic Clarify does not emit at all — those
+ *  need separate analysis, and pretending otherwise is how the old fabrications happened. */
+const STATISTIC_PROVENANCE: StatisticProvenance[] = [
+  {
+    statistic: 'Disparate impact ratio (four-fifths rule)',
+    producedBy: 'SageMaker Clarify post-training bias metric DI, from a bias analysis processing job',
+    landsIn: 'analysis.json in the job’s S3 output path',
+    available: true,
+  },
+  {
+    statistic: 'Statistical parity difference',
+    producedBy: 'Clarify post-training metric DPPL (difference in positive proportions in predicted labels); the pre-training counterpart over ground-truth labels is DPL',
+    landsIn: 'analysis.json — post_training_bias_metrics',
+    available: true,
+  },
+  {
+    statistic: 'Approval rate per privileged / unprivileged group',
+    producedBy: 'Derived from the per-facet positive-prediction counts Clarify records for the configured facet (the protected attribute column)',
+    landsIn: 'analysis.json — facet counts',
+    available: true,
+  },
+  {
+    statistic: 'Sample size (n)',
+    producedBy: 'Row count of the dataset the Clarify job was pointed at (analysis_config.dataset)',
+    landsIn: 'Job input manifest + analysis.json',
+    available: true,
+  },
+  {
+    statistic: 'Feature influence on the decision',
+    producedBy: 'Clarify explainability job with a SHAP config — per-feature attributions',
+    landsIn: 'analysis.json — explanations.kernel_shap',
+    available: true,
+  },
+  {
+    statistic: '95% confidence interval on the ratio',
+    producedBy: 'Not emitted by Clarify. Requires bootstrap resampling over the per-facet counts after the job completes.',
+    landsIn: 'Would have to be computed and stored by AVA',
+    available: false,
+  },
+  {
+    statistic: 'Correlation between a feature and a protected attribute',
+    producedBy: 'Not a Clarify output. Requires a separate correlation analysis over the training dataset or feature store.',
+    landsIn: 'Would have to be computed and stored by AVA',
+    available: false,
+  },
 ];
 
+/** Reference playbook, not findings. The descriptions used to quote specific ratios
+ *  ("shows a disparate impact ratio of 0.76", "0.73 in underwriting and 0.71 in pricing")
+ *  for models nothing had tested. The numbers are stripped; the NAIC-referenced actions,
+ *  which are genuine domain guidance, are kept and the section is titled as a playbook. */
 const REMEDIATION_RECOMMENDATIONS: RemediationRecommendation[] = [
   {
     id: 'rem-1',
     protectedClass: 'Race/Ethnicity',
     severity: 'critical',
     title: 'Address Disparate Impact in Underwriting Model',
-    description: 'The underwriting model shows a disparate impact ratio of 0.76 for race/ethnicity, below the 0.80 four-fifths threshold.',
+    description: 'Applies when a Clarify bias job reports a disparate impact ratio below the 0.80 four-fifths threshold for race/ethnicity on an underwriting model.',
     suggestedActions: [
       'Conduct root cause analysis on feature contributions',
       'Review and potentially remove ZIP code from model inputs',
@@ -545,7 +616,7 @@ const REMEDIATION_RECOMMENDATIONS: RemediationRecommendation[] = [
     protectedClass: 'Geographic Location',
     severity: 'critical',
     title: 'Review Territory Rating for Redlining Effects',
-    description: 'Geographic location showing 0.73 DI ratio in underwriting and 0.71 in pricing indicates potential redlining.',
+    description: 'Applies when geographic facets fall below the DI threshold in underwriting or pricing, which can indicate redlining effects in territory rating.',
     suggestedActions: [
       'Audit territory definitions against demographic data',
       'Replace ZIP-based factors with loss-experience factors',
@@ -561,7 +632,7 @@ const REMEDIATION_RECOMMENDATIONS: RemediationRecommendation[] = [
     protectedClass: 'Credit Score',
     severity: 'high',
     title: 'Evaluate Credit-Based Insurance Score Usage',
-    description: 'Credit score showing proxy effects for race/ethnicity with DI ratios below threshold in pricing model.',
+    description: 'Applies when a credit-based insurance score shows proxy effects for race/ethnicity, or when pricing facets conditioned on it fall below the DI threshold.',
     suggestedActions: [
       'Review state-specific credit score regulations',
       'Analyze credit score correlation with protected classes',
@@ -595,6 +666,9 @@ const riskLevelConfig: Record<string, { label: string; badgeClass: string }> = {
   low: { label: 'Low', badgeClass: 'bg-emerald-100 text-emerald-700' },
 };
 
+/** Scores the WORKED EXAMPLE only. The value this returns is a function of literals in
+ *  this file, so it must never surface outside the example container — it was previously
+ *  the page's headline "Overall Fairness" percentage, which is the bug this file fixes. */
 function calculateOverallFairnessScore(tests: ProtectedClassTest[]): number {
   if (tests.length === 0) return 0;
   const passWeight = 1;
@@ -616,6 +690,15 @@ interface UnfairDiscriminationTestingProps {
   initialUseCase?: UseCase;
 }
 
+/** Explicit three-way read state. A union, not a nullable payload, because the whole point
+ *  of this file is that "the read failed" and "the read succeeded and found nothing" are
+ *  different answers and must not share a branch. A `.catch(() => [])` here would re-create
+ *  the exact defect this work removes. */
+type ClarifyRead =
+  | { status: 'loading' }
+  | { status: 'ok'; data: AwsClarifyJobsResponse }
+  | { status: 'error'; message: string };
+
 export default function UnfairDiscriminationTesting({
   embedded = false,
   initialUseCase = 'underwriting'
@@ -623,8 +706,38 @@ export default function UnfairDiscriminationTesting({
   const [selectedUseCase, setSelectedUseCase] = useState<UseCase>(initialUseCase);
   const [expandedTest, setExpandedTest] = useState<string | null>(null);
   const [showProxyAnalysis, setShowProxyAnalysis] = useState(true);
-  const [showHistory, setShowHistory] = useState(false);
-  const [showRemediation, setShowRemediation] = useState(true);
+  const [showProvenance, setShowProvenance] = useState(true);
+  const [showRemediation, setShowRemediation] = useState(false);
+  // `showHistory` is gone with the fabricated trend panel it controlled.
+  // The worked example starts collapsed. It is the only place authored ratios render, and a
+  // reviewer should have to open it deliberately rather than scroll into it.
+  const [showExample, setShowExample] = useState(false);
+
+  const [clarify, setClarify] = useState<ClarifyRead>({ status: 'loading' });
+  const [reloadToken, setReloadToken] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setClarify({ status: 'loading' });
+    governSageMakerApi.clarifyJobs()
+      .then(data => { if (!cancelled) setClarify({ status: 'ok', data }); })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        // Deliberately NOT `[]`. An unreachable endpoint is not evidence that no fairness
+        // test has been run — on a NAIC page that conflation would manufacture a finding.
+        setClarify({
+          status: 'error',
+          message: err instanceof Error ? err.message : 'Request to the control plane failed',
+        });
+      });
+    return () => { cancelled = true; };
+  }, [reloadToken]);
+
+  // Measured facts only. `jobsLive` gates every Live badge on this page.
+  const clarifyData = clarify.status === 'ok' ? clarify.data : null;
+  const jobsLive = !!clarifyData?.live;
+  const jobs = clarifyData?.jobs ?? [];
+  const hasJobs = jobs.length > 0;
 
   const currentTests = useMemo(() => PROTECTED_CLASS_TESTS[selectedUseCase], [selectedUseCase]);
 
@@ -638,24 +751,65 @@ export default function UnfairDiscriminationTesting({
   }), [currentTests]);
 
   const handleExport = useCallback(() => {
-    // Every figure in this report - disparate impact ratios, sample sizes, confidence
-    // intervals, proxy correlations - comes from a module-level constant in this file. The
-    // report titles itself a NAIC compliance document and lands on the user's disk, where
-    // the on-screen Demo badge cannot follow it, so the marking has to be inside the file.
+    // Every ratio in the worked-example block below is a module-level constant in this file.
+    // The report titles itself a NAIC document and lands on the user's disk, where the
+    // on-screen badge cannot follow it, so the marking has to be inside the file — and the
+    // measured Clarify state goes FIRST, so the one honest statement is the one a reader
+    // meets before any illustrative figure.
     let report = sampleExportBanner('NAIC unfair discrimination testing report');
     report += `NAIC UNFAIR DISCRIMINATION TESTING REPORT\n`;
     report += `${'='.repeat(60)}\n\n`;
-    report += `Use Case: ${USE_CASE_LABELS[selectedUseCase]}\n`;
-    report += `Generated: ${new Date().toISOString()}\n`;
-    report += `Overall Fairness Score: ${overallScore}%\n\n`;
-    report += `SUMMARY\n`;
-    report += `${'─'.repeat(40)}\n`;
-    report += `Total Tests: ${testCounts.total}\n`;
-    report += `Passed: ${testCounts.pass}\n`;
-    report += `Failed: ${testCounts.fail}\n`;
-    report += `Needs Review: ${testCounts.review}\n\n`;
+    report += `Generated: ${new Date().toISOString()}\n\n`;
 
-    report += `PROTECTED CLASS RESULTS\n`;
+    report += `SECTION 1 — MEASURED STATE OF FAIRNESS TESTING (read from AWS)\n`;
+    report += `${'─'.repeat(60)}\n`;
+    if (clarify.status === 'ok') {
+      report += `Source: ${clarify.data.source} (live=${clarify.data.live})\n`;
+      report += `SageMaker Clarify bias/explainability jobs found: ${clarify.data.total}\n`;
+      report += `  Completed: ${clarify.data.completed}\n`;
+      report += `  In progress: ${clarify.data.in_progress}\n`;
+      report += `  Failed: ${clarify.data.failed}\n`;
+      if (clarify.data.note) report += `Note: ${clarify.data.note}\n`;
+      if (clarify.data.total === 0) {
+        report += `\nFINDING: no fairness test has been run against any model in this account.\n`;
+        report += `No disparate impact ratio, statistical parity difference or proxy\n`;
+        report += `correlation can be reported for any protected class, because none has\n`;
+        report += `been computed. This is a measured gap, not a missing integration.\n`;
+      } else {
+        clarify.data.jobs.forEach(j => {
+          report += `  - ${j.job_name} [${j.job_status}]${j.creation_time ? ` created ${j.creation_time}` : ''}\n`;
+          if (j.failure_reason) report += `      failure: ${j.failure_reason}\n`;
+        });
+        report += `\nNOTE: the job inventory above is measured. The per-class bias metrics\n`;
+        report += `live in analysis.json in each job's S3 output, which AVA does not read\n`;
+        report += `yet, so no ratio below was taken from these jobs.\n`;
+      }
+    } else if (clarify.status === 'error') {
+      report += `COULD NOT READ the Clarify job list: ${clarify.message}\n`;
+      report += `The measured state of fairness testing is UNKNOWN. Do not read this as\n`;
+      report += `"no jobs" — the read itself failed.\n`;
+    } else {
+      report += `The Clarify job list had not finished loading when this report was generated.\n`;
+    }
+
+    report += `\n\nSECTION 2 — HOW EACH STATISTIC WOULD BE PRODUCED\n`;
+    report += `${'─'.repeat(60)}\n`;
+    STATISTIC_PROVENANCE.forEach(row => {
+      report += `\n${row.statistic}\n`;
+      report += `  Produced by: ${row.producedBy}\n`;
+      report += `  Lands in: ${row.landsIn}\n`;
+      report += `  Available from Clarify today: ${row.available ? 'yes' : 'NO'}\n`;
+    });
+
+    report += `\n\nSECTION 3 — WORKED EXAMPLE (ILLUSTRATIVE, NOT A TEST RESULT)\n`;
+    report += `${'─'.repeat(60)}\n`;
+    report += `No figure in this section was computed from any model. It shows the shape of\n`;
+    report += `a completed report only.\n\n`;
+    report += `Example use case: ${USE_CASE_LABELS[selectedUseCase]}\n`;
+    report += `Example fairness score: ${overallScore}%\n`;
+    report += `Example tests: ${testCounts.total} (pass ${testCounts.pass} / fail ${testCounts.fail} / review ${testCounts.review})\n\n`;
+
+    report += `PROTECTED CLASS RESULTS (EXAMPLE)\n`;
     report += `${'─'.repeat(40)}\n`;
     currentTests.forEach(test => {
       report += `\n${test.protectedClass}\n`;
@@ -668,19 +822,19 @@ export default function UnfairDiscriminationTesting({
       if (test.note) report += `  Note: ${test.note}\n`;
     });
 
-    report += `\n\nPROXY VARIABLE ANALYSIS\n`;
-    report += `${'─'.repeat(40)}\n`;
+    report += `\n\nSECTION 4 — PROXY VARIABLE WATCHLIST (FEATURES TO TEST, NOT FINDINGS)\n`;
+    report += `${'─'.repeat(60)}\n`;
+    report += `No correlation coefficient appears here because none has been computed.\n`;
     PROXY_VARIABLES.forEach(proxy => {
       report += `\n${proxy.feature}\n`;
-      report += `  Correlated With: ${proxy.correlatedWith}\n`;
-      report += `  Correlation: ${proxy.correlationCoeff.toFixed(2)}\n`;
-      report += `  Decision Influence: ${(proxy.influenceOnDecision * 100).toFixed(0)}%\n`;
-      report += `  Risk Level: ${proxy.riskLevel}\n`;
+      report += `  Suspected proxy for: ${proxy.correlatedWith}\n`;
+      report += `  Prior risk (literature, not measured): ${proxy.priorRisk}\n`;
+      report += `  Tested: no\n`;
       report += `  Recommendation: ${proxy.recommendation}\n`;
     });
 
-    report += `\n\nREMEDIATION RECOMMENDATIONS\n`;
-    report += `${'─'.repeat(40)}\n`;
+    report += `\n\nSECTION 5 — REMEDIATION PLAYBOOK (REFERENCE GUIDANCE)\n`;
+    report += `${'─'.repeat(60)}\n`;
     REMEDIATION_RECOMMENDATIONS.forEach(rec => {
       report += `\n[${rec.severity.toUpperCase()}] ${rec.title}\n`;
       report += `  Protected Class: ${rec.protectedClass}\n`;
@@ -694,7 +848,8 @@ export default function UnfairDiscriminationTesting({
     });
 
     report += `\n${'='.repeat(60)}\n`;
-    report += `Sample of the report format used for NAIC Model Bulletin compliance.\n`;
+    report += `Sections 3-5 show the report FORMAT used for NAIC Model Bulletin compliance.\n`;
+    report += `Only section 1 is a measurement.\n`;
     report += sampleExportFooter();
 
     // Download
@@ -710,7 +865,7 @@ export default function UnfairDiscriminationTesting({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  }, [selectedUseCase, currentTests, testCounts, overallScore]);
+  }, [selectedUseCase, currentTests, testCounts, overallScore, clarify]);
 
   const body = (
     <div className="space-y-6">
@@ -734,14 +889,25 @@ export default function UnfairDiscriminationTesting({
           </div>
 
           <div className="flex flex-col items-end gap-2">
+            {/* The headline used to be an "Overall Fairness" percentage derived entirely from
+                constants in this file — the single most misleading figure on the page. It is
+                now the measured count of fairness tests that actually exist. */}
             <div className="text-right">
-              <div className="text-[10px] text-slate-500 uppercase tracking-wide">Overall Fairness</div>
-              <div className={`text-3xl font-bold ${
-                overallScore >= 80 ? 'text-emerald-600' :
-                overallScore >= 60 ? 'text-amber-600' : 'text-rose-600'
-              }`}>
-                {overallScore}%
-              </div>
+              <div className="text-[10px] text-slate-500 uppercase tracking-wide">Fairness tests run</div>
+              {clarify.status === 'loading' && (
+                <div className="text-3xl font-bold text-slate-300">…</div>
+              )}
+              {clarify.status === 'error' && (
+                <div className="text-xl font-bold text-rose-600">Unknown</div>
+              )}
+              {clarify.status === 'ok' && (
+                <>
+                  <div className={`text-3xl font-bold ${hasJobs ? 'text-slate-800' : 'text-amber-600'}`}>
+                    {clarify.data.total}
+                  </div>
+                  <div className="text-[9px] text-slate-500">SageMaker Clarify jobs</div>
+                </>
+              )}
             </div>
             <button
               onClick={handleExport}
@@ -757,51 +923,295 @@ export default function UnfairDiscriminationTesting({
         </div>
       </div>
 
-      {/* Use Case Selector */}
-      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Icon name="folder" className="w-4 h-4 text-slate-400" />
-            <span className="text-xs font-medium text-slate-700">AI System Use Case</span>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {(Object.keys(USE_CASE_LABELS) as UseCase[]).map(uc => (
-              <button
-                key={uc}
-                onClick={() => setSelectedUseCase(uc)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                  selectedUseCase === uc
-                    ? 'bg-slate-800 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
-              >
-                {USE_CASE_LABELS[uc]}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Summary Stats */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <StatCard label="Tests Run" value={testCounts.total} variant="info" sub="protected classes" />
-        <StatCard label="Passed" value={testCounts.pass} variant="success" sub={`${Math.round((testCounts.pass / testCounts.total) * 100)}% pass rate`} />
-        <StatCard label="Failed" value={testCounts.fail} variant={testCounts.fail > 0 ? 'danger' : 'muted'} sub="require remediation" />
-        <StatCard label="Needs Review" value={testCounts.review} variant={testCounts.review > 0 ? 'warning' : 'muted'} sub="borderline results" />
-      </div>
-
-      {/* Protected Class Test Results */}
+      {/* ───────── Measured: fairness test evidence (SageMaker Clarify) ───────── */}
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2">
             <Icon name="beaker" className="w-4 h-4 text-slate-600" />
-            <h3 className="text-sm font-semibold text-slate-900">Protected Class Test Results</h3>
-            <MockDataBadge integration="Statistical fairness testing — model output analysis" />
+            <h3 className="text-sm font-semibold text-slate-900">Fairness test evidence</h3>
+            {clarify.status === 'ok'
+              ? <LiveDataBadge
+                  live={jobsLive}
+                  source="SageMaker"
+                  detail={`${clarify.data.source} — Clarify bias/explainability job inventory`}
+                />
+              : null}
           </div>
-          <span className="text-[10px] text-slate-500">Four-fifths rule threshold: 0.80</span>
+          {clarify.status === 'ok' && (
+            <span className="text-[10px] text-slate-500 font-mono">{clarify.data.source}</span>
+          )}
         </div>
 
-        <div className="divide-y divide-slate-100">
+        <div className="p-5">
+          {/* State 1 of 3 — loading. */}
+          {clarify.status === 'loading' && (
+            <div className="flex items-center gap-2 text-xs text-slate-500 py-6 justify-center">
+              <Icon name="arrow-path" className="w-4 h-4 animate-spin text-slate-400" />
+              Reading the SageMaker Clarify job list…
+            </div>
+          )}
+
+          {/* State 2 of 3 — the read FAILED. Visually distinct (rose, error iconography) from
+              the live-and-empty state below, and it never says "no jobs found": an
+              unreachable endpoint is not evidence about this account's testing. */}
+          {clarify.status === 'error' && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
+              <div className="flex items-start gap-3">
+                <Icon name="exclamation-circle" className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  <div className="text-sm font-semibold text-rose-900">
+                    Could not read the fairness test inventory
+                  </div>
+                  <p className="text-[11px] text-rose-800 mt-1 leading-relaxed">
+                    The call to <code className="font-mono">/govern/sagemaker/clarify-jobs</code> failed, so the
+                    measured state of fairness testing in this account is <strong>unknown</strong>. This is not the
+                    same as "no tests have been run" — do not report either way until the read succeeds.
+                  </p>
+                  <p className="text-[10px] text-rose-700 mt-2 font-mono break-all">{clarify.message}</p>
+                  <button
+                    onClick={() => setReloadToken(t => t + 1)}
+                    className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-medium hover:bg-rose-700 transition-colors"
+                  >
+                    <Icon name="arrow-path" className="w-3.5 h-3.5" />
+                    Retry
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* State 3 of 3 — the read SUCCEEDED and found nothing. This is a real answer and
+              the most useful one a reviewer can get from this page today: it names the gap. */}
+          {clarify.status === 'ok' && !hasJobs && (
+            <div className="rounded-xl border-2 border-amber-300 bg-amber-50/60 p-4">
+              <div className="flex items-start gap-3">
+                <Icon name="exclamation-triangle" className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+                <div>
+                  <div className="text-sm font-semibold text-amber-900">
+                    No fairness test has been run
+                  </div>
+                  <p className="text-[11px] text-amber-800 mt-1 leading-relaxed">
+                    SageMaker reports <strong>zero</strong> Clarify bias or explainability processing jobs in this
+                    account. That is a successful read, not a missing integration — so no disparate impact ratio,
+                    statistical parity difference or proxy correlation exists for any protected class, in any of the
+                    four NAIC use cases. Nothing on this page can report a fair-lending result until a Clarify bias
+                    job runs.
+                  </p>
+                  {clarify.data.note && (
+                    <p className="text-[10px] text-amber-700 mt-2 italic">{clarify.data.note}</p>
+                  )}
+                  <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {([
+                      ['Jobs found', clarify.data.total],
+                      ['Completed', clarify.data.completed],
+                      ['In progress', clarify.data.in_progress],
+                      ['Failed', clarify.data.failed],
+                    ] as [string, number][]).map(([label, value]) => (
+                      <div key={label} className="rounded-lg bg-white border border-amber-200 px-3 py-2">
+                        <div className="text-[9px] text-amber-700 uppercase tracking-wide">{label}</div>
+                        <div className="text-lg font-bold text-amber-900">{value}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Live WITH data — the job inventory is measured. Note the explicit ceiling: even
+              here the per-class metrics are not claimable, because they live in analysis.json
+              in S3 and AVA does not read it. */}
+          {clarify.status === 'ok' && hasJobs && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <StatCard label="Clarify jobs" value={clarify.data.total} variant="info" sub="bias / explainability" />
+                <StatCard label="Completed" value={clarify.data.completed} variant="success" sub="analysis written to S3" />
+                <StatCard label="In progress" value={clarify.data.in_progress} variant={clarify.data.in_progress > 0 ? 'warning' : 'muted'} sub="still running" />
+                <StatCard label="Failed" value={clarify.data.failed} variant={clarify.data.failed > 0 ? 'danger' : 'muted'} sub="no usable output" />
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-[10px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
+                      <th scope="col" className="py-2 px-3 text-left font-medium">Job</th>
+                      <th scope="col" className="py-2 px-3 text-left font-medium">Status</th>
+                      <th scope="col" className="py-2 px-3 text-left font-medium">Created</th>
+                      <th scope="col" className="py-2 px-3 text-left font-medium">Ended</th>
+                      <th scope="col" className="py-2 px-3 text-left font-medium">Failure reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {jobs.map(job => (
+                      <tr key={job.job_arn || job.job_name} className="border-t border-slate-100">
+                        <td className="py-2 px-3 font-medium text-slate-800 font-mono text-[11px] break-all">{job.job_name}</td>
+                        <td className="py-2 px-3">
+                          <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${
+                            job.job_status === 'Completed' ? 'bg-emerald-100 text-emerald-700' :
+                            job.job_status === 'InProgress' ? 'bg-blue-100 text-blue-700' :
+                            job.job_status === 'Failed' ? 'bg-rose-100 text-rose-700' :
+                            'bg-slate-100 text-slate-600'
+                          }`}>{job.job_status}</span>
+                        </td>
+                        <td className="py-2 px-3 text-[10px] text-slate-500">{job.creation_time ?? '—'}</td>
+                        <td className="py-2 px-3 text-[10px] text-slate-500">{job.processing_end_time ?? '—'}</td>
+                        <td className="py-2 px-3 text-[10px] text-rose-600 max-w-xs break-words">
+                          {job.failure_reason || job.exit_message || '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2.5">
+                <div className="flex items-start gap-2">
+                  <Icon name="information-circle" className="w-4 h-4 text-slate-500 flex-shrink-0 mt-0.5" />
+                  <span className="text-[11px] text-slate-600 leading-relaxed">
+                    The inventory above is measured. The per-class bias metrics themselves are written to{' '}
+                    <code className="font-mono">analysis.json</code> in each job's S3 output path, which AVA does not
+                    read yet — so no disparate impact ratio shown anywhere on this page was taken from these jobs.
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* ───────── Reference: what would produce each statistic ───────── */}
+      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
+        <button
+          onClick={() => setShowProvenance(!showProvenance)}
+          className="w-full px-5 py-4 flex items-center justify-between hover:bg-slate-50/50 transition-colors"
+        >
+          <div className="flex items-center gap-2">
+            <Icon name="clipboard-document-check" className="w-4 h-4 text-slate-600" />
+            <h3 className="text-sm font-semibold text-slate-900">What would produce each statistic</h3>
+            <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+              {STATISTIC_PROVENANCE.filter(s => !s.available).length} not available from Clarify
+            </span>
+          </div>
+          <Icon name={showProvenance ? 'chevron-up' : 'chevron-down'} className="w-4 h-4 text-slate-400" />
+        </button>
+
+        {showProvenance && (
+          <div className="px-5 pb-5">
+            <p className="text-[11px] text-slate-500 mb-4">
+              Each row is a figure a NAIC reviewer expects and the SageMaker capability that computes it. Two of them
+              Clarify does not emit at all — those would have to be computed and stored by AVA, and asserting them
+              without that work is how the authored statistics on this page originally arose.
+            </p>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-[10px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
+                    <th scope="col" className="py-2 px-3 text-left font-medium">Statistic</th>
+                    <th scope="col" className="py-2 px-3 text-left font-medium">Produced by</th>
+                    <th scope="col" className="py-2 px-3 text-left font-medium">Lands in</th>
+                    <th scope="col" className="py-2 px-3 text-center font-medium">From Clarify?</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {STATISTIC_PROVENANCE.map(row => (
+                    <tr key={row.statistic} className="border-t border-slate-100">
+                      <td className="py-2.5 px-3 font-medium text-slate-800 text-[11px]">{row.statistic}</td>
+                      <td className="py-2.5 px-3 text-[10px] text-slate-600 max-w-sm">{row.producedBy}</td>
+                      <td className="py-2.5 px-3 text-[10px] text-slate-500 font-mono break-words max-w-[12rem]">{row.landsIn}</td>
+                      <td className="py-2.5 px-3 text-center">
+                        <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${
+                          row.available ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'
+                        }`}>
+                          {row.available ? 'Yes' : 'No'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ───────── Worked example (collapsed, dashed, never beside a measured figure) ─────────
+          This is the ONLY place the authored per-class ratios render. It sits below every
+          measured panel, it is closed by default, and the dashed amber frame plus the banner
+          inside it mean a screenshot of the ratios carries its own disclaimer. */}
+      <div className="rounded-xl border-2 border-dashed border-amber-300 bg-amber-50/30 overflow-hidden">
+        <button
+          onClick={() => setShowExample(!showExample)}
+          className="w-full px-5 py-4 flex items-center justify-between hover:bg-amber-50/60 transition-colors"
+        >
+          <div className="flex items-center gap-2 text-left">
+            <Icon name="academic-cap" className="w-4 h-4 text-amber-600" />
+            <h3 className="text-sm font-semibold text-amber-900">
+              Worked example — what a completed Clarify bias report looks like
+            </h3>
+            <MockDataBadge integration="Illustrative scenario — no model was tested to produce these figures" />
+          </div>
+          <Icon name={showExample ? 'chevron-up' : 'chevron-down'} className="w-4 h-4 text-amber-600" />
+        </button>
+
+        {showExample && (
+          <div className="px-5 pb-5 space-y-4">
+            <div className="rounded-lg bg-amber-100/70 border border-amber-300 px-3 py-2.5">
+              <div className="flex items-start gap-2">
+                <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-700 flex-shrink-0 mt-0.5" />
+                <span className="text-[11px] text-amber-900 leading-relaxed">
+                  <strong>Not a test result.</strong> Every ratio, interval, sample size and approval rate below is a
+                  hand-authored illustration of report structure. None of it was computed from any model in this
+                  account, and it must not be filed, quoted or screenshotted as a finding.
+                </span>
+              </div>
+            </div>
+
+            {/* Example scenario selector — picks which illustrative scenario to display,
+                NOT which of the organisation's models was tested. */}
+            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Icon name="folder" className="w-4 h-4 text-slate-400" />
+                  <span className="text-xs font-medium text-slate-700">Example scenario</span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(Object.keys(USE_CASE_LABELS) as UseCase[]).map(uc => (
+                    <button
+                      key={uc}
+                      onClick={() => setSelectedUseCase(uc)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                        selectedUseCase === uc
+                          ? 'bg-slate-800 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {USE_CASE_LABELS[uc]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Example summary — labels all carry "example" so a tile lifted out of context
+                cannot be mistaken for a measurement. */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <StatCard label="Example fairness score" value={`${overallScore}%`} variant="muted" sub="illustrative" />
+              <StatCard label="Example tests" value={testCounts.total} variant="muted" sub="protected classes" />
+              <StatCard label="Example failures" value={testCounts.fail} variant="muted" sub="below 0.80 in the example" />
+              <StatCard label="Example borderline" value={testCounts.review} variant="muted" sub="needs-review in the example" />
+            </div>
+
+            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Icon name="beaker" className="w-4 h-4 text-slate-600" />
+                  <h4 className="text-sm font-semibold text-slate-900">Protected class results (example)</h4>
+                  <MockDataBadge integration="Illustrative scenario — not computed from any model" />
+                </div>
+                <span className="text-[10px] text-slate-500">Four-fifths rule threshold: 0.80</span>
+              </div>
+
+              <div className="divide-y divide-slate-100">
           {currentTests.map(test => {
             const config = statusConfig[test.status];
             const isExpanded = expandedTest === test.id;
@@ -928,20 +1338,23 @@ export default function UnfairDiscriminationTesting({
               </div>
             );
           })}
-        </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Proxy Variable Correlation Analysis */}
+      {/* ───────── Proxy variable watchlist — features to TEST, not findings ───────── */}
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
         <button
           onClick={() => setShowProxyAnalysis(!showProxyAnalysis)}
           className="w-full px-5 py-4 flex items-center justify-between hover:bg-slate-50/50 transition-colors"
         >
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 text-left">
             <Icon name="link" className="w-4 h-4 text-slate-600" />
-            <h3 className="text-sm font-semibold text-slate-900">Proxy Variable Correlation Analysis</h3>
-            <span className="text-[10px] px-2 py-0.5 rounded bg-amber-100 text-amber-700">
-              {PROXY_VARIABLES.filter(p => p.riskLevel === 'high').length} High Risk
+            <h3 className="text-sm font-semibold text-slate-900">Proxy Variable Watchlist</h3>
+            <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+              {PROXY_VARIABLES.length} features · 0 tested
             </span>
           </div>
           <Icon name={showProxyAnalysis ? 'chevron-up' : 'chevron-down'} className="w-4 h-4 text-slate-400" />
@@ -949,19 +1362,26 @@ export default function UnfairDiscriminationTesting({
 
         {showProxyAnalysis && (
           <div className="px-5 pb-5">
+            {/* This table used to publish correlation coefficients (ZIP Code ↔ Race 0.72) and
+                decision-influence percentages that nothing had computed. On a fair-lending
+                page that is the most consequential kind of invented number, so the numeric
+                columns were removed rather than relabelled. What is left is the to-do list a
+                reviewer actually needs, with an honest "Tested" column. */}
             <p className="text-[11px] text-slate-500 mb-4">
-              Features that may serve as proxies for protected characteristics. High correlation with protected classes
-              combined with significant decision influence indicates potential unfair discrimination risk.
+              Features that may serve as proxies for protected characteristics, and the recommended treatment for
+              each. <strong>No correlation coefficient is shown because none has been computed</strong> — Clarify
+              does not emit feature-to-protected-attribute correlations, and AVA runs no separate analysis that
+              would. The risk column is a prior from the NAIC and fair-lending literature, not a measurement of
+              these models.
             </p>
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="text-[10px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
                     <th scope="col" className="py-2 px-3 text-left font-medium">Feature</th>
-                    <th scope="col" className="py-2 px-3 text-left font-medium">Correlated With</th>
-                    <th scope="col" className="py-2 px-3 text-center font-medium">Correlation</th>
-                    <th scope="col" className="py-2 px-3 text-center font-medium">Decision Influence</th>
-                    <th scope="col" className="py-2 px-3 text-center font-medium">Risk</th>
+                    <th scope="col" className="py-2 px-3 text-left font-medium">Suspected proxy for</th>
+                    <th scope="col" className="py-2 px-3 text-center font-medium">Prior risk (not measured)</th>
+                    <th scope="col" className="py-2 px-3 text-center font-medium">Tested</th>
                     <th scope="col" className="py-2 px-3 text-left font-medium">Recommendation</th>
                   </tr>
                 </thead>
@@ -971,18 +1391,24 @@ export default function UnfairDiscriminationTesting({
                       <td className="py-2.5 px-3 font-medium text-slate-800">{proxy.feature}</td>
                       <td className="py-2.5 px-3 text-[11px] text-slate-600">{proxy.correlatedWith}</td>
                       <td className="py-2.5 px-3 text-center">
-                        <span className={`text-[11px] font-semibold ${
-                          proxy.correlationCoeff >= 0.6 ? 'text-rose-600' :
-                          proxy.correlationCoeff >= 0.4 ? 'text-amber-600' : 'text-slate-600'
-                        }`}>{proxy.correlationCoeff.toFixed(2)}</span>
-                      </td>
-                      <td className="py-2.5 px-3 text-center">
-                        <span className="text-[11px] text-slate-600">{(proxy.influenceOnDecision * 100).toFixed(0)}%</span>
-                      </td>
-                      <td className="py-2.5 px-3 text-center">
-                        <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${riskLevelConfig[proxy.riskLevel].badgeClass}`}>
-                          {riskLevelConfig[proxy.riskLevel].label}
+                        <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${riskLevelConfig[proxy.priorRisk].badgeClass}`}>
+                          {riskLevelConfig[proxy.priorRisk].label}
                         </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        {/* Driven by the measured read: with zero Clarify jobs, nothing has
+                            been tested. A failed read must not claim "No" either. */}
+                        {clarify.status === 'ok' ? (
+                          <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${
+                            hasJobs ? 'bg-slate-100 text-slate-600' : 'bg-amber-100 text-amber-700'
+                          }`}>
+                            {hasJobs ? 'See Clarify jobs' : 'Not tested'}
+                          </span>
+                        ) : (
+                          <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-200 text-slate-600">
+                            Unknown
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-[10px] text-slate-500 max-w-xs">{proxy.recommendation}</td>
                     </tr>
@@ -994,25 +1420,36 @@ export default function UnfairDiscriminationTesting({
         )}
       </div>
 
-      {/* Remediation Recommendations */}
-      {testCounts.fail > 0 && (
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
+      {/* ───────── Remediation playbook (reference guidance) ─────────
+          Previously gated on `testCounts.fail > 0` — a count derived from constants in this
+          file — which meant the seeded scenario decided whether remediation guidance existed.
+          It is reference content, so it always renders, and the severity labels now describe
+          the class of problem rather than asserting that this organisation has it. */}
+      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
           <button
             onClick={() => setShowRemediation(!showRemediation)}
             className="w-full px-5 py-4 flex items-center justify-between hover:bg-slate-50/50 transition-colors"
           >
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 text-left">
               <Icon name="wrench" className="w-4 h-4 text-slate-600" />
-              <h3 className="text-sm font-semibold text-slate-900">Remediation Recommendations</h3>
-              <span className="text-[10px] px-2 py-0.5 rounded bg-rose-100 text-rose-700">
-                {REMEDIATION_RECOMMENDATIONS.filter(r => r.severity === 'critical').length} Critical
-              </span>
+              <h3 className="text-sm font-semibold text-slate-900">Remediation Playbook</h3>
+              <MockDataBadge integration="Reference guidance — not findings against your models" />
             </div>
             <Icon name={showRemediation ? 'chevron-up' : 'chevron-down'} className="w-4 h-4 text-slate-400" />
           </button>
 
           {showRemediation && (
             <div className="px-5 pb-5 space-y-3">
+              <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2.5">
+                <div className="flex items-start gap-2">
+                  <Icon name="information-circle" className="w-4 h-4 text-slate-500 flex-shrink-0 mt-0.5" />
+                  <span className="text-[11px] text-slate-600 leading-relaxed">
+                    Standing guidance keyed to the protected class a Clarify bias job would flag. Each entry says
+                    when it applies; none of them asserts that it applies to a model in this account, because no
+                    bias job has produced a result to key off.
+                  </span>
+                </div>
+              </div>
               {REMEDIATION_RECOMMENDATIONS.map(rec => {
                 const sevConfig = severityConfig[rec.severity];
                 return (
@@ -1052,86 +1489,16 @@ export default function UnfairDiscriminationTesting({
             </div>
           )}
         </div>
-      )}
 
-      {/* Test History Trend */}
-      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
-        <button
-          onClick={() => setShowHistory(!showHistory)}
-          className="w-full px-5 py-4 flex items-center justify-between hover:bg-slate-50/50 transition-colors"
-        >
-          <div className="flex items-center gap-2">
-            <Icon name="chart-line" className="w-4 h-4 text-slate-600" />
-            <h3 className="text-sm font-semibold text-slate-900">Test History & Trend</h3>
-            <span className="text-[10px] text-emerald-600 font-medium">
-              +{TEST_HISTORY[0].overallScore - TEST_HISTORY[TEST_HISTORY.length - 1].overallScore}% improvement
-            </span>
-          </div>
-          <Icon name={showHistory ? 'chevron-up' : 'chevron-down'} className="w-4 h-4 text-slate-400" />
-        </button>
-
-        {showHistory && (
-          <div className="px-5 pb-5">
-            {/* Simple bar chart visualization */}
-            <div className="mb-4">
-              <div className="flex items-end gap-2 h-32">
-                {TEST_HISTORY.slice().reverse().map((entry, idx) => {
-                  const height = (entry.overallScore / 100) * 100;
-                  return (
-                    <div key={idx} className="flex-1 flex flex-col items-center">
-                      <div
-                        className={`w-full rounded-t transition-all ${
-                          entry.overallScore >= 80 ? 'bg-emerald-500' :
-                          entry.overallScore >= 60 ? 'bg-amber-500' : 'bg-rose-500'
-                        }`}
-                        style={{ height: `${height}%` }}
-                        title={`${entry.date}: ${entry.overallScore}%`}
-                      />
-                      <div className="text-[8px] text-slate-400 mt-1 transform -rotate-45 origin-top-left whitespace-nowrap">
-                        {entry.date.slice(5)}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-              <div className="flex justify-between text-[9px] text-slate-400 mt-6">
-                <span>{TEST_HISTORY[TEST_HISTORY.length - 1].date}</span>
-                <span>Overall Fairness Score Trend</span>
-                <span>{TEST_HISTORY[0].date}</span>
-              </div>
-            </div>
-
-            {/* History table */}
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-[10px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
-                  <th scope="col" className="py-2 px-3 text-left font-medium">Date</th>
-                  <th scope="col" className="py-2 px-3 text-center font-medium">Score</th>
-                  <th scope="col" className="py-2 px-3 text-center font-medium">Tests</th>
-                  <th scope="col" className="py-2 px-3 text-center font-medium">Passed</th>
-                  <th scope="col" className="py-2 px-3 text-left font-medium">Failed Classes</th>
-                </tr>
-              </thead>
-              <tbody>
-                {TEST_HISTORY.map((entry, idx) => (
-                  <tr key={idx} className="border-t border-slate-100">
-                    <td className="py-2 px-3 font-medium text-slate-700">{entry.date}</td>
-                    <td className="py-2 px-3 text-center">
-                      <span className={`font-semibold ${
-                        entry.overallScore >= 80 ? 'text-emerald-600' :
-                        entry.overallScore >= 60 ? 'text-amber-600' : 'text-rose-600'
-                      }`}>{entry.overallScore}%</span>
-                    </td>
-                    <td className="py-2 px-3 text-center text-slate-600">{entry.testsRun}</td>
-                    <td className="py-2 px-3 text-center text-slate-600">{entry.testsPassed}</td>
-                    <td className="py-2 px-3 text-[10px] text-slate-500">{entry.failedClasses.join(', ') || 'None'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+      {/* The "Test History & Trend" panel stood here. It charted a six-month climb from 55%
+          to 72% across dated test events, and labelled it "+17% improvement". Nothing had
+          measured any of those scores and no test ran on any of those dates — it was a
+          fabricated audit trail of remediation progress, which is the single hardest thing
+          for a reviewer to challenge and the easiest to mistake for evidence. There is no
+          history source to replace it with: `clarify-jobs` returns the current job list, and
+          AVA stores no prior fairness results. Removed rather than relabelled, because
+          unlike the per-class table it taught a reader nothing about report structure.
+          Do not reintroduce a trend until measured results are persisted somewhere. */}
 
       {/* NAIC Model Bulletin Reference */}
       <div className="bg-rose-50 rounded-xl border border-rose-200 px-5 py-4">
@@ -1154,16 +1521,27 @@ export default function UnfairDiscriminationTesting({
       {/* Footer */}
       <div className="text-[10px] text-slate-400 text-center">
         NAIC Unfair Discrimination Testing — Based on 2023 NAIC Model Bulletin and EEOC four-fifths rule guidelines.
-        Export results for state insurance regulator filings.
+        {/* "Export results for state insurance regulator filings" invited the user to file an
+            output whose every ratio was authored here. The export now leads with the measured
+            Clarify state and marks its illustrative sections. */}
+        {' '}Only the SageMaker Clarify panel above is a measurement; the rest of this page is
+        reference material and a worked example.
       </div>
     </div>
   );
 
   // This badge used to live only in the standalone header below, and NaicAiView renders this
-  // view `embedded` - so the only call site in the app dropped it. The ratios here are
-  // illustrative, and they are the input to a NAIC-facing export, which made an inherited
-  // Live header the worst version of this bug in the module. Rendered in both modes now.
-  const badge = <MockDataBadge integration="Statistical fairness testing — control-plane backend (illustrative)" />;
+  // view `embedded` - so the only call site in the app dropped it. It stays in both modes,
+  // but it now reflects the page-level read: a successful Clarify read makes the page's
+  // headline measured (even at zero jobs), so the page-level badge follows `clarify`, and
+  // the authored ratios keep their own Demo badges inside the worked-example container.
+  const badge = clarify.status === 'ok'
+    ? <LiveDataBadge
+        live={jobsLive}
+        source="SageMaker"
+        detail={`Fairness test inventory read from ${clarify.data.source}; the ratios in the worked example are illustrative`}
+      />
+    : <MockDataBadge integration="SageMaker Clarify: ListProcessingJobs (not read yet)" />;
 
   if (embedded) return (
     <div className="space-y-3">

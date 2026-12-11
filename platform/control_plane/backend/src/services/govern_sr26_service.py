@@ -8,6 +8,15 @@ guardrail signal, or client-supplied autonomy/graduation values — flipping the
 control to pass/warning/fail with a signal_source tag and computing
 evidence_backed_pct. Each evaluate() run appends a category=config audit event,
 so the SR 26-2 mapping's own state changes are themselves in the examiner log.
+
+Scope of what this module is allowed to say. It states MEASUREMENTS — event
+counts, the window they were counted over, which signal resolved a control — and
+nothing about what the letter itself requires. Treating autonomous agents as in
+scope is AVA's reading, not the letter's; the letter is about models and never
+mentions AI or ML. That provenance is asserted in exactly one place,
+`frontend/src/components/govern/sr26Provenance.ts`, and must not be restated here
+where it would drift. "Agent-reframed" in the prose below is a label for AVA's
+mapping, not a claim about the source document.
 """
 
 from __future__ import annotations
@@ -33,8 +42,30 @@ from models.govern_sr26 import (
     default_catalog,
 )
 from services.govern_audit_service import GovernAuditService
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
+
+
+def _window_label(since_days: Optional[int]) -> str:
+    """Render a binding's count window for `evaluated_value`.
+
+    `SR26Binding.since_days` is Optional. The f-string here used to be
+    `f"{b.since_days}d"`, which rendered a bound control as "12 events / Noned" —
+    it renders rather than raising, which is why it survived.
+
+    None is not a failed read: `GovernAuditService.count_events` applies no time
+    filter for None, so the count really does span the whole retained log. The
+    label has to say THAT, because the two wrong fixes are both worse. Printing
+    "30d" would invent a window the count never used, and printing "unmeasured"
+    would disown a count that was measured.
+
+    0 is a separate, measured answer — a window of zero days, over which no event
+    can fall — and it survives as "0d" rather than being swallowed by a falsy test.
+    """
+    if since_days is None:
+        return "no window set (all retained events)"
+    return f"{since_days}d"
 
 
 def _to_ddb(value):
@@ -75,7 +106,7 @@ class GovernSr26Service:
         self.table_name = table_name
         self.region = region
         self.audit = audit_service
-        self._dynamodb = boto3.resource("dynamodb", region_name=region)
+        self._dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self._dynamodb.Table(table_name)
 
     def _to_item(self, m: SR26Mapping) -> dict:
@@ -227,7 +258,7 @@ class GovernSr26Service:
             sev = None
         n = self.audit.count_events(category=cat, severity_min=sev, agent=agent, since_days=b.since_days)
         c.signal_source = SignalSource.LIVE
-        c.evaluated_value = f"{n} events / {b.since_days}d"
+        c.evaluated_value = f"{n} events / {_window_label(b.since_days)}"
         if b.max_count is not None:
             c.status = ConformanceStatus.PASS if n <= b.max_count else ConformanceStatus.FAIL
         else:
@@ -241,7 +272,7 @@ class GovernSr26Service:
         if n > 0:
             c.signal_source = SignalSource.LIVE
             c.status = ConformanceStatus.PASS
-            c.evaluated_value = f"{n} guardrail events / {b.since_days}d"
+            c.evaluated_value = f"{n} guardrail events / {_window_label(b.since_days)}"
         else:
             c.signal_source = SignalSource.PENDING
             c.status = ConformanceStatus.IN_PROGRESS
