@@ -34,8 +34,12 @@ export default function TemplateDetailModal({ template, onClose }: TemplateDetai
     }
   };
 
-  const tier = template.tier || 'starter';
-  const includes = template.includes || { infra: true, agent_code: false, ui: false, tests: false };
+  // NO SUBSTITUTION. `|| 'starter'` and `|| { infra: true, ... }` both manufactured a
+  // claim the template never made — the second one asserting that a template which
+  // declared nothing ships infrastructure. An undeclared value renders as undeclared.
+  const tier = template.tier;
+  const declaredIncludes =
+    template.includes && Object.keys(template.includes).length > 0 ? template.includes : null;
   const frameworkNames: string[] = template.frameworks_list || [];
   const iacOptions: string[] = template.iac_options || [];
 
@@ -55,9 +59,11 @@ export default function TemplateDetailModal({ template, onClose }: TemplateDetai
           <div className="flex-shrink-0 border-b border-slate-100 px-6 py-5 flex items-start justify-between">
             <div className="flex-1">
               <div className="flex items-center gap-2 mb-2">
-                <span className={`inline-block px-2 py-0.5 text-[10px] font-bold uppercase rounded-full ${tierColors[tier] || tierColors.starter}`}>
-                  {tier}
-                </span>
+                {tier && (
+                  <span className={`inline-block px-2 py-0.5 text-[10px] font-bold uppercase rounded-full ${tierColors[tier] || 'bg-slate-50 text-slate-500'}`}>
+                    {tier}
+                  </span>
+                )}
                 {template.category && (
                   <span className="inline-block px-2 py-0.5 text-[10px] font-semibold rounded-full border bg-slate-50 text-slate-600 border-slate-200">
                     {template.category.replace(/_/g, ' ').toUpperCase()}
@@ -86,23 +92,32 @@ export default function TemplateDetailModal({ template, onClose }: TemplateDetai
               </div>
             )}
 
-            {/* Includes */}
+            {/* Includes. Four minus icons would assert the template ships none of the
+                four; a template that declares no `includes` has asserted nothing, and
+                the reference implementations in that position ship agent code, IaC and a
+                UI. So the undeclared case says so instead. */}
             <div>
               <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">Includes</h3>
-              <div className="flex gap-4">
-                {([['infra', 'Infrastructure'], ['agent_code', 'Agent Code'], ['ui', 'UI'], ['tests', 'Tests']] as const).map(([key, label]) => (
-                  <div key={key} className={`flex items-center gap-1.5 text-sm font-medium ${
-                    includes[key] ? 'text-emerald-600' : 'text-slate-300'
-                  }`}>
-                    {includes[key] ? (
-                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
-                    ) : (
-                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M18 12H6" /></svg>
-                    )}
-                    <span>{label}</span>
-                  </div>
-                ))}
-              </div>
+              {declaredIncludes ? (
+                <div className="flex gap-4">
+                  {([['infra', 'Infrastructure'], ['agent_code', 'Agent Code'], ['ui', 'UI'], ['tests', 'Tests']] as const).map(([key, label]) => (
+                    <div key={key} className={`flex items-center gap-1.5 text-sm font-medium ${
+                      declaredIncludes[key] ? 'text-emerald-600' : 'text-slate-300'
+                    }`}>
+                      {declaredIncludes[key] ? (
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
+                      ) : (
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M18 12H6" /></svg>
+                      )}
+                      <span>{label}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-sm text-slate-400">
+                  This template does not declare its contents.
+                </p>
+              )}
             </div>
 
             {/* Resources Created */}

@@ -1,0 +1,60 @@
+{
+  "name": "fsiorchestrator",
+  "version": 1,
+  "managedBy": "CDK",
+  "tags": {
+    "agentcore:created-by": "agentcore-cli",
+    "agentcore:project-name": "fsiorchestrator",
+    "use-case": "fsi-multi-agent-orchestrator"
+  },
+  "runtimes": [
+    {
+      "name": "fsiorchestrator",
+      "build": "Container",
+      "entrypoint": "main.py",
+      "codeLocation": "app/orchestrator/",
+      "runtimeVersion": "PYTHON_3_14",
+      "networkMode": "PUBLIC",
+      "protocol": "HTTP",
+      "envVars": [
+        {
+          "name": "LANGFUSE_SECRET_ARN",
+          "value": "arn:aws:secretsmanager:us-west-2:123456789012:secret:ai-eval-fsi/langfuse/init-keys"
+        },
+        {
+          "name": "LANGFUSE_HOST",
+          "value": "https://langfuse.example.cloudfront.net"
+        },
+        {
+          "name": "MCP_GATEWAY_URL",
+          "value": "https://ai-eval-fsi-gateway-EXAMPLE.gateway.bedrock-agentcore.us-west-2.amazonaws.com/mcp"
+        },
+        {
+          "name": "EQUITIES_AGENT_ARN",
+          "value": "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/fsiequities_fsiequities-EXAMPLE"
+        },
+        {
+          "name": "FI_AGENT_ARN",
+          "value": "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/fsifi_fsifi-EXAMPLE"
+        },
+        {
+          "name": "RISK_AGENT_ARN",
+          "value": "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/aievalriskmcp_aievalriskmcp-EXAMPLE"
+        },
+        {
+          "name": "DEFAULT_MODEL",
+          "value": "us.amazon.nova-pro-v1:0"
+        }
+      ]
+    }
+  ],
+  "memories": [],
+  "credentials": [],
+  "evaluators": [],
+  "onlineEvalConfigs": [],
+  "agentCoreGateways": [],
+  "policyEngines": [],
+  "configBundles": [],
+  "abTests": [],
+  "httpGateways": []
+}

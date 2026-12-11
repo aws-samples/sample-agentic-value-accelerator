@@ -23,6 +23,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_llm_quality import (
     CreateAlarmsResponse,
     CreateDashboardResponse,
@@ -71,17 +72,30 @@ _UNITS = {
     LlmQualityDimension.CITATION_ACCURACY: "Percent",
 }
 
-# Mock values when no real data exists (reasonable demo values)
-_MOCK_VALUES = {
-    LlmQualityDimension.GROUNDEDNESS: 87.5,
-    LlmQualityDimension.RELEVANCE: 92.3,
-    LlmQualityDimension.COHERENCE: 89.1,
-    LlmQualityDimension.HARMFUL_RATE: 0.3,
-    LlmQualityDimension.REFUSAL_RATE: 2.1,
-    LlmQualityDimension.LATENCY_P99: 1250.0,
-    LlmQualityDimension.TOKENS_PER_RESPONSE: 412.0,
-    LlmQualityDimension.CITATION_ACCURACY: 78.9,
-}
+# A dimension whose newest datapoint is older than this is reported in
+# `stale_dimensions`. One hour: the producer's cycle is ~5 minutes, so an hour is ~12
+# missed cycles and cannot be a scheduling jitter.
+_STALE_AFTER_SECONDS = 3600
+
+# ── THE `_MOCK_VALUES` TABLE WAS DELETED, AND IT WAS REACHING THE SCREEN ──────────────
+# It held eight stand-in values and was consulted whenever a dimension returned no
+# CloudWatch datapoint:
+#
+#     if value is None:
+#         value = _MOCK_VALUES.get(dim, 0.0)
+#
+# Those values were then appended to `metrics` beside the genuinely measured ones, and
+# `live` was a SINGLE boolean over all eight dimensions -- so one real datapoint stamped
+# `live: true` on the whole snapshot. Measured by driving the endpoint on 2026-11-16:
+# `AVA/LLMQuality` holds four metrics and only two were publishing, yet the response
+# carried eight dimensions with `live: true`, including `relevance: 92.3` and
+# `coherence: 89.1` -- the table's own entries, against real values of 98.74 and 98.62.
+#
+# There is no replacement constant ON PURPOSE. An unmeasured dimension is now simply
+# absent from `metrics` and named in `unmeasured_dimensions`, so there is no table left
+# for a future `?? _MOCK_VALUES` to reach for. Both `LlmQualityMetric` consumers already
+# look their dimensions up with `.find(...)` and have an absent arm, so omission is the
+# shape they were already written for.
 
 
 class GovernLlmQualityService:
@@ -95,12 +109,12 @@ class GovernLlmQualityService:
 
     def _cloudwatch_client(self):
         if self._cw is None:
-            self._cw = boto3.client("cloudwatch", region_name=self.region)
+            self._cw = aws_clients.client("cloudwatch", self.region)
         return self._cw
 
     def _bedrock_client(self):
         if self._bedrock is None:
-            self._bedrock = boto3.client("bedrock", region_name=self.region)
+            self._bedrock = aws_clients.client("bedrock", self.region)
         return self._bedrock
 
     # -------------------------------------------------------------------------
@@ -212,10 +226,12 @@ class GovernLlmQualityService:
         return result
 
     def _fetch_current_metrics(self, period_minutes: int = 5) -> LlmQualitySnapshot:
-        """Get latest values for all LLM quality dimensions from CloudWatch.
+        """Get latest values for the LLM quality dimensions THAT HAVE DATAPOINTS.
 
-        First tries the custom AVA/LLMQuality namespace. If empty, pulls what we can
-        from AWS/Bedrock (latency, invocations) and uses mock values for the rest.
+        Reads the custom AVA/LLMQuality namespace, plus AWS/Bedrock for latency (the
+        only dimension with an AWS-managed source). A dimension with no datapoint is
+        NOT emitted -- it goes into `unmeasured_dimensions`. See the `_MOCK_VALUES`
+        deletion note above for the defect that shape prevents.
         """
         try:
             cw = self._cloudwatch_client()
@@ -249,6 +265,17 @@ class GovernLlmQualityService:
             except (ClientError, BotoCoreError) as e:
                 logger.debug("Could not get Bedrock latency: %s", e)
 
+            measured: List[LlmQualityDimension] = []
+            unmeasured: List[LlmQualityDimension] = []
+            stale: List[LlmQualityDimension] = []
+            # Dimensions whose read RAISED. A subset of `unmeasured` -- they are certainly
+            # not measured -- but tracked separately because "CloudWatch said there is no
+            # data" and "CloudWatch could not be asked" are different claims and the inner
+            # `except` below collapses them. Caught by this module's own gate: an
+            # unreachable CloudWatch was reporting `source: no-datapoints`, i.e. a
+            # measured absence, which is the same conflation this file exists to prevent.
+            failed: List[LlmQualityDimension] = []
+
             for dim in LlmQualityDimension:
                 metric_name = _METRIC_NAMES.get(dim, dim.value)
                 value = None
@@ -278,53 +305,130 @@ class GovernLlmQualityService:
                             value = latest.get("Average", 0.0)
                             ts = latest.get("Timestamp", end)
                     except (ClientError, BotoCoreError) as e:
-                        logger.debug("No data for %s: %s", metric_name, e)
+                        logger.debug("Read failed for %s: %s", metric_name, e)
+                        failed.append(dim)
 
-                # Fall back to mock value if no real data
+                # NO FALLBACK VALUE. A dimension CloudWatch did not answer for is named
+                # as unmeasured and emits no metric, so nothing downstream can render a
+                # number that was not read. `value` can legitimately be 0.0 here -- a
+                # measured zero -- which is why the test is `is None` and not falsiness.
                 if value is None:
-                    value = _MOCK_VALUES.get(dim, 0.0)
+                    unmeasured.append(dim)
+                    continue
 
+                age = None
+                if hasattr(ts, "isoformat"):
+                    age = max(0, int((end - ts).total_seconds()))
+                    if age > _STALE_AFTER_SECONDS:
+                        stale.append(dim)
+
+                measured.append(dim)
                 metrics.append(
                     LlmQualityMetric(
                         dimension=dim,
                         value=round(value, 2),
                         unit=_UNITS.get(dim, "None"),
                         timestamp=ts if hasattr(ts, "isoformat") else end,
+                        metric_name=metric_name,
+                        age_seconds=age,
                     )
                 )
 
-            source_str = "+".join(sorted(sources_used)) if sources_used else "mock-fallback"
+            # A read that RAISED for every dimension is an unreachable source, and must not
+            # be published as "no datapoints" -- that would state a measured absence.
+            if sources_used:
+                source_str = "+".join(sorted(sources_used))
+            elif failed:
+                source_str = "unavailable-fallback"
+            else:
+                source_str = "no-datapoints"
+            note = self._coverage_note(measured, unmeasured, stale, failed)
             return LlmQualitySnapshot(
                 metrics=metrics,
                 period_minutes=period_minutes,
+                namespace=self.namespace,
+                measured_dimensions=measured,
+                unmeasured_dimensions=unmeasured,
+                stale_dimensions=stale,
+                stale_after_seconds=_STALE_AFTER_SECONDS,
                 live=has_real_data,
                 source=source_str,
-                note=(
-                    None
-                    if has_real_data
-                    else f"No custom metrics in {self.namespace} yet - showing sample values (latency from AWS/Bedrock if available)"
-                ),
+                note=note,
             )
         except (ClientError, BotoCoreError, KeyError, ValueError) as e:
             logger.warning("LLM quality metrics unavailable: %s", e)
-            # Return mock data as graceful fallback
-            now = datetime.now(timezone.utc)
-            metrics = [
-                LlmQualityMetric(
-                    dimension=dim,
-                    value=_MOCK_VALUES.get(dim, 0.0),
-                    unit=_UNITS.get(dim, "None"),
-                    timestamp=now,
-                )
-                for dim in LlmQualityDimension
-            ]
+            # NO metrics, not stand-in metrics. The read failed, so EVERY dimension is
+            # unmeasured and the honest payload is an empty `metrics` list with all of
+            # them named. This arm used to return all eight `_MOCK_VALUES` entries with
+            # `live: false` -- which the UI is supposed to badge, but it meant an
+            # unreachable CloudWatch and a healthy one produced the same eight numbers,
+            # differing only in a boolean a consumer had to remember to read.
             return LlmQualitySnapshot(
-                metrics=metrics,
+                metrics=[],
                 period_minutes=period_minutes,
+                namespace=self.namespace,
+                measured_dimensions=[],
+                unmeasured_dimensions=list(LlmQualityDimension),
+                stale_dimensions=[],
+                stale_after_seconds=_STALE_AFTER_SECONDS,
                 live=False,
                 source="unavailable-fallback",
-                note="CloudWatch unreachable or cloudwatch:GetMetricStatistics not granted",
+                note="CloudWatch unreachable or cloudwatch:GetMetricStatistics not granted - no dimension was measured",
             )
+
+    @staticmethod
+    def _coverage_note(
+        measured: List[LlmQualityDimension],
+        unmeasured: List[LlmQualityDimension],
+        stale: List[LlmQualityDimension],
+        failed: Optional[List[LlmQualityDimension]] = None,
+    ) -> Optional[str]:
+        """State the coverage of this read, in words, with both populations named.
+
+        The snapshot's `live` flag answers "did ANY dimension answer", which on this
+        namespace is close to useless on its own: four of the eight dimensions have no
+        producer at all, so `live` is true on a read that covers half the grid. The note
+        is where the denominator goes.
+        """
+        failed = failed or []
+        total = len(measured) + len(unmeasured)
+        if not measured:
+            if len(failed) == total:
+                # EVERY read raised. Nothing was observed, so nothing may be reported as
+                # absent -- the dimensions are UNKNOWN.
+                return (
+                    f"CloudWatch unreachable or cloudwatch:GetMetricStatistics not granted - "
+                    f"no dimension was measured. All {total} reads failed, so these "
+                    f"dimensions are UNKNOWN rather than empty."
+                )
+            if failed:
+                return (
+                    f"No quality dimension was measured: {len(failed)} of {total} reads "
+                    f"FAILED (unknown) and the rest returned no datapoint (measured empty)."
+                )
+            return f"No datapoint for any of the {total} quality dimensions in the window."
+        parts = [f"{len(measured)} of {total} quality dimensions measured"]
+        if failed:
+            parts.append(
+                f"{len(failed)} read(s) FAILED and are unknown rather than empty: "
+                + ", ".join(d.value for d in failed)
+            )
+        # A FAILED dimension is in `unmeasured` too (it certainly was not measured), but it
+        # must not also be listed as "no datapoint" -- that would assert an observation
+        # that never happened. The clause below names only the genuinely-empty ones.
+        empty = [d for d in unmeasured if d not in failed]
+        if empty:
+            parts.append(
+                "no datapoint for " + ", ".join(d.value for d in empty)
+                + " (reported as unmeasured, NOT as 0)"
+            )
+        if stale:
+            parts.append(
+                "older than the "
+                f"{_STALE_AFTER_SECONDS // 60}min staleness horizon: "
+                + ", ".join(d.value for d in stale)
+            )
+        return " . ".join(parts)
 
     # -------------------------------------------------------------------------
     # Metric Trends
@@ -388,60 +492,72 @@ class GovernLlmQualityService:
                             unit=meta.get("unit", "None"),
                         )
                     )
+                # A series with gaps is still a measured series, and the gaps are real.
+                # `GetMetricStatistics` omits empty periods rather than zero-filling, so
+                # the caller must not join across them as if they were contiguous --
+                # measured on this namespace, `groundedness_score` returned 6 points for
+                # a 24h/1h window, not 24.
+                span_note = None
+                if len(datapoints) < (hours if period >= 3600 else hours * 12):
+                    span_note = (
+                        f"{len(datapoints)} datapoints over the {hours}h window: CloudWatch "
+                        "omits periods with no data, so the series has real gaps and must "
+                        "not be read as contiguous."
+                    )
                 return LlmQualityTrend(
                     dimension=dimension,
                     label=meta.get("label", dimension.value),
                     datapoints=datapoints,
                     period_hours=hours,
+                    metric_name=metric_name,
                     live=True,
                     source="cloudwatch",
+                    note=span_note,
                 )
             else:
-                # No real data — generate mock trend
-                return self._generate_mock_trend(dimension, hours)
+                return self._absent_trend(dimension, hours, metric_name)
 
         except (ClientError, BotoCoreError, KeyError, ValueError) as e:
             logger.warning("LLM quality trend unavailable for %s: %s", dimension, e)
-            return self._generate_mock_trend(dimension, hours, error=True)
-
-    def _generate_mock_trend(
-        self, dimension: LlmQualityDimension, hours: int, error: bool = False
-    ) -> LlmQualityTrend:
-        """Generate mock trend data for demo purposes."""
-        import random
-
-        meta = get_dimension_metadata(dimension)
-        base_value = _MOCK_VALUES.get(dimension, 50.0)
-        datapoints = []
-        now = datetime.now(timezone.utc)
-        num_points = min(hours, 24)  # Max 24 points
-
-        for i in range(num_points):
-            ts = now - timedelta(hours=num_points - i - 1)
-            # Add some variance
-            variance = base_value * 0.1
-            value = base_value + random.uniform(-variance, variance)
-            # Keep in reasonable bounds
-            value = max(0.0, min(100.0 if "Percent" in meta.get("unit", "") else value * 2, value))
-            datapoints.append(
-                LlmQualityDatapoint(
-                    timestamp=ts.isoformat(),
-                    value=round(value, 2),
-                    unit=meta.get("unit", "None"),
-                )
+            return self._absent_trend(
+                dimension, hours, _METRIC_NAMES.get(dimension, dimension.value), error=True
             )
 
+    def _absent_trend(
+        self,
+        dimension: LlmQualityDimension,
+        hours: int,
+        metric_name: str,
+        error: bool = False,
+    ) -> LlmQualityTrend:
+        """The no-series arm: EMPTY datapoints, and the MetricName that was looked up.
+
+        ── THIS REPLACED A `random.uniform` GENERATOR ───────────────────────────────────
+        `_generate_mock_trend` built `min(hours, 24)` points by jittering a
+        `_MOCK_VALUES` base. Three things were wrong with it, in increasing order:
+          1. It was unseeded, so two reads of the SAME window returned different
+             "history". Not merely unmeasured -- not even reproducible.
+          2. It returned a full-looking series, so a caller that forgot to read `live`
+             got a plottable line rather than an obviously empty one. The failure mode
+             of forgetting the flag should be a blank chart, not a plausible one.
+          3. It named no cause. `latency_p99` has no series because nothing publishes
+             `latency_p99_ms`; the note now says exactly that, so the reader learns what
+             to go and publish instead of that "the trend is unavailable".
+        """
+        meta = get_dimension_metadata(dimension)
         return LlmQualityTrend(
             dimension=dimension,
             label=meta.get("label", dimension.value),
-            datapoints=datapoints,
+            datapoints=[],
             period_hours=hours,
+            metric_name=metric_name,
             live=False,
-            source="mock-fallback" if not error else "unavailable-fallback",
+            source="unavailable-fallback" if error else "no-series",
             note=(
-                f"No data in {self.namespace} for {dimension.value} - showing sample trend"
-                if not error
-                else "CloudWatch unreachable"
+                "CloudWatch unreachable, so this series is unknown rather than empty."
+                if error
+                else f"No datapoints for {self.namespace}/{metric_name} in the trailing "
+                f"{hours}h. Nothing publishes this metric, so there is no series to plot."
             ),
         )
 

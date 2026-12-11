@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   approvalPoliciesApi,
+  APPROVAL_POLICY_REFERENCE_FALLBACK,
   type ApprovalPolicy,
   type ApprovalPolicyReference,
   type ApprovalPolicyCreate,
@@ -11,15 +12,14 @@ import {
 // occasionally. Sibling of Guardrails / Policy. The live queue of pending
 // requests they produce lives under Operate → Approval Queue.
 
-// Fallback reference data used when /reference is unavailable (e.g. backend
-// hasn't shipped the new route yet). Kept in-sync with the values in
-// backend/api/routes/approval_policies.py at the time this file was authored;
-// the backend still validates on submit so a drift here is caught server-side.
-const FALLBACK_REFERENCE: ApprovalPolicyReference = {
-  resource_kinds: ['application', 'harness', 'memory', 'mcp', 'a2a', 'identity', '*'],
-  action_verbs:   ['deploy', 'delete', 'invoke', 'update', 'register', '*'],
-  ava_roles:      ['ADMIN', 'OPERATOR'],
-};
+// Fallback reference data used when /reference is unavailable lives in ./api beside the
+// client that fetches the live version, as the single frontend copy. It used to be
+// declared here, and the comment justifying it said the drift it allowed was harmless:
+// "the backend still validates on submit so a drift here is caught server-side". That is
+// true and it is not a defence -- server-side validation turns a drift into an HTTP 400
+// on a form the user has already filled in, which is the symptom, not the guard. The copy
+// here had also gone stale by one value (`model`), so the form could not author the kind
+// the Govern model module governs. Gated now: see the comment on the export.
 
 // Explicit display order for the AVA Default seeded policies. DDB scan
 // returns rows in insertion-defined but unspecified order; users expect
@@ -144,7 +144,7 @@ export default function ApprovalPoliciesLanding() {
           re-validates on submit anyway. */}
       {showForm && (
         <PolicyForm
-          reference={ref || FALLBACK_REFERENCE}
+          reference={ref || APPROVAL_POLICY_REFERENCE_FALLBACK}
           initial={editing}
           onCancel={closeForm}
           onSaved={() => { closeForm(); load(); }}
@@ -272,6 +272,18 @@ function PolicyForm({
 
   const canSubmit = name.trim().length > 0 && !submitting;
 
+  // A row whose kind the vocabulary does not list still has to be DISPLAYABLE. A
+  // controlled <select> whose value matches no <option> renders with nothing selected,
+  // so the form showed a blank picker over a live value and the only way to save was to
+  // pick a different kind -- silently retargeting the policy at another resource type.
+  // The three kinds that actually hit this (`agent`, `skill`, `custom`, seeded by the
+  // backend but absent from its own authoring list) are fixed at the source; this keeps
+  // the form honest for anything authored outside it, and the option is marked so it
+  // does not read as a kind the backend blesses.
+  const kindOptions = reference.resource_kinds.includes(resourceKind)
+    ? reference.resource_kinds
+    : [...reference.resource_kinds, resourceKind];
+
   return (
     <div className="rounded-2xl border border-slate-200 bg-white/80 p-6 shadow-sm space-y-5 mb-6">
       <div className="flex items-center justify-between">
@@ -296,7 +308,11 @@ function PolicyForm({
         <Field label="Resource kind">
           <select value={resourceKind} onChange={(e) => setResourceKind(e.target.value)}
             className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-400/40">
-            {reference.resource_kinds.map((k) => <option key={k} value={k}>{k}</option>)}
+            {kindOptions.map((k) => (
+              <option key={k} value={k}>
+                {reference.resource_kinds.includes(k) ? k : `${k} (not in the published vocabulary)`}
+              </option>
+            ))}
           </select>
         </Field>
         <Field label="Resource pattern" hint="Glob (e.g. 'agent-safety' or 'prod-*' or '*')">

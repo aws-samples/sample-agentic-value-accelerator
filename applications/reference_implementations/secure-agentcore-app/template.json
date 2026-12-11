@@ -1,0 +1,84 @@
+{
+  "id": "secure-agentcore-app",
+  "name": "Secure Agentic App (AgentCore + Cognito)",
+  "description": "End-to-end reference for a SECURE agentic application: a conversational agent (Strands + Claude Sonnet on Bedrock AgentCore Runtime) reaches an Orders API through the AgentCore Gateway (MCP) with a Cedar policy engine, 3-legged OAuth2 delegated access, and Amazon Cognito authentication. Every tool call is attributable end-to-end (who asked, which agent, which tool, on whose behalf, allowed or blocked) via a live Audit Trail built from CloudWatch logs. A live Access Admin page visualizes every customer, admin user, and the agent on one graph, and lets an admin edit Customer/Admin role membership and the agent's gateway access in place — no redeploy required.",
+  "version": "1.0.0",
+  "pattern_type": "orchestration",
+  "type": "reference",
+  "frameworks": [
+    {
+      "id": "strands",
+      "name": "Strands Agents SDK",
+      "path": "ai-agent/src",
+      "description": "Order-management agent on Bedrock AgentCore Runtime; loads MCP tools from the AgentCore Gateway and drives a 3-legged OAuth2 delegated-access flow."
+    }
+  ],
+  "deployment_patterns": [
+    {
+      "id": "cloudformation",
+      "name": "CloudFormation",
+      "description": "Self-contained CloudFormation: a parent stack with nested backend-api / agentcore-app / frontend / monitoring stacks, driven headlessly by the root deploy.sh (packages Lambdas, uploads to S3, runs aws cloudformation deploy, builds + ships the frontend).",
+      "path": "."
+    }
+  ],
+  "built_with": [
+    "bedrock-agentcore-runtime",
+    "bedrock-agentcore-gateway",
+    "cedar-policy-engine",
+    "amazon-cognito",
+    "cloudwatch-observability"
+  ],
+  "parameters": [
+    {
+      "name": "aws_region",
+      "type": "string",
+      "description": "AWS region to deploy into (must have Bedrock AgentCore + Claude Sonnet 4.5 enabled)",
+      "required": false,
+      "default": "us-west-2",
+      "enum": ["us-east-1", "us-west-2"]
+    },
+    {
+      "name": "cognito_domain_prefix",
+      "type": "string",
+      "description": "Globally-unique prefix for the Cognito Hosted UI domain (lowercase letters, numbers, hyphens). Auto-generated per deployment if omitted.",
+      "required": false
+    },
+    {
+      "name": "admin_email",
+      "type": "string",
+      "description": "Email seeded as the initial admin user in the Cognito User Pool (receives the temporary password).",
+      "required": false,
+      "default": "admin@example.com"
+    }
+  ],
+  "jobs": [
+    {
+      "name": "onboarding",
+      "incoming_event": "secure_agentcore_app_onboarding_request",
+      "outgoing_event": "secure_agentcore_app_onboarding_success"
+    },
+    {
+      "name": "offboarding",
+      "incoming_event": "secure_agentcore_app_offboarding_request",
+      "outgoing_event": "secure_agentcore_app_offboarding_success"
+    }
+  ],
+  "example_use_cases": [
+    "Conversational order management (list / create / update orders) with fine-grained per-role access",
+    "Delegated access: the agent calls the Orders API on behalf of the signed-in user via 3-legged OAuth2",
+    "Cedar policy enforcement at the gateway (e.g. block order quantities >= 100)",
+    "End-to-end audit: prove who asked, which agent, which tool, on whose behalf, allowed or blocked",
+    "Live access administration: visualize every customer, admin, and the agent on one graph; edit a person's Customer/Admin role or the agent's gateway access directly, with the agent's edit verified against a real Cognito token request and auto-rolled-back on mismatch"
+  ],
+  "author": "AVA Team",
+  "license": "Apache-2.0",
+  "tags": ["agentcore", "cognito", "cedar", "mcp", "gateway", "oauth2", "delegated-access", "orders", "strands", "cloudformation", "audit", "observability", "security", "access-admin", "rbac"],
+  "outputs": {
+    "cloudfront_url": "CloudFront URL for the chat frontend (access the app here)",
+    "cognito_hosted_ui": "Cognito Hosted UI domain for sign-in",
+    "agent_runtime_arn": "Bedrock AgentCore Runtime ARN",
+    "api_url": "Orders API base URL",
+    "admin_principals_url": "Admin principals API URL — backs the Access Admin page at <cloudfront_url>/admin.html"
+  },
+  "dependencies": []
+}

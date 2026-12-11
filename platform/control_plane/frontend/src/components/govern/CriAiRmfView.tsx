@@ -16,18 +16,14 @@ import GovernPageLayout from './GovernPageLayout';
 import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 import { COMPLIANCE_CENTER_FRAMEWORKS } from './mockData';
-import { useControlEvaluation } from './useControlEvaluation';
-import type { ControlEvaluation } from '../../api/client';
+import { useControlEvaluation, resolveVerdict } from './useControlEvaluation';
+import { checklistCompletenessPct } from './controlBasis';
 import { Icon } from './icons';
 
-// Maps a live control-evaluation status onto the framework's ControlStatus union.
-// 'not-evaluated' surfaces as 'not-started' so it flows through the existing
-// applicable = total - notStarted denominator convention.
-function liveControlStatus(
-  status: ControlEvaluation['status'],
-): 'pass' | 'fail' | 'in-progress' | 'not-started' {
-  return status === 'not-evaluated' ? 'not-started' : status;
-}
+// The local `liveControlStatus` mapper this file used to carry is gone; see `resolveVerdict`
+// in ./useControlEvaluation. It was typed against a `ControlEvaluation['status']` union that
+// did not match the wire, so it type-checked while returning the raw strings 'partial',
+// 'unknown' and 'error' into a four-member ControlStatus field.
 
 // ───────────────────────────────────── Types ─────────────────────────────────────
 
@@ -171,36 +167,52 @@ export default function CriAiRmfView({ embedded = false, onNavigateToProgram }: 
       controls: cat.controls.map(c => {
         const ev = liveEvaluations.get(c.id);
         if (!ev) return c;
-        return { ...c, status: liveControlStatus(ev.status), evidence: ev.evidence || c.evidence };
+        const verdict = resolveVerdict(ev.status);
+        // No verdict ('unknown' / 'error') leaves the control alone. It is neither a pass
+        // nor a fail, and the previous mapper wrote those raw strings straight into
+        // `status`, so the row rendered with no status config at all.
+        if (verdict.kind !== 'verdict') return c;
+        return { ...c, status: verdict.status, evidence: ev.evidence || c.evidence };
       }),
     }));
   }, [criFramework, controlsLive, liveEvaluations]);
 
-  // Compute stats from the framework controls
+  // Compute stats from the framework controls.
+  //
+  // `compliancePct` is NULLABLE on BOTH arms. The not-found arm returns `null` rather than 0
+  // because a framework this view cannot locate has not scored zero — a zero here would be
+  // read as "every assessed control failed", which is the strongest claim the page can make,
+  // asserted when it has no catalog to assert it about.
   const stats = useMemo(() => {
-    if (!criFramework) return { total: 0, passed: 0, inProgress: 0, failed: 0, compliancePct: 0, domainsCount: 0 };
+    if (!criFramework) return { total: 0, passed: 0, inProgress: 0, failed: 0, compliancePct: null as number | null, domainsCount: 0 };
     const allControls = liveCategories.flatMap(c => c.controls);
     const total = allControls.length;
     const passed = allControls.filter(c => c.status === 'pass').length;
     const inProgress = allControls.filter(c => c.status === 'in-progress').length;
     const failed = allControls.filter(c => c.status === 'fail').length;
-    const applicable = total - allControls.filter(c => c.status === 'not-started').length;
-    const compliancePct = applicable > 0 ? Math.round((passed / applicable) * 100) : 0;
+    const notStarted = allControls.filter(c => c.status === 'not-started').length;
+    // Shared helper, not local arithmetic: `checklistCompletenessPct` is the single
+    // definition of checklist completeness, and its `null` arm (nothing assessed) is now the
+    // common case for CRI rather than an edge case.
+    const compliancePct = checklistCompletenessPct(passed, total, notStarted);
     return { total, passed, inProgress, failed, compliancePct, domainsCount: liveCategories.length };
   }, [criFramework, liveCategories]);
 
   // Compute per-domain stats
   const domainStats = useMemo(() => {
     if (!criFramework) return {};
-    const result: Record<string, { total: number; passed: number; inProgress: number; failed: number; compliancePct: number }> = {};
+    const result: Record<string, { total: number; passed: number; inProgress: number; failed: number; compliancePct: number | null }> = {};
     liveCategories.forEach(cat => {
       const total = cat.controls.length;
       const passed = cat.controls.filter(c => c.status === 'pass').length;
       const inProgress = cat.controls.filter(c => c.status === 'in-progress').length;
       const failed = cat.controls.filter(c => c.status === 'fail').length;
-      // Match the hub denominator: % is pass over applicable (total minus not-started), not raw total.
-      const applicable = total - cat.controls.filter(c => c.status === 'not-started').length;
-      const compliancePct = applicable > 0 ? Math.round((passed / applicable) * 100) : 0;
+      const notStarted = cat.controls.filter(c => c.status === 'not-started').length;
+      // Match the hub denominator: % is pass over ASSESSED (total minus not-started), not raw
+      // total — and `null`, not 0, when a domain has no assessed control at all. A domain
+      // nobody looked at must not render the same number as a domain that was looked at and
+      // failed on every control.
+      const compliancePct = checklistCompletenessPct(passed, total, notStarted);
       result[cat.name] = { total, passed, inProgress, failed, compliancePct };
     });
     return result;
@@ -235,8 +247,25 @@ export default function CriAiRmfView({ embedded = false, onNavigateToProgram }: 
               four functions (Govern, Map, Measure, Manage), it harmonizes with SR 26-2, OSFI E-23, and EU AI Act requirements.
             </p>
           </div>
+          {/* The `=== null` test runs FIRST, before any `>=`. Two fabrications lived in the
+              one-line version this replaces: it was hard-coded EMERALD, so an unassessed
+              estate wore the success colour, and `{stats.compliancePct}%` under a null would
+              print the literal text "null%". Colour now follows the measured value, and the
+              unmeasured case is a neutral dash — not a number in any verdict colour. */}
           <div className="text-right ml-6">
-            <div className="text-3xl font-bold text-emerald-700">{stats.compliancePct}%</div>
+            {stats.compliancePct === null ? (
+              <div
+                className="text-3xl font-bold text-slate-400"
+                title={`0 of ${stats.total} controls assessed — nothing to score. Not assessed is not the same as failing.`}
+              >
+                —
+              </div>
+            ) : (
+              <div className={`text-3xl font-bold ${
+                stats.compliancePct >= 80 ? 'text-emerald-700' :
+                stats.compliancePct >= 50 ? 'text-amber-700' : 'text-rose-700'
+              }`}>{stats.compliancePct}%</div>
+            )}
             <div className="text-[10px] text-slate-500">Overall Compliance</div>
           </div>
         </div>
@@ -316,7 +345,16 @@ export default function CriAiRmfView({ embedded = false, onNavigateToProgram }: 
         <StatCard label="Compliant" value={stats.passed} variant="success" />
         <StatCard label="In Progress" value={stats.inProgress} variant="warning" />
         <StatCard label="Gaps" value={stats.failed} variant={stats.failed > 0 ? 'danger' : 'muted'} />
-        <StatCard label="Compliance" value={`${stats.compliancePct}%`} variant="info" />
+        {/* The tooltip rides on `value` because StatCard exposes no `title` prop, and a dash
+            that cannot explain itself is just a missing number. `muted` keeps the tile out of
+            the blue "here is a figure" treatment when there is no figure. */}
+        <StatCard
+          label="Compliance"
+          value={stats.compliancePct === null
+            ? <span title={`0 of ${stats.total} controls assessed — nothing to score. Not assessed is not the same as failing.`}>—</span>
+            : `${stats.compliancePct}%`}
+          variant={stats.compliancePct === null ? 'muted' : 'info'}
+        />
         <StatCard label="Domains" value={stats.domainsCount} sub="CRI control domains" />
       </div>
 
@@ -384,7 +422,9 @@ export default function CriAiRmfView({ embedded = false, onNavigateToProgram }: 
           icon: '?',
           nistAlignment: 'N/A',
         };
-        const dStats = domainStats[cat.name] || { total: 0, passed: 0, inProgress: 0, failed: 0, compliancePct: 0 };
+        // `compliancePct: null` in the fallback too — a domain missing from the tally has no
+        // assessed controls to divide by, which is not the same as scoring zero on them.
+        const dStats = domainStats[cat.name] || { total: 0, passed: 0, inProgress: 0, failed: 0, compliancePct: null };
 
         return (
           <div
@@ -421,11 +461,25 @@ export default function CriAiRmfView({ embedded = false, onNavigateToProgram }: 
                   <span className="text-amber-600 font-medium">{dStats.inProgress} prog</span>
                   {dStats.failed > 0 && <span className="text-rose-600 font-medium">{dStats.failed} gap</span>}
                 </div>
+                {/* Null-checked BEFORE the `>=` ladder, because `null >= 80` and `null >= 50`
+                    are both false and a null therefore fell all the way through to ROSE — the
+                    harshest verdict on the scale, published about a domain nobody assessed.
+                    A genuine measured 0 still lands on rose, which is the point: only the
+                    unmeasured case loses its colour. */}
                 <div className="text-right">
-                  <div className={`text-lg font-bold ${
-                    dStats.compliancePct >= 80 ? 'text-emerald-600' :
-                    dStats.compliancePct >= 50 ? 'text-amber-600' : 'text-rose-600'
-                  }`}>{dStats.compliancePct}%</div>
+                  {dStats.compliancePct === null ? (
+                    <div
+                      className="text-lg font-bold text-slate-400"
+                      title={`0 of ${dStats.total} controls assessed — nothing to score. Not assessed is not the same as failing.`}
+                    >
+                      —
+                    </div>
+                  ) : (
+                    <div className={`text-lg font-bold ${
+                      dStats.compliancePct >= 80 ? 'text-emerald-600' :
+                      dStats.compliancePct >= 50 ? 'text-amber-600' : 'text-rose-600'
+                    }`}>{dStats.compliancePct}%</div>
+                  )}
                   <div className="text-[9px] text-slate-500">{dStats.passed}/{dStats.total}</div>
                 </div>
                 <Icon

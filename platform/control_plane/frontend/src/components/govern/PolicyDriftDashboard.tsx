@@ -10,24 +10,63 @@
  * - Policy comparison panel showing expected vs actual
  *
  * Data source: AWS CloudTrail via governPolicyDriftApi
+ *
+ * ── RESOLVING IS OPERATOR, AND IT IS THE ONLY ACT HERE ───────────────────────────────────
+ * `POST /govern/policy-drift/findings/{id}/resolve` is `Depends(require_role(Role.OPERATOR))`,
+ * read out of `backend/src/api/routes/govern_policy_drift.py` rather than inferred. Every
+ * other call this page makes is a `GET` at VIEWER, so OPERATOR is the only level gated —
+ * deliberately NOT ADMIN, which would refuse an operator the one act they are entitled to.
+ *
+ * Four controls lead to that single write and all four carry the blocker: the row tick, the
+ * bulk "Resolve N selected", the expanded row's button, and the confirm in the drawer. The
+ * first and third only OPEN the confirmation drawer, so gating them is not strictly needed
+ * to stop the write — it is needed so a viewer is not walked through a form whose last
+ * button is dead.
+ *
+ * This content is also mounted inside `DevToolsGovernance`, which gates its own copy of the
+ * same act. Two `useCallerRole()` reads of one cheap endpoint is the accepted cost of each
+ * surface owning its own affordance; a shared context would make the blocker an ambient
+ * fact rather than a local one.
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import GovernPageLayout from './GovernPageLayout';
-import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
+import { MockDataBadge, LiveDataBadge, PendingDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
+import { NOT_MEASURED, NotMeasuredChip } from './KpiProvenance';
 import { Icon } from './icons';
 import Drawer from './Drawer';
 import { useDataSources } from './DataSourceContext';
 import { DataSourceInfo, getPageDataSources } from './DataSourceInfo';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 import {
   governPolicyDriftApi,
+  type DriftAnalysisResponse,
   type DriftType,
   type DriftSeverity,
   type PolicyDriftFinding,
-  type DriftSummary,
-  type WorstOffender,
+  type WorstOffendersResponse,
 } from '../../api/client';
+import {
+  settleDriftRead,
+  deriveDriftAnalysis,
+  deriveDriftOffenders,
+  driftFindingRows,
+  driftTotalFindings,
+  driftComplianceGap,
+  driftSeverityBreakdown,
+  driftTypeSlices,
+  driftOffenderRows,
+  driftWorstOffender,
+  driftFindingsTileVariant,
+  driftGapTileVariant,
+  failedDriftReads,
+  measuredScanBasis,
+  type DriftRead,
+  type DriftAnalysisState,
+  type DriftOffendersState,
+} from './policyDriftDerive';
 import {
   PieChart,
   Pie,
@@ -130,23 +169,64 @@ function DriftTypeBadge({ type }: DriftTypeBadgeProps) {
   );
 }
 
+/**
+ * The slate panel for a quantity nobody measured.
+ *
+ * Deliberately NOT emerald and NOT a zero. Every surface on this page that used to
+ * assert a clean estate now routes its unmeasured case here, so "the read failed" is
+ * visually distinct from "the scan found nothing".
+ */
+function UnmeasuredPanel({
+  title,
+  detail,
+  className = 'py-6',
+}: {
+  title: string;
+  detail: string;
+  className?: string;
+}) {
+  return (
+    <div className={`text-center ${className}`}>
+      <Icon name="minus-circle" className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+      <div className="text-sm font-medium text-slate-600">{title}</div>
+      <div className="text-[11px] text-slate-500 mt-1 max-w-md mx-auto">{detail}</div>
+    </div>
+  );
+}
+
 interface DriftTypeChartProps {
-  data: { type: DriftType; count: number }[];
+  /** `null` means the breakdown was never measured — not that every count was zero. */
+  slices: { type: DriftType; count: number }[] | null;
+  /** The measured-zero caption, stating events scanned and window. */
+  basis: string | null;
   onSelectType: (type: DriftType | null) => void;
   selectedType: DriftType | null;
 }
 
-function DriftTypeChart({ data, onSelectType, selectedType }: DriftTypeChartProps) {
-  const total = data.reduce((acc, d) => acc + d.count, 0);
-  if (total === 0) {
+function DriftTypeChart({ slices, basis, onSelectType, selectedType }: DriftTypeChartProps) {
+  if (slices === null) {
     return (
-      <div className="h-48 flex items-center justify-center text-sm text-slate-400">
-        No drift findings detected
+      <div className="h-48 flex items-center justify-center">
+        <UnmeasuredPanel
+          className="py-0"
+          title="Breakdown not measured"
+          detail="The drift analysis did not answer, so there is no type breakdown for this window — this is not a finding of zero violations."
+        />
       </div>
     );
   }
 
-  const chartData = data.map((d) => ({
+  const total = slices.reduce((acc, d) => acc + d.count, 0);
+  if (total === 0) {
+    return (
+      <div className="h-48 flex flex-col items-center justify-center text-center px-2">
+        <div className="text-sm text-slate-500">No drift findings detected</div>
+        {basis && <div className="text-[11px] text-slate-400 mt-1">{basis}</div>}
+      </div>
+    );
+  }
+
+  const chartData = slices.map((d) => ({
     name: DRIFT_TYPE_LABELS[d.type],
     value: d.count,
     type: d.type,
@@ -217,19 +297,44 @@ function DriftTypeChart({ data, onSelectType, selectedType }: DriftTypeChartProp
 }
 
 interface WorstOffendersPanelProps {
-  offenders: WorstOffender[];
+  /** This panel's OWN read state. It used to be badged off the analyze payload's flag. */
+  state: DriftOffendersState;
   onSelectOffender: (identity: string | null) => void;
   selectedOffender: string | null;
 }
 
-function WorstOffendersPanel({ offenders, onSelectOffender, selectedOffender }: WorstOffendersPanelProps) {
+function WorstOffendersPanel({ state, onSelectOffender, selectedOffender }: WorstOffendersPanelProps) {
+  if (state.kind === 'reading') {
+    return (
+      <div className="p-4 text-sm text-slate-400 text-center animate-pulse">
+        Reading offender rankings...
+      </div>
+    );
+  }
+
+  if (state.kind === 'unavailable') {
+    return (
+      <UnmeasuredPanel
+        className="py-4"
+        title="Offender ranking unavailable"
+        detail={`The offenders read failed (${state.error}), so no identity was ranked. This is not a finding that nobody violated policy.`}
+      />
+    );
+  }
+
+  const offenders = driftOffenderRows(state);
   const top5 = offenders.slice(0, 5);
   const maxCount = Math.max(...top5.map((o) => o.finding_count), 1);
 
   if (top5.length === 0) {
     return (
-      <div className="p-4 text-sm text-slate-400 text-center">
-        No offenders detected
+      <div className="p-4 text-center">
+        <div className="text-sm text-slate-500">No offenders detected</div>
+        <div className="text-[11px] text-slate-400 mt-1">
+          {state.live
+            ? `${state.source} ranked the window and no identity violated policy.`
+            : `${state.source} did not report live detection for this window — see the badge above.`}
+        </div>
       </div>
     );
   }
@@ -339,11 +444,24 @@ function TrendChart({ data }: TrendChartProps) {
 
 interface FindingsTableProps {
   findings: PolicyDriftFinding[];
+  /** The analyze read's state, so the empty table can say WHICH kind of empty it is. */
+  analysisState: DriftAnalysisState;
+  /** Whether a filter is narrowing the rows, so "no rows" is attributed correctly. */
+  filtered: boolean;
   selectedIds: Set<string>;
   onToggleSelect: (id: string) => void;
   onToggleSelectAll: () => void;
   onExpand: (finding: PolicyDriftFinding) => void;
   onResolve: (finding: PolicyDriftFinding) => void;
+  /** True when the caller may not resolve, or when their role is UNKNOWN. */
+  roleBlocked: boolean;
+  /**
+   * The sentence explaining `roleBlocked`. Null when the caller may act.
+   *
+   * REQUIRED, not optional: it comes from the one `roleGate` call in the page, and an
+   * optional reason is how a dead control ends up with no explanation beside it.
+   */
+  roleReason: string | null;
   sortBy: string;
   sortDir: 'asc' | 'desc';
   onSort: (field: string) => void;
@@ -351,11 +469,15 @@ interface FindingsTableProps {
 
 function FindingsTable({
   findings,
+  analysisState,
+  filtered,
   selectedIds,
   onToggleSelect,
   onToggleSelectAll,
   onExpand,
   onResolve,
+  roleBlocked,
+  roleReason,
   sortBy,
   sortDir,
   onSort,
@@ -379,12 +501,42 @@ function FindingsTable({
   );
 
   if (findings.length === 0) {
+    // THE DEFECT THIS BRANCH USED TO CARRY: an emerald shield-check over "No drift
+    // findings · detection found no violations" rendered whenever `findings` was empty —
+    // including when the read failed and the array was empty because nothing was ever
+    // fetched. The reassuring arm is now reachable only from an `answered` state.
+    if (analysisState.kind === 'reading') {
+      return (
+        <div className="bg-white/80 rounded-xl border border-slate-200/60 p-8 text-center text-sm text-slate-400 animate-pulse">
+          Reading policy-reality drift findings...
+        </div>
+      );
+    }
+
+    if (analysisState.kind === 'unavailable') {
+      return (
+        <div className="bg-white/80 rounded-xl border border-amber-200 p-8">
+          <UnmeasuredPanel
+            className="py-0"
+            title="Drift detection unavailable"
+            detail={`The analysis endpoint did not answer (${analysisState.error}), so no CloudTrail activity was compared against policy for this window. This is not a finding of "no drift" — tier and path violations in this period would be unreported either way.`}
+          />
+        </div>
+      );
+    }
+
+    const basis = measuredScanBasis(analysisState);
     return (
       <div className="bg-white/80 rounded-xl border border-slate-200/60 p-8 text-center">
-        <Icon name="shield-check" className="w-12 h-12 text-emerald-300 mx-auto mb-3" />
+        <Icon
+          name={analysisState.live ? 'shield-check' : 'shield-exclamation'}
+          className={`w-12 h-12 mx-auto mb-3 ${analysisState.live ? 'text-emerald-300' : 'text-amber-300'}`}
+        />
         <div className="text-sm font-semibold text-slate-800 mb-1">No drift findings</div>
         <p className="text-[11px] text-slate-500 max-w-md mx-auto">
-          Policy-reality drift detection found no violations matching the current filters.
+          {filtered
+            ? 'Findings exist in this window but none match the current view — the Status filter defaults to Unresolved. Clear the filters to see all of them.'
+            : basis ?? 'Policy-reality drift detection reported no violations for this window.'}
         </p>
       </div>
     );
@@ -486,8 +638,9 @@ function FindingsTable({
                     {!finding.resolved && (
                       <button
                         onClick={() => onResolve(finding)}
-                        className="p-1.5 rounded hover:bg-emerald-50 transition text-slate-400 hover:text-emerald-600"
-                        title="Mark as resolved"
+                        disabled={roleBlocked}
+                        className="p-1.5 rounded hover:bg-emerald-50 transition text-slate-400 hover:text-emerald-600 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-400"
+                        title={roleReason ?? 'Mark as resolved'}
                       >
                         <Icon name="check-circle" className="w-4 h-4" />
                       </button>
@@ -567,14 +720,27 @@ function PolicyComparisonPanel({ finding }: PolicyComparisonPanelProps) {
  * Use this when embedding in another page (like DevToolsGovernance tabs).
  */
 export function PolicyDriftContent() {
-  // State
-  const [findings, setFindings] = useState<PolicyDriftFinding[]>([]);
-  const [summary, setSummary] = useState<DriftSummary | null>(null);
-  const [offenders, setOffenders] = useState<WorstOffender[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [isLive, setIsLive] = useState(false);
-  const [lastAnalysis, setLastAnalysis] = useState<string | null>(null);
+  /**
+   * Each endpoint keeps its OWN settled read. `null` means "no verdict yet".
+   *
+   * This replaces `findings`/`summary`/`offenders`/`loading`/`isLive`, where a failed
+   * read left `summary` null and the KPI memo answered with a hand-written all-zero
+   * object that then rendered emerald. Nothing here can set a read back to `null`, so
+   * the loading gate is `read == null` — the `loading && !data` rule expressed as one
+   * value, immune to the StrictMode double-invoke that can leave a `loading` boolean
+   * stuck true when only one of the two duplicate requests settles.
+   */
+  const [analysisRead, setAnalysisRead] = useState<DriftRead<DriftAnalysisResponse> | null>(null);
+  const [offendersRead, setOffendersRead] = useState<DriftRead<WorstOffendersResponse> | null>(null);
+
+  /**
+   * Local resolutions, keyed by finding id, overlaid on the read.
+   *
+   * An overlay rather than a second copy of the findings array: a mutable `findings`
+   * state that starts at `[]` is itself a fabricated empty, and the read stays the one
+   * source of truth for provenance.
+   */
+  const [resolvedOverlay, setResolvedOverlay] = useState<Record<string, string>>({});
 
   // Filters
   const [typeFilter, setTypeFilter] = useState<DriftType | null>(null);
@@ -586,6 +752,18 @@ export function PolicyDriftContent() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [sortBy, setSortBy] = useState<string>('detected_at');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+
+  /**
+   * OPERATOR, mirroring the server. Resolving is the only write this surface makes, so one
+   * gate covers all four of its controls.
+   *
+   * `roleRead ? roleLevel : null` so the first paint blocks WITHOUT accusing: until the
+   * identity read settles the blocker is `role-unknown`, which says the read did not answer
+   * rather than telling an operator they lack a role they hold.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(roleRead ? roleLevel : null, 'OPERATOR', 'Resolving a drift finding');
+  const roleBlocked = !gate.allowed;
 
   // Drawer
   const [expandedFinding, setExpandedFinding] = useState<PolicyDriftFinding | null>(null);
@@ -600,36 +778,29 @@ export function PolicyDriftContent() {
     let mounted = true;
 
     async function loadData() {
-      setLoading(true);
-      setError(null);
+      // Settled per endpoint rather than `Promise.all` + one try/catch. `Promise.all`
+      // rejects on the first failure, so a healthy analyze response was thrown away
+      // whenever the offenders call failed — and vice versa. A partial outage must
+      // degrade only the panel that lost its source.
+      const [analysis, offenders] = await Promise.all([
+        settleDriftRead(governPolicyDriftApi.analyze(24)),
+        settleDriftRead(governPolicyDriftApi.offenders(24, 10)),
+      ]);
 
-      try {
-        const [analysisResp, offendersResp] = await Promise.all([
-          governPolicyDriftApi.analyze(24),
-          governPolicyDriftApi.offenders(24, 10),
-        ]);
+      if (!mounted) return;
 
-        if (!mounted) return;
+      setAnalysisRead(analysis);
+      setOffendersRead(offenders);
 
-        setFindings(analysisResp.findings);
-        setSummary(analysisResp.summary);
-        setOffenders(offendersResp.offenders);
-        setIsLive(analysisResp.live);
-        // Use the backend's own analysis timestamp: `analyze` is cached (120s TTL), so the client
-        // fetch time can read "~0m ago" while the underlying CloudTrail scan is minutes old.
-        // Fall back to fetch time only if the backend omits it.
-        setLastAnalysis(analysisResp.last_analysis ?? new Date().toISOString());
-
-        // Update data source status
-        if (analysisResp.live) {
-          updateSource('aws-cloudtrail', { status: 'live', lastFetch: Date.now() });
-        }
-      } catch (err) {
-        if (!mounted) return;
-        setError(err instanceof Error ? err.message : 'Failed to load drift data');
-        setIsLive(false);
-      } finally {
-        if (mounted) setLoading(false);
+      // Report the source's real condition, including the failure. The previous version
+      // only ever reported 'live', so a dead CloudTrail left the global data-source
+      // status bar sitting on 'unknown'.
+      if (!analysis.ok) {
+        updateSource('aws-cloudtrail', { status: 'error', error: analysis.error });
+      } else if (analysis.payload.live === true) {
+        updateSource('aws-cloudtrail', { status: 'live', lastFetch: Date.now() });
+      } else {
+        updateSource('aws-cloudtrail', { status: 'demo', error: analysis.payload.note ?? undefined });
       }
     }
 
@@ -639,6 +810,29 @@ export function PolicyDriftContent() {
       mounted = false;
     };
   }, [updateSource]);
+
+  // ── Read states. Every number below is derived from these, never from a default. ──
+  const analysis = useMemo(() => deriveDriftAnalysis(analysisRead), [analysisRead]);
+  const offendersState = useMemo(() => deriveDriftOffenders(offendersRead), [offendersRead]);
+
+  /**
+   * Findings with local resolutions applied. Empty for every non-answered state, and
+   * paired with a `null` count so the emptiness can never print as a measured zero.
+   */
+  const findings = useMemo(() => {
+    const rows = driftFindingRows(analysis);
+    if (Object.keys(resolvedOverlay).length === 0) return rows;
+    return rows.map((f) =>
+      resolvedOverlay[f.finding_id]
+        ? { ...f, resolved: true, resolved_at: resolvedOverlay[f.finding_id] }
+        : f
+    );
+  }, [analysis, resolvedOverlay]);
+
+  const readFailures = useMemo(
+    () => failedDriftReads(analysis, offendersState),
+    [analysis, offendersState]
+  );
 
   // Filter and sort findings
   const filteredFindings = useMemo(() => {
@@ -684,15 +878,9 @@ export function PolicyDriftContent() {
     return result;
   }, [findings, typeFilter, severityFilter, resolvedFilter, offenderFilter, sortBy, sortDir]);
 
-  // Drift type chart data
-  const typeChartData = useMemo(() => {
-    if (!summary) return [];
-    return [
-      { type: 'tier_violation' as DriftType, count: summary.by_type.tier_violation },
-      { type: 'path_violation' as DriftType, count: summary.by_type.path_violation },
-      { type: 'unknown_harness' as DriftType, count: summary.by_type.unknown_harness },
-    ].filter((d) => d.count > 0);
-  }, [summary]);
+  // Drift type chart slices. `null` when the breakdown was never measured — the old
+  // version returned `[]`, which the donut rendered as "No drift findings detected".
+  const typeSlices = useMemo(() => driftTypeSlices(analysis), [analysis]);
 
   // Handlers
   const handleSort = useCallback((field: string) => {
@@ -734,13 +922,10 @@ export function PolicyDriftContent() {
 
     try {
       await governPolicyDriftApi.resolve(resolving.finding_id, resolutionNote || undefined);
-      setFindings((prev) =>
-        prev.map((f) =>
-          f.finding_id === resolving.finding_id
-            ? { ...f, resolved: true, resolved_at: new Date().toISOString() }
-            : f
-        )
-      );
+      setResolvedOverlay((prev) => ({
+        ...prev,
+        [resolving.finding_id]: new Date().toISOString(),
+      }));
       setResolving(null);
       setResolutionNote('');
     } catch (err) {
@@ -750,46 +935,52 @@ export function PolicyDriftContent() {
 
   const handleBulkResolve = useCallback(async () => {
     const ids = Array.from(selectedIds);
+    // Only the ids whose POST actually succeeded get marked resolved. The previous
+    // version marked EVERY selected row resolved after the loop regardless of outcome,
+    // so a failed resolve still painted a green "Resolved" chip — the same class of
+    // defect as the measured zero: a UI asserting something nobody confirmed.
+    const resolvedAt = new Date().toISOString();
+    const succeeded: Record<string, string> = {};
     for (const id of ids) {
       try {
         await governPolicyDriftApi.resolve(id, 'Bulk resolved');
+        succeeded[id] = resolvedAt;
       } catch (err) {
         console.error(`Failed to resolve ${id}:`, err);
       }
     }
-    setFindings((prev) =>
-      prev.map((f) =>
-        selectedIds.has(f.finding_id)
-          ? { ...f, resolved: true, resolved_at: new Date().toISOString() }
-          : f
-      )
-    );
+    setResolvedOverlay((prev) => ({ ...prev, ...succeeded }));
     setSelectedIds(new Set());
   }, [selectedIds]);
 
-  // Compute KPIs
+  /**
+   * KPIs. Every numeric field is `number | null`, and `null` means UNMEASURED.
+   *
+   * This memo used to open with `if (!summary) return { totalFindings: 0,
+   * complianceGap: 0, severityBreakdown: {critical:0,...} }`. `summary` is null exactly
+   * when the read failed, so a dead CloudTrail produced a 0 and a 0.0% that the tile
+   * variants below then painted emerald — identical to a real scan of 2,000 events that
+   * found nothing. Nothing is defaulted now; unmeasured inputs are excluded and render
+   * as an em dash under the slate `muted` variant.
+   */
   const kpis = useMemo(() => {
-    if (!summary) {
-      return {
-        totalFindings: 0,
-        complianceGap: 0,
-        worstOffender: 'N/A',
-        worstOffenderType: 'N/A',
-        timeSinceAnalysis: 'N/A',
-        severityBreakdown: { critical: 0, high: 0, medium: 0, low: 0 },
-      };
-    }
-
-    const worst = offenders[0];
+    const worst = driftWorstOffender(offendersState);
     return {
-      totalFindings: summary.total_findings,
-      complianceGap: summary.compliance_gap_percentage,
-      worstOffender: worst?.identity ?? 'None',
-      worstOffenderType: worst?.identity_type ?? 'N/A',
-      timeSinceAnalysis: lastAnalysis ? timeAgo(lastAnalysis) : 'N/A',
-      severityBreakdown: summary.by_severity,
+      totalFindings: driftTotalFindings(analysis),
+      complianceGap: driftComplianceGap(analysis),
+      worstOffender: worst?.identity ?? null,
+      worstOffenderType: worst?.identityType ?? null,
+      // The backend's own analysis timestamp: `analyze` is cached (120s TTL), so the
+      // client fetch time can read "~0m ago" while the CloudTrail scan is minutes old.
+      // No fallback to `new Date()` — a fetch time is not an analysis time.
+      lastAnalysis: analysis.kind === 'answered' ? analysis.lastAnalysis : null,
+      severityBreakdown: driftSeverityBreakdown(analysis),
+      findingsVariant: driftFindingsTileVariant(analysis),
+      gapVariant: driftGapTileVariant(analysis),
     };
-  }, [summary, offenders, lastAnalysis]);
+  }, [analysis, offendersState]);
+
+  const scanBasis = useMemo(() => measuredScanBasis(analysis), [analysis]);
 
   // Clear filters
   const clearFilters = useCallback(() => {
@@ -807,8 +998,23 @@ export function PolicyDriftContent() {
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
             <h2 className="text-lg font-semibold text-slate-900">Policy-Reality Drift</h2>
-            {isLive ? (
-              <LiveDataBadge source="CloudTrail" detail={`${findings.length} findings`} />
+            {/* Three arms, not two. The old ternary was `isLive ? Live : Demo`, and
+                `isLive` was false both while the request was in flight and after it
+                failed — so a dead endpoint and an un-started one both claimed seeded
+                data was on screen, when in fact there was no data at all. */}
+            {analysis.kind === 'reading' ? (
+              <PendingDataBadge api="CloudTrail policy-drift analysis" />
+            ) : analysis.kind === 'unavailable' ? (
+              <PendingDataBadge api="GET /govern/policy-drift/analyze — the read failed, so nothing was scanned" />
+            ) : analysis.live ? (
+              <LiveDataBadge
+                source={analysis.source}
+                detail={`${findings.length} findings${
+                  analysis.eventsAnalyzed !== null
+                    ? ` from ${analysis.eventsAnalyzed.toLocaleString()} events analyzed`
+                    : ''
+                }`}
+              />
             ) : (
               <MockDataBadge integration="AWS CloudTrail + Policy Registry" />
             )}
@@ -817,61 +1023,133 @@ export function PolicyDriftContent() {
             Detect discrepancies between declared policies and actual behavior.
           </p>
         </div>
-        {/* Error state */}
-        {error && (
+
+        {/* Which reads failed, named individually rather than as one generic banner. */}
+        {readFailures.length > 0 && (
           <div className="bg-rose-50 border border-rose-200 rounded-lg p-4 text-sm text-rose-700">
-            <div className="flex items-center gap-2">
-              <Icon name="exclamation-circle" className="w-5 h-5" />
-              <span>{error}</span>
+            <div className="flex items-start gap-2">
+              <Icon name="exclamation-circle" className="w-5 h-5 flex-shrink-0 mt-px" />
+              <div>
+                <div className="font-medium">
+                  {readFailures.length === 1 ? 'A drift read failed' : 'Drift reads failed'} — the
+                  panels below report what was not measured rather than zero.
+                </div>
+                <ul className="mt-1 space-y-0.5 text-[11px]">
+                  {readFailures.map((f) => (
+                    <li key={f.label}>
+                      <span className="font-medium">{f.label}:</span> {f.error}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             </div>
           </div>
         )}
 
-        {/* Loading state */}
-        {loading && (
+        {/* The backend's own caveat, straight from the analyze payload's `note`. On a
+            degrade it reads "CloudTrail unavailable or cloudtrail:LookupEvents not
+            granted" — which the page used to drop on the floor entirely. */}
+        {analysis.kind === 'answered' && analysis.note && (
+          <div className="rounded-lg border border-slate-200/70 bg-slate-50/70 p-2.5 text-[11px] text-slate-600 flex items-start gap-1.5">
+            <Icon name="information-circle" className="w-3.5 h-3.5 text-slate-400 mt-px flex-shrink-0" />
+            <span>{analysis.note}</span>
+          </div>
+        )}
+
+        {/* WHETHER THIS CALLER MAY RESOLVE, SAID BEFORE THE CLICK rather than by a 403
+            afterwards. Rendered only when a blocker applies, so an operator sees nothing
+            here. `role-unknown` and `role-insufficient` read differently on purpose: one
+            says the identity read did not answer, the other says the role is too low —
+            collapsing them would tell an admin whose read failed that they lack a role they
+            hold. A `div`, not a `<p>`: the rendered-paragraph ceiling is a gate. */}
+        {gate.reason && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-[11px] text-amber-900 flex items-start gap-2">
+            <Icon name="lock-closed" className="w-4 h-4 mt-px flex-shrink-0" />
+            <div className="min-w-0">
+              <div className="font-semibold">Resolving is unavailable to you.</div>
+              <div className="mt-0.5 leading-relaxed">{gate.reason}</div>
+              <div className="mt-0.5 leading-relaxed">
+                Everything else on this page is a read and is unaffected: the findings, the
+                offenders and the KPIs are all visible at any role.
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Loading state. Gated on the read being absent, never on a `loading` boolean:
+            nothing sets a read back to null, so a StrictMode double-invoke cannot pin
+            this skeleton on screen forever. */}
+        {analysis.kind === 'reading' && offendersState.kind === 'reading' && (
           <div className="bg-white/80 rounded-xl border border-slate-200/60 p-8 text-center text-sm text-slate-400 animate-pulse">
             Analyzing policy-reality drift...
           </div>
         )}
 
-        {!loading && (
+        {!(analysis.kind === 'reading' && offendersState.kind === 'reading') && (
           <>
             {/* Summary KPIs */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+              {/* `typeof x === 'number'`, never truthiness: a measured 0 is falsy, and
+                  treating it as absent would hide a measurement that WAS taken — the
+                  mirror image of the defect this page carried. */}
               <StatCard
                 label="Total Drift Findings"
-                value={kpis.totalFindings}
+                value={typeof kpis.totalFindings === 'number' ? kpis.totalFindings : NOT_MEASURED}
                 sub={
-                  <span className="flex items-center gap-2">
-                    {kpis.severityBreakdown.critical > 0 && (
-                      <span className="text-rose-600">{kpis.severityBreakdown.critical} critical</span>
-                    )}
-                    {kpis.severityBreakdown.high > 0 && (
-                      <span className="text-orange-600">{kpis.severityBreakdown.high} high</span>
-                    )}
-                  </span>
+                  kpis.severityBreakdown ? (
+                    <span className="flex items-center gap-2">
+                      {kpis.severityBreakdown.critical > 0 && (
+                        <span className="text-rose-600">{kpis.severityBreakdown.critical} critical</span>
+                      )}
+                      {kpis.severityBreakdown.high > 0 && (
+                        <span className="text-orange-600">{kpis.severityBreakdown.high} high</span>
+                      )}
+                    </span>
+                  ) : (
+                    <NotMeasuredChip title="The drift analysis did not answer, so there is no finding count for this window. This is not zero findings." />
+                  )
                 }
-                variant={kpis.severityBreakdown.critical > 0 ? 'danger' : kpis.totalFindings > 0 ? 'warning' : 'success'}
+                variant={kpis.findingsVariant}
                 icon={<Icon name="exclamation-triangle" className="w-5 h-5 text-current opacity-50" />}
               />
               <StatCard
                 label="Compliance Gap"
-                value={`${kpis.complianceGap.toFixed(1)}%`}
-                sub="policy vs reality variance"
-                variant={kpis.complianceGap > 10 ? 'danger' : kpis.complianceGap > 5 ? 'warning' : 'success'}
+                value={
+                  typeof kpis.complianceGap === 'number'
+                    ? `${kpis.complianceGap.toFixed(1)}%`
+                    : NOT_MEASURED
+                }
+                sub={
+                  typeof kpis.complianceGap === 'number' ? (
+                    'policy vs reality variance'
+                  ) : (
+                    <NotMeasuredChip title="No policy-vs-reality comparison was computed, so there is no variance. An unmeasured gap is not a 0% gap." />
+                  )
+                }
+                variant={kpis.gapVariant}
                 icon={<Icon name="scale" className="w-5 h-5 text-current opacity-50" />}
               />
               <StatCard
                 label="Worst Offender"
-                value={kpis.worstOffender}
-                sub={kpis.worstOffenderType}
-                variant="default"
+                value={kpis.worstOffender ?? NOT_MEASURED}
+                sub={
+                  kpis.worstOffenderType ?? (
+                    <NotMeasuredChip title="The offenders read failed, so no identity was ranked. The old card printed 'None', which claims the scan found nobody." />
+                  )
+                }
+                variant={kpis.worstOffender ? 'default' : 'muted'}
                 icon={<Icon name="user" className="w-5 h-5 text-slate-400" />}
               />
               <StatCard
                 label="Last Analysis"
-                value={kpis.timeSinceAnalysis}
-                sub={lastAnalysis ? formatTimestamp(lastAnalysis) : 'No analysis yet'}
+                value={kpis.lastAnalysis ? timeAgo(kpis.lastAnalysis) : NOT_MEASURED}
+                sub={
+                  kpis.lastAnalysis
+                    ? formatTimestamp(kpis.lastAnalysis)
+                    : analysis.kind === 'unavailable'
+                      ? 'The analysis endpoint did not answer'
+                      : 'No analysis timestamp reported'
+                }
                 variant="muted"
                 icon={<Icon name="clock" className="w-5 h-5 text-slate-400" />}
               />
@@ -895,7 +1173,8 @@ export function PolicyDriftContent() {
                     )}
                   </div>
                   <DriftTypeChart
-                    data={typeChartData}
+                    slices={typeSlices}
+                    basis={scanBasis}
                     onSelectType={setTypeFilter}
                     selectedType={typeFilter}
                   />
@@ -904,7 +1183,18 @@ export function PolicyDriftContent() {
                 {/* Worst Offenders */}
                 <div className="bg-white/80 rounded-xl border border-slate-200/60 p-5 shadow-sm">
                   <div className="flex items-center justify-between mb-4">
-                    <h3 className="text-sm font-semibold text-slate-900">Worst Offenders</h3>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-semibold text-slate-900">Worst Offenders</h3>
+                      {/* This panel's OWN provenance. It used to inherit the page badge,
+                          which is gated on the ANALYZE payload — a different read. */}
+                      {offendersState.kind === 'reading' ? (
+                        <PendingDataBadge api="CloudTrail offender ranking" />
+                      ) : offendersState.kind === 'unavailable' ? (
+                        <PendingDataBadge api="GET /govern/policy-drift/offenders — the read failed, so nothing was ranked" />
+                      ) : (
+                        <LiveDataBadge live={offendersState.live} source={offendersState.source} />
+                      )}
+                    </div>
                     {offenderFilter && (
                       <button
                         onClick={() => setOffenderFilter(null)}
@@ -915,7 +1205,7 @@ export function PolicyDriftContent() {
                     )}
                   </div>
                   <WorstOffendersPanel
-                    offenders={offenders}
+                    state={offendersState}
                     onSelectOffender={setOffenderFilter}
                     selectedOffender={offenderFilter}
                   />
@@ -970,14 +1260,33 @@ export function PolicyDriftContent() {
                       {selectedIds.size > 0 && (
                         <button
                           onClick={handleBulkResolve}
-                          className="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition"
+                          // The one control here that writes with NO confirmation step, so
+                          // it is the one the blocker matters most on.
+                          disabled={roleBlocked}
+                          title={gate.reason ?? undefined}
+                          className="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-600 transition"
                         >
                           Resolve {selectedIds.size} selected
                         </button>
                       )}
-                      <span className="text-[11px] text-slate-400">
-                        {filteredFindings.length} findings
-                      </span>
+                      {/* An em dash, not "0 findings", when nothing was read. The row
+                          count of an array that was never populated is not a count. */}
+                      {analysis.kind === 'answered' ? (
+                        <span className="text-[11px] text-slate-400">
+                          {filteredFindings.length} findings
+                        </span>
+                      ) : (
+                        <span
+                          className="text-[11px] text-slate-400 cursor-help"
+                          title={
+                            analysis.kind === 'unavailable'
+                              ? 'The analysis read failed, so no findings were retrieved. This is not zero findings.'
+                              : 'Still reading.'
+                          }
+                        >
+                          {NOT_MEASURED} findings
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -985,11 +1294,18 @@ export function PolicyDriftContent() {
                 {/* Findings Table */}
                 <FindingsTable
                   findings={filteredFindings}
+                  analysisState={analysis}
+                  // Findings exist in the window but none survive the current view. The
+                  // default Status filter is "Unresolved", so this is reachable with no
+                  // filter the user set — and the measured-zero caption would be wrong.
+                  filtered={findings.length > 0}
                   selectedIds={selectedIds}
                   onToggleSelect={handleToggleSelect}
                   onToggleSelectAll={handleToggleSelectAll}
                   onExpand={setExpandedFinding}
                   onResolve={handleResolve}
+                  roleBlocked={roleBlocked}
+                  roleReason={gate.reason}
                   sortBy={sortBy}
                   sortDir={sortDir}
                   onSort={handleSort}
@@ -1123,7 +1439,9 @@ export function PolicyDriftContent() {
                 <div className="pt-3 border-t border-slate-100">
                   <button
                     onClick={() => handleResolve(expandedFinding)}
-                    className="w-full px-3 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 transition"
+                    disabled={roleBlocked}
+                    title={gate.reason ?? undefined}
+                    className="w-full px-3 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-600 transition"
                   >
                     Mark as Resolved
                   </button>
@@ -1171,6 +1489,16 @@ export function PolicyDriftContent() {
                 />
               </div>
 
+              {/* Repeated INSIDE the drawer because the drawer covers the page banner, and
+                  a dead confirm button with its explanation hidden behind an overlay is the
+                  same unexplained refusal this work exists to remove. */}
+              {gate.reason && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-[11px] text-amber-900 flex items-start gap-2">
+                  <Icon name="lock-closed" className="w-3.5 h-3.5 mt-px flex-shrink-0" />
+                  <span>{gate.reason}</span>
+                </div>
+              )}
+
               <div className="flex gap-2">
                 <button
                   onClick={() => {
@@ -1183,7 +1511,9 @@ export function PolicyDriftContent() {
                 </button>
                 <button
                   onClick={handleConfirmResolve}
-                  className="flex-1 px-3 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 transition"
+                  disabled={roleBlocked}
+                  title={gate.reason ?? undefined}
+                  className="flex-1 px-3 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-600 transition"
                 >
                   Confirm Resolve
                 </button>

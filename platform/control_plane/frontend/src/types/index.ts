@@ -17,7 +17,27 @@ export interface ProjectResponse {
   tags?: Record<string, string>;
   langfuse_server_id?: string;
   s3_url: string;
-  expires_at: string;
+  /**
+   * When the presigned `s3_url` stops being honoured (ISO 8601), when that is MEASURED.
+   *
+   * `null` IS THE CONTRACT, not an edge case. The backend declares it
+   * `Optional[str]` (`backend/src/schemas/project.py`, `ProjectResponse.expires_at`) and
+   * the column is nullable on purpose (`backend/src/models/project.py`); on the ambient
+   * credential path `core.aws_clients.presign_lifetime()` returns `expires_at=None`
+   * because S3 stops accepting a presigned URL when the credentials that signed it
+   * expire, and this backend cannot measure when that is. `docker-compose.yaml`
+   * bind-mounts `~/.aws`, so null is the COMMON local case rather than a rare one.
+   *
+   * This was typed `string` — required and non-nullable — which made the type lie about
+   * the wire and let `new Date(project.expires_at).toLocaleString()` compile. `new
+   * Date(null)` is the Unix epoch, so the UI rendered `1/1/1970` under the label
+   * "Download Link Expires": a date nobody measured, presented as a measurement.
+   *
+   * Null means UNMEASURED. It does not mean "never expires" (reassuring and false) and it
+   * does not mean "expired" (alarming and false). Exclude it; never substitute a value,
+   * so no `||` or `??` on this field.
+   */
+  expires_at: string | null;
   created_by: string;
   created_at: string;
 }
@@ -82,9 +102,15 @@ export interface Template {
   name: string;
   description: string;
   version: string;
-  tier: string;
+  // Nullable because the backend no longer invents one. TemplateMetadata.tier used to
+  // default to "module" — a tier no template declares — so the 9 reference
+  // implementations arrived carrying a tier they never asserted. They now arrive as null,
+  // and every reader must handle the absence rather than substituting a plausible value.
+  tier?: string | null;
   category: string;
   iac_options: string[];
+  // Empty object means the template declared nothing, which is NOT the same as declaring
+  // all four false. Render it as undeclared, not as four denials.
   includes: { infra?: boolean; agent_code?: boolean; ui?: boolean; tests?: boolean };
   tags: string[];
   aws_services: string[];
@@ -110,7 +136,10 @@ export interface Template {
 
 export interface TemplateStats {
   total_templates: number;
+  /** Only tiers a template actually declared. */
   tiers: Record<string, number>;
+  /** Templates that declare no tier. sum(tiers) + tiers_undeclared === total_templates. */
+  tiers_undeclared?: number;
   categories: Record<string, number>;
   frameworks: string[];
   iac_options: string[];
@@ -154,6 +183,26 @@ export interface DeploymentCreate {
   parameters: Record<string, any>;
   target_account_id?: string;
   target_role_arn?: string;
+  /**
+   * Registered-use-case scope anchor (`uc-<10 lowercase hex>`, minted by
+   * `backend/src/models/prioritization.py`). This is the join key that makes a deploy
+   * countable as evidence for an initiative rather than only evidence about a template.
+   *
+   * OPTIONAL AND SPARSE ON THE WIRE, and the two are not the same thing. The backend
+   * validator (`normalize_scope_use_case_id`, `backend/src/models/deployment.py:69`) raises
+   * ValueError for any string that is not a `uc-` id, so sending `''` 422s the whole
+   * deploy — a blank picker would take the deployment down rather than leave it
+   * unattributed. The storage layer is sparse for the same reason at the far end
+   * (`DeploymentService._to_item` pops the attribute when unset, so an unattributed deploy
+   * writes no attribute at all instead of a DynamoDB NULL).
+   *
+   * So a writer must OMIT the key, never blank it. Build the body with
+   * `...(scope ? { scope_use_case_id: scope } : {})` — see `deploymentCreatePayload` in
+   * `components/DeploymentCreate.tsx`, which is the only producer of this field, and do
+   * NOT carry it in the wizard's `form` state where an empty default would be posted
+   * verbatim.
+   */
+  scope_use_case_id?: string;
 }
 
 export interface Deployment {
@@ -162,7 +211,18 @@ export interface Deployment {
   template_id: string;
   iac_type: string;
   framework_id?: string;
-  aws_account: string;
+  /**
+   * MASKED at the response boundary (`backend/src/models/deployment.py`,
+   * `DeploymentResponse`). Arrives as `************`, never as the twelve digits — the
+   * backend keeps the real id internally because CodeBuild needs it, and does not publish
+   * it. Display only; do not build an ARN, bucket name or console URL from this.
+   *
+   * `null` IS THE POINT: it means the deployment record never resolved an account, which
+   * is a different fact from "the account is twelve asterisks". An unmeasured input is
+   * excluded rather than defaulted, so render it as an explicit placeholder — and use
+   * `??`, not `||`, so a legitimately masked value is never mistaken for absence.
+   */
+  aws_account: string | null;
   aws_region: string;
   s3_bucket: string;
   s3_key?: string;
@@ -170,12 +230,19 @@ export interface Deployment {
   status_history: StatusHistoryEntry[];
   error_message?: string;
   failed_stage?: string;
-  execution_arn?: string;
+  /**
+   * MASKED to the execution's resource tail by the same boundary, so this is NOT an ARN
+   * despite the name. Safe to test for presence (that is all any consumer does today);
+   * not safe to pass to an AWS API or to interpolate into one.
+   */
+  execution_arn?: string | null;
   build_id?: string;
   outputs?: Record<string, string>;
   parameters?: Record<string, string>;
-  target_account_id?: string;
-  target_role_arn?: string;
+  /** Masked on the way back out. Send the real value on create; never read it back. */
+  target_account_id?: string | null;
+  /** Masked to the role name on the way back out. Send the real ARN on create. */
+  target_role_arn?: string | null;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -239,7 +306,14 @@ export interface ScriptTestResponse {
   success: boolean;
   output: string;
   exit_code: number;
-  duration_ms: number;
+  /**
+   * `null` when the run reported no duration — `TestDeploymentResponse.duration_ms` is
+   * optional on the wire, and a partial poll has not finished timing anything. Both
+   * `ResultBlock` and the inline "Duration:" line already guard with `!= null`; this used
+   * to be a required `number`, so the adapter coalesced to 0 and those guards could never
+   * fire, printing "0ms" for a script nothing had timed. A measured 0 is still a number.
+   */
+  duration_ms: number | null;
 }
 
 export type AppDeploymentStatus = "pending" | "building" | "deploying" | "active" | "failed";
@@ -354,10 +428,24 @@ export interface GuardrailPreset {
 export interface GuardrailMetrics {
   guardrail_id: string;
   total_invocations: number;
-  blocked_count: number;
-  allowed_count: number;
+  /**
+   * Refusals, or NULL when unmeasured — which is the live state.
+   *
+   * AWS publishes no InvocationsBlocked series in AWS/Bedrock/Guardrails, so this is
+   * null rather than 0. It was `number` with a `?? 0` upstream, which made every
+   * guardrail report "0 blocked, 0% block rate" while a sibling surface reported 98.3%
+   * blocked from the same payload. Do not reintroduce a `?? 0`.
+   */
+  blocked_count: number | null;
+  /**
+   * NOT the complement of `blocked_count`, and null whenever that is null. An
+   * invocation the guardrail masked was both acted on AND answered, so "allowed" is not
+   * a quantity CloudWatch reports and cannot be derived by subtraction.
+   */
+  allowed_count: number | null;
   anonymized_count: number;
-  block_rate: number;
+  /** Null when `blocked_count` is. A 0% block rate asserted from an absent metric reads as a measured all-clear. */
+  block_rate: number | null;
   top_triggered_filter?: string;
   filter_breakdown: Record<string, number>;
   time_series: { timestamp: string; invocations: number }[];
@@ -442,12 +530,26 @@ export interface ServiceApprovalRun {
   phases: ServiceApprovalPhaseState[];
   approval_report_path?: string | null; // s3 key relative to slug, e.g. 07-summarize/APPROVAL-REPORT.md
   error?: string | null;
+  // The registered use case (`uc-` + 10 lowercase hex) this run was requested FOR, or
+  // absent/null when the run is not attributed. Backed by `ScopeUseCaseId` on the API, so a
+  // malformed value is a 422 and a blank one is stored as an OMISSION rather than "".
+  // Read back per use case by `ServiceApprovalService.service_approval_state`, which is the
+  // signal gate requirement REQ-22 ("Service approval granted") reads.
+  //
+  // NOT YET SENT BY THIS UI. Declared here because the API returns it, so the type is
+  // honest about the wire; populating it needs a use-case picker on the create form. Until
+  // that lands, every run this UI creates is unattributed - which is exactly the shape
+  // `BusinessCase.scope_use_case_id` is in (declared, validated, backend writer, no
+  // frontend path), recorded as REQ-05's blocker. Treat this comment as the open item.
+  scope_use_case_id?: string | null;
 }
 
 export interface ServiceApprovalRunCreate {
   service: string;
   framework: ServiceApprovalFramework;
   testing_mode: ServiceApprovalTestingMode;
+  // Optional on the wire and optional here. See the note on `ServiceApprovalRun`.
+  scope_use_case_id?: string | null;
 }
 
 export interface ServiceApprovalFileEntry {
@@ -546,12 +648,20 @@ export interface GuardrailValidationSummary {
   enabledSuites: number;
   totalTestCases: number;
   lastRunTimestamp?: string;
-  passRate24h: number;
-  failedTests24h: number;
-  criticalFailures24h: number;
+  /** Null when nothing was measured. NEVER 0 or 100 in that case: 0 reads as a total
+   *  failure and 100 as a flawless control, and both are assertions about a suite that
+   *  did not run. */
+  passRate24h: number | null;
+  failedTests24h: number | null;
+  criticalFailures24h: number | null;
   coverageByCategory: Record<GuardrailTestCaseCategory, number>;
   recentRuns: GuardrailTestRun[];
   trendData7d: { date: string; passed: number; failed: number }[];
+  /** The honest-degrade triple, which this type was missing while its only producer was
+   *  a hardcoded literal asserting a 97.7% pass rate. */
+  live?: boolean;
+  source?: string;
+  note?: string | null;
 }
 
 // Advanced Prompt Optimization (AdvPO) -------------------------------------

@@ -9,145 +9,121 @@
  * - Recent violations panel
  * - Pattern testing tool
  * - Harness-specific overrides
+ *
+ * THE RULES ARE NOT STORED CONFIGURATION
+ * --------------------------------------
+ * `PathJailRulesResponse.persisted` is `false` for every rule this backend serves, defaults
+ * included: the rule set is a module-level Python list held in process memory. A rule created
+ * or edited here does NOT survive a restart, each worker process holds a different list, and
+ * disabling a built-in credential-blocking pattern reverts silently on the next restart.
+ *
+ * That is the single most important thing this page has to say, because without it an
+ * operator who adds a rule and sees it appear in the table reasonably believes they have
+ * configured a security control. The rules ARE enforced for the life of the process, so this
+ * is not fabricated data - it is real, unstored, and short-lived, and the banner, the table
+ * chips and the drawer all say so using the backend's own `note`.
+ *
+ * WHY THERE IS NO LiveDataBadge
+ * -----------------------------
+ * `PathJailRulesResponse` carries no `live` field, so there is no envelope to read liveness
+ * off and `MockDataBadge` is the honest badge. Do not "fix" that by inferring liveness from
+ * the request succeeding. The violations envelope DOES carry the full `live`/`source`/`note`
+ * triple, and that one gates the violations panel and its two stat tiles separately.
+ *
+ * ALL REQUESTS GO THROUGH `governPathJailApi`
+ * -------------------------------------------
+ * This file used to carry nine hand-rolled `fetch` wrappers that duplicated the ten methods
+ * on `governPathJailApi`. They shared the same base-URL resolution, so they did not carry the
+ * hardcoded-localhost bug, but they bypassed the shared axios client's `Authorization` and
+ * `x-user-email` headers, its 401 handling, and its error shape - a rejected write surfaced
+ * as the literal string "Failed to create rule" instead of the backend's own `detail`.
+ *
+ * EVERY WRITE ON THIS PAGE IS ADMIN, AND THE TOGGLE IS ONE OF THEM
+ * ---------------------------------------------------------------
+ * `POST /rules`, `PUT /rules/{id}` and `DELETE /rules/{id}` are each
+ * `Depends(require_role(Role.ADMIN))`, read out of `backend/src/api/routes/
+ * govern_path_jail.py` rather than assumed from their blast radius. So all four controls -
+ * Add, Edit, Delete and the enable/disable toggle - carry the same blocker.
+ *
+ * The toggle is the one worth naming, because it does not look like a write: it is a `PUT`
+ * on both tables, including the built-in patterns, so flipping a default credential rule is
+ * an ADMIN act even though the control is a switch rather than a form.
+ *
+ * What is deliberately NOT gated: `POST /test` and `POST /test-pattern`, the two Test Tool
+ * calls. Both are `require_role(Role.VIEWER)` - a POST that evaluates a path and stores
+ * nothing - and disabling them would withhold a read every role is entitled to.
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { ReactNode } from 'react';
 import GovernPageLayout from './GovernPageLayout';
-import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
+import { MockDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 import { Icon } from './icons';
 import Drawer from './Drawer';
 import { DataSourceInfo, getPageDataSources } from './DataSourceInfo';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
+import {
+  governPathJailApi,
+  type PathJailPatternType as PatternType,
+  type PathJailRuleScope as RuleScope,
+  type PathJailViolationType as ViolationType,
+  type PathJailRule,
+  type PathJailRuleCreate,
+  type PathJailRulesResponse,
+  type PathJailViolation,
+  type PathJailViolationsResponse,
+  type PathTestResult,
+  type PatternTestResult,
+} from '../../api/client';
 
 // ---------------------------------------------------------------------------
-// Types matching backend models
+// Read outcomes
 // ---------------------------------------------------------------------------
 
-type PatternType = 'glob' | 'regex' | 'exact';
-type RuleScope = 'global' | 'harness';
-type ViolationType = 'traversal_attack' | 'symlink_escape' | 'absolute_outside' | 'blocked_pattern' | 'not_allowed';
+/**
+ * The two reads this page makes, each in its own slot.
+ *
+ * `failed` is a separate arm from any answer the backend gives, and they are read
+ * independently rather than through one `Promise.all`: the rules read and the violations read
+ * answer different questions, and a violations failure used to blank the ENTIRE rules table
+ * into the "No custom rules yet" empty state - a failed read rendered as a measured zero, for
+ * a security control, on the surface an operator uses to confirm it is configured.
+ */
+type RulesRead =
+  | { kind: 'loading' }
+  | { kind: 'read'; rules: PathJailRulesResponse }
+  | { kind: 'failed'; error: string };
 
-interface PathJailRule {
-  id: string;
-  pattern: string;
-  pattern_type: PatternType;
-  description: string;
-  scope: RuleScope;
-  harness_types: string[];
-  enabled: boolean;
-  is_default: boolean;
-  created_at: string;
-  updated_at?: string;
+type ViolationsRead =
+  | { kind: 'loading' }
+  | { kind: 'read'; violations: PathJailViolationsResponse }
+  | { kind: 'failed'; error: string };
+
+function readError(e: unknown, fallback: string): string {
+  return e instanceof Error && e.message ? e.message : fallback;
 }
 
-interface PathJailRulesResponse {
-  rules: PathJailRule[];
-  total: number;
-  default_count: number;
-  custom_count: number;
-  live?: boolean;
+/**
+ * Persistence, as one of three answers.
+ *
+ * `undefined` is NOT `true`. A backend predating the field cannot say whether its rules are
+ * stored, and claiming they are would be the exact reassurance this page exists to withhold.
+ */
+type Persistence = 'ephemeral' | 'stored' | 'unstated';
+
+function persistenceOf(resp: PathJailRulesResponse | null): Persistence {
+  if (!resp) return 'unstated';
+  if (resp.persisted === false) return 'ephemeral';
+  if (resp.persisted === true) return 'stored';
+  return 'unstated';
 }
 
-interface PathJailViolation {
-  id: string;
-  timestamp: string;
-  path: string;
-  harness_type: string;
-  user_identity: string;
-  violation_type: ViolationType;
-  matched_rule_id?: string;
-  matched_pattern?: string;
-  details: string;
-}
-
-interface PathTestResult {
-  path: string;
-  would_be_blocked: boolean;
-  matching_rules: PathJailRule[];
-  reason: string;
-}
-
-interface PatternTestResult {
-  path: string;
-  pattern: string;
-  pattern_type: PatternType;
-  matched: boolean;
-  reason: string;
-}
-
-// ---------------------------------------------------------------------------
-// API client
-// ---------------------------------------------------------------------------
-
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-
-async function fetchRules(includeDisabled = false): Promise<PathJailRulesResponse> {
-  const resp = await fetch(`${API_URL}/api/v1/govern/path-jail/rules?include_disabled=${includeDisabled}`, {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  if (!resp.ok) throw new Error('Failed to fetch rules');
-  return resp.json();
-}
-
-async function createRule(rule: Omit<PathJailRule, 'id' | 'is_default' | 'created_at' | 'updated_at'>): Promise<PathJailRule> {
-  const resp = await fetch(`${API_URL}/api/v1/govern/path-jail/rules`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(rule),
-  });
-  if (!resp.ok) throw new Error('Failed to create rule');
-  return resp.json();
-}
-
-async function updateRule(ruleId: string, update: Partial<PathJailRule>): Promise<PathJailRule> {
-  const resp = await fetch(`${API_URL}/api/v1/govern/path-jail/rules/${ruleId}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(update),
-  });
-  if (!resp.ok) throw new Error('Failed to update rule');
-  return resp.json();
-}
-
-async function deleteRule(ruleId: string): Promise<void> {
-  const resp = await fetch(`${API_URL}/api/v1/govern/path-jail/rules/${ruleId}`, {
-    method: 'DELETE',
-    headers: { 'Content-Type': 'application/json' },
-  });
-  if (!resp.ok) throw new Error('Failed to delete rule');
-}
-
-async function runPathTest(path: string, harnessType?: string): Promise<PathTestResult> {
-  const resp = await fetch(`${API_URL}/api/v1/govern/path-jail/test`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path, harness_type: harnessType }),
-  });
-  if (!resp.ok) throw new Error('Failed to test path');
-  return resp.json();
-}
-
-async function runPatternTest(
-  path: string,
-  pattern: string,
-  patternType: PatternType,
-): Promise<PatternTestResult> {
-  const resp = await fetch(`${API_URL}/api/v1/govern/path-jail/test-pattern`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path, pattern, pattern_type: patternType }),
-  });
-  if (!resp.ok) throw new Error('Failed to test pattern');
-  return resp.json();
-}
-
-async function fetchViolations(limit = 10): Promise<{ violations: PathJailViolation[]; total: number }> {
-  const resp = await fetch(`${API_URL}/api/v1/govern/path-jail/violations?limit=${limit}`, {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  if (!resp.ok) throw new Error('Failed to fetch violations');
-  return resp.json();
-}
+/** Fallback only. The backend's own `note` is preferred and rendered verbatim. */
+const EPHEMERAL_FALLBACK_NOTE =
+  'These rules are held in process memory only, not in a database. A rule created or edited ' +
+  'here does not survive a restart, and disabling a built-in pattern is just as temporary.';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -250,11 +226,24 @@ function RuleRow({
   onToggle,
   onEdit,
   onDelete,
+  roleBlocked,
+  roleReason,
 }: {
   rule: PathJailRule;
   onToggle: () => void;
   onEdit: () => void;
   onDelete: () => void;
+  /** True when the caller may not take an ADMIN act, or when their role is UNKNOWN. */
+  roleBlocked: boolean;
+  /**
+   * The sentence explaining `roleBlocked`, or null when the caller may act.
+   *
+   * REQUIRED rather than optional: both are passed from the one `roleGate` call in the page,
+   * and an optional pair is how a second call site gets added with the blocker and without
+   * the reason - a dead control with no explanation, which is the defect this exists to
+   * remove.
+   */
+  roleReason: string | null;
 }) {
   return (
     <tr className={`border-b border-slate-100 ${!rule.enabled ? 'opacity-50' : ''} ${rule.is_default ? 'bg-slate-50/50' : ''}`}>
@@ -266,6 +255,19 @@ function RuleRow({
           {rule.is_default && (
             <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-600 border border-amber-200">
               Built-in
+            </span>
+          )}
+          {/* Per-rule, not only per-page: `persisted` is on `PathJailRule` itself, and a row
+              is the thing an operator points at when they say "that rule is configured". */}
+          {rule.persisted === false && (
+            <span
+              className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-dashed border-slate-300 cursor-help"
+              title={
+                rule.note ??
+                'In process memory only. This rule is enforced now and will be gone after the backend restarts; it is not stored configuration.'
+              }
+            >
+              Not stored
             </span>
           )}
         </div>
@@ -286,10 +288,22 @@ function RuleRow({
         <div className="flex items-center gap-2">
           <button
             onClick={onToggle}
-            className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+            // A switch, but still a `PUT /rules/{id}` and still ADMIN. `disabled:` classes
+            // are added so a blocked toggle looks inert rather than merely unresponsive.
+            disabled={roleBlocked}
+            className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
               rule.enabled ? 'bg-emerald-500' : 'bg-slate-300'
             }`}
-            title={rule.enabled ? 'Disable rule' : 'Enable rule'}
+            title={
+              // The role reason WINS over the persistence caveat: "you may not change this"
+              // has to be read before "a change here would not be saved".
+              roleReason
+                ?? (rule.persisted === false
+                  ? `${rule.enabled ? 'Disable' : 'Enable'} rule. This takes effect immediately and reverts on the next backend restart - it is not saved.`
+                  : rule.enabled
+                    ? 'Disable rule'
+                    : 'Enable rule')
+            }
           >
             <span
               className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
@@ -301,15 +315,17 @@ function RuleRow({
             <>
               <button
                 onClick={onEdit}
-                className="p-1.5 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-600 transition"
-                title="Edit rule"
+                disabled={roleBlocked}
+                className="p-1.5 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-600 transition disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+                title={roleReason ?? 'Edit rule'}
               >
                 <Icon name="cog" className="w-4 h-4" />
               </button>
               <button
                 onClick={onDelete}
-                className="p-1.5 rounded hover:bg-rose-100 text-slate-400 hover:text-rose-600 transition"
-                title="Delete rule"
+                disabled={roleBlocked}
+                className="p-1.5 rounded hover:bg-rose-100 text-slate-400 hover:text-rose-600 transition disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+                title={roleReason ?? 'Delete rule'}
               >
                 <Icon name="x-mark" className="w-4 h-4" />
               </button>
@@ -366,9 +382,9 @@ function PatternTestTool() {
     setError(null);
     setResult(null);
     try {
-      const res = await runPathTest(testPath, harnessType);
+      const res = await governPathJailApi.testPath({ path: testPath, harness_type: harnessType });
       setResult(res);
-    } catch {
+    } catch (e: unknown) {
       // No verdict is shown when the service cannot be reached. This branch used to
       // synthesize one from `testPath.includes('.env') || testPath.includes('secret')` and
       // render it in the same green "Would be ALLOWED" panel as a real answer - so with the
@@ -376,7 +392,15 @@ function PatternTestTool() {
       // the reassuring answer to the only question this tool exists to answer, presented
       // indistinguishably from a measurement. An unreachable rule engine means the verdict
       // is unknown, and unknown is what the operator has to be told.
-      setError('Could not reach the path jail service, so there is no verdict for this path. Retry once it is reachable.');
+      //
+      // The backend's own `detail` is appended when there is one: the shared client surfaces
+      // it, where the hand-rolled fetch this replaced threw a fixed "Failed to test path".
+      setError(
+        readError(
+          e,
+          'Could not reach the path jail service, so there is no verdict for this path. Retry once it is reachable.',
+        ),
+      );
     } finally {
       setTesting(false);
     }
@@ -472,10 +496,20 @@ function AddRuleForm({
   onSave,
   onCancel,
   existingRule,
+  persistence,
+  roleBlocked,
+  roleReason,
 }: {
-  onSave: (rule: Omit<PathJailRule, 'id' | 'is_default' | 'created_at' | 'updated_at'>) => void;
+  /** `PathJailRuleCreate` from the shared client, not a hand-rolled `Omit`: a create body
+   *  deliberately cannot carry `persisted` or `note`, which the server owns. */
+  onSave: (rule: PathJailRuleCreate) => void;
   onCancel: () => void;
   existingRule?: PathJailRule;
+  persistence: Persistence;
+  /** True when the caller may not take an ADMIN act, or when their role is UNKNOWN. */
+  roleBlocked: boolean;
+  /** The sentence explaining `roleBlocked`. Null when the caller may act. */
+  roleReason: string | null;
 }) {
   const [pattern, setPattern] = useState(existingRule?.pattern || '');
   const [patternType, setPatternType] = useState<PatternType>(existingRule?.pattern_type || 'glob');
@@ -501,10 +535,16 @@ function AddRuleForm({
       // glob or regex matching: it called `**/.env` a match for `notes-env.md`, ignored
       // `pattern_type` entirely so every regex rule was previewed as a glob, and could not
       // represent `?` or a path-segment boundary at all.
-      const res = await runPatternTest(testPathValue, pattern, patternType);
+      const res = await governPathJailApi.testPattern({
+        path: testPathValue,
+        pattern,
+        pattern_type: patternType,
+      });
       setTestResult(res);
-    } catch {
-      setTestError('Could not reach the path jail service, so this pattern was not evaluated.');
+    } catch (e: unknown) {
+      setTestError(
+        readError(e, 'Could not reach the path jail service, so this pattern was not evaluated.'),
+      );
     } finally {
       setTesting(false);
     }
@@ -524,6 +564,20 @@ function AddRuleForm({
 
   return (
     <div className="space-y-5">
+      {/* Said at the point of the write, not only on the page behind the drawer. An operator
+          filling this form is about to believe they have configured a security control. */}
+      {persistence === 'ephemeral' && (
+        <div className="flex items-start gap-2 p-3 rounded-lg bg-amber-50 border border-amber-200">
+          <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+          <p className="text-[11px] text-amber-800 leading-relaxed">
+            This rule will be enforced as soon as it is saved, but it is <strong>not stored</strong>:
+            path jail rules live in the backend process&apos;s memory, so it disappears when the
+            backend restarts and is invisible to any other worker process. Put a rule you need to
+            keep into the backend&apos;s built-in defaults instead.
+          </p>
+        </div>
+      )}
+
       {/* Pattern */}
       <div>
         <label className="block text-sm font-medium text-slate-700 mb-1">
@@ -678,6 +732,17 @@ function AddRuleForm({
         </p>
       </div>
 
+      {/* WHY THE SAVE IS DEAD, on screen rather than only in a tooltip. The drawer can be
+          opened by a deep link even with its launch buttons disabled, so the form states
+          the blocker itself instead of relying on the page banner being visible behind it.
+          A `div`, not a `<p>`: the rendered-paragraph ceiling is a gate. */}
+      {roleReason && (
+        <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
+          <Icon name="lock-closed" className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+          <span>{roleReason}</span>
+        </div>
+      )}
+
       {/* Actions */}
       <div className="flex gap-3 pt-4 border-t border-slate-100">
         <button
@@ -688,7 +753,10 @@ function AddRuleForm({
         </button>
         <button
           onClick={handleSubmit}
-          disabled={!pattern.trim()}
+          // The role blocker is an EXTRA conjunct: an empty pattern still disables this
+          // for an admin, exactly as before.
+          disabled={!pattern.trim() || roleBlocked}
+          title={roleReason ?? undefined}
           className="flex-1 px-4 py-2 bg-slate-900 text-white text-sm font-medium rounded-lg hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed transition"
         >
           {existingRule ? 'Update Rule' : 'Create Rule'}
@@ -714,10 +782,11 @@ const TABS: { id: TabId; label: string; icon: string }[] = [
 
 export default function PathJailEditor() {
   const [activeTab, setActiveTab] = useState<TabId>('rules');
-  const [rulesData, setRulesData] = useState<PathJailRulesResponse | null>(null);
-  const [violations, setViolations] = useState<PathJailViolation[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [isLive, setIsLive] = useState(false);
+  const [rulesRead, setRulesRead] = useState<RulesRead>({ kind: 'loading' });
+  // Held in its own slot, not merged with the rules read. An empty violations array alone
+  // cannot distinguish "measured, clean" from "nothing is recording", and the page once
+  // resolved that ambiguity with five fabricated rows.
+  const [violationsRead, setViolationsRead] = useState<ViolationsRead>({ kind: 'loading' });
   const [showAddDrawer, setShowAddDrawer] = useState(false);
   const [editingRule, setEditingRule] = useState<PathJailRule | null>(null);
   const [selectedHarness, setSelectedHarness] = useState<string>(HARNESS_TYPES[0]);
@@ -727,31 +796,72 @@ export default function PathJailEditor() {
   // enabled had no way to tell a rejected request from a stale render.
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // Load data
+  /**
+   * ADMIN, MIRRORING THE SERVER, for all four write controls on this page.
+   *
+   * One `roleGate` call rather than one per control: create, update and delete are the same
+   * level on the server, so four gates would be four places for them to drift apart. The
+   * act phrase is the broad one for that reason - it has to be true of the toggle as well
+   * as of the drawer.
+   *
+   * `roleRead ? roleLevel : null` so the first paint blocks WITHOUT accusing: until the
+   * identity read settles the blocker is `role-unknown`, whose sentence says the read did
+   * not answer rather than telling an admin they lack a role they hold.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(roleRead ? roleLevel : null, 'ADMIN', 'Changing a path jail rule');
+  const roleBlocked = !gate.allowed;
+
+  // Load data. Two INDEPENDENT reads: a violations failure must not blank the rules table,
+  // and vice versa. There is deliberately no `.catch(() => [])` on either - an empty array
+  // from a failed read is a measured zero the page would then render as a clean control.
   useEffect(() => {
-    async function loadData() {
-      setLoading(true);
-      try {
-        const [rulesResp, violationsResp] = await Promise.all([
-          fetchRules(true),
-          fetchViolations(10),
-        ]);
-        setRulesData(rulesResp);
-        setViolations(violationsResp.violations);
-        // Honesty gate: only claim "Live" when the backend reports a genuine
-        // liveness flag. The path-jail API currently serves static in-memory
-        // rules/violations with no `.live` field, so this stays false and the
-        // MockDataBadge renders until the data is truly live.
-        setIsLive(rulesResp.live === true);
-      } catch {
-        // Fallback to no data - component will show empty state
-        setIsLive(false);
-      } finally {
-        setLoading(false);
-      }
-    }
-    loadData();
+    let cancelled = false;
+
+    governPathJailApi
+      .listRules(true)
+      .then(resp => { if (!cancelled) setRulesRead({ kind: 'read', rules: resp }); })
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          setRulesRead({
+            kind: 'failed',
+            error: readError(e, 'The path jail rules read did not complete.'),
+          });
+        }
+      });
+
+    governPathJailApi
+      .getViolations(10)
+      .then(resp => { if (!cancelled) setViolationsRead({ kind: 'read', violations: resp }); })
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          setViolationsRead({
+            kind: 'failed',
+            error: readError(e, 'The path jail violations read did not complete.'),
+          });
+        }
+      });
+
+    return () => { cancelled = true; };
   }, []);
+
+  const rulesData = rulesRead.kind === 'read' ? rulesRead.rules : null;
+  const persistence = persistenceOf(rulesData);
+  // The backend's own paragraph about what in-process storage costs. Rendered verbatim.
+  const persistenceNote = rulesData?.note ?? null;
+
+  const violations: PathJailViolation[] =
+    violationsRead.kind === 'read' ? violationsRead.violations.violations : [];
+  // Only the envelope's own flag licenses a count. A resolved request whose envelope says
+  // `live: false` measured nothing, and a failed read measured nothing either.
+  const violationsLive =
+    violationsRead.kind === 'read' && violationsRead.violations.live === true;
+  const violationsNote =
+    violationsRead.kind === 'read'
+      ? violationsRead.violations.note ?? null
+      : violationsRead.kind === 'failed'
+        ? violationsRead.error
+        : null;
 
   // Derived data
   const customRules = useMemo(() => rulesData?.rules.filter((r) => !r.is_default) || [], [rulesData]);
@@ -763,21 +873,29 @@ export default function PathJailEditor() {
     );
   }, [rulesData, selectedHarness]);
 
-  // Handlers
+  // Handlers. The "this is not stored" caveat is carried by the page banner, the drawer and
+  // the per-row chip rather than appended to each write's error text - the errors below say
+  // what did NOT happen, and the caveat is about what DID.
   const handleToggleRule = useCallback(async (rule: PathJailRule) => {
     setActionError(null);
     try {
-      const updated = await updateRule(rule.id, { enabled: !rule.enabled });
-      setRulesData((prev) => {
-        if (!prev) return prev;
+      const updated = await governPathJailApi.updateRule(rule.id, { enabled: !rule.enabled });
+      setRulesRead((prev) => {
+        if (prev.kind !== 'read') return prev;
         return {
-          ...prev,
-          rules: prev.rules.map((r) => (r.id === updated.id ? updated : r)),
+          kind: 'read',
+          rules: {
+            ...prev.rules,
+            rules: prev.rules.rules.map((r) => (r.id === updated.id ? updated : r)),
+          },
         };
       });
-    } catch {
+    } catch (e: unknown) {
       setActionError(
-        `Could not ${rule.enabled ? 'disable' : 'enable'} "${rule.pattern}". It is still ${rule.enabled ? 'enabled' : 'disabled'}.`,
+        readError(
+          e,
+          `Could not ${rule.enabled ? 'disable' : 'enable'} "${rule.pattern}". It is still ${rule.enabled ? 'enabled' : 'disabled'}.`,
+        ),
       );
     }
   }, []);
@@ -786,63 +904,95 @@ export default function PathJailEditor() {
     if (!confirm(`Delete rule "${rule.pattern}"?`)) return;
     setActionError(null);
     try {
-      await deleteRule(rule.id);
-      setRulesData((prev) => {
-        if (!prev) return prev;
+      await governPathJailApi.deleteRule(rule.id);
+      setRulesRead((prev) => {
+        if (prev.kind !== 'read') return prev;
         return {
-          ...prev,
-          rules: prev.rules.filter((r) => r.id !== rule.id),
-          custom_count: prev.custom_count - 1,
-          total: prev.total - 1,
+          kind: 'read',
+          rules: {
+            ...prev.rules,
+            rules: prev.rules.rules.filter((r) => r.id !== rule.id),
+            custom_count: prev.rules.custom_count - 1,
+            total: prev.rules.total - 1,
+          },
         };
       });
-    } catch {
-      setActionError(`Could not delete "${rule.pattern}". The rule is still in effect.`);
+    } catch (e: unknown) {
+      setActionError(
+        readError(e, `Could not delete "${rule.pattern}". The rule is still in effect.`),
+      );
     }
   }, []);
 
-  const handleSaveRule = useCallback(async (ruleData: Omit<PathJailRule, 'id' | 'is_default' | 'created_at' | 'updated_at'>) => {
+  const handleSaveRule = useCallback(async (ruleData: PathJailRuleCreate) => {
     setActionError(null);
     try {
       if (editingRule) {
-        const updated = await updateRule(editingRule.id, ruleData);
-        setRulesData((prev) => {
-          if (!prev) return prev;
+        const updated = await governPathJailApi.updateRule(editingRule.id, ruleData);
+        setRulesRead((prev) => {
+          if (prev.kind !== 'read') return prev;
           return {
-            ...prev,
-            rules: prev.rules.map((r) => (r.id === updated.id ? updated : r)),
+            kind: 'read',
+            rules: {
+              ...prev.rules,
+              rules: prev.rules.rules.map((r) => (r.id === updated.id ? updated : r)),
+            },
           };
         });
       } else {
-        const created = await createRule(ruleData);
-        setRulesData((prev) => {
-          if (!prev) return { rules: [created], total: 1, default_count: 0, custom_count: 1 };
+        const created = await governPathJailApi.createRule(ruleData);
+        setRulesRead((prev) => {
+          if (prev.kind !== 'read') {
+            // The list read failed or has not landed, so `total`/`default_count` are unknown
+            // here. The created rule is real, but counts derived from a list nobody read
+            // would be invented - so this does not fabricate an envelope; it keeps the
+            // failed/loading state and lets the banner above say the list is unread.
+            return prev;
+          }
           return {
-            ...prev,
-            rules: [...prev.rules, created],
-            custom_count: prev.custom_count + 1,
-            total: prev.total + 1,
+            kind: 'read',
+            rules: {
+              ...prev.rules,
+              rules: [...prev.rules.rules, created],
+              custom_count: prev.rules.custom_count + 1,
+              total: prev.rules.total + 1,
+            },
           };
         });
       }
       setShowAddDrawer(false);
       setEditingRule(null);
-    } catch {
+    } catch (e: unknown) {
       // The drawer deliberately stays open: closing it would look like the rule was saved.
       setActionError(
-        `Could not ${editingRule ? 'update' : 'create'} the rule for "${ruleData.pattern}". Nothing was saved.`,
+        readError(
+          e,
+          `Could not ${editingRule ? 'update' : 'create'} the rule for "${ruleData.pattern}". Nothing was saved.`,
+        ),
       );
     }
   }, [editingRule]);
 
-  // Stats
-  const totalRules = rulesData?.total || 0;
-  const enabledRules = rulesData?.rules.filter((r) => r.enabled).length || 0;
+  // Stats. Every one of these is gated on the read that produced it: with the rules read
+  // failed, `rulesData` is null and a "0 rules" tile would report an unreadable rule set as
+  // an empty one - on the page an operator uses to confirm a security control is in place.
+  const rulesMeasured = rulesData !== null;
+  const totalRulesStat: ReactNode = rulesMeasured ? rulesData.total : 'n/a';
+  const enabledRulesStat: ReactNode = rulesMeasured
+    ? rulesData.rules.filter((r) => r.enabled).length
+    : 'n/a';
   const violationCount = violations.length;
   const blockedToday = violations.filter((v) => {
     const today = new Date().toISOString().slice(0, 10);
     return v.timestamp.startsWith(today);
   }).length;
+  // "0 violations" and "0 blocked today" are only truthful when something is counting.
+  // With no recorder wired these tiles read as a clean bill of health for a control that
+  // is not being observed at all, so they render "n/a" and name the reason instead. The
+  // success/danger colouring goes too: a green tile is a judgement, and there is nothing
+  // to judge.
+  const violationStat: ReactNode = violationsLive ? violationCount : 'n/a';
+  const blockedTodayStat: ReactNode = violationsLive ? blockedToday : 'n/a';
 
   return (
     <GovernPageLayout
@@ -851,11 +1001,18 @@ export default function PathJailEditor() {
       backPath="/govern/dev-tools"
       backLabel="Developer AI"
       badge={
-        isLive ? (
-          <LiveDataBadge source="Path Jail API" detail={`${totalRules} rules`} />
-        ) : (
-          <MockDataBadge integration="Path Jail API (backend required)" />
-        )
+        /* Deliberately always MockDataBadge, never LiveDataBadge. `PathJailRulesResponse`
+           carries no `live` field, so there is nothing in the payload to badge liveness off,
+           and a successful request is not a liveness flag. The `integration` text names the
+           real reason rather than "backend required" - the backend IS answering; what it
+           serves is an unstored in-process rule set. */
+        <MockDataBadge
+          integration={
+            persistence === 'ephemeral'
+              ? 'Path Jail API answers, but serves an in-process rule set with no `live` flag and persisted: false'
+              : 'Path Jail API (no `live` flag in PathJailRulesResponse)'
+          }
+        />
       }
       actions={
         <button
@@ -863,7 +1020,9 @@ export default function PathJailEditor() {
             setEditingRule(null);
             setShowAddDrawer(true);
           }}
-          className="flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-sm font-medium rounded-lg hover:bg-slate-800 transition"
+          disabled={roleBlocked}
+          title={gate.reason ?? undefined}
+          className="flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-sm font-medium rounded-lg hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-slate-900 transition"
         >
           <Icon name="plus" className="w-4 h-4" />
           Add Rule
@@ -871,6 +1030,27 @@ export default function PathJailEditor() {
       }
     >
       <div className="space-y-6">
+        {/* WHOM THIS PAGE LETS ACT, SAID BEFORE THE CLICK rather than by a 403 afterwards.
+            Rendered only when a blocker applies, so an admin sees nothing here.
+            `role-unknown` and `role-insufficient` read differently on purpose: one says the
+            identity read did not answer, the other says the role is too low. A `div`, not a
+            `<p>`: the rendered-paragraph ceiling is a gate. */}
+        {gate.reason && (
+          <div className="flex items-start gap-3 p-4 rounded-xl bg-amber-50 border border-amber-200">
+            <Icon name="lock-closed" className="w-5 h-5 text-amber-600 mt-0.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-amber-900">
+                The rule controls on this page are read-only for you.
+              </div>
+              <div className="text-[11px] text-amber-800 mt-1 leading-relaxed">{gate.reason}</div>
+              <div className="text-[11px] text-amber-800 mt-1 leading-relaxed">
+                The Test Tool and the violations panel are unaffected - evaluating a path
+                needs no role beyond the one that got you here.
+              </div>
+            </div>
+          </div>
+        )}
+
         {actionError && (
           <div className="flex items-start gap-2 p-3 rounded-lg bg-rose-50 border border-rose-200">
             <Icon name="exclamation-triangle" className="w-4 h-4 text-rose-600 mt-0.5 shrink-0" />
@@ -884,12 +1064,86 @@ export default function PathJailEditor() {
           </div>
         )}
 
+        {/* THE BANNER THIS PAGE EXISTS TO CARRY.
+            Without it the table below reads as configured security state. It is gated on the
+            backend's own `persisted` field, quotes the backend's own `note` verbatim, and has
+            a third arm for a backend that cannot say - because "cannot say" is not "stored". */}
+        {rulesRead.kind === 'read' && persistence === 'ephemeral' && (
+          <div className="flex items-start gap-3 p-4 rounded-xl bg-amber-50 border border-amber-200">
+            <Icon name="exclamation-triangle" className="w-5 h-5 text-amber-600 mt-0.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-amber-900">
+                These rules are not stored. They are enforced, but only until the backend restarts.
+              </div>
+              <p className="text-[11px] text-amber-800 mt-1 leading-relaxed">
+                {persistenceNote ?? EPHEMERAL_FALLBACK_NOTE}
+              </p>
+              <ul className="mt-2 space-y-1">
+                {[
+                  'A rule added or edited here is gone after a restart, and the set reverts to the built-in defaults.',
+                  'Disabling a built-in pattern - including the credential and .env patterns - reverts just as silently, so a path you deliberately un-blocked becomes blocked again, and one you blocked becomes reachable again.',
+                  'With more than one backend worker process, each holds its own list: a rule created through one worker is invisible to a request served by another.',
+                ].map((line) => (
+                  <li key={line} className="flex items-start gap-2 text-[11px] text-amber-800">
+                    <Icon name="arrow-right" className="w-3.5 h-3.5 mt-px shrink-0 text-amber-500" />
+                    <span>{line}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+        {rulesRead.kind === 'read' && persistence === 'unstated' && (
+          <div className="flex items-start gap-3 p-4 rounded-xl bg-slate-50 border border-slate-200">
+            <Icon name="information-circle" className="w-5 h-5 text-slate-400 mt-0.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-slate-800">
+                This response does not say whether these rules are stored.
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+                The rules read carried no <code className="bg-white px-1 rounded">persisted</code>{' '}
+                field, so whether a rule survives a backend restart is unknown. Unknown is not
+                &quot;stored&quot;: treat a change made here as possibly temporary until the backend
+                reports otherwise.
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Stats */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-          <StatCard label="Total Rules" value={totalRules} sub={`${rulesData?.default_count || 0} default, ${rulesData?.custom_count || 0} custom`} />
-          <StatCard label="Enabled Rules" value={enabledRules} variant={enabledRules > 0 ? 'success' : 'muted'} />
-          <StatCard label="Recent Violations" value={violationCount} variant={violationCount > 0 ? 'warning' : 'muted'} />
-          <StatCard label="Blocked Today" value={blockedToday} variant={blockedToday > 0 ? 'danger' : 'success'} />
+          <StatCard
+            label="Total Rules"
+            value={totalRulesStat}
+            sub={
+              rulesMeasured
+                ? `${rulesData.default_count} default, ${rulesData.custom_count} custom${
+                    persistence === 'ephemeral' ? ' · in process memory' : ''
+                  }`
+                : 'rules read did not complete'
+            }
+            variant={rulesMeasured ? undefined : 'muted'}
+          />
+          <StatCard
+            label="Enabled Rules"
+            value={enabledRulesStat}
+            sub={rulesMeasured ? (persistence === 'ephemeral' ? 'until the next restart' : undefined) : 'rules read did not complete'}
+            /* Never emerald while the set is unstored: a green tile here is a judgement that
+               a security control is in good standing, and an unstored control is not. */
+            variant={rulesMeasured && persistence === 'stored' ? 'success' : 'muted'}
+          />
+          <StatCard
+            label="Recent Violations"
+            value={violationStat}
+            sub={violationsLive ? undefined : 'not recorded'}
+            variant={violationsLive && violationCount > 0 ? 'warning' : 'muted'}
+          />
+          <StatCard
+            label="Blocked Today"
+            value={blockedTodayStat}
+            sub={violationsLive ? undefined : 'not recorded'}
+            variant={violationsLive ? (blockedToday > 0 ? 'danger' : 'success') : 'muted'}
+          />
         </div>
 
         {/* Tabs */}
@@ -910,10 +1164,30 @@ export default function PathJailEditor() {
           ))}
         </div>
 
-        {/* Tab Content */}
-        {loading ? (
+        {/* Tab Content. The rules read gates the three tabs built from it (Rules, Defaults,
+            Harness Overrides); Violations and Test Tool are driven by their own reads and do
+            NOT wait on it. A FAILED rules read gets its own panel: it must never fall through
+            to "No custom rules yet", which would report an unreadable rule set as an empty
+            one on the page an operator uses to confirm the control is in place. */}
+        {rulesRead.kind === 'loading' && activeTab !== 'test' && activeTab !== 'violations' ? (
           <div className="bg-white/80 rounded-xl border border-slate-200/60 shadow-sm p-8 text-center text-sm text-slate-400 animate-pulse">
             Loading path jail data...
+          </div>
+        ) : rulesRead.kind === 'failed' && activeTab !== 'test' && activeTab !== 'violations' ? (
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-rose-200 shadow-sm p-8 text-center">
+            <Icon name="x-circle" className="w-12 h-12 text-rose-300 mx-auto mb-3" />
+            <div className="text-sm font-semibold text-slate-800 mb-1">
+              Could not read the path jail rules. That is unknown, not zero rules.
+            </div>
+            <p className="text-[11px] text-slate-500 max-w-lg mx-auto">
+              The rules read did not complete, so this page cannot say which patterns are in
+              effect, how many there are, or whether any are disabled. The path jail itself may
+              well be enforcing - <code className="bg-slate-100 px-1 rounded">core.path_jail</code>{' '}
+              checks at its call site regardless of whether this editor can read it.
+            </p>
+            <p className="text-[11px] text-rose-700 mt-2 font-mono break-all max-w-lg mx-auto">
+              {rulesRead.error}
+            </p>
           </div>
         ) : (
           <>
@@ -926,13 +1200,17 @@ export default function PathJailEditor() {
                     <div className="text-sm font-semibold text-slate-800 mb-1">No custom rules yet</div>
                     <p className="text-[11px] text-slate-500 max-w-md mx-auto mb-4">
                       Custom rules let you block additional paths beyond the built-in defaults.
+                      {persistence === 'ephemeral' &&
+                        ' A rule added here is enforced immediately and lost on the next backend restart.'}
                     </p>
                     <button
                       onClick={() => {
                         setEditingRule(null);
                         setShowAddDrawer(true);
                       }}
-                      className="px-4 py-2 bg-slate-900 text-white text-sm font-medium rounded-lg hover:bg-slate-800 transition"
+                      disabled={roleBlocked}
+                      title={gate.reason ?? undefined}
+                      className="px-4 py-2 bg-slate-900 text-white text-sm font-medium rounded-lg hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-slate-900 transition"
                     >
                       Add Your First Rule
                     </button>
@@ -960,6 +1238,8 @@ export default function PathJailEditor() {
                             setShowAddDrawer(true);
                           }}
                           onDelete={() => handleDeleteRule(rule)}
+                          roleBlocked={roleBlocked}
+                          roleReason={gate.reason}
                         />
                       ))}
                     </tbody>
@@ -976,6 +1256,21 @@ export default function PathJailEditor() {
                   <p className="text-[11px] text-slate-500 mt-0.5">
                     These patterns are built into the path jail. They can be disabled but not deleted.
                   </p>
+                  {/* Said here as well as in the page banner, because this is the one table
+                      where the toggle silently reverts a SECURITY decision in both directions:
+                      a credential pattern you deliberately disabled comes back, and one you
+                      re-enabled goes away again. */}
+                  {persistence === 'ephemeral' && (
+                    <p className="text-[11px] text-amber-700 mt-1.5 flex items-start gap-1.5">
+                      <Icon name="exclamation-triangle" className="w-3.5 h-3.5 mt-px shrink-0 text-amber-500" />
+                      <span>
+                        Disabling one of these is temporary. The toggle takes effect at once and
+                        reverts on the next backend restart, with no record that it was ever
+                        changed - so a built-in credential or <code className="bg-amber-50 px-1 rounded">.env</code>{' '}
+                        pattern turned off here will silently start blocking again.
+                      </span>
+                    </p>
+                  )}
                 </div>
                 <table className="w-full text-left">
                   <thead>
@@ -996,6 +1291,11 @@ export default function PathJailEditor() {
                         onToggle={() => handleToggleRule(rule)}
                         onEdit={() => {}} // Default rules can't be edited
                         onDelete={() => {}} // Default rules can't be deleted
+                        // Gated here TOO, not only on the custom table: disabling a built-in
+                        // credential pattern is the same `PUT /rules/{id}` and the same
+                        // ADMIN level, and it is the higher-consequence of the two toggles.
+                        roleBlocked={roleBlocked}
+                        roleReason={gate.reason}
                       />
                     ))}
                   </tbody>
@@ -1006,14 +1306,52 @@ export default function PathJailEditor() {
             {/* Recent Violations Tab */}
             {activeTab === 'violations' && (
               <div className="space-y-4">
-                {violations.length === 0 ? (
-                  <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-8 text-center">
-                    <Icon name="check-circle" className="w-12 h-12 text-emerald-300 mx-auto mb-3" />
-                    <div className="text-sm font-semibold text-slate-800 mb-1">No recent violations</div>
+                {violationsRead.kind === 'loading' ? (
+                  <div className="bg-white/80 rounded-xl border border-slate-200/60 shadow-sm p-8 text-center text-sm text-slate-400 animate-pulse">
+                    Reading recorded violations...
+                  </div>
+                ) : violationsRead.kind === 'failed' ? (
+                  /* A FAILED read, kept distinct from "the backend answered and records
+                     nothing". Both show an empty list; only one of them is a statement about
+                     the recorder. */
+                  <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-rose-200 shadow-sm p-8 text-center">
+                    <Icon name="x-circle" className="w-12 h-12 text-rose-300 mx-auto mb-3" />
+                    <div className="text-sm font-semibold text-slate-800 mb-1">
+                      Could not read violations. That is unknown, not zero attempts.
+                    </div>
                     <p className="text-[11px] text-slate-500 max-w-md mx-auto">
-                      Path jail is working correctly. No unauthorized access attempts have been recorded recently.
+                      The violations read did not complete, so this page cannot say whether any
+                      blocked access was recorded.
+                    </p>
+                    <p className="text-[11px] text-rose-700 mt-2 font-mono break-all max-w-md mx-auto">
+                      {violationsRead.error}
                     </p>
                   </div>
+                ) : violations.length === 0 ? (
+                  /* Two different empty states, because an empty list has two different
+                     meanings. The green check with "Path jail is working correctly. No
+                     unauthorized access attempts have been recorded recently." was the
+                     ONLY empty state, which made a missing recorder look like a passing
+                     control - the same mistake, in the opposite direction, as the five
+                     fabricated violations this panel used to render. */
+                  !violationsLive ? (
+                    <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-amber-200 shadow-sm p-8 text-center">
+                      <Icon name="exclamation-triangle" className="w-12 h-12 text-amber-300 mx-auto mb-3" />
+                      <div className="text-sm font-semibold text-slate-800 mb-1">Violations are not being recorded</div>
+                      <p className="text-[11px] text-slate-500 max-w-md mx-auto">
+                        {violationsNote ??
+                          'No violation recorder is wired to this endpoint, so this list is empty by construction. Treat it as unmeasured, not as zero attempts.'}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-8 text-center">
+                      <Icon name="check-circle" className="w-12 h-12 text-emerald-300 mx-auto mb-3" />
+                      <div className="text-sm font-semibold text-slate-800 mb-1">No recent violations</div>
+                      <p className="text-[11px] text-slate-500 max-w-md mx-auto">
+                        Path jail is working correctly. No unauthorized access attempts have been recorded recently.
+                      </p>
+                    </div>
+                  )
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {violations.map((v) => (
@@ -1123,6 +1461,9 @@ export default function PathJailEditor() {
         >
           <AddRuleForm
             existingRule={editingRule || undefined}
+            persistence={persistence}
+            roleBlocked={roleBlocked}
+            roleReason={gate.reason}
             onSave={handleSaveRule}
             onCancel={() => {
               setShowAddDrawer(false);

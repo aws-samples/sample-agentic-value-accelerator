@@ -1,12 +1,12 @@
 # Observability Stack
 
-**Langfuse v3 with OpenTelemetry for agent tracing, monitoring, and evaluation**
+**Langfuse v4 with OpenTelemetry for agent tracing, monitoring, and evaluation**
 
 ![Foundation](https://img.shields.io/badge/Category-Foundation-blue)
 
 ## Overview
 
-The Observability Stack provides comprehensive tracing and monitoring for all agent workloads. Built on Langfuse v3, it captures LLM calls, spans, traces, and metrics from any agent framework via OpenTelemetry. Deploy once per region and connect all your agent use cases.
+The Observability Stack provides comprehensive tracing and monitoring for all agent workloads. Built on Langfuse v4, it captures LLM calls, spans, traces, and metrics from any agent framework via OpenTelemetry. Deploy once per region and connect all your agent use cases.
 
 ## Architecture
 

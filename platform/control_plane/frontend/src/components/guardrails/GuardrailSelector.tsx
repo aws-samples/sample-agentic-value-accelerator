@@ -72,7 +72,12 @@ export default function GuardrailSelector({ value, onChange, useCaseId }: Props)
   if (templates.length === 0) {
     return (
       <div className="p-4 border border-slate-200 rounded-xl bg-slate-50/50">
-        <p className="text-sm text-slate-500">No active guardrails available. <a href="/secure/guardrails?tab=builder" className="text-blue-600 hover:underline">Create one</a></p>
+        {/* `/secure/guardrails/create`, NOT `?tab=builder`. Guardrails selects its tab from
+            a PATH route (`<Route path="/secure/guardrails/create" element={<Guardrails
+            initialTab="builder" />}>` in App.tsx) and never reads a query param, so this
+            link landed on My Guardrails — "Create one" did not open the builder. Measured
+            2026-11-20 by the deep-link gate; the tab->path map is in Guardrails.tsx. */}
+        <p className="text-sm text-slate-500">No active guardrails available. <a href="/secure/guardrails/create" className="text-blue-600 hover:underline">Create one</a></p>
       </div>
     );
   }

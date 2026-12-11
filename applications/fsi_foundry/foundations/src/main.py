@@ -25,14 +25,22 @@ configure_logging(
 
 logger = get_logger(__name__)
 
-# Initialize Langfuse tracing early (before agent imports) so OTEL env vars
-# are set before opentelemetry-instrument auto-instruments LLM calls.
+# Initialize tracing early, before any agent/use-case import, so framework
+# instrumentation is in place before the first LLM or tool call is constructed.
+#
+# Note on ordering: this runs AFTER `opentelemetry-instrument` has already
+# installed and configured ADOT's global TracerProvider (the wrapper acts at
+# interpreter startup). setup_tracing() detects that provider and attaches to
+# it rather than trying to replace it — so this call deliberately cannot, and
+# must not, be used to point ADOT at a different exporter. ADOT's exporter
+# configuration lives in the runtime environment; see
+# iac/agentcore/runtime/agentcore_runtime.yaml.
 from utils.telemetry import setup_tracing
 if settings.enable_tracing:
     if setup_tracing():
-        logger.info("langfuse_tracing_initialized")
+        logger.info("tracing_initialized")
     else:
-        logger.warning("langfuse_tracing_failed_to_initialize")
+        logger.warning("tracing_failed_to_initialize")
 
 # Dynamically import use case module to trigger registration
 # Each use case module registers itself with the registry on import

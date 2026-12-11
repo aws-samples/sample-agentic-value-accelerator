@@ -46,7 +46,7 @@ graph TB
 
 - **Deployment Layer**: AgentCore adapter that handles protocol translation between Bedrock AgentCore Runtime and the agent registry
 - **Agent Registry**: Central registry where use cases register their agents
-- **Use Case Layer**: 34 FSI-specific use cases, each with orchestrators and specialist agents
+- **Use Case Layer**: 35 FSI-specific use cases, each with orchestrators and specialist agents
 - **Foundations Layer**: Shared orchestration patterns, tools, and utilities
 
 ---

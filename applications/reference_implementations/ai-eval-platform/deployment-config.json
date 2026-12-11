@@ -1,0 +1,62 @@
+{
+  "$schema": "ava-deployment-manifest-v1",
+  "id": "ai-eval-platform",
+  "name": "AI Agent Evaluation Platform — FSI",
+  "description": "Seven-phase AI agent evaluation on Bedrock AgentCore with a React dashboard, Langfuse v3, Cedar-ENFORCE MCP gateway, and AVA FSI SSO at the edge + API.",
+  "version": "1.0.0",
+  "type": "reference_implementation",
+
+  "deployment": {
+    "engine": "cdk",
+    "buildspec": "buildspec.yml",
+    "source_type": "s3",
+    "infrastructure_dir": "cdk",
+    "requires_docker": false
+  },
+
+  "parameters": [
+    {
+      "key": "project_name",
+      "label": "Project name prefix",
+      "type": "string",
+      "default": "ai-eval-fsi",
+      "required": true,
+      "description": "Prefix applied to every CDK stack and named resource. Change it to deploy a second isolated copy in the same account."
+    },
+    {
+      "key": "aws_region",
+      "label": "AWS Region",
+      "type": "string",
+      "default": "us-east-1",
+      "required": true,
+      "description": "Region for everything except the CloudFront WAF (always us-east-1)."
+    }
+  ],
+
+  "outputs": [
+    {"key": "dashboard_url",   "label": "Dashboard URL",       "type": "url"},
+    {"key": "api_url",         "label": "API Gateway URL",      "type": "url"},
+    {"key": "langfuse_url",    "label": "Langfuse URL",         "type": "url"},
+    {"key": "runner_arn",      "label": "Eval Runner AgentCore ARN", "type": "string"},
+    {"key": "mcp_gateway_url", "label": "Phase 7 MCP Gateway",  "type": "url"},
+    {"key": "guardrail_id",    "label": "Bedrock Guardrail ID", "type": "string"},
+    {"key": "datasets_bucket", "label": "Datasets S3 Bucket",   "type": "string"}
+  ],
+
+  "ava_sso": {
+    "enabled": true,
+    "open_output": "dashboard_url",
+    "notes": "AVA injects AVA_FSI_APP_SIGNING_SECRET + AVA_UI_LOGIN_URL into CodeBuild. The CDK bakes the secret into the viewer-request CloudFront Function and creates `${project_name}/ava/signing-secret` for the Lambda authorizer. The frontend 'Open' button opens the dashboard URL through openFsiApp()."
+  },
+
+  "prerequisites": {
+    "bedrock_models": [
+      "us.amazon.nova-pro-v1:0",
+      "us.amazon.nova-lite-v1:0",
+      "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+      "amazon.titan-embed-text-v2:0"
+    ],
+    "cdk_bootstrap_regions": ["<target region>", "us-east-1"],
+    "notes": "A first full deploy takes roughly an hour because six AgentCore container images are built in CodeBuild. Rerunning rebuilds all six — there is no skip-existing fast path."
+  }
+}

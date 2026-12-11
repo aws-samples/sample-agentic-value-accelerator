@@ -9,6 +9,9 @@ services:
       - "8000:8000"
     environment:
       - ENVIRONMENT=dev
+      # Local backend dev: enable the FastAPI docs UI. Deployed task
+      # definitions leave this flag unset so /docs stays closed in prod.
+      - EXPOSE_FASTAPI_DOCS=true
       - AWS_REGION=${AWS_REGION:-us-east-1}
       - APPLICATION_CATALOG_TABLE=${APPLICATION_CATALOG_TABLE:-}
       - DEPLOYMENT_METADATA_TABLE=${DEPLOYMENT_METADATA_TABLE:-}

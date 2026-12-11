@@ -3,7 +3,7 @@
 import boto3
 import json
 import logging
-from typing import Dict, Any
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -14,8 +14,10 @@ class EventService:
     SOURCE = "fsi.control-plane"
     STATUS_CHANGE_DETAIL_TYPE = "DeploymentStatusChange"
 
-    def __init__(self, event_bus_name: str = "fsi-deployment-events", region: str = "us-east-1"):
-        self.eb_client = boto3.client("events", region_name=region)
+    def __init__(self, event_bus_name: str = "fsi-deployment-events", region: str | None = None):
+        from core import region_config
+        region = region or region_config.control_region()
+        self.eb_client = aws_clients.client("events", region)
         self.event_bus_name = event_bus_name
 
     def publish_status_change(self, deployment_id: str, template_id: str,

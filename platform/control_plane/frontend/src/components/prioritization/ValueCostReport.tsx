@@ -13,6 +13,7 @@ import {
   ZAxis,
 } from 'recharts';
 import type { UseCase } from '../../api/client';
+import { computeLocal } from './scoring';
 
 type Props = {
   open: boolean;
@@ -54,13 +55,19 @@ type Point = {
 
 function buildPoints(items: UseCase[]): Point[] {
   return items.map((u) => {
-    const sub = (u.computed?.dimension_subtotals as any) || {};
-    const bv = Number(sub.business_value ?? 0);
-    const sa = Number(sub.strategic_alignment ?? 0);
-    const orr = Number(sub.org_readiness ?? 0);
-    const tf = Number(sub.technical_feasibility ?? 0);
-    const rg = Number(sub.risk_governance ?? 0);
-    const ce = Number(sub.cost_efficiency ?? 0);
+    // Recompute rather than coalesce. `(u.computed?.dimension_subtotals as any) || {}` plus
+    // `?? 0` zeroed all six subtotals for a use case with no stored `computed` block, which
+    // clamped the point to the lowest-value / highest-cost corner and badged it red as
+    // "Avoid / Reconsider" — a verdict manufactured from an absence. `report.ts` already
+    // falls back this way; `scores` and `weights` are required on UseCase so it always
+    // answers, and a genuinely scored 0 survives untouched.
+    const sub = (u.computed ?? computeLocal(u.scores, u.weights)).dimension_subtotals;
+    const bv = sub.business_value;
+    const sa = sub.strategic_alignment;
+    const orr = sub.org_readiness;
+    const tf = sub.technical_feasibility;
+    const rg = sub.risk_governance;
+    const ce = sub.cost_efficiency;
 
     const overall_value =
       VALUE_WEIGHTS.business_value * bv

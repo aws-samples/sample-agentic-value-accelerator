@@ -12,11 +12,10 @@ us-east-1, independent of settings.GOVERN_AWS_REGION. Honest-degrades to live=fa
 """
 
 import logging
-from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 
-from core import region_scope
+from core import aws_clients, region_config, region_scope
 from core.rbac import Role, require_role
 from services.govern_health_service import GovernHealthService, HealthEventsResponse
 
@@ -27,18 +26,21 @@ router = APIRouter(prefix="/govern/health", tags=["govern-health"])
 REGION_SCOPE = region_scope.declare("govern_health", region_scope.ACCOUNT_PINNED, prefix="/govern/health")
 
 # The AWS Health API is global (us-east-1 endpoint) ALWAYS — not the governed region.
-_svc: Optional[GovernHealthService] = None
 
 
 def get_service() -> GovernHealthService:
-    global _svc
-    if _svc is None:
-        _svc = GovernHealthService(region="us-east-1")
-    return _svc
+    def _build() -> GovernHealthService:
+        return GovernHealthService(region=region_config.control_region())
+
+    return aws_clients.process_cached("govern_health:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/events", response_model=HealthEventsResponse)
-async def get_health_events(
+def get_health_events(
     days: int = Query(default=30, ge=1, le=90, description="Trailing window (days); clamped server-side"),
     _=Depends(require_role(Role.VIEWER)),
 ):

@@ -53,10 +53,11 @@ DISCOVERY_DOC = {
 def _test_discovery(url: str):
     """Call the route handler directly.
 
-    The handler is `async def`; nothing in it awaits, so asyncio.run is enough
-    and avoids pulling a TestClient (and Cognito/DDB wiring) into these tests.
+    The handler is a plain `def` - it does a blocking discovery fetch, so it must run in
+    FastAPI's threadpool and not on the event loop - which means calling it needs no
+    asyncio at all, and avoids pulling a TestClient (and Cognito/DDB wiring) in here.
     """
-    return asyncio.run(idp.test_discovery(idp.DiscoveryTestRequest(discovery_url=url)))
+    return idp.test_discovery(idp.DiscoveryTestRequest(discovery_url=url))
 
 
 def _fake_getaddrinfo(*addresses: str):

@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CreateAndListStreamsInTheDigestGroupOnly",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:DescribeLogStreams"
+      ],
+      "Resource": [
+        "arn:aws:logs:us-east-1:111122223333:log-group:/ava/govern/euc/agent-digest",
+        "arn:aws:logs:us-east-1:111122223333:log-group:/ava/govern/euc/agent-digest:*"
+      ]
+    },
+    {
+      "Sid": "AppendDigestLinesToStreamsInThatGroupOnly",
+      "Effect": "Allow",
+      "Action": "logs:PutLogEvents",
+      "Resource": "arn:aws:logs:us-east-1:111122223333:log-group:/ava/govern/euc/agent-digest:log-stream:*"
+    }
+  ]
+}

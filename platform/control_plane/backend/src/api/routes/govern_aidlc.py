@@ -12,7 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
 from core.harness_killswitch import (
     get_killswitch_status,
@@ -48,7 +48,6 @@ router = APIRouter(prefix="/govern/aidlc", tags=["govern-aidlc"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_aidlc", region_scope.SINGLE_REGION, prefix="/govern/aidlc")
 
-_svc: Optional[GovernAidlcService] = None
 _backend_svc: Optional[GovernHarnessBackendService] = None
 
 
@@ -83,10 +82,10 @@ class KillswitchUpdateResponse(BaseModel):
 
 def get_service() -> GovernAidlcService:
     """Lazy-init the service singleton."""
-    global _svc
-    if _svc is None:
-        _svc = GovernAidlcService(region=settings.AWS_REGION)
-    return _svc
+    def _build() -> GovernAidlcService:
+        return GovernAidlcService(region=settings.AWS_REGION)
+
+    return aws_clients.process_cached("govern_aidlc:get_service", _build)
 
 
 def get_backend_service() -> GovernHarnessBackendService:
@@ -97,8 +96,12 @@ def get_backend_service() -> GovernHarnessBackendService:
     return _backend_svc
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/stages", response_model=AidlcStagesResponse)
-async def get_stages(_=Depends(require_role(Role.VIEWER))):
+def get_stages(_=Depends(require_role(Role.VIEWER))):
     """Get the standard AI-DLC workflow stages.
 
     Returns the Inception -> Construction -> Operations stage definitions.
@@ -107,7 +110,7 @@ async def get_stages(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/extensions", response_model=AidlcExtensionsResponse)
-async def get_extensions(_=Depends(require_role(Role.VIEWER))):
+def get_extensions(_=Depends(require_role(Role.VIEWER))):
     """Get available AI-DLC extensions (rule sets).
 
     Extensions include security-baseline, property-based-testing, resiliency-baseline.
@@ -116,7 +119,7 @@ async def get_extensions(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/extensions/{extension_id}/rules", response_model=AidlcRulesResponse)
-async def get_extension_rules(extension_id: str, _=Depends(require_role(Role.VIEWER))):
+def get_extension_rules(extension_id: str, _=Depends(require_role(Role.VIEWER))):
     """Get rules for a specific extension.
 
     Returns the individual rule definitions with statements and verification criteria.
@@ -125,7 +128,7 @@ async def get_extension_rules(extension_id: str, _=Depends(require_role(Role.VIE
 
 
 @router.get("/projects", response_model=AidlcProjectsResponse)
-async def discover_projects(
+def discover_projects(
     limit: int = Query(default=50, ge=1, le=200, description="Max projects to return"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -138,7 +141,7 @@ async def discover_projects(
 
 
 @router.get("/findings", response_model=AidlcFindingsResponse)
-async def get_findings(
+def get_findings(
     project_id: Optional[str] = Query(default=None, description="Filter by project ID"),
     limit: int = Query(default=100, ge=1, le=500, description="Max findings to return"),
     _=Depends(require_role(Role.VIEWER)),
@@ -152,7 +155,7 @@ async def get_findings(
 
 
 @router.get("/metrics", response_model=AidlcMetricsResponse)
-async def get_metrics(
+def get_metrics(
     project_id: Optional[str] = Query(default=None, description="Filter by project ID"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -165,7 +168,7 @@ async def get_metrics(
 
 
 @router.get("/audit", response_model=AidlcAuditResponse)
-async def get_audit_log(
+def get_audit_log(
     project_id: Optional[str] = Query(default=None, description="Filter by project ID"),
     limit: int = Query(default=100, ge=1, le=500, description="Max entries to return"),
     _=Depends(require_role(Role.VIEWER)),
@@ -179,7 +182,7 @@ async def get_audit_log(
 
 
 @router.get("/harnesses", response_model=AidlcHarnessResponse)
-async def discover_harnesses(
+def discover_harnesses(
     days: int = Query(default=7, ge=1, le=30, description="Days of history to scan"),
     source: Optional[str] = Query(
         default=None,
@@ -232,7 +235,7 @@ async def discover_harnesses(
 # ---------------------------------------------------------------------------
 
 @router.get("/killswitch-status", response_model=KillswitchStatusResponse)
-async def get_killswitch_status_endpoint(
+def get_killswitch_status_endpoint(
     _=Depends(require_role(Role.VIEWER)),
 ):
     """Get the current kill-switch status.
@@ -265,7 +268,7 @@ async def get_killswitch_status_endpoint(
 
 
 @router.post("/killswitch", response_model=KillswitchUpdateResponse)
-async def update_killswitch(
+def update_killswitch(
     req: KillswitchUpdateRequest,
     request: Request,
     _=Depends(require_role(Role.ADMIN)),
@@ -276,17 +279,35 @@ async def update_killswitch(
     and sentinel_file sources take precedence - if either is active, the
     DynamoDB toggle has no effect until those are cleared.
 
-    When disabled=True:
-    - All harness operations return 503 Service Unavailable
-    - Harness discovery returns empty results
-    - This is an emergency control for governance incidents
+    WHAT THIS ACTUALLY DOES, when disabled=True:
+    - Harness DISCOVERY (`GET /govern/aidlc/harnesses`) returns an empty list.
+    - Nothing else. It does NOT return 503 from harness operations: that would need
+      `require_harness_enabled`, which is applied to no route (see its docstring).
+    - It does NOT stop, suspend or revoke any agent, session, invocation or credential.
+      No such capability exists in this control plane.
+
+    The previous version of this docstring claimed "All harness operations return 503
+    Service Unavailable" and called it "an emergency control for governance incidents".
+    Both overstated a DynamoDB flag that suppresses one read-only inventory endpoint -
+    and since discovery is the detection surface for unapproved tool use, tripping it
+    reduces visibility rather than containing anything.
 
     When disabled=False:
-    - Normal harness operations resume
-    - Note: If env_var or sentinel_file is active, harness ops remain disabled
+    - Harness discovery returns results again.
+    - Note: if env_var or sentinel_file is active, discovery stays suppressed - those
+      sources take precedence over this DynamoDB toggle.
     """
-    # Extract user info from request if available
-    user_email = request.headers.get("x-user-email", "unknown")
+    # Resolved from the VERIFIED token, not from `x-user-email`. This used to read the
+    # header directly, which `_extract_role` honours only when the dev bypass is active -
+    # so in production the role came from the JWT while the `disabled_by` audit field came
+    # from a value any caller able to reach this ADMIN route could set to anything.
+    #
+    # "unknown" is kept as the stored fallback rather than None because the DynamoDB item
+    # and the KillswitchStatus model both expect a string here, and an explicit "unknown"
+    # is the honest reading of "no identity could be established".
+    from core.rbac import authenticated_principal
+
+    user_email = authenticated_principal(request) or "unknown"
 
     try:
         new_status = set_killswitch_dynamodb(

@@ -12,7 +12,19 @@ import { Link } from 'react-router-dom';
 import { useDataGovernance } from './useDataGovernance';
 import { useDataReadiness } from './useDataReadiness';
 import { PII_COVERAGE_TARGET, computeMaturityAssessment } from './dataReadinessEngine';
-import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
+import { LiveDataBadge, MockDataBadge, PendingDataBadge } from '../DataSourceIndicator';
+import { NOT_MEASURED, NotMeasuredChip } from '../KpiProvenance';
+import {
+  chartProvenance,
+  domainTableCountBasis,
+  qualityRuleBasis,
+  type ChartProvenance,
+  type QualityRuleBasis,
+} from './dataGovernanceDerive';
+import {
+  sensitivityDisclosures as deriveSensitivityDisclosures,
+  type MacieSensitivityFacts,
+} from './macieSensitivityDisclosure';
 import { SetupGuidanceCard } from '../SetupGuidanceCard';
 import { governDataCatalogApi, type DataCatalogSummary } from '../../../api/client';
 import { MATURITY_QUESTIONS, DATA_DOMAINS, QUALITY_RULES, AI_DATASETS, tooltipStyle } from './dataGovernanceData';
@@ -43,6 +55,107 @@ const SENSITIVITY_COLORS: Record<string, string> = {
   'Regulatory': '#3b82f6', 'Confidential / Restricted': '#0ea5e9',
   'Public / Synthetic': '#10b981', 'Other': '#94a3b8',
 };
+
+/**
+ * Macie's OWN four bucket-sensitivity states, from GetBucketStatistics.
+ *
+ * These are deliberately NOT sensitivity classifications and must never be merged into
+ * the detection pie above — that chart counts DETECTIONS, these count BUCKETS, and
+ * summing the two into one denominator is what the removed backend "Public" slice did.
+ *
+ * `not_classified` gets slate, not green. It means Macie has never analyzed the bucket,
+ * so it is the absence of a measurement, not a reassuring result; the backend used to
+ * report those buckets as "Public" in emerald, which inverted the risk. `Analyzed, none
+ * found` is the only state that earns green, and it earns it because Macie actually
+ * looked.
+ */
+const COVERAGE_ORDER = ['sensitive', 'not_sensitive', 'not_classified', 'classification_error'] as const;
+type CoverageKey = typeof COVERAGE_ORDER[number];
+
+const COVERAGE_STYLE: Record<CoverageKey, { label: string; color: string }> = {
+  sensitive: { label: 'Sensitive data found', color: '#8b5cf6' },
+  not_sensitive: { label: 'Analyzed, none found', color: '#10b981' },
+  not_classified: { label: 'Not classified', color: '#64748b' },
+  classification_error: { label: 'Classification error', color: '#f97316' },
+};
+
+/**
+ * TEMPORARY local mirror of the backend's `sensitivity.coverage` block.
+ *
+ * `api/client.ts` was owned by another change this cycle, so `MacieBucketCoverage` is
+ * not on `DataCatalogSummary` yet. Delete this interface AND `readCoverage` below the
+ * moment the typed field lands in client.ts — they exist only so this file typechecks
+ * against a payload the shared type does not describe yet.
+ *
+ * Every count is `number | null` on purpose: null means that state was never measured,
+ * and collapsing it to 0 would assert "no buckets are in this state".
+ */
+interface MacieBucketCoverage {
+  buckets_total: number | null;
+  sensitive: number | null;
+  not_sensitive: number | null;
+  not_classified: number | null;
+  classification_error: number | null;
+  never_analyzed: number | null;
+  monitored_by_job: number | null;
+  buckets_examined: number | null;
+  never_analyzed_is_floor: boolean;
+  last_updated: string | null;
+  note: string | null;
+}
+
+function readCoverage(sens: DataCatalogSummary['sensitivity'] | undefined): MacieBucketCoverage | null {
+  if (!sens) return null;
+  return (sens as typeof sens & { coverage?: MacieBucketCoverage | null }).coverage ?? null;
+}
+
+/**
+ * TEMPORARY local mirror, same reason and same lifetime as `readCoverage` above.
+ *
+ * These five fields are newer than `DataCatalogSummary['sensitivity']` in
+ * `api/client.ts`, which is owned by another change this cycle. Delete this function the
+ * moment they land on the shared type. What they are, and why each one exists:
+ *
+ *   `buckets_with_findings`           distinct buckets in the bounded FINDINGS sweep.
+ *   `buckets_with_findings_is_floor`  true when that sweep was capped.
+ *   `detections_unclassified`         occurrences Macie reported with NO category.
+ *   `unclassified_types`              the detection types those occurrences came from.
+ *   `detections_without_count`        detections that omitted the optional `count`.
+ *
+ * The first two exist because the backend used to publish the findings-sweep bucket
+ * count under BOTH `buckets_analyzed` and `buckets_with_sensitive`, so the payload said
+ * "2 analyzed / 2 sensitive" beside a coverage block saying 51 monitored and 46 with a
+ * verdict. The last three exist because unclassified detections used to be charted as a
+ * grey "Other" slice — a classification nobody performed.
+ *
+ * Every one is read as `?? null` / `?? []`, so a backend that has not been rebuilt yet
+ * yields no disclosure rather than a fabricated zero.
+ */
+type NewSensitivityFields = {
+  buckets_with_findings?: number | null;
+  buckets_with_findings_is_floor?: boolean | null;
+  detections_unclassified?: number | null;
+  unclassified_types?: string[] | null;
+  detections_without_count?: number | null;
+};
+
+function readSensitivityFacts(
+  sens: DataCatalogSummary['sensitivity'] | undefined,
+): MacieSensitivityFacts | null {
+  if (!sens) return null;
+  const extra = sens as typeof sens & NewSensitivityFields;
+  return {
+    live: sens.live,
+    coverage: readCoverage(sens),
+    buckets_analyzed: sens.buckets_analyzed,
+    verdict_states_measured: sens.verdict_states_measured,
+    buckets_with_findings: extra.buckets_with_findings ?? null,
+    buckets_with_findings_is_floor: extra.buckets_with_findings_is_floor === true,
+    detections_unclassified: extra.detections_unclassified ?? null,
+    unclassified_types: extra.unclassified_types ?? [],
+    detections_without_count: extra.detections_without_count ?? null,
+  };
+}
 
 // Tab definitions matching FinOps style
 type Tab = 'dashboard' | 'lineage' | 'quality' | 'knowledge' | 'knowledgebases' | 'assessment';
@@ -162,40 +275,135 @@ export default function DataGovernanceLanding() {
     return () => { cancelled = true; };
   }, [updateSource]);
 
-  // Chart data computations
-  const domainChartData = useMemo(() => {
+  // ── Chart data computations ──
+  //
+  // LIVENESS IS A PROPERTY OF THE RESPONSE, NOT OF A ROW.
+  // These memos used to stamp an `isLive` flag onto every array ELEMENT, and the
+  // provenance chips below then tested `chartData[0]?.isLive` — the first element's
+  // copy of a response-level fact standing in for the whole chart. Two problems:
+  // an EMPTY array read `SAMPLE` no matter what the payload said, and the shape
+  // implied per-row flags that could disagree when in fact both branches wrote the
+  // same value to every row. Each memo now returns `{ live, rows }` once, so the chip
+  // and the rows it describes are derived from the same branch decision.
+  // `table_count` IS NULLABLE and the null reaches this memo. A database whose
+  // `glue:GetTables` call was refused sends null, not 0. Feeding that straight into
+  // `datasets` put a null in a Recharts `<Bar>`, which draws NOTHING — visually identical
+  // to a measured zero and the most reassuring possible reading of a permission error.
+  //
+  // Unmeasured domains are therefore EXCLUDED from the plotted rows and counted, with the
+  // count stated under the chart. Same shape as `sensitivityDisclosures` below, which
+  // already does this for the rows Macie never classified. A measured 0 keeps its row and
+  // plots as a zero-height bar, because that is a real answer.
+  const domainChart = useMemo(() => {
     if (catalog?.catalog.live && catalog.catalog.domains.length > 0) {
-      return catalog.catalog.domains.slice(0, 8).map(d => ({
-        name: d.name.split('_')[0].substring(0, 12),
-        datasets: d.table_count,
-        isLive: true,
-      }));
+      // Pure, and unit-tested in `test_unmeasured_numerics.test.ts`.
+      const basis = domainTableCountBasis(
+        catalog.catalog.domains.slice(0, 8),
+        name => name.split('_')[0].substring(0, 12),
+      );
+      return { live: true, ...basis };
     }
-    return DATA_DOMAINS.map(d => ({ name: d.name.split(' ')[0], datasets: d.datasets, isLive: false }));
+    return {
+      live: false,
+      rows: DATA_DOMAINS.map(d => ({ name: d.name.split(' ')[0], datasets: d.datasets })),
+      unknownNames: [] as string[],
+      attempted: DATA_DOMAINS.length,
+    };
   }, [catalog]);
 
-  const sensitivityChartData = useMemo(() => {
-    if (catalog?.sensitivity.live && catalog.sensitivity.sensitivity_breakdown.length > 0) {
-      return catalog.sensitivity.sensitivity_breakdown.map(b => ({ name: b.category, value: b.count, color: b.color, isLive: true }));
+  const sensitivityChart = useMemo(() => {
+    const sens = catalog?.sensitivity;
+
+    // 1) Measured DETECTIONS. The honest first choice when Macie has findings.
+    if (sens?.live && sens.sensitivity_breakdown.length > 0) {
+      return {
+        live: true,
+        kind: 'detections' as const,
+        rows: sens.sensitivity_breakdown.map(b => ({ name: b.category, value: b.count, color: b.color })),
+      };
     }
+
+    // 2) No detections, but Macie's BUCKET COVERAGE was measured. This branch exists
+    // because the backend used to fabricate a "Public" slice here, colouring every
+    // monitored bucket emerald on the strength of Macie reporting zero findings — a
+    // claim nobody measured, and indistinguishable from Macie never having scanned.
+    // Macie's own four states are a real measurement, so render those instead.
+    const cov = readCoverage(sens);
+    if (sens?.live && cov) {
+      const rows = COVERAGE_ORDER
+        .map(key => ({ key, value: cov[key] }))
+        // `typeof === 'number'` and not a truthiness test: null means that state was
+        // never measured and must be omitted, while 0 is a real measured zero.
+        .filter((r): r is { key: CoverageKey; value: number } => typeof r.value === 'number' && r.value > 0)
+        .map(r => ({ name: COVERAGE_STYLE[r.key].label, value: r.value, color: COVERAGE_STYLE[r.key].color }));
+      if (rows.length > 0) {
+        return { live: true, kind: 'coverage' as const, rows };
+      }
+    }
+
+    // 3) Nothing measured. Badge-gated sample mix.
     const counts = AI_DATASETS.reduce<Record<string, number>>((acc, d) => {
       const k = sensitivityBucket(d.classification);
       acc[k] = (acc[k] ?? 0) + 1;
       return acc;
     }, {});
-    return Object.entries(counts).map(([name, value]) => ({ name, value, color: SENSITIVITY_COLORS[name] ?? '#94a3b8', isLive: false }));
+    return {
+      live: false,
+      kind: 'mock' as const,
+      rows: Object.entries(counts).map(([name, value]) => ({ name, value, color: SENSITIVITY_COLORS[name] ?? '#94a3b8' })),
+    };
   }, [catalog]);
 
-  const qualityChartData = useMemo(() => {
-    if (catalog?.catalog.live && catalog.catalog.total_quality_rules > 0) {
-      const pass = catalog.catalog.quality_rules_passing;
-      const fail = catalog.catalog.total_quality_rules - pass;
-      return { data: [{ name: 'Passing', value: pass, color: '#10b981' }, { name: 'Failing', value: fail, color: '#ef4444' }], total: catalog.catalog.total_quality_rules, passRate: Math.round((pass / catalog.catalog.total_quality_rules) * 100), isLive: true };
-    }
-    const pass = QUALITY_RULES.filter(r => r.status === 'pass').length;
-    const fail = QUALITY_RULES.length - pass;
-    return { data: [{ name: 'Passing', value: pass, color: '#10b981' }, { name: 'Failing', value: fail, color: '#ef4444' }], total: QUALITY_RULES.length, passRate: QUALITY_RULES.length ? Math.round((pass / QUALITY_RULES.length) * 100) : 0, isLive: false };
-  }, [catalog]);
+  /**
+   * EVERY exclusion the sensitivity pie makes, stated in words under the chart.
+   *
+   * This used to be one sentence about bucket coverage — the count the fabricated
+   * "Public" slice hid. The chart drops three different kinds of row now, so the
+   * disclosure is a LIST and the derivation moved to a pure, value-tested module
+   * (`macieSensitivityDisclosure.ts`, gated by
+   * `src/tests/test_macie_sensitivity_disclosure.test.ts`). `tsc` cannot catch a
+   * `?? 0` or a flipped null test, which is the only reason that extraction is worth
+   * the indirection.
+   *
+   * It also prints the TWO bucket counts side by side. The backend published the
+   * findings-sweep count under both `buckets_analyzed` and `buckets_with_sensitive`,
+   * so one card said 2 while the coverage block beside it said 46. Both numbers are
+   * correct; they answer different questions, and the surface now says so.
+   */
+  const sensitivityDisclosures = useMemo(
+    () => deriveSensitivityDisclosures(readSensitivityFacts(catalog?.sensitivity)),
+    [catalog],
+  );
+
+  /**
+   * THREE ARMS, because `total_quality_rules` is now `number | null`.
+   *
+   * The old guard was `catalog.catalog.total_quality_rules > 0`. `null > 0` is `false`, so
+   * a REFUSED `glue:ListDataQualityRulesets` walk fell into the seeded-sample arm and the
+   * card rendered a 75%-passing pie built out of `QUALITY_RULES` — under a Mock badge, but
+   * sitting next to a backend `note` that said the rule count was unreadable. Worse, with
+   * the old backend it fell there carrying `total: 0`, which drove the "No quality rules"
+   * empty state: a verdict about the customer's data-governance maturity assembled from a
+   * permission error.
+   *
+   * `measured` is the gate, and it is `quality_rules_measured` / an explicit `!== null` —
+   * never `total > 0`, which cannot separate "unreadable" from "none configured".
+   *   measured === false -> `total: null`, no pie, no pass rate, no setup guide.
+   *   measured, total 0  -> `total: 0`, the honest "No quality rules" empty state.
+   *   measured, total >0 -> the division runs.
+   */
+  const qualityChart = useMemo(() => qualityRuleBasis({
+    live: !!catalog?.catalog.live,
+    total: catalog?.catalog.total_quality_rules ?? null,
+    passing: catalog?.catalog.quality_rules_passing ?? null,
+    // Trust the explicit backend gate when it is present; `qualityRuleBasis` falls back
+    // to the two null tests when an older payload omits it.
+    measuredFlag: catalog?.catalog.quality_rules_measured,
+    sample: {
+      total: QUALITY_RULES.length,
+      passing: QUALITY_RULES.filter(r => r.status === 'pass').length,
+    },
+  }), [catalog]);
 
   return (
     <div className="min-h-[calc(100vh-4rem)] relative">
@@ -209,7 +417,7 @@ export default function DataGovernanceLanding() {
           <div>
             <div className="flex items-center gap-3">
               <h1 className="text-3xl font-semibold text-slate-900 tracking-tight">Data Governance</h1>
-              <CoreBadge pillar="show" />
+              <CoreBadge module="data" />
             </div>
             <p className="text-slate-500 mt-1 max-w-2xl">
               Govern the data behind your AI — quality controls, PII sensitivity, lineage, access, and knowledge-base oversight.
@@ -243,9 +451,10 @@ export default function DataGovernanceLanding() {
             readiness={readiness}
             catalogLoading={catalogLoading}
             catalog={catalog}
-            domainChartData={domainChartData}
-            sensitivityChartData={sensitivityChartData}
-            qualityChartData={qualityChartData}
+            domainChart={domainChart}
+            sensitivityChart={sensitivityChart}
+            sensitivityDisclosures={sensitivityDisclosures}
+            qualityChart={qualityChart}
           />
         )}
 
@@ -266,16 +475,83 @@ interface DashboardTabProps {
   readiness: ReturnType<typeof useDataReadiness>;
   catalogLoading: boolean;
   catalog: DataCatalogSummary | null;
-  domainChartData: { name: string; datasets: number; isLive: boolean }[];
-  sensitivityChartData: { name: string; value: number; color: string; isLive: boolean }[];
-  qualityChartData: { data: { name: string; value: number; color: string }[]; total: number; passRate: number; isLive: boolean };
+  // `live` sits on the chart, not on its rows — see the memos above.
+  // `unknownNames` are the domains EXCLUDED from `rows` because their table count was
+  // refused, out of `attempted`. `rows.length + unknownNames.length === attempted`.
+  domainChart: {
+    live: boolean;
+    rows: { name: string; datasets: number }[];
+    unknownNames: string[];
+    attempted: number;
+  };
+  // `kind` distinguishes what the pie is actually counting, and the old comment here got
+  // the unit wrong: 'detections' does NOT count Macie findings. It sums
+  // `sensitiveData[].detections[].count`, which Macie documents as the number of
+  // OCCURRENCES of a sensitive-data type — one finding can contribute thousands, and one
+  // detection type is a third, much smaller number again. 'coverage' counts BUCKETS by
+  // Macie's own sensitivity state; 'mock' is the badge-gated sample. Three different
+  // units, and the card labels itself accordingly.
+  sensitivityChart: {
+    live: boolean;
+    kind: 'detections' | 'coverage' | 'mock';
+    rows: { name: string; value: number; color: string }[];
+  };
+  // Every row the pie EXCLUDES, in words: buckets Macie never classified, detections it
+  // published no category for, and detections it reported no occurrence count for. Also
+  // the two bucket counts side by side, because they legitimately differ. Empty when the
+  // response is not live — there is then no measurement on screen to qualify.
+  sensitivityDisclosures: string[];
+  // `measured` is the gate, NOT `total`. `total: null` + `measured: false` means the Glue
+  // ruleset walk was refused; `total: 0` + `measured: true` means Glue answered and there
+  // are none. `passRate` is null whenever the ratio is undefined (no rules) or unmeasured.
+  qualityChart: QualityRuleBasis;
 }
 
-function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData, sensitivityChartData, qualityChartData }: DashboardTabProps) {
+/**
+ * Provenance chip for one dashboard chart, in the module's shared badge vocabulary.
+ *
+ * These three chips used to be raw spans with hand-rolled emerald/slate classes and
+ * the literal text `GLUE` / `MACIE` / `GLUE DQ` vs `SAMPLE` — no tooltip, no
+ * `integration=` setup guidance, no shared vocabulary, and no in-flight state. The same
+ * file already used the contract correctly ~50 lines earlier, so the inconsistency was
+ * intra-file.
+ */
+function ChartProvenanceBadge({
+  provenance,
+  source,
+  integration,
+}: {
+  provenance: ChartProvenance;
+  source: string;
+  integration: string;
+}) {
+  if (provenance === 'pending') return <PendingDataBadge api={source} />;
+  if (provenance === 'live') return <LiveDataBadge source={source} />;
+  return <MockDataBadge integration={integration} />;
+}
+
+function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChart, sensitivityChart, sensitivityDisclosures, qualityChart }: DashboardTabProps) {
   // Respect the readiness ladder's own `scored` gate: dimensions that are not actually
   // measured (e.g. Data Quality without Glue DQ) are excluded rather than scored 0.
   const scoredDimensions = readiness.dimensions.filter(d => d.scored !== false);
   const notMeasured = readiness.dimensions.filter(d => d.scored === false);
+
+  // Whether the guardrail TEMPLATE STORE was read at all. Every guardrail-derived count
+  // below is null exactly when this is false, so the tiles gate on the STATE and never on
+  // the number — `0` is a real finding and must still print.
+  const gMeasured = dg.templateStore.state === 'measured';
+  /**
+   * ONE sentence for why a guardrail figure is withheld, built once per file so two tiles
+   * cannot disagree about the reason.
+   *
+   * `templateStore.note` passes through VERBATIM: it is the backend's own sentence and it
+   * names the table and the region searched, which is the actionable half. The fallback
+   * names NO cause — an unanswered provenance read is not evidence of a missing table.
+   */
+  const gWhy = gMeasured
+    ? null
+    : dg.templateStore.note
+      ?? 'The guardrail template read has not answered, so there is no count to report.';
 
   return (
     <div className="space-y-6">
@@ -288,19 +564,134 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
         <div>
           <div className="flex items-center gap-2 mb-3">
             <span className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Live Governance Metrics</span>
-            <LiveDataBadge source="Guardrails, Deployments, CloudWatch" />
+            {/* The badge names only what it can attest. It listed Guardrails
+                unconditionally, which read as a measurement of the two guardrail tiles
+                below even when their store was never read. */}
+            <LiveDataBadge source={gMeasured
+              ? 'Guardrails, Deployments, CloudWatch'
+              : 'Deployments, CloudWatch'} />
           </div>
           <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
           {[
-            { label: 'Guardrails Active', value: dg.summary.activeGuardrails, sub: `${dg.summary.totalGuardrails} total configured`, tone: dg.summary.activeGuardrails > 0 ? 'text-emerald-600' : 'text-amber-600' },
-            { label: 'PII Types Protected', value: dg.summary.uniquePiiTypes.length, sub: dg.summary.uniquePiiTypes.slice(0, 3).join(', ') + (dg.summary.uniquePiiTypes.length > 3 ? '…' : '') || 'none configured', tone: dg.summary.uniquePiiTypes.length > 0 ? 'text-violet-600' : 'text-slate-400' },
-            { label: 'Deployments', value: dg.summary.totalAgents, sub: dg.summary.agentsWithGuardrails > 0 ? `${dg.summary.agentsWithGuardrails} with guardrails` : 'no guardrail params', tone: dg.summary.totalAgents > 0 ? 'text-blue-600' : 'text-slate-400' },
-            { label: 'Events (24h)', value: dg.summary.last24hEvents.total, sub: `${dg.summary.last24hEvents.blocked} blocked · ${dg.summary.last24hEvents.anonymized} anonymized`, tone: dg.summary.last24hEvents.blocked > 0 ? 'text-amber-600' : 'text-slate-600' },
+            // Sub-line reports the CONFIGURED estate, which now includes deleted
+            // templates. It used to read `${totalGuardrails} total configured` off a list
+            // the loader had already pruned of deleted templates, so numerator and
+            // denominator were the same array and this tile read "7 · 7 total configured"
+            // for an account holding 11. The deleted count is named outright rather than
+            // left as an unexplained gap between the two numbers.
+            //
+            // AND THE WHOLE TILE IS NOW GATED ON WHETHER THE TEMPLATE STORE WAS READ.
+            // `GET /guardrails` answers `[]` for an empty table and for a table it could
+            // not read, so this tile published "0 · of 0 configured" under a Live badge
+            // over a store nothing had reached. A measured 0 still prints — an account that
+            // configured nothing is a real finding — and only an unread store withholds.
+            {
+              label: 'Guardrails Active',
+              value: typeof dg.summary.activeGuardrails === 'number'
+                ? dg.summary.activeGuardrails
+                : NOT_MEASURED,
+              sub: dg.summary.totalGuardrails === null
+                ? 'guardrail template store not read'
+                : dg.summary.deletedGuardrails !== null && dg.summary.deletedGuardrails > 0
+                  ? `of ${dg.summary.totalGuardrails} configured · ${dg.summary.deletedGuardrails} deleted`
+                  : `of ${dg.summary.totalGuardrails} configured`,
+              note: gWhy,
+              tone: dg.summary.activeGuardrails === null
+                ? 'text-slate-400'
+                : dg.summary.activeGuardrails > 0 ? 'text-emerald-600' : 'text-amber-600',
+            },
+            {
+              label: 'PII Types Protected',
+              value: dg.summary.uniquePiiTypes === null
+                ? NOT_MEASURED
+                : dg.summary.uniquePiiTypes.length,
+              sub: dg.summary.uniquePiiTypes === null
+                ? 'guardrail template store not read'
+                : dg.summary.uniquePiiTypes.slice(0, 3).join(', ')
+                  + (dg.summary.uniquePiiTypes.length > 3 ? '…' : '') || 'none configured',
+              note: gWhy,
+              tone: dg.summary.uniquePiiTypes === null
+                ? 'text-slate-400'
+                : dg.summary.uniquePiiTypes.length > 0 ? 'text-violet-600' : 'text-slate-400',
+            },
+            // Sub-line now reports the resolved guardrail binding (see the summary memo).
+            // It used to say "no guardrail params" whenever `agentsWithGuardrails` was 0,
+            // which was permanently the case because that counter's `includes('guardrail')`
+            // test never matched `GUARDRAIL_ID` — and it also claimed a fact about
+            // deployment parameters when there are no deployments at all.
+            //
+            // The deployment COUNT is measured without the guardrail store; only the
+            // binding breakdown in the sub-line is not. So the value stands and the
+            // sub-line withholds — `${null} guardrailed` would have rendered the string
+            // "null guardrailed", and `?? 0` would have claimed none were.
+            {
+              label: 'Deployments',
+              value: dg.summary.totalAgents,
+              sub: dg.summary.totalAgents === 0
+                ? 'none deployed'
+                : dg.summary.agentsWithGuardrails === null
+                  ? 'guardrail binding not measured'
+                  : [
+                      `${dg.summary.agentsWithGuardrails} guardrailed`,
+                      dg.summary.agentsWithUnresolvedGuardrails !== null
+                        && dg.summary.agentsWithUnresolvedGuardrails > 0
+                        ? `${dg.summary.agentsWithUnresolvedGuardrails} unresolved`
+                        : null,
+                    ].filter(Boolean).join(' · '),
+              note: dg.summary.totalAgents > 0 && dg.summary.agentsWithGuardrails === null
+                ? gWhy
+                : null,
+              tone: dg.summary.totalAgents > 0 ? 'text-blue-600' : 'text-slate-400',
+            },
+            {
+              // Gated on last24hEventsLive. These four counters are zero both when the
+              // telemetry read FAILED and when no guardrail exists to generate traffic,
+              // and a bare 0 under this tile read as "nothing was blocked today".
+              // `last24hEventsStatus` separates the two non-live cases, because
+              // "we could not look" and "there is no guardrail to look at" are
+              // different findings with different fixes.
+              label: 'Events (24h)',
+              value: dg.summary.last24hEventsLive
+                && typeof dg.summary.last24hEvents.total === 'number'
+                ? dg.summary.last24hEvents.total
+                : NOT_MEASURED,
+              // `blocked` is NULL whenever AWS did not report InvocationsBlocked, which
+              // is always — there is no such series. It used to interpolate as the
+              // string "0 blocked", a measured-looking claim that nothing was refused.
+              // Anonymized IS measured (SensitiveInformationPolicy), so it still prints —
+              // but only when the TEMPLATE JOIN behind it exists, since the per-template
+              // metrics map is empty over an unread store.
+              sub: dg.summary.last24hEventsLive
+                ? `${dg.summary.last24hEvents.blocked === null ? 'refusals not measured' : `${dg.summary.last24hEvents.blocked} blocked`} · ${dg.summary.last24hEvents.anonymized === null ? 'masking not measured' : `${dg.summary.last24hEvents.anonymized} anonymized`}`
+                // 'no-active-guardrails' is only reachable now when the store ANSWERED and
+                // holds no active guardrail. The store-unreadable case used to report it
+                // too, asserting as a measurement the one thing an unread store cannot
+                // establish.
+                : dg.summary.last24hEventsStatus === 'no-active-guardrails'
+                  ? 'no active guardrail to report on'
+                  : dg.summary.last24hEventsStatus === 'guardrails-unreadable'
+                    ? 'guardrail template store not read'
+                    : 'guardrail telemetry unavailable',
+              note: dg.summary.last24hEventsStatus === 'guardrails-unreadable' ? gWhy : null,
+              // Amber only on a MEASURED non-zero. `null > 0` is false in JS, but relying
+              // on that would be an accident rather than a decision.
+              tone: dg.summary.last24hEventsLive
+                && dg.summary.last24hEvents.blocked !== null
+                && dg.summary.last24hEvents.blocked > 0
+                ? 'text-amber-600'
+                : 'text-slate-400',
+            },
             {
               label: 'Data Readiness',
+              note: null,
               // Same hook, same 0-100 scale, same scored/target gating as the AI Data
               // Readiness page. No rescaling into another ladder's units.
-              value: readiness.loading ? '—' : `${readiness.overallScore}/100`,
+              // `== null` covers the error-with-no-data path too, not just loading: the
+              // readiness hook now returns a null score when every dimension is excluded
+              // as unmeasured, and `${null}/100` would have rendered "null/100".
+              value: readiness.loading || readiness.overallScore == null
+                ? '—'
+                : `${readiness.overallScore}/100`,
               sub: readiness.loading
                 ? 'loading AWS signals…'
                 : `${scoredDimensions.length} of ${readiness.dimensions.length} dimensions scored · target ${readiness.overallTarget}`,
@@ -316,6 +707,14 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
               </div>
               <div className={`text-2xl font-semibold mt-1 ${k.tone}`}>{k.value}</div>
               <div className="text-[11px] text-slate-400 mt-0.5">{k.sub}</div>
+              {/* The reason the number is withheld, carrying the backend's own sentence —
+                  which names the table and the region it searched. A tile that only shows
+                  an em dash makes the absence look like a bug in this page. */}
+              {k.note && (
+                <div className="mt-1.5">
+                  <NotMeasuredChip title={k.note} />
+                </div>
+              )}
             </div>
           ))}
           </div>
@@ -329,9 +728,20 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
             <div className="flex items-center justify-between mb-3">
               <div className="flex items-center gap-2">
                 <h3 className="text-sm font-semibold text-slate-900">Control Readiness by Dimension</h3>
-                <span className="text-[9px] px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 font-medium" title="Underlying AWS signals fetched live. The 0-100 scores computed from them are derived.">
-                  {readiness.liveSourcesCount}/{readiness.totalSourcesCount} signals live
-                </span>
+                {/* This counter sat OUTSIDE the `readiness.loading` gate below, so it
+                    asserted "0/7 signals live" for the whole ~50s the readiness hook spends
+                    fetching — a measured-sounding zero published before anything had been
+                    looked at. `liveSourcesCount` starts at 0 and only rises as feeds land,
+                    so during loading it is not a reading, it is an initial value. */}
+                {readiness.loading ? (
+                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-50 text-slate-400 border border-slate-200 font-medium">
+                    checking signals…
+                  </span>
+                ) : (
+                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 font-medium" title="Underlying AWS signals fetched live. The 0-100 scores computed from them are derived.">
+                    {readiness.liveSourcesCount}/{readiness.totalSourcesCount} signals live
+                  </span>
+                )}
               </div>
               <DerivedBadge detail="Heuristic 0-100 dimension scores derived from live AWS control-plane signals — not direct measurements" />
             </div>
@@ -397,9 +807,13 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-sm font-semibold text-slate-900">Data Catalog</h3>
-            <span className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${domainChartData[0]?.isLive ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
-              {domainChartData[0]?.isLive ? 'GLUE' : 'SAMPLE'}
-            </span>
+            {/* Derived from the catalog response's own `live` flag via the same
+                predicate the rows came from — never `rows[0]?.isLive`. */}
+            <ChartProvenanceBadge
+              provenance={chartProvenance({ loading: catalogLoading, live: domainChart.live, hasRows: domainChart.rows.length > 0 })}
+              source="Glue Data Catalog"
+              integration="Glue Data Catalog — no live catalog summary for this account, so sample domains are shown"
+            />
           </div>
           {catalogLoading ? (
             <div className="flex items-center justify-center h-[200px]">
@@ -407,26 +821,54 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
             </div>
           ) : catalog?.catalog.setup_guidance && !catalog.catalog.live ? (
             <SetupGuidanceCard guidance={catalog.catalog.setup_guidance} compact />
+          ) : domainChart.rows.length === 0 ? (
+            /* Every domain's table listing was refused. An empty BarChart here would be a
+               blank plot that reads as "no tables anywhere", so the refusal is stated
+               instead. Reached only when `attempted > 0` and nothing was measured. */
+            <div className="flex flex-col items-center justify-center h-[200px] text-center px-2">
+              <Icon name="information-circle" className="w-5 h-5 text-slate-400 mb-1.5" strokeWidth={2} />
+              <div className="text-xs text-slate-500 leading-snug">
+                Table counts unavailable for all {domainChart.attempted} Glue domain(s) — the
+                <code className="mx-1 text-slate-600">glue:GetTables</code> call was refused.
+                Unknown, not zero.
+              </div>
+            </div>
           ) : (
-            <ResponsiveContainer width="100%" height={200}>
-              <BarChart data={domainChartData} margin={{ left: 4, right: 8 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                <XAxis dataKey="name" tick={{ fill: '#94a3b8', fontSize: 9 }} interval={0} angle={-20} textAnchor="end" height={40} />
-                <YAxis allowDecimals={false} tick={{ fill: '#94a3b8', fontSize: 10 }} />
-                <Tooltip contentStyle={tooltipStyle} />
-                <Bar dataKey="datasets" fill="#3b82f6" radius={[4, 4, 0, 0]} name="Tables" />
-              </BarChart>
-            </ResponsiveContainer>
+            <>
+              <ResponsiveContainer width="100%" height={200}>
+                <BarChart data={domainChart.rows} margin={{ left: 4, right: 8 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                  <XAxis dataKey="name" tick={{ fill: '#94a3b8', fontSize: 9 }} interval={0} angle={-20} textAnchor="end" height={40} />
+                  <YAxis allowDecimals={false} tick={{ fill: '#94a3b8', fontSize: 10 }} />
+                  <Tooltip contentStyle={tooltipStyle} />
+                  <Bar dataKey="datasets" fill="#3b82f6" radius={[4, 4, 0, 0]} name="Tables" />
+                </BarChart>
+              </ResponsiveContainer>
+              {/* The excluded domains, named. Without this the chart silently narrows its
+                  own scope and reads as if it covered the whole catalog. */}
+              {domainChart.unknownNames.length > 0 && (
+                <p className="text-[10px] text-slate-500 mt-1 text-center leading-snug">
+                  {domainChart.unknownNames.length} of {domainChart.attempted} domains excluded —
+                  table count refused for {domainChart.unknownNames.slice(0, 3).join(', ')}
+                  {domainChart.unknownNames.length > 3 ? ` +${domainChart.unknownNames.length - 3} more` : ''}.
+                  Unknown, not zero.
+                </p>
+              )}
+            </>
           )}
         </div>
 
         {/* Data Sensitivity */}
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
           <div className="flex items-center justify-between mb-3">
-            <h3 className="text-sm font-semibold text-slate-900">Data Sensitivity</h3>
-            <span className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${sensitivityChartData[0]?.isLive ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
-              {sensitivityChartData[0]?.isLive ? 'MACIE' : 'SAMPLE'}
-            </span>
+            <h3 className="text-sm font-semibold text-slate-900">
+              {sensitivityChart.kind === 'coverage' ? 'Data Sensitivity — bucket coverage' : 'Data Sensitivity'}
+            </h3>
+            <ChartProvenanceBadge
+              provenance={chartProvenance({ loading: catalogLoading, live: sensitivityChart.live, hasRows: sensitivityChart.rows.length > 0 })}
+              source={sensitivityChart.kind === 'coverage' ? 'Amazon Macie — GetBucketStatistics' : 'Amazon Macie'}
+              integration="Amazon Macie sensitive-data discovery — no live classification for this account, so a sample mix is shown"
+            />
           </div>
           {catalogLoading ? (
             <div className="flex items-center justify-center h-[160px]">
@@ -438,19 +880,30 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
             <>
               <ResponsiveContainer width="100%" height={160}>
                 <PieChart>
-                  <Pie data={sensitivityChartData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={40} outerRadius={65} paddingAngle={2}>
-                    {sensitivityChartData.map(d => <Cell key={d.name} fill={d.color} />)}
+                  <Pie data={sensitivityChart.rows} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={40} outerRadius={65} paddingAngle={2}>
+                    {sensitivityChart.rows.map(d => <Cell key={d.name} fill={d.color} />)}
                   </Pie>
                   <Tooltip contentStyle={tooltipStyle} />
                 </PieChart>
               </ResponsiveContainer>
               <div className="flex flex-wrap justify-center gap-x-3 gap-y-1 mt-1">
-                {sensitivityChartData.map(d => (
+                {sensitivityChart.rows.map(d => (
                   <span key={d.name} className="flex items-center gap-1 text-[10px] text-slate-600">
                     <span className="w-2 h-2 rounded-full" style={{ background: d.color }} />{d.name}
                   </span>
                 ))}
               </div>
+              {/* Every exclusion, stated. A chart that silently drops the buckets Macie
+                  never scanned — or the detections it published no category for — reads
+                  as if it covered the whole estate. Derived by a pure, value-tested
+                  function so a `?? 0` cannot quietly reintroduce a fabricated zero. */}
+              {sensitivityDisclosures.length > 0 && (
+                <div className="mt-2 space-y-0.5">
+                  {sensitivityDisclosures.map(line => (
+                    <p key={line} className="text-[10px] text-slate-500 text-center leading-snug">{line}</p>
+                  ))}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -459,17 +912,43 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-sm font-semibold text-slate-900">Quality Rules</h3>
-            <span className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${qualityChartData.isLive ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
-              {qualityChartData.isLive ? 'GLUE DQ' : 'SAMPLE'}
-            </span>
+            {/* `hasRows` is the PLOTTED-ROW test, so the unmeasured arm (data: []) badges
+                as Mock rather than claiming a Live reading of nothing. A measured zero
+                also has no rows and also badges Mock, which is correct: there is no
+                measurement on screen to attribute to Glue either way — the sentence in
+                the empty state carries the finding. */}
+            <ChartProvenanceBadge
+              provenance={chartProvenance({ loading: catalogLoading, live: qualityChart.live, hasRows: qualityChart.data.length > 0 })}
+              source="Glue Data Quality"
+              integration="Glue Data Quality rule results — no live rule evaluations for this account, so sample rules are shown"
+            />
           </div>
           {catalogLoading ? (
             <div className="flex items-center justify-center h-[160px]">
               <div className="w-5 h-5 border-2 border-slate-200 border-t-blue-600 rounded-full animate-spin" />
             </div>
-          ) : qualityChartData.total === 0 ? (
+          ) : !qualityChart.measured ? (
+            /* UNMEASURED. Tested BEFORE the zero arm, because the old `total === 0` test
+               caught both and published "No quality rules" plus a setup link for a read
+               that was refused — telling the reader to go create rulesets they may well
+               already have. No number is shown at all here. */
+            <div className="flex flex-col items-center justify-center h-[160px] text-center px-2">
+              <Icon name="information-circle" className="w-5 h-5 text-slate-400 mb-1.5" strokeWidth={2} />
+              <div className="text-xs text-slate-500 leading-snug">
+                Rule count unavailable — the
+                <code className="mx-1 text-slate-600">glue:ListDataQualityRulesets</code>
+                call was refused. Unknown, not zero.
+              </div>
+              {catalog?.catalog.note && (
+                <div className="text-[10px] text-slate-400 mt-1.5 leading-snug">{catalog.catalog.note}</div>
+              )}
+            </div>
+          ) : qualityChart.total === 0 ? (
+            /* A MEASURED zero: Glue answered and there are no rulesets. The absence IS the
+               finding, so the setup link is earned here and only here. */
             <div className="flex flex-col items-center justify-center h-[160px] text-center">
               <div className="text-slate-400 text-sm mb-2">No quality rules</div>
+              <div className="text-[10px] text-slate-400 mb-2">0 rulesets — measured, not unknown</div>
               <a href="https://docs.aws.amazon.com/glue/latest/dg/data-quality.html" target="_blank" rel="noopener noreferrer" className="text-xs text-blue-600 hover:text-blue-700">
                 Set up Glue Data Quality →
               </a>
@@ -478,14 +957,16 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
             <>
               <ResponsiveContainer width="100%" height={160}>
                 <PieChart>
-                  <Pie data={qualityChartData.data} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={40} outerRadius={65} paddingAngle={2}>
-                    {qualityChartData.data.map(d => <Cell key={d.name} fill={d.color} />)}
+                  <Pie data={qualityChart.data} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={40} outerRadius={65} paddingAngle={2}>
+                    {qualityChart.data.map(d => <Cell key={d.name} fill={d.color} />)}
                   </Pie>
                   <Tooltip contentStyle={tooltipStyle} />
                 </PieChart>
               </ResponsiveContainer>
               <div className="text-center text-[11px] text-slate-500 mt-1">
-                {qualityChartData.passRate}% of {qualityChartData.total} rules passing
+                {/* `=== null` rather than `||`: a real 0% must print as 0%, and
+                    `0 || '—'` would have swallowed it. */}
+                {qualityChart.passRate === null ? '—' : `${qualityChart.passRate}%`} of {qualityChart.total} rules passing
               </div>
             </>
           )}
@@ -501,40 +982,170 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
           <div className="flex items-center justify-between mb-1">
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold text-slate-900">Data Protection Coverage</span>
-              {/* Leads with the same guardrail-binding wording the sibling views use
-                  (AgentDataProfiles.tsx, DataOntology.tsx) so one gap does not read as
-                  three different gaps. The second clause is a genuinely SEPARATE gap that
-                  only this card has: the PII tile's denominator is PII_COVERAGE_TARGET, a
-                  hardcoded constant, not a measured set of expected PII types. */}
-              <MockDataBadge integration="Bedrock agent guardrail associations + PII coverage baseline" />
             </div>
           </div>
+          {/* PROVENANCE IS PER TILE, NOT PER CARD.
+              This card used to carry one MockDataBadge naming two gaps at once
+              ("Bedrock agent guardrail associations + PII coverage baseline"). The first
+              is fixed — the guardrail binding is now joined from each deployment's own
+              GUARDRAIL_ID — but the second is not: the PII tile's denominator is still
+              PII_COVERAGE_TARGET, a hardcoded constant rather than a measured set of
+              expected PII types. A single card-level badge cannot say that, and keeping it
+              Mock would under-claim two tiles that are now measured. So each tile carries
+              its own badge below. */}
           <div className="text-[11px] text-slate-500 mb-4">
             Agents with active guardrails protecting PII, PHI, PCI, and harmful content.
           </div>
+          {/* THE DANGLING-REFERENCE BANNER MAY ONLY RENDER OVER A STORE THAT ANSWERED.
+              "matches no known template" is a CAUSE, and over an unreadable store every
+              referencing deployment would be charged with it — the integrity defect
+              reported for an estate that may have none. `=== null` on purpose: `null > 0`
+              is false in JS, but relying on that would be an accident, and `tsc` refuses
+              the comparison anyway. */}
+          {dg.summary.agentsWithUnresolvedGuardrails !== null
+            && dg.summary.agentsWithUnresolvedGuardrails > 0 && (
+            <div className="text-[11px] text-amber-700 mb-3">
+              {dg.summary.agentsWithUnresolvedGuardrails} deployment
+              {dg.summary.agentsWithUnresolvedGuardrails === 1 ? '' : 's'} reference a guardrail that matches no
+              known template, so they are excluded from the Guardrail Coverage denominator — neither protected nor
+              unprotected is measured for them.
+            </div>
+          )}
+          {/* The store-unreadable disclosure, in its place. It states what was measured
+              (nothing, on this axis) and names no cause of its own — `gWhy` is the
+              backend's sentence verbatim. */}
+          {gWhy !== null && (
+            <div className="text-[11px] text-slate-500 mb-3 flex items-start gap-2">
+              <NotMeasuredChip title={gWhy} />
+              <span>
+                Guardrail coverage and the active-template ratio are withheld: the guardrail template store was
+                not read, so an empty list cannot be told apart from a table nothing could reach.
+              </span>
+            </div>
+          )}
           {/* Protection-coverage counters only. The former 4th tile showed the pooled
               7-dimension readiness score divided by 20 and labelled it a "Use Case
               Readiness" level — a silent rescale of one ladder into the other's units.
               Adoption maturity now has its own card below, in its own 0-5 units. */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {[
-              { label: 'Guardrail Coverage', protected: dg.summary.agentsWithGuardrails, total: dg.summary.totalAgents || dg.summary.agentsWithGuardrails, icon: 'shield-check' as IconName, unit: 'agents' },
-              { label: 'PII Detection', protected: Math.min(dg.summary.uniquePiiTypes.length, PII_COVERAGE_TARGET), total: PII_COVERAGE_TARGET, icon: 'finger-print' as IconName, unit: 'types', actualCount: dg.summary.uniquePiiTypes.length },
-              { label: 'Active Guardrails', protected: dg.summary.activeGuardrails, total: dg.summary.totalGuardrails || dg.summary.activeGuardrails, icon: 'shield' as IconName, unit: 'guardrails' },
+              {
+                label: 'Guardrail Coverage',
+                protected: dg.summary.agentsWithGuardrails,
+                // Denominator is the MEASURED population only: deployments whose guardrail
+                // reference resolved, plus those that name none at all. Deployments with a
+                // dangling reference are excluded from both sides — counting them in the
+                // denominator would charge an unknown against coverage as a failure.
+                //
+                // NULL propagates through the denominator too: `null + 3` is `3` in JS, so
+                // an unresolvable numerator over a real denominator would have rendered
+                // "0 of 3 agents protected" — the plausible wrong answer, not a blank.
+                total: dg.summary.agentsWithGuardrails === null
+                  ? null
+                  : dg.summary.agentsWithGuardrails + dg.summary.agentsWithoutGuardrails,
+                icon: 'shield-check' as IconName,
+                unit: 'agents',
+                // The numerator is deployments whose own GUARDRAIL_ID resolves to a known
+                // guardrail template. It used to come from a case-SENSITIVE
+                // `k.includes('guardrail')` test against a parameter spelled GUARDRAIL_ID,
+                // which never matched, so this tile rendered 0% for a guardrailed account.
+                //
+                // `live` is now GATED: resolution runs against the template store, so with
+                // that store unread there is no measurement here to badge.
+                badge: <LiveDataBadge live={gMeasured} source="Deployment GUARDRAIL_ID → Bedrock guardrail templates" />,
+              },
+              {
+                label: 'PII Detection',
+                protected: dg.summary.uniquePiiTypes === null
+                  ? null
+                  : Math.min(dg.summary.uniquePiiTypes.length, PII_COVERAGE_TARGET),
+                total: PII_COVERAGE_TARGET as number | null,
+                icon: 'finger-print' as IconName,
+                unit: 'types',
+                actualCount: dg.summary.uniquePiiTypes === null
+                  ? null
+                  : dg.summary.uniquePiiTypes.length,
+                // STILL DEMO, and for a reason the guardrail join does not touch: the
+                // numerator is measured (distinct PII entity types across the live guardrail
+                // catalog) but the DENOMINATOR is PII_COVERAGE_TARGET, a hardcoded constant.
+                // A percentage whose denominator is invented is not a measurement.
+                badge: <MockDataBadge integration="PII coverage baseline — the denominator is the PII_COVERAGE_TARGET constant, not a measured set of expected PII types" />,
+              },
+              {
+                label: 'Active Guardrails',
+                protected: dg.summary.activeGuardrails,
+                // Denominator is the CONFIGURED estate, deleted templates included.
+                //
+                // TWO things used to pin this tile at a structural 100%. The loader pruned
+                // deleted templates before anything counted them, so `totalGuardrails`
+                // equalled `activeGuardrails`; and the `|| activeGuardrails` fallback below
+                // guaranteed the ratio was 1 even in the degenerate case. Neither side
+                // could move independently of the other, so no data could have made this
+                // read anything but 100% — while `/quality` and `/readiness`, which read
+                // the unfiltered list, both correctly said "7 / 11".
+                //
+                // The fallback is gone too: `pct === null` already renders an em dash for
+                // an empty estate, which is the honest answer when there is no denominator.
+                total: dg.summary.totalGuardrails,
+                icon: 'shield' as IconName,
+                unit: 'guardrails',
+                // Both sides are counts of real guardrail templates from
+                // `guardrailsApi.list()`. This tile never depended on the agent binding —
+                // it depends entirely on the STORE behind that list, so `live` is gated on
+                // the store having answered. With `live={false}` this renders as a
+                // MockDataBadge by design, which is what stops an emerald pill sitting over
+                // a withheld ratio.
+                badge: <LiveDataBadge live={gMeasured} source="Bedrock guardrail templates (guardrails/list)" detail="Active templates over every template configured in the account, deleted ones included." />,
+              },
             ].map(c => {
-              const pct = c.total > 0 ? Math.min(100, Math.round((c.protected / c.total) * 100)) : 0;
+              // An empty denominator is NOT 0%, and an UNREAD one is not 0% either. With no
+              // deployments (or no guardrail templates) there is nothing to be a percentage
+              // OF, and a rose "0%" reads as a measured failure of coverage rather than an
+              // empty estate. A null on either side is the second case: not measured at all.
+              const pct = c.protected === null || c.total === null || c.total <= 0
+                ? null
+                : Math.min(100, Math.round((c.protected / c.total) * 100));
               return (
                 <div key={c.label} className="border border-slate-100 rounded-lg p-3">
-                  <div className="flex items-center justify-between mb-2">
+                  <div className="flex items-center justify-between mb-1.5">
                     <span className="text-xs font-medium text-slate-700 flex items-center gap-1.5"><Icon name={c.icon} className="w-3.5 h-3.5" />{c.label}</span>
-                    <span className={`text-xs font-bold ${pct >= 80 ? 'text-emerald-600' : pct >= 50 ? 'text-amber-600' : 'text-rose-600'}`}>{pct}%</span>
+                    {pct === null ? (
+                      <span
+                        className="text-xs font-bold text-slate-400"
+                        title={c.protected === null
+                          ? `This ratio is not 0% — its ${c.unit} were never read. ${gWhy ?? ''}`.trim()
+                          : `No ${c.unit} to measure, so this is not 0% — there is no denominator.`}
+                      >{NOT_MEASURED}</span>
+                    ) : (
+                      <span className={`text-xs font-bold ${pct >= 80 ? 'text-emerald-600' : pct >= 50 ? 'text-amber-600' : 'text-rose-600'}`}>{pct}%</span>
+                    )}
+                  </div>
+                  <div className="mb-2 flex items-center gap-1.5 flex-wrap">
+                    {c.badge}
+                    {/* The reason, beside the badge rather than instead of it. */}
+                    {c.protected === null && gWhy !== null && <NotMeasuredChip title={gWhy} />}
                   </div>
                   <div className="h-2 bg-slate-100 rounded-full overflow-hidden flex">
-                    <div className="h-full bg-emerald-500 transition-all" style={{ width: `${pct}%` }} />
+                    {/* `pct ?? 0` paints an EMPTY bar for both the no-denominator and the
+                        not-read case, which is correct: an empty bar is the absence of a
+                        fill, not a measured zero, and the figure above it says which. */}
+                    <div className="h-full bg-emerald-500 transition-all" style={{ width: `${pct ?? 0}%` }} />
                   </div>
                   <div className="flex justify-between text-[10px] mt-1.5">
-                    <span className="text-emerald-600">{'actualCount' in c && c.actualCount !== c.protected ? c.actualCount : c.protected} {c.unit}</span>
-                    <span className="text-slate-400">{c.total} {c.unit}</span>
+                    {/* Both ends are em-dashed on an unread store. `{null}` renders as
+                        NOTHING in React, which looks like a layout bug rather than a
+                        withheld measurement — so the dash is explicit. */}
+                    <span className="text-emerald-600">
+                      {(() => {
+                        const shown = 'actualCount' in c && c.actualCount !== c.protected
+                          ? c.actualCount
+                          : c.protected;
+                        return shown === null ? NOT_MEASURED : `${shown} ${c.unit}`;
+                      })()}
+                    </span>
+                    <span className="text-slate-400">
+                      {c.total === null ? NOT_MEASURED : c.total > 0 ? `${c.total} ${c.unit}` : `no ${c.unit}`}
+                    </span>
                   </div>
                 </div>
               );
@@ -546,33 +1157,18 @@ function DashboardTab({ dg, readiness, catalogLoading, catalog, domainChartData,
       {/* Adoption Maturity — the surviving 0-5 ladder, kept separate from readiness */}
       {!dg.loading && !dg.error && <AdoptionMaturityCard maturity={dg.adoptionMaturity} />}
 
-      {/* Recent Events */}
-      {!dg.loading && dg.recentDataEvents.length > 0 && (
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-sm font-semibold text-slate-900">Recent Protection Events</span>
-            <Link to="/govern/audit" className="text-xs text-blue-600 hover:text-blue-700 font-medium">View all →</Link>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {dg.recentDataEvents.slice(0, 3).map((event, i) => (
-              <div key={i} className="flex items-center gap-3 p-3 bg-slate-50 rounded-lg border border-slate-100">
-                <div className={`w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 ${event.action === 'block' ? 'bg-rose-100' : event.action === 'anonymize' ? 'bg-amber-100' : 'bg-emerald-100'}`}>
-                  <Icon name={event.action === 'block' ? 'no-symbol' : event.action === 'anonymize' ? 'lock-closed' : 'check-circle'} className={`w-4 h-4 ${event.action === 'block' ? 'text-rose-600' : event.action === 'anonymize' ? 'text-amber-600' : 'text-emerald-600'}`} />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="text-xs font-medium text-slate-900 truncate">{event.guardrailName}</div>
-                  <div className="flex items-center gap-2 mt-0.5">
-                    <span className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${event.action === 'block' ? 'bg-rose-100 text-rose-700' : event.action === 'anonymize' ? 'bg-amber-100 text-amber-700' : 'bg-emerald-100 text-emerald-700'}`}>
-                      {event.action}
-                    </span>
-                    <span className="text-[10px] text-slate-400">{event.filterType}</span>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      {/* Recent Protection Events panel DELETED - it was structurally unreachable.
+          It guarded on `dg.recentDataEvents.length > 0`, but that array can never be
+          non-empty: `guardrailTelemetryMetrics.ts` hardcodes `recent_events: []`, the
+          backend model declares it `default_factory=list`, and nothing in the service
+          layer ever assigns it. /govern/guardrails/telemetry is a CloudWatch METRIC
+          rollup with no per-request records, so there is no per-event source behind it
+          at all.
+
+          To build this for real you need Bedrock model-invocation logs, which carry a
+          per-request guardrail assessment. CloudWatch metrics never will. Until then an
+          empty panel is the honest state, and a panel that cannot render is just dead
+          markup implying a capability. */}
     </div>
   );
 }

@@ -20,6 +20,8 @@ import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 import { Icon, type IconName } from './icons';
 import { useControlEvaluation } from './useControlEvaluation';
+import { checklistCompletenessPct } from './controlBasis';
+import { NOT_MEASURED } from './KpiProvenance';
 import {
   COMPLIANCE_CENTER_FRAMEWORKS,
   type ComplianceControl,
@@ -128,22 +130,31 @@ const airToOwaspMapping: Record<string, string[]> = {
   'AIR-DET-009': ['LLM10:2025 Unbounded Consumption'],
 };
 
-// FINOS AIR control -> MITRE ATLAS mapping
+// FINOS AIR control -> MITRE ATLAS mapping.
+// Every id/name pair here is verbatim from MITRE ATLAS v6, collection 2026.09 — see
+// ./mitreAtlasProvenance.ts. Three names were wrong against the published source and one
+// entry cited a TACTIC name against a TECHNIQUE id:
+//   - AML.T0020 is "Training Data Poisoning", not "Poison Model".
+//   - AML.T0050 is "Command and Scripting Interpreter", not "Command Injection".
+//   - AML.T0010 is "AI Supply Chain Compromise", not "Persistence". Persistence is a
+//     tactic, AML.TA0006, which is what the pairing with Impact meant.
+//   - AML.TA0001 was renamed by ATLAS from "AI Attack Staging" to "AI Attack Adaptation"
+//     on 2026-08-31; the id is unchanged.
 const airToAtlasMapping: Record<string, string[]> = {
-  'AIR-SEC-008': ['AML.TA0003 Resource Development', 'AML.T0020 Poison Model'],
-  'AIR-SEC-009': ['AML.T0020 Poison Model', 'AML.TA0001 AI Attack Staging'],
+  'AIR-SEC-008': ['AML.TA0003 Resource Development', 'AML.T0020 Training Data Poisoning'],
+  'AIR-SEC-009': ['AML.T0020 Training Data Poisoning', 'AML.TA0001 AI Attack Adaptation'],
   'AIR-SEC-010': ['AML.T0051 LLM Prompt Injection', 'AML.TA0004 Initial Access'],
   'AIR-SEC-024': ['AML.TA0005 Execution'],
-  'AIR-SEC-025': ['AML.T0050 Command Injection', 'AML.TA0005 Execution'],
-  'AIR-SEC-027': ['AML.T0010 Persistence', 'AML.TA0011 Impact'],
+  'AIR-SEC-025': ['AML.T0050 Command and Scripting Interpreter', 'AML.TA0005 Execution'],
+  'AIR-SEC-027': ['AML.TA0006 Persistence', 'AML.TA0011 Impact'],
   'AIR-SEC-029': ['AML.T0056 Extract LLM System Prompt', 'AML.TA0010 Exfiltration'],
   'AIR-OP-004': ['AML.TA0011 Impact'],
   // was 'AIR-D-001' — "AI data leakage prevention and detection" (autoDetectSource
   // 'cloudtrail'); the trail is what makes discovery and exfiltration visible.
   'AIR-DET-001': ['AML.TA0008 Discovery', 'AML.TA0010 Exfiltration'],
   // was 'AIR-D-002' — "AI system alerting and DoW spend monitoring"; alerting on anomalous
-  // invocation volume is what surfaces an adversary staging against the model.
-  'AIR-DET-009': ['AML.TA0001 AI Attack Staging'],
+  // invocation volume is what surfaces an adversary adapting an attack against the model.
+  'AIR-DET-009': ['AML.TA0001 AI Attack Adaptation'],
   // was 'AIR-P-003' — "Role-based access control for AI data" (autoDetectSource 'iam') is
   // what gates model access.
   'AIR-PREV-012': ['AML.TA0000 AI Model Access'],
@@ -270,9 +281,16 @@ export default function FinosAirView({ embedded = false, onNavigateToProgram }: 
 
   // Match the Compliance Center hub denominator: applicable = total − not-started.
   const applicableCount = allControls.filter(c => c.status !== 'not-started').length;
-  const conformancePct = applicableCount > 0
-    ? Math.round((passedCount / applicableCount) * 100)
-    : 0;
+  // NULLABLE, and the null is the point. The old `: 0` arm published a confident `0%`
+  // conformance figure, which is the strongest failure claim this tile can make — every
+  // assessed control failed — about a framework where the denominator is empty because
+  // nobody assessed anything. Routed through the shared helper so the 0/0 arm has one
+  // definition and this view cannot drift from the Compliance Center hub.
+  const conformancePct = checklistCompletenessPct(
+    passedCount,
+    allControls.length,
+    allControls.length - applicableCount,
+  );
 
   // Filter controls if showing agentic-only
   const filterControls = (controls: ComplianceControl[]) =>
@@ -347,13 +365,60 @@ export default function FinosAirView({ embedded = false, onNavigateToProgram }: 
       {/* Stats Cards */}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
         <StatCard label="Total Controls" value={allControls.length} />
-        <StatCard label="Satisfied" value={passedCount} variant="success" />
-        <StatCard label="In Progress" value={inProgressCount} variant="warning" />
-        <StatCard label="Conformance" value={`${conformancePct}%`} variant="info" />
+        {/* COUNTS, NOT PERCENTAGES, AND THE SAME RULE APPLIES.
+            `variant="success"` paints this tile emerald unconditionally, so with no
+            control assessed it rendered an emerald "Satisfied 0" on every load — an
+            absence presented in the colour of an achievement. A zero satisfied count is
+            not a success, and a zero in-progress count is not a warning, so both tiles
+            fall back to the neutral slate when there is nothing to report. The emerald
+            and amber return the moment a real verdict arrives through a merge point.
+            Counts stay counts: a measured 0 still prints 0, only the colour changes. */}
+        <StatCard
+          label="Satisfied"
+          value={passedCount}
+          variant={passedCount > 0 ? 'success' : 'muted'}
+          sub={passedCount === 0 ? 'none assessed as passing' : undefined}
+        />
+        <StatCard
+          label="In Progress"
+          value={inProgressCount}
+          variant={inProgressCount > 0 ? 'warning' : 'muted'}
+        />
+        {/* `=== null` is checked before the value is formatted, never via `??` or `||`:
+            a real measured 0 must still print `0%`, and only the unmeasured case may
+            become a dash. The variant drops to the neutral slate `muted` so an absent
+            score is never painted as either a success or a danger. */}
+        <StatCard
+          label="Conformance"
+          value={
+            conformancePct === null
+              ? (
+                <span
+                  className="text-slate-400"
+                  title={`0 of ${allControls.length} controls assessed — nothing to score. Not assessed is not the same as failing.`}
+                >
+                  {NOT_MEASURED}
+                </span>
+              )
+              : `${conformancePct}%`
+          }
+          variant={conformancePct === null ? 'muted' : 'info'}
+        />
+        {/* `agenticPassedCount === agenticControls.length` is TRUE at 0 === 0, so an empty
+            agentic pillar rendered an emerald "0/0" — "all agentic risks satisfied",
+            asserted about a set with no members. EXISTENCE IS NOT COVERAGE and absence is
+            not completion, so the all-satisfied arm now requires at least one control to
+            have been satisfied. An empty or wholly-unassessed set is slate. */}
         <StatCard
           label="Agentic Risks"
           value={`${agenticPassedCount}/${agenticControls.length}`}
-          variant={agenticPassedCount === agenticControls.length ? 'success' : 'warning'}
+          variant={
+            agenticPassedCount === 0
+              ? 'muted'
+              : agenticPassedCount === agenticControls.length
+                ? 'success'
+                : 'warning'
+          }
           sub="multi-agent, tools, MCP"
         />
         <StatCard
@@ -373,9 +438,16 @@ export default function FinosAirView({ embedded = false, onNavigateToProgram }: 
             const filteredControls = filterControls(pillar.controls);
             const pillarPassed = filteredControls.filter(c => c.status === 'pass').length;
             const pillarApplicable = filteredControls.filter(c => c.status !== 'not-started').length;
-            const pillarPct = pillarApplicable > 0
-              ? Math.round((pillarPassed / pillarApplicable) * 100)
-              : 0;
+            // NULLABLE for the same reason as `conformancePct`, and it matters more here:
+            // this number is the only figure in the pillar header, so a `0%` is read as a
+            // verdict on the whole pillar. Two different inputs reach the empty
+            // denominator — an unassessed pillar, and the agentic filter leaving a pillar
+            // with no rows at all — and neither one is a measurement of failure.
+            const pillarPct = checklistCompletenessPct(
+              pillarPassed,
+              filteredControls.length,
+              filteredControls.length - pillarApplicable,
+            );
 
             return (
               <div key={pillar.name} className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
@@ -398,12 +470,25 @@ export default function FinosAirView({ embedded = false, onNavigateToProgram }: 
                         {pillar.name.split(': ')[1]}
                       </div>
                     </div>
-                    <div className={`text-xl font-bold ${
-                      pillarPct >= 90 ? 'text-emerald-600' :
-                      pillarPct >= 70 ? 'text-amber-600' :
-                      'text-rose-600'
-                    }`}>
-                      {pillarPct}%
+                    {/* The `=== null` arm MUST come first. `null >= 90` and `null >= 70`
+                        are both false, so a null falling through this ramp lands on
+                        `text-rose-600` — the unmeasured pillar would render in the colour
+                        reserved for the worst measured score. Slate is the only honest
+                        answer for a pillar with an empty denominator. */}
+                    <div
+                      className={`text-xl font-bold ${
+                        pillarPct === null ? 'text-slate-400' :
+                        pillarPct >= 90 ? 'text-emerald-600' :
+                        pillarPct >= 70 ? 'text-amber-600' :
+                        'text-rose-600'
+                      }`}
+                      title={
+                        pillarPct === null
+                          ? `0 of ${filteredControls.length} controls assessed — nothing to score. Not assessed is not the same as failing.`
+                          : `${pillarPassed} of ${pillarApplicable} assessed controls pass; ${filteredControls.length - pillarApplicable} of ${filteredControls.length} not assessed.`
+                      }
+                    >
+                      {pillarPct === null ? NOT_MEASURED : `${pillarPct}%`}
                     </div>
                   </div>
                 </div>

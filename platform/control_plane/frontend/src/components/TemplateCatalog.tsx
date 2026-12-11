@@ -54,8 +54,17 @@ export default function TemplateCatalog() {
     }
   };
 
-  // Derive available categories from templates in the selected tier
-  const templatesInTier = templates.filter(t => (t.tier || 'starter') === selectedTier && !(t as any).hidden);
+  // Derive available categories from templates in the selected tier.
+  //
+  // NO `|| 'starter'`. The substitution was load-bearing and wrong in both directions:
+  // the backend used to default an undeclared tier to "module", which matched none of the
+  // three tabs, so the 9 reference implementations were invisible here; with the backend
+  // now sending null, `|| 'starter'` would have silently filed all 9 under Starters —
+  // a claim none of them makes. An undeclared tier matches no tab, and the count below
+  // says so out loud rather than letting those templates vanish.
+  const visibleTemplates = templates.filter(t => !(t as any).hidden);
+  const templatesInTier = visibleTemplates.filter(t => t.tier === selectedTier);
+  const undeclaredTierCount = visibleTemplates.filter(t => !t.tier).length;
   const availableCategories = [...new Set(templatesInTier.map(t => t.category).filter(Boolean))] as string[];
   const availableFrameworks = [...new Set(
     templatesInTier.flatMap(t => t.frameworks_list || [])
@@ -188,9 +197,16 @@ export default function TemplateCatalog() {
             />
           </div>
 
-          {/* Results count */}
+          {/* Results count. The second line is the third bucket: templates that declare
+              no tier belong to none of the three tabs, and without saying so the catalog
+              would quietly present a subset of itself as the whole. */}
           <div className="text-sm text-slate-500 animate-fade-in stagger-2">
             Showing <span className="font-semibold text-slate-900">{filteredTemplates.length}</span> {selectedTier === 'starter' ? 'starters' : selectedTier === 'infrastructure' ? 'infrastructure modules' : 'code libraries'}
+            {undeclaredTierCount > 0 && (
+              <span className="text-slate-400">
+                {' '}&middot; {undeclaredTierCount} further {undeclaredTierCount === 1 ? 'template declares' : 'templates declare'} no tier and {undeclaredTierCount === 1 ? 'is' : 'are'} not listed under these tabs
+              </span>
+            )}
           </div>
 
           {/* Template grid */}

@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 from core.config import settings
 from core.security_utils import mask_account_id, mask_arn
 from core.ttl_cache import get_or_load
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -80,15 +81,34 @@ class ResourceCostResponse(BaseModel):
     """Per-RESOURCE Bedrock spend for the FinOps per-agent attribution surface."""
 
     by_resource: List[ResourceCost] = Field(default_factory=list)
-    total: float = 0.0
-    resource_count: int = 0
+    total: float = Field(0.0, description="Sum over the resources ENUMERATED. A FLOOR when `truncated` is true.")
+    resource_count: int = Field(0, description="Resources enumerated. A FLOOR when `truncated` is true.")
     period_start: str
     period_end: str
     window_days: int = 14
+    # ─── Truncation, added 2026-11-02 ───
+    #
+    # Pagination breaks at `_MAX_PAGES` and the surviving `NextPageToken` was DISCARDED,
+    # so a truncated enumeration published `total` / `resource_count` / `live=true` /
+    # `note=None` — byte-identical to a complete one. There was no field a truncation
+    # marker could occupy, which is why the floor could not be disclosed even in
+    # principle. `truncated` is that field; `pages_read` says how far it got.
+    #
+    # The cap is NOT raised. Nobody has measured that 10 pages is too small, and each
+    # page is a billable ~$0.01 GetCostAndUsageWithResources request — raising it to make
+    # the flag stop firing would spend money to hide a disclosure.
+    truncated: bool = Field(
+        False,
+        description=(
+            "True when pagination hit the page cap with a NextPageToken still outstanding. "
+            "`total` and `resource_count` are then FLOORS, not totals."
+        ),
+    )
+    pages_read: int = Field(0, description="NextPageToken pages actually read (cap: _MAX_PAGES)")
     # Honesty flags so the UI can badge the source, matching the OSS live-vs-mock convention.
     live: bool = Field(..., description="True when sourced from Cost Explorer resource-level data; False on honest-degrade")
     source: str = Field(..., description="'cost-explorer-resources' | 'resource-level-not-enabled' | 'unavailable-fallback'")
-    note: Optional[str] = Field(default=None, description="Why the fallback was used, when live is False")
+    note: Optional[str] = Field(default=None, description="Why the fallback was used, when live is False; names the page cap when truncated")
 
 
 def _service_from_arn(raw: str) -> Optional[str]:
@@ -101,9 +121,16 @@ def _service_from_arn(raw: str) -> Optional[str]:
 
 
 def _cache_note(result: ResourceCostResponse, cached_at: float) -> ResourceCostResponse:
-    """Stamp an honest 'cached as of' age onto a live response."""
-    if not getattr(result, "live", False):
-        return result
+    """Stamp an honest 'cached as of' age onto a response, measured OR not.
+
+    The age gate is the ONLY gate; `live` is deliberately not one. An unmeasured
+    answer with no age on it is indistinguishable from a fresh failure, and the
+    `live`-gated version of this helper silently produced exactly that.
+
+    `age < 2` stays: absence of a stamp is how a caller reads "fresh load".
+    get_or_load stamps cached_at only on a fresh load and a cache hit does NOT
+    extend the expiry, so this is the true age of the underlying read.
+    """
     age = time.time() - cached_at
     if age < 2:
         return result
@@ -124,7 +151,7 @@ class GovernCostResourceService:
 
     def _ce(self):
         if self._client is None:
-            self._client = boto3.client("ce", region_name=self.region)
+            self._client = aws_clients.client("ce", self.region)
         return self._client
 
     def get_by_resource(self, days: int = 14) -> ResourceCostResponse:
@@ -179,6 +206,10 @@ class GovernCostResourceService:
                 if not next_token or pages >= _MAX_PAGES:
                     break
 
+            # Captured AFTER the loop: a token still in hand means the estate is larger
+            # than what was enumerated. `not next_token` is the complete case.
+            truncated = bool(next_token)
+
             by_resource: List[ResourceCost] = []
             for raw, amt in sorted(totals.items(), key=lambda kv: kv[1], reverse=True):
                 if round(amt, 2) <= 0:
@@ -195,6 +226,18 @@ class GovernCostResourceService:
 
             total = round(sum(r.amount for r in by_resource), 2)
             live = len(by_resource) > 0
+            notes: list[str] = []
+            if truncated:
+                notes.append(
+                    f"FLOOR, NOT A TOTAL: resource enumeration stopped at the {_MAX_PAGES}-page "
+                    f"safety cap with more pages outstanding, so ${total:,.2f} across "
+                    f"{len(by_resource)} resource(s) is AT LEAST that much across AT LEAST that "
+                    f"many. The cap is deliberate - each page is a billable "
+                    f"GetCostAndUsageWithResources request - so narrow the window instead of "
+                    f"reading this as the account's whole per-resource spend."
+                )
+            if not live:
+                notes.append("No per-resource Bedrock spend recorded in the window.")
             return ResourceCostResponse(
                 by_resource=by_resource,
                 total=total,
@@ -202,9 +245,11 @@ class GovernCostResourceService:
                 period_start=start_s,
                 period_end=end_s,
                 window_days=days,
+                truncated=truncated,
+                pages_read=pages,
                 live=live,
                 source="cost-explorer-resources",
-                note=None if live else "No per-resource Bedrock spend recorded in the window.",
+                note=" · ".join(notes) if notes else None,
             )
         except ClientError as e:
             err = getattr(e, "response", {}).get("Error", {}) or {}

@@ -4,6 +4,14 @@ import type {
   CostModel, BenefitModel, RiskScorecard, RiskWeights,
   CostLineItem, BenefitLineItem,
 } from '../../api/client';
+// `prioritizationApi` is the registry that MINTS `uc-` ids (backend prioritization.py:
+// `f"uc-{uuid.uuid4().hex[:10]}"`), so the picker's options can only ever be ids that
+// already exist and will survive the backend's `uc-<10 hex>` validator
+// (`_coerce_scope_use_case_id`, `backend/src/models/business_case.py:204`). The same choice
+// `components/DeploymentCreate.tsx` made, and for the same second reason: the governed view
+// `useCasePortfolioApi.portfolio` reads the AWS fleet and is ~66s cold, far too slow for a
+// control inside a drawer an operator opened to type a name.
+import { prioritizationApi, type UseCase } from '../../api/client';
 import {
   STATUSES, INDUSTRIES, AI_TYPES, PROJECT_SIZES,
   RISK_CATEGORIES, INDUSTRY_WACC,
@@ -13,6 +21,7 @@ import {
 import { computeBC, decisionColor, riskColor, fmtMoney, fmtPct } from './scoring';
 import { buildBusinessCaseReport } from './report';
 import ExportReportButton from '../ExportReportButton';
+import { Icon } from '../govern/icons';
 
 type Tab = 'meta' | 'inputs' | 'costs' | 'benefits' | 'risk';
 
@@ -25,6 +34,39 @@ interface Props {
 }
 
 const inputCls = 'w-full px-3 py-2 text-sm rounded-lg border border-slate-200 bg-white focus:border-blue-400 focus:ring-2 focus:ring-blue-100 outline-none transition';
+
+/**
+ * The save body for a business case, with the scope anchor OMITTED when nothing was chosen.
+ *
+ * WHY THIS IS A FUNCTION AND NOT A FIELD OF THE FORM OBJECT. The obvious shape — keep the
+ * anchor in the drawer's state alongside `name`/`description` and send it verbatim — is the
+ * defect this writer exists to remove, not the fix:
+ *
+ *   * `''` IS A FABRICATED JOIN KEY ON THE WIRE. `_coerce_scope_use_case_id`
+ *     (`backend/src/models/business_case.py:204`) does coerce a blank to None rather than
+ *     raising, so unlike the deployment path this would not 422 — which makes it WORSE, not
+ *     better: the mistake is invisible, and the comment on that coercion says plainly that
+ *     "a sentinel in a join key is a fabricated join".
+ *   * OMISSION IS THE ONLY WAY TO SAY "DON'T TOUCH IT" ON UPDATE. `BusinessCaseService.
+ *     update()` applies `model_dump(exclude_none=True)`, so a key that arrives is a key that
+ *     is SET. Sending the field unconditionally therefore collapses two different operator
+ *     intentions — "attribute this to uc-x" and "I did not touch the attribution" — into one
+ *     request.
+ *   * AND THE STORED ITEM IS SPARSE AT THE FAR END for a third, independent reason:
+ *     `_to_item` promotes the attribute only when populated, because a DynamoDB NULL in an
+ *     attribute a GSI is keyed on makes the service reject the whole PutItem.
+ *
+ * Exported so the request that would actually go out can be asserted BY VALUE
+ * (`src/tests/test_business_case_use_case_attribution.test.ts`); this suite has no jsdom and
+ * no RTL, so the drawer itself cannot be rendered to observe its save.
+ */
+export function businessCasePayload(
+  form: BusinessCaseCreate,
+  scopeUseCaseId: string,
+): BusinessCaseCreate {
+  const scope = scopeUseCaseId.trim();
+  return { ...form, ...(scope ? { scope_use_case_id: scope } : {}) };
+}
 
 export default function BusinessCaseDrawer({ open, initial, existingNames = [], onClose, onSubmit }: Props) {
   const [tab, setTab] = useState<Tab>('meta');
@@ -40,6 +82,26 @@ export default function BusinessCaseDrawer({ open, initial, existingNames = [], 
   const [riskScores, setRiskScores] = useState<RiskScorecard>(DEFAULT_RISK);
   const [riskWeights] = useState<RiskWeights>(DEFAULT_RISK_WEIGHTS);
 
+  // ── Scope attribution for THIS business case ──────────────────────────────
+  // Held OUTSIDE the saved form object on purpose — see `businessCasePayload`. `''` means
+  // the record has not been attributed, and it is the default for a NEW case deliberately:
+  // a pre-selected first use case would attribute every business case to whatever the
+  // registry happened to list first, which is a join nobody chose.
+  const [scopeUseCaseId, setScopeUseCaseId] = useState('');
+  const [useCases, setUseCases] = useState<UseCase[]>([]);
+  // THREE STATES, not two. `useCases.length === 0` cannot distinguish "the registry
+  // answered and holds nothing" from "the registry could not be read", and those need
+  // opposite UI: the first says register a use case, the second says the read failed.
+  // Without this the select would render empty and silently assert that nobody has
+  // registered anything — a fact about the estate, on the strength of a failed read.
+  const [useCasesLive, setUseCasesLive] = useState(false);
+  const [useCasesError, setUseCasesError] = useState<string | null>(null);
+
+  // The anchor ALREADY STORED on the record being edited, '' for a new one. Read in one
+  // place and used twice (the prefill below and the clear-is-not-supported notice), so the
+  // two can never disagree about what the record currently claims.
+  const storedAnchor = initial?.scope_use_case_id ?? '';
+
   useEffect(() => {
     if (!open) return;
     setTab('meta');
@@ -51,7 +113,36 @@ export default function BusinessCaseDrawer({ open, initial, existingNames = [], 
     setCosts(initial?.costs ?? DEFAULT_COSTS);
     setBenefits(initial?.benefits ?? DEFAULT_BENEFITS);
     setRiskScores(initial?.risk_scores ?? DEFAULT_RISK);
-  }, [open, initial]);
+    // Prefilled from the record on EDIT so an existing attribution ROUND-TRIPS instead of
+    // being silently dropped by the next save, and reset to '' on CREATE so the previous
+    // record's attribution is never credited to a new one.
+    setScopeUseCaseId(storedAnchor);
+  }, [open, initial, storedAnchor]);
+
+  // The registered use cases this business case can be attributed to. Fetched once on mount
+  // rather than per open: the drawer unmounts its own body when closed (`if (!open) return
+  // null`) but the component itself stays mounted, and re-reading the registry on every
+  // open would pay for the same answer each time an operator reopens a row.
+  useEffect(() => {
+    let closed = false;
+    prioritizationApi
+      .list()
+      .then((rows) => {
+        if (closed) return;
+        setUseCases(rows);
+        setUseCasesLive(true);
+        setUseCasesError(null);
+      })
+      .catch((e: unknown) => {
+        if (closed) return;
+        // live stays FALSE, so the control renders as unavailable rather than as empty.
+        setUseCasesLive(false);
+        setUseCasesError(e instanceof Error ? e.message : 'The use case registry could not be read.');
+      });
+    return () => {
+      closed = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -81,11 +172,11 @@ export default function BusinessCaseDrawer({ open, initial, existingNames = [], 
     if (v) { setError(v); if (v.includes('Name')) setTab('meta'); return; }
     setSubmitting(true); setError(null);
     try {
-      await onSubmit({
+      await onSubmit(businessCasePayload({
         name: name.trim(), description, status,
         inputs, costs, benefits,
         risk_scores: riskScores, risk_weights: riskWeights,
-      }, initial?.business_case_id);
+      }, scopeUseCaseId), initial?.business_case_id);
       onClose();
     } catch (e: any) {
       setError(e?.message || 'Save failed');
@@ -183,6 +274,109 @@ export default function BusinessCaseDrawer({ open, initial, existingNames = [], 
                   {STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
                 </select>
               </label>
+
+              {/*
+                ATTRIBUTION FOR THIS BUSINESS CASE — the writer that makes
+                `BusinessCase.scope_use_case_id` real.
+
+                Until this control existed the field was declared, validated, promoted into
+                a sparse DynamoDB attribute and round-tripped by `_from_item`, while NO
+                frontend path set it — so the product never populated it. That is the state
+                `backend/src/models/govern_use_case_gates.py` records verbatim as REQ-05's
+                blocker ("Business justification documented") and the reason
+                `models/govern_use_case_portfolio.py` publishes business-case counts as a
+                structural zero. A field nothing can write is worse than an absent one,
+                because a gate wired to it reports a confident zero forever.
+              */}
+              <div className="md:col-span-2 bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+                <div className="flex items-center gap-2">
+                  <Icon name="link" className="w-4 h-4 text-blue-500" />
+                  {/*
+                    A SPAN, NOT A `<label htmlFor>`. The select renders in only ONE of the
+                    three states below, so a label pointing at `bc-scope-uc` would dangle in
+                    the other two — an association to a control that is not on the page,
+                    which a screen reader announces as a label with no field. The select
+                    carries its own `aria-label` instead, which keeps the accessible name
+                    without a fourth branch deciding whether a label is safe to render.
+                  */}
+                  <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                    Attribute this business case to
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1 mb-2">
+                  Links this investment case to a registered use case, so it can be read as that
+                  initiative&apos;s documented business justification at its approval gate.
+                </p>
+                {useCasesLive && useCases.length > 0 && (
+                  <select
+                    id="bc-scope-uc"
+                    aria-label="Attribute this business case to a registered use case"
+                    className={inputCls}
+                    value={scopeUseCaseId}
+                    onChange={(e) => setScopeUseCaseId(e.target.value)}
+                  >
+                    {/*
+                      The unattributed option is FIRST and is the default for a new record.
+                      Its label states the CONSEQUENCE, because an operator choosing it is
+                      choosing to leave the case unjoinable rather than skipping a formality.
+                    */}
+                    <option value="">No use case — this business case will not count as gate evidence</option>
+                    {[...useCases]
+                      .sort((a, b) => a.name.localeCompare(b.name))
+                      .map((uc) => (
+                        <option key={uc.use_case_id} value={uc.use_case_id}>
+                          {uc.name}
+                        </option>
+                      ))}
+                  </select>
+                )}
+                {/*
+                  MEASURED EMPTY. The registry answered and holds nothing, so the honest
+                  statement is that no use case exists to attribute to — not that the
+                  control is broken.
+                */}
+                {useCasesLive && useCases.length === 0 && (
+                  <p className="text-xs text-slate-400">
+                    no registered use cases — register one in Plan to attribute this business case
+                  </p>
+                )}
+                {/*
+                  UNREADABLE, and deliberately NOT rendered as an empty select. An empty
+                  dropdown would assert that nobody has registered a use case, which is a
+                  fact about the estate, on the strength of a failed read.
+                */}
+                {!useCasesLive && (
+                  <p className="text-xs text-amber-600" title={useCasesError ?? undefined}>
+                    use case registry unavailable — this business case cannot be attributed
+                  </p>
+                )}
+                {/*
+                  Echo the chosen ANCHOR, not just the name. The join key is the `uc-` id,
+                  and showing it is what lets an operator confirm the case will land on the
+                  initiative they meant rather than on a same-named duplicate.
+                */}
+                {scopeUseCaseId && (
+                  <p className="mt-1.5 text-xs text-slate-400">
+                    Scope anchor <code className="font-mono text-[11px] text-slate-500">{scopeUseCaseId}</code>
+                  </p>
+                )}
+                {/*
+                  A DISCLOSED LIMIT, rendered rather than left for the operator to discover
+                  from a save that appeared to work. `BusinessCaseService.update()` applies
+                  `model_dump(exclude_none=True)`, so an omitted key leaves the stored value
+                  alone — which is exactly what makes "I did not touch it" expressible, and
+                  exactly what makes CLEARING inexpressible. Clearing needs a sentinel the
+                  backend does not yet have (`models/business_case.py` says so at the field),
+                  so the UI states the outcome instead of implying a capability.
+                */}
+                {storedAnchor && !scopeUseCaseId.trim() && (
+                  <p className="mt-1.5 text-xs text-amber-600">
+                    Saving will keep the stored anchor{' '}
+                    <code className="font-mono text-[11px]">{storedAnchor}</code> — clearing an
+                    attribution is not supported yet.
+                  </p>
+                )}
+              </div>
             </div>
           )}
 

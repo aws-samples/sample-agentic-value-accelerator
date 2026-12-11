@@ -4,7 +4,7 @@
  *
  * WHY THE CATALOG NO LONGER CARRIES A STATUS
  * ------------------------------------------
- * This component used to define 50 sources with a hardcoded `status`, 47 of them
+ * This component used to define its sources with a hardcoded `status`, 47 of 50 of them
  * `'live'`, and render "47/50 connected" in emerald on the Govern landing page.
  * That was a connectivity claim about the reader's own AWS account made before
  * any AWS call — and it was wrong in both directions on a real account: Security
@@ -18,6 +18,22 @@
  * source. A source in this catalog with no entry in that response renders as
  * "Not probed", never as connected: the UI has no code path that can turn a
  * missing measurement into a green dot.
+ *
+ * THE CATALOG MUST NAME EVERY PROBE, AND NOW SOMETHING CHECKS THAT
+ * ----------------------------------------------------------------
+ * `countIn` iterates the CATALOG, not the response. So a source the backend probes but this
+ * catalog omits does not merely go unrendered — it leaves the numerator AND the denominator
+ * with nothing on screen to say so, which is strictly worse than `not_probed` (at least that
+ * is counted and labelled). Measured 2026-10-26: the backend held 63 `ProbeSpec` rows while
+ * this catalog named 50, so thirteen sources were read from AWS on every call and silently
+ * discarded, and the headline said "48/50 verified" where the honest answer was 59/63.
+ *
+ * Two things now prevent that recurring, because a comment alone would not:
+ *   - `uncatalogedIds` below renders any id the response carries that this catalog does not
+ *     name. Drift becomes visible in the UI instead of invisible.
+ *   - src/tests/test_data_source_catalog_completeness.test.ts parses the backend registry and
+ *     fails if the two id sets differ in either direction. Adding a ProbeSpec without a
+ *     catalog entry fails there, which is the gate that did not exist before.
  *
  * COUNTING RULES (must stay in sync with the backend's `summarize`)
  * ----------------------------------------------------------------
@@ -35,7 +51,7 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { Icon } from './icons';
+import { Icon, type IconName } from './icons';
 import { governDataSourcesApi, type DataSourceInfo, type DataSourceProbeStatus } from '../../api/client';
 
 /** Badge vocabulary, used by the Mock/Live/Pending badges below. Distinct from
@@ -54,7 +70,19 @@ interface DataSource {
 interface ServiceGroup {
   id: string;
   name: string;
-  icon: string;
+  /**
+   * `IconName`, NOT `string`. This was `string` and reached `<Icon name={group.icon as any}>`,
+   * and `Icon` renders `PATHS[name]` with no fallback — so a name outside the union renders an
+   * EMPTY `<svg>` rather than failing. Three group headers shipped blank for exactly that
+   * reason: `'cpu'`, `'chart'` and `'currency'` were written where the union has `'cpu-chip'`,
+   * `'chart-bar'` and `'currency-dollar'`. Nothing could fail, because `as any` had removed the
+   * only instrument that could.
+   *
+   * Typing the field is the fix rather than correcting the three strings: `npm run typecheck`
+   * now rejects a name the icon set does not define, so the defect is unrepresentable instead
+   * of merely absent. Do not reintroduce an `as any` at the call site.
+   */
+  icon: IconName;
   color: string;
   sources: DataSource[];
 }
@@ -80,7 +108,7 @@ const AWS_SERVICE_GROUPS: ServiceGroup[] = [
   {
     id: 'agentcore',
     name: 'Bedrock AgentCore',
-    icon: 'cpu',
+    icon: 'cpu-chip',
     color: 'indigo',
     sources: [
       { id: 'agentcore-runtimes', name: 'Agent Runtimes', api: 'ListAgentRuntimes', description: 'AgentCore runtime instances' },
@@ -112,6 +140,7 @@ const AWS_SERVICE_GROUPS: ServiceGroup[] = [
     color: 'rose',
     sources: [
       { id: 'securityhub', name: 'Security Hub', api: 'GetFindings', description: 'Aggregated security findings' },
+      { id: 'securityhub-standards', name: 'Security Hub CSPM Standards', api: 'GetEnabledStandards', description: 'Which CSPM standards are enabled, and the control population behind them. A separate read from GetFindings above: findings answer even when zero standards are enabled, so a green findings tile says nothing about whether control-level posture can be measured' },
       { id: 'guardduty', name: 'GuardDuty', api: 'ListDetectors', description: 'Threat detection findings' },
       { id: 'inspector', name: 'Inspector', api: 'BatchGetAccountStatus', description: 'Vulnerability findings' },
       { id: 'macie', name: 'Macie', api: 'GetMacieSession', description: 'Sensitive data findings' },
@@ -122,7 +151,7 @@ const AWS_SERVICE_GROUPS: ServiceGroup[] = [
   {
     id: 'observability',
     name: 'Observability',
-    icon: 'chart',
+    icon: 'chart-bar',
     color: 'sky',
     sources: [
       { id: 'cloudwatch-metrics', name: 'CloudWatch Metrics', api: 'ListMetrics + GetMetricData', description: 'AI service metrics and alarms' },
@@ -142,15 +171,20 @@ const AWS_SERVICE_GROUPS: ServiceGroup[] = [
     sources: [
       { id: 'config', name: 'AWS Config', api: 'DescribeConfigurationRecorders', description: 'Resource compliance status' },
       { id: 'config-rules', name: 'Config Rule Details', api: 'DescribeConfigRules', description: 'Failing resources per rule' },
+      { id: 'config-conformance-packs', name: 'Config Conformance Packs', api: 'DescribeConformancePacks', description: 'Deployed AWS Config conformance packs and their per-rule compliance. Zero packs is a normal state for a fully enabled Config recorder, so this tile reads connected-empty rather than not-enabled. Not ISO/IEC 42001 conformance records, which are a different meaning of the word' },
       { id: 'resource-tags', name: 'Resource Groups Tagging', api: 'GetResources', description: 'Governance-tag coverage + governed denominator across the AI estate' },
       { id: 'security-lake', name: 'Security Lake', api: 'ListDataLakes', description: 'Centralized security logs' },
       { id: 'trusted-advisor', name: 'Trusted Advisor', api: 'DescribeTrustedAdvisorChecks', description: 'Cost / security / fault-tolerance / performance / service-limit checks (Business/Enterprise Support)' },
+      { id: 'datazone-domains', name: 'Amazon DataZone', api: 'ListDomains', description: 'Data-governance domains. DataZone has no enable/disable API — a domain IS the root container — so 0 domains means "not in use", never "not enabled"' },
+      { id: 'cleanrooms-collaborations', name: 'AWS Clean Rooms', api: 'ListCollaborations', description: 'Privacy-preserving data collaborations for cross-party model training and analysis' },
+      { id: 'fms-policies', name: 'Firewall Manager', api: 'ListPolicies', description: 'Org-wide firewall policy enforcement. Reports "no default admin" as an enablement gap, not an IAM gap — the error code is AccessDenied but the cause is that no administrator account has been designated' },
+      { id: 'controltower-landing-zones', name: 'AWS Control Tower', api: 'ListLandingZones', description: 'Landing-zone and enabled-control baseline. Zero landing zones IS the disablement signal here, confirmed independently by ListEnabledControls' },
     ],
   },
   {
     id: 'cost',
     name: 'Cost Management',
-    icon: 'currency',
+    icon: 'currency-dollar',
     color: 'amber',
     sources: [
       { id: 'cost-explorer', name: 'Cost Explorer', api: 'GetCostAndUsage', description: 'AI service spend by model/region' },
@@ -171,7 +205,38 @@ const AWS_SERVICE_GROUPS: ServiceGroup[] = [
       { id: 'ava-usecases', name: 'Use Cases', api: 'DynamoDB (prioritization)', description: 'Plan module prioritization' },
       { id: 'ava-businesscases', name: 'Business Cases', api: 'DynamoDB (business-cases)', description: 'Plan module business cases' },
       { id: 'ava-approvals', name: 'Service Approvals', api: 'DynamoDB (service-approval)', description: 'Secure module approvals' },
-      { id: 'ava-guardrails', name: 'Guardrail Configs', api: 'DynamoDB (guardrails)', description: 'Secure module guardrails' },
+      { id: 'ava-guardrails', name: 'Guardrail Configs', api: 'DynamoDB (guardrails)', description: 'Secure module guardrails. Deliberately NOT in the control-plane default region — GUARDRAILS_TABLE_REGION relocates this one table, and the probe follows the per-table override rather than assuming the default' },
+    ],
+  },
+  {
+    // ADDED 2026-10-26. These nine sources were MEASURED AND NOT RENDERED.
+    //
+    // The backend registry held 63 ProbeSpec rows while this catalog named 50, so eleven
+    // reachable sources and two measurably-not-enabled ones were read from AWS on every
+    // /status call and then dropped on the floor: `countIn(ALL_SOURCE_IDS)` iterates the
+    // CATALOG, so a source the backend probes but the catalog omits is not even counted as
+    // `not_probed` — it vanishes from the numerator AND the denominator with nothing on
+    // screen to say so. The headline read "48/50 verified" over an estate where the honest
+    // answer was 59/63.
+    //
+    // That silent-drop path is now visible as well as closed: `uncatalogedIds` below
+    // surfaces any id the backend reports that this catalog does not name, and
+    // src/tests/test_data_source_catalog_completeness.test.ts fails if the two sides
+    // disagree on the id set at all.
+    id: 'resilience',
+    name: 'Resilience & Assurance',
+    icon: 'check-badge',
+    color: 'cyan',
+    sources: [
+      { id: 'wellarchitected-workloads', name: 'Well-Architected Workloads', api: 'ListWorkloads', description: 'AWS-attested Well-Architected reviews. A measured zero here is the finding, not a missing read' },
+      { id: 'wellarchitected-lenses', name: 'Well-Architected Lenses', api: 'ListLenses', description: 'Available review lenses, including the official Generative AI Lens. Detected by LensArn suffix, not LensAlias — only 4 of the 16 lenses populate an alias at all' },
+      { id: 'resiliencehub-apps', name: 'Resilience Hub Applications', api: 'ListApps', description: 'Applications under resilience assessment' },
+      { id: 'resiliencehub-policies', name: 'Resiliency Policies (RTO/RPO)', api: 'ListResiliencyPolicies', description: 'THE RTO/RPO source. No Bedrock API publishes a recovery objective; this one does. This row counts policies only — the RTO/RPO values themselves render in the Resilience & Assurance panel on this page' },
+      { id: 'fis-templates', name: 'Fault Injection Simulator', api: 'ListExperimentTemplates', description: 'Resilience drill PLANS. A template is not a drill — the experiment count is a separate read, and conflating them would let "configured" read as "exercised"' },
+      { id: 'wafv2-regional', name: 'WAF (REGIONAL scope)', api: 'ListWebACLs Scope=REGIONAL', description: 'Web ACLs for ALB / API Gateway / AppSync / Cognito in the governed region. Scope is required on ListWebACLs and the two scopes are separate namespaces, so one probe cannot cover both' },
+      { id: 'wafv2-cloudfront', name: 'WAF (CLOUDFRONT scope)', api: 'ListWebACLs Scope=CLOUDFRONT', description: 'CloudFront-scope web ACLs, resolvable only in us-east-1. A REGIONAL-only probe would report an estate with a CloudFront ACL as having no WAF at all' },
+      { id: 'artifact-reports', name: 'AWS Artifact Reports', api: 'ListReports', description: 'Enumerable compliance-report catalog. Proves the catalog is readable, NEVER that any report was taken — GetReport needs a terms acceptance' },
+      { id: 'ai-service-census', name: 'AI Service Census (non-Bedrock)', api: '10 AWS AI services, 13 list operations', description: 'Fan-out census of AI resources outside Bedrock. Reports DEGRADED when some services answer and some do not, which is the one state a boolean cannot express' },
     ],
   },
 ];
@@ -228,7 +293,18 @@ const COLOR_MAP: Record<string, { bg: string; text: string; border: string }> = 
   emerald: { bg: 'bg-emerald-100', text: 'text-emerald-700', border: 'border-emerald-200' },
   amber: { bg: 'bg-amber-100', text: 'text-amber-700', border: 'border-amber-200' },
   slate: { bg: 'bg-slate-100', text: 'text-slate-700', border: 'border-slate-200' },
+  cyan: { bg: 'bg-cyan-100', text: 'text-cyan-700', border: 'border-cyan-200' },
 };
+
+/** Chrome for one group, never undefined.
+ *
+ *  `COLOR_MAP[group.color]` was read bare and then dereferenced for `.border`, so adding a
+ *  group with a colour the map did not carry would throw inside render and take the whole
+ *  Govern landing page to a blank screen. A missing colour is a cosmetic defect and must
+ *  degrade cosmetically. (The sibling ConnectionWizard already guarded this the same way.) */
+function groupColors(color: string) {
+  return COLOR_MAP[color] ?? COLOR_MAP.slate;
+}
 
 function StatusDot({ status }: { status: DataSourceStatus }) {
   const config = STATUS_CONFIG[status];
@@ -284,6 +360,17 @@ function sourceTooltip(source: DataSource, info: DataSourceInfo | undefined): st
 }
 
 const ALL_SOURCE_IDS = AWS_SERVICE_GROUPS.flatMap(g => g.sources.map(s => s.id));
+const CATALOG_ID_SET = new Set(ALL_SOURCE_IDS);
+
+/** Ids the backend measured that this catalog does not name.
+ *
+ *  Returns `null` while there is no response — an empty array would claim "checked, none
+ *  missing" before anything had been checked. See the header comment: this is the silent
+ *  drop that let thirteen measured sources vanish from both sides of the count. */
+function uncatalogedIds(sources: Record<string, DataSourceInfo> | null): string[] | null {
+  if (sources == null) return null;
+  return Object.keys(sources).filter(id => !CATALOG_ID_SET.has(id)).sort();
+}
 
 export function DataSourceIndicator({ compact = false }: { compact?: boolean }) {
   const [expanded, setExpanded] = useState(false);
@@ -332,6 +419,7 @@ export function DataSourceIndicator({ compact = false }: { compact?: boolean }) 
   };
 
   const overall = countIn(ALL_SOURCE_IDS);
+  const uncataloged = uncatalogedIds(sources);
   const allConnected = overall != null && overall.probed > 0 && overall.connected === overall.probed && overall.notProbed === 0;
 
   const statusCounts = PROBE_STATUS_ORDER.map(status => ({
@@ -396,14 +484,15 @@ export function DataSourceIndicator({ compact = false }: { compact?: boolean }) 
               </span>
             ))}
           </div>
-          <svg
+          {/* Heroicons via the Icon component. This was a hand-rolled inline `<svg>` with its
+              own path data, which is the one thing the icon rule exists to prevent: it does not
+              follow a change to the icon set, and it is invisible to any sweep that greps for
+              `<Icon`. */}
+          <Icon
+            name="chevron-down"
             className={`w-4 h-4 text-slate-400 transition-transform ${expanded ? 'rotate-180' : ''}`}
-            fill="none"
-            viewBox="0 0 24 24"
-            stroke="currentColor"
-          >
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-          </svg>
+            strokeWidth={2}
+          />
         </div>
       </button>
 
@@ -423,6 +512,19 @@ export function DataSourceIndicator({ compact = false }: { compact?: boolean }) 
                 {sources != null && (
                   <span className="text-slate-400">
                     Regions: {Array.from(new Set(Object.values(sources).map(s => s.region))).sort().join(', ')}
+                  </span>
+                )}
+                {/* Drift, made visible. An id the backend measured but this catalog does not
+                    name is excluded from both sides of the count above, so it must be stated
+                    rather than silently dropped — that silent drop is what hid thirteen
+                    measured sources. Renders nothing when the sets agree. */}
+                {uncataloged != null && uncataloged.length > 0 && (
+                  <span
+                    className="text-amber-600"
+                    title={`Measured but not in this catalog: ${uncataloged.join(', ')}. These are excluded from the counts above. Add them to AWS_SERVICE_GROUPS.`}
+                  >
+                    {uncataloged.length} measured source{uncataloged.length === 1 ? '' : 's'} not in this
+                    catalog — excluded from the counts above
                   </span>
                 )}
               </>
@@ -449,7 +551,7 @@ export function DataSourceIndicator({ compact = false }: { compact?: boolean }) 
               All Services
             </button>
             {AWS_SERVICE_GROUPS.map(group => {
-              const colors = COLOR_MAP[group.color];
+              const colors = groupColors(group.color);
               const counts = countIn(group.sources.map(s => s.id));
               const groupAllConnected = counts != null && counts.notProbed === 0 && counts.connected === counts.probed;
               return (
@@ -474,7 +576,7 @@ export function DataSourceIndicator({ compact = false }: { compact?: boolean }) 
           {/* Service Groups Grid */}
           <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             {AWS_SERVICE_GROUPS.filter(g => selectedGroup === null || g.id === selectedGroup).map(group => {
-              const colors = COLOR_MAP[group.color];
+              const colors = groupColors(group.color);
               const counts = countIn(group.sources.map(s => s.id));
               const groupAllConnected = counts != null && counts.notProbed === 0 && counts.connected === counts.probed;
               return (
@@ -484,7 +586,7 @@ export function DataSourceIndicator({ compact = false }: { compact?: boolean }) 
                 >
                   <div className={`px-3 py-2 ${colors.bg} border-b ${colors.border} flex items-center justify-between`}>
                     <div className="flex items-center gap-2">
-                      <Icon name={group.icon as any} className={`w-4 h-4 ${colors.text}`} />
+                      <Icon name={group.icon} className={`w-4 h-4 ${colors.text}`} />
                       <span className={`text-xs font-semibold ${colors.text}`}>{group.name}</span>
                     </div>
                     <span className={`text-[10px] ${groupAllConnected ? 'text-emerald-600' : colors.text}`}>
@@ -542,14 +644,27 @@ export function DataSourceIndicator({ compact = false }: { compact?: boolean }) 
 }
 
 /** Small badge to mark mock data sections */
-export function MockDataBadge({ integration }: { integration?: string }) {
+/**
+ * `scope` names WHAT this badge covers, for the case where two of these sit side by side.
+ *
+ * Added 2026-11-12. `FleetPostureSection` renders a `ProvenanceBadge` for the headline
+ * SCORE and a `MockDataBadge` for the illustrative PILLARS immediately beside it. When the
+ * score is not confirmed live both degrade to the same chip, so the header read
+ * "Fleet Posture [Demo] [Demo]" — two identical amber chips whose only difference was a
+ * tooltip the reader has no reason to suspect is different. Two undifferentiated
+ * disclosures are weaker than one, because the duplication reads as a rendering bug and
+ * invites the reader to discount both.
+ *
+ * Optional, so none of this component's existing call sites change behaviour.
+ */
+export function MockDataBadge({ integration, scope }: { integration?: string; scope?: string }) {
   return (
     <span
       className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-600 border border-dashed border-amber-300 cursor-help"
       title={integration ? `Integration needed: ${integration}` : 'Demo data for illustration'}
     >
       <StatusDot status="mock" />
-      Demo
+      {scope ? `Demo · ${scope}` : 'Demo'}
     </span>
   );
 }
@@ -584,6 +699,69 @@ export function PendingDataBadge({ api }: { api?: string }) {
       Pending
     </span>
   );
+}
+
+/**
+ * The three-arm provenance badge. **Use this instead of hand-rolling the ternary.**
+ *
+ * A read has three states, not two:
+ *
+ *   - **reading**  — the request is in flight. There is NO verdict yet, so the badge must
+ *                    not borrow either of the other two. Renders PendingDataBadge.
+ *   - **live**     — the payload answered and its own `live` flag is true. Measured.
+ *   - **not live** — the payload answered and it is not live. Renders the Demo badge.
+ *
+ * Every provenance badge in Govern used to collapse the first state onto the third,
+ * because `live={someResponse.live}` reads `false` before the response exists. The
+ * result was a UI that told the customer their AWS account was not connected for the
+ * first 30-90s of every page — and permanently wherever nothing re-rendered. "Not yet
+ * read" is not "not connected", and a loading state is never evidence of anything.
+ *
+ * `loading` is checked FIRST and wins: while a request is in flight its `live` flag is
+ * stale or default and carries no information.
+ */
+export function ProvenanceBadge({
+  loading,
+  live,
+  source,
+  integration,
+  detail,
+  scope,
+}: {
+  /**
+   * True when there is **no verdict yet**. Takes precedence over `live`.
+   *
+   * Pass `hook.loading && !hook.data`, not bare `hook.loading`. The two differ once a
+   * payload has already landed and a later request is in flight: a background refresh
+   * must NOT retract a verdict that has been established, or a Live badge flickers back
+   * to Pending on every poll. Worse, a hook that re-enters `loading` and never settles
+   * (React StrictMode fires every effect twice in dev, and only one of the two duplicate
+   * requests may return) would pin the badge on Pending forever while the data sat right
+   * there on screen — which is the same class of lie as the Demo badge this arm replaced,
+   * just a different label.
+   */
+  loading: boolean;
+  /** The payload's OWN liveness flag. Never another payload's. */
+  live: boolean;
+  /** The API or service being read, shown on the Live and Pending arms. */
+  source?: string;
+  /** Setup guidance for the not-live arm. Defaults to `source`. */
+  integration?: string;
+  /** Tooltip detail for the live arm. */
+  detail?: string | null;
+  /**
+   * What this badge covers, rendered on the not-live arm only.
+   *
+   * Pass it when a sibling badge sits beside this one: both can degrade to "Demo" at the
+   * same moment, and two identical chips covering different subjects read as a duplicate
+   * render rather than as two disclosures. The live arm does not need it — a `LiveDataBadge`
+   * already names its `source`.
+   */
+  scope?: string;
+}) {
+  if (loading) return <PendingDataBadge api={source} />;
+  if (live) return <LiveDataBadge source={source} detail={detail ?? undefined} />;
+  return <MockDataBadge integration={integration ?? source} scope={scope} />;
 }
 
 /** Export the service catalog for use in other components. Note it carries no

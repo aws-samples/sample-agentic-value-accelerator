@@ -24,8 +24,15 @@ def validate_template(template_path: str, schema: str, verbose: bool, json_outpu
     """
     Validate a template directory
 
-    Validates template structure, metadata, and files according to
-    Control Plane template specification.
+    Validates the manifest against backend/schemas/template_metadata_schema.json and the
+    directory contents against what the manifest says the template ships. The required
+    directories and files are NOT one global list — they depend on the template's
+    declared `includes` and `tier`. See the per-kind table in
+    platform/control_plane/README.md ("Adding a new template").
+
+    Output has three buckets, not two: errors, warnings and unchecked. An unchecked
+    requirement is one the template declares nothing to evaluate against; it does not
+    affect `valid` and does not affect the exit code.
 
     TEMPLATE_PATH: Path to template directory to validate
 
@@ -78,10 +85,16 @@ def _output_text(result: ValidationResult, template_path: str, verbose: bool):
     click.echo(f"Validating template: {template_path}")
     click.echo("=" * 60)
 
+    # ASCII markers, not U+2713/U+2717. Those two glyphs crashed this command outright on
+    # a Windows console: stdout there is cp1252, which cannot encode either, so
+    # `click.secho` raised UnicodeEncodeError, the generic `except Exception` caught it and
+    # the CLI exited 2 — "validation failed (exception)" — for templates that were
+    # perfectly valid. A tool whose success path cannot print its success is worse than
+    # one that fails, because the failure is attributed to the template.
     if result.valid:
-        click.secho("✓ Template is valid", fg='green', bold=True)
+        click.secho("PASS: template is valid", fg='green', bold=True)
     else:
-        click.secho("✗ Template has errors", fg='red', bold=True)
+        click.secho("FAIL: template has errors", fg='red', bold=True)
 
     # Show errors
     if result.errors:
@@ -97,22 +110,36 @@ def _output_text(result: ValidationResult, template_path: str, verbose: bool):
         for i, warning in enumerate(result.warnings, 1):
             click.echo(f"  {i}. {warning}")
 
+    # Show unchecked requirements. Printed unconditionally when present, not only under
+    # --verbose: "no errors" and "nothing was checked" must not look the same in a
+    # terminal any more than they do in the API response.
+    if result.unchecked:
+        click.echo()
+        click.secho(f"Unchecked ({len(result.unchecked)}):", fg='cyan', bold=True)
+        for i, item in enumerate(result.unchecked, 1):
+            click.echo(f"  {i}. {item}")
+
     # Summary
     if verbose or not result.valid:
         click.echo()
         click.echo("=" * 60)
-        click.echo(f"Summary: {len(result.errors)} errors, {len(result.warnings)} warnings")
+        click.echo(
+            f"Summary: {len(result.errors)} errors, {len(result.warnings)} warnings, "
+            f"{len(result.unchecked)} unchecked"
+        )
 
 
 def _output_json(result: ValidationResult, template_path: str):
     """Output validation results as JSON"""
     output = {
-        "template_path": str(template_path),
+        "template_path": Path(template_path).as_posix(),
         "valid": result.valid,
         "errors": result.errors,
         "warnings": result.warnings,
+        "unchecked": result.unchecked,
         "error_count": len(result.errors),
-        "warning_count": len(result.warnings)
+        "warning_count": len(result.warnings),
+        "unchecked_count": len(result.unchecked),
     }
     click.echo(json.dumps(output, indent=2))
 

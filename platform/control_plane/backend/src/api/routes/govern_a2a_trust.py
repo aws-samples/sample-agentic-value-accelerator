@@ -5,11 +5,11 @@ ceiling), and GET /policies/{id}/cedar (the bridge to AgentCore enforcement).
 """
 
 import logging
-from typing import List, Optional
+from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from models.govern_a2a_trust import (
@@ -33,33 +33,35 @@ router = APIRouter(prefix="/govern/a2a-trust", tags=["govern-a2a-trust"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_a2a_trust", region_scope.CONTROL_PLANE, prefix="/govern/a2a-trust")
 
-_svc: Optional[GovernA2ATrustService] = None
-
 
 def get_service() -> GovernA2ATrustService:
-    global _svc
-    if _svc is None:
+    def _build() -> GovernA2ATrustService:
         audit = GovernAuditService(table_name=settings.GOVERN_AUDIT_TABLE_NAME, region=settings.AWS_REGION)
-        _svc = GovernA2ATrustService(
+        return GovernA2ATrustService(
             table_name=settings.GOVERN_A2A_TRUST_TABLE_NAME, audit_service=audit, region=settings.AWS_REGION,
         )
-    return _svc
+
+    return aws_clients.process_cached("govern_a2a_trust:get_service", _build)
 
 
 # --- Trust policies ---
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("/policies", response_model=TrustPolicy, status_code=201)
-async def create_policy(req: TrustPolicyCreate, _=Depends(require_role(Role.OPERATOR))):
+def create_policy(req: TrustPolicyCreate, _=Depends(require_role(Role.OPERATOR))):
     return get_service().create_policy(req)
 
 
 @router.get("/policies", response_model=List[TrustPolicy])
-async def list_policies(_=Depends(require_role(Role.VIEWER))):
+def list_policies(_=Depends(require_role(Role.VIEWER))):
     return get_service().list_policies()
 
 
 @router.get("/policies/{policy_id}", response_model=TrustPolicy)
-async def get_policy(policy_id: str, _=Depends(require_role(Role.VIEWER))):
+def get_policy(policy_id: str, _=Depends(require_role(Role.VIEWER))):
     p = get_service().get_policy(policy_id)
     if not p:
         raise HTTPException(status_code=404, detail="Trust policy not found")
@@ -67,7 +69,7 @@ async def get_policy(policy_id: str, _=Depends(require_role(Role.VIEWER))):
 
 
 @router.put("/policies/{policy_id}", response_model=TrustPolicy)
-async def update_policy(policy_id: str, req: TrustPolicyUpdate, _=Depends(require_role(Role.OPERATOR))):
+def update_policy(policy_id: str, req: TrustPolicyUpdate, _=Depends(require_role(Role.OPERATOR))):
     p = get_service().update_policy(policy_id, req)
     if not p:
         raise HTTPException(status_code=404, detail="Trust policy not found")
@@ -75,7 +77,7 @@ async def update_policy(policy_id: str, req: TrustPolicyUpdate, _=Depends(requir
 
 
 @router.delete("/policies/{policy_id}", response_model=TrustPolicy)
-async def delete_policy(policy_id: str, _=Depends(require_role(Role.OPERATOR))):
+def delete_policy(policy_id: str, _=Depends(require_role(Role.OPERATOR))):
     p = get_service().delete_policy(policy_id)
     if not p:
         raise HTTPException(status_code=404, detail="Trust policy not found")
@@ -83,7 +85,7 @@ async def delete_policy(policy_id: str, _=Depends(require_role(Role.OPERATOR))):
 
 
 @router.get("/policies/{policy_id}/cedar")
-async def export_cedar(policy_id: str, _=Depends(require_role(Role.VIEWER))):
+def export_cedar(policy_id: str, _=Depends(require_role(Role.VIEWER))):
     cedar = get_service().export_cedar(policy_id)
     if cedar is None:
         raise HTTPException(status_code=404, detail="Trust policy not found")
@@ -93,17 +95,17 @@ async def export_cedar(policy_id: str, _=Depends(require_role(Role.VIEWER))):
 # --- Agent identities ---
 
 @router.post("/identities", response_model=AgentIdentity, status_code=201)
-async def upsert_identity(req: AgentIdentityCreate, _=Depends(require_role(Role.OPERATOR))):
+def upsert_identity(req: AgentIdentityCreate, _=Depends(require_role(Role.OPERATOR))):
     return get_service().upsert_identity(req)
 
 
 @router.get("/identities", response_model=List[AgentIdentity])
-async def list_identities(_=Depends(require_role(Role.VIEWER))):
+def list_identities(_=Depends(require_role(Role.VIEWER))):
     return get_service().list_identities()
 
 
 # --- The differentiator ---
 
 @router.post("/evaluate", response_model=DelegationDecision)
-async def evaluate(req: DelegationRequest, _=Depends(require_role(Role.OPERATOR))):
+def evaluate(req: DelegationRequest, _=Depends(require_role(Role.OPERATOR))):
     return get_service().evaluate(req)

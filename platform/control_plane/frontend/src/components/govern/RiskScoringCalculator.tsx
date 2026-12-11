@@ -8,6 +8,35 @@
  * 4. Model Complexity (0-25)
  *
  * See riskScoring.ts for full methodology documentation.
+ *
+ * ── WHERE THE SENTENCES LIVE, AFTER THE 2026-11-09 PROSE PASS ──────────────────────────
+ * This surface rendered FOUR paragraphs. All four were RELOCATED, none deleted:
+ *
+ *   the header subtitle          -> `title=` on the `h2`. The three numbered step tabs
+ *                                   beneath it already say what the tool does.
+ *   `selectedBedrockModel
+ *    .description`               -> `title=` on the model-name heading. Every FACT about the
+ *                                   model (context window, max output, model id, modalities)
+ *                                   still renders as its own labelled row.
+ *   `dim.description`            -> `title=` on each dimension's heading. The four scoring
+ *                                   LEVELS keep their labels, points and descriptions: those
+ *                                   are the choices an operator makes, not reference material.
+ *   the acceptance verdict's
+ *   reason                       -> `acceptanceReason`, rendered as the `title=` on two chips
+ *                                   that keep the actionable half visible — both tier names
+ *                                   and, on the failing arm, the required reduction target.
+ *
+ * ── NO BAND BOUNDARY IS RESTATED ON THIS SURFACE, and that was checked rather than assumed.
+ * The live bands are Critical 75-100, High 50-74, Medium 25-49, Low 0-24, and they exist in
+ * exactly one place: `RISK_TIER_CONFIG`'s `minScore` fields in `riskScoring.ts` (75 / 50 /
+ * 25). Not one of the four paragraphs above contained a boundary number, so none could be
+ * reworded or rounded by this pass. Every tier NAME on this surface is interpolated from
+ * `getRiskTierFromScore`, and the Medium-or-Low requirement on the failing arm is the one
+ * `isResidualRiskAcceptable` actually applies — never a hand-typed copy of either.
+ *
+ * Nothing here claimed the above-a-write-control exception: this component performs no write
+ * and spends no money. It imports no API client at all — it is a pure local calculator over
+ * `riskScoring.ts`, so there is no act for a caveat to sit above.
  */
 
 import { useState, useMemo } from 'react';
@@ -29,6 +58,13 @@ interface Props {
   isOpen: boolean;
   onClose: () => void;
 }
+
+/**
+ * The house chip. A sentence relocated off this surface lands in the `title=` of one of
+ * these, which keeps the actionable half on screen and the full wording one hover away —
+ * the same shape `drift/ModelDriftPanel.tsx` and `dossier/ModelList.tsx` use.
+ */
+const CHIP = 'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]';
 
 interface Control {
   name: string;
@@ -311,6 +347,16 @@ export default function RiskScoringCalculator({ isOpen, onClose }: Props) {
   const residualConfig = getRiskTierConfig(residualScore);
 
   const isAcceptable = isResidualRiskAcceptable(inherentTier, residualTier);
+  /**
+   * The acceptance verdict's REASON, kept verbatim as it read when it was a paragraph above
+   * the Risk Summary. It is now the `title=` on the chip that carries the actionable half,
+   * so the exact wording survives and the tier names are never restated by hand — both come
+   * from `getRiskTierFromScore`, and the Medium-or-Low requirement is the one
+   * `isResidualRiskAcceptable` actually applies.
+   */
+  const acceptanceReason = isAcceptable
+    ? `Residual risk of ${residualTier} meets acceptance criteria for ${inherentTier} inherent risk.`
+    : `${inherentTier} inherent risk requires reduction to Medium or Low. Current residual: ${residualTier}.`;
   const totalMitigation = controls.filter(c => c.active).reduce((sum, c) => sum + c.mitigation, 0);
   const reductionPct = inherentScore > 0 ? Math.round(((inherentScore - residualScore) / inherentScore) * 100) : 0;
 
@@ -330,8 +376,14 @@ export default function RiskScoringCalculator({ isOpen, onClose }: Props) {
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-gradient-to-r from-violet-50 to-purple-50">
           <div>
-            <h2 className="text-xl font-semibold text-slate-900">Risk Scoring Calculator</h2>
-            <p className="text-sm text-slate-500">Score a new model using the 4-dimension risk framework</p>
+            {/* The subtitle qualifies the title, and the three numbered step tabs below it
+                already say what the tool does, so it is a `title=`. */}
+            <h2
+              className="text-xl font-semibold text-slate-900 cursor-help"
+              title="Score a new model using the 4-dimension risk framework."
+            >
+              Risk Scoring Calculator
+            </h2>
           </div>
           <button onClick={onClose} className="p-2 hover:bg-slate-100 rounded-lg transition-colors" aria-label="Close">
             <svg className="w-5 h-5 text-slate-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -419,7 +471,16 @@ export default function RiskScoringCalculator({ isOpen, onClose }: Props) {
                       </div>
                       <div>
                         <div className="flex items-center gap-2">
-                          <h3 className="text-lg font-semibold text-slate-900">{selectedBedrockModel.name}</h3>
+                          {/* The model's blurb qualifies the model this card names, so it is
+                              the heading's `title=`. Every FACT about the model — context
+                              window, max output, model id, modalities — still renders below
+                              as its own labelled row. */}
+                          <h3
+                            className="text-lg font-semibold text-slate-900 cursor-help"
+                            title={selectedBedrockModel.description}
+                          >
+                            {selectedBedrockModel.name}
+                          </h3>
                           <span className={`text-[10px] px-2 py-0.5 rounded font-medium ${
                             selectedBedrockModel.provider === 'Anthropic'
                               ? 'bg-orange-100 text-orange-700'
@@ -428,7 +489,6 @@ export default function RiskScoringCalculator({ isOpen, onClose }: Props) {
                             {selectedBedrockModel.provider}
                           </span>
                         </div>
-                        <p className="text-sm text-slate-600 mt-1">{selectedBedrockModel.description}</p>
                         <div className="flex flex-wrap gap-3 mt-3">
                           <div className="text-xs">
                             <span className="text-slate-500">Context:</span>{' '}
@@ -484,8 +544,16 @@ export default function RiskScoringCalculator({ isOpen, onClose }: Props) {
                   <div key={dim.id} className="bg-white rounded-xl border border-slate-200 p-4">
                     <div className="flex items-start justify-between mb-3">
                       <div>
-                        <h4 className="text-sm font-semibold text-slate-900">{dim.name}</h4>
-                        <p className="text-xs text-slate-500 mt-0.5">{dim.description}</p>
+                        {/* The dimension's definition qualifies the dimension it names, so
+                            it is the heading's `title=`. The four scoring LEVELS below keep
+                            their own labels, points and descriptions — those are the choices
+                            an operator makes, not reference material. */}
+                        <h4
+                          className="text-sm font-semibold text-slate-900 cursor-help"
+                          title={dim.description}
+                        >
+                          {dim.name}
+                        </h4>
                       </div>
                       <span className="text-lg font-bold text-violet-600">
                         {dimensionScores[dim.id] ?? '—'}/{dim.maxPoints}
@@ -694,11 +762,37 @@ export default function RiskScoringCalculator({ isOpen, onClose }: Props) {
                     <h3 className={`text-xl font-bold ${isAcceptable ? 'text-emerald-800' : 'text-rose-800'}`}>
                       {modelName || 'Model'}: {isAcceptable ? 'Risk Acceptable for Deployment' : 'Risk NOT Acceptable'}
                     </h3>
-                    <p className={`text-sm ${isAcceptable ? 'text-emerald-700' : 'text-rose-700'}`}>
-                      {isAcceptable
-                        ? `Residual risk of ${residualTier} meets acceptance criteria for ${inherentTier} inherent risk.`
-                        : `${inherentTier} inherent risk requires reduction to Medium or Low. Current residual: ${residualTier}.`}
-                    </p>
+                    {/* THE VERDICT'S REASON STAYS ON SCREEN, as chips rather than a
+                        sentence. Both tier names and — on the failing arm — the required
+                        reduction target are the actionable content, so they are visible;
+                        `acceptanceReason` carries the full original wording on hover. Both
+                        tiers also render in the Risk Summary card below, each beside its
+                        score. No band boundary is restated here: every tier name comes from
+                        `getRiskTierFromScore`. */}
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                      <span
+                        className={`${CHIP} cursor-help ${
+                          isAcceptable
+                            ? 'bg-emerald-100 text-emerald-800 border-emerald-300/70'
+                            : 'bg-rose-100 text-rose-800 border-rose-300/70'
+                        }`}
+                        title={acceptanceReason}
+                      >
+                        {isAcceptable
+                          ? `residual ${residualTier} meets acceptance criteria`
+                          : 'requires reduction to Medium or Low'}
+                      </span>
+                      <span
+                        className={`${CHIP} cursor-help bg-white/70 ${
+                          isAcceptable
+                            ? 'text-emerald-700 border-emerald-300/70'
+                            : 'text-rose-700 border-rose-300/70'
+                        }`}
+                        title={acceptanceReason}
+                      >
+                        inherent {inherentTier} · residual {residualTier}
+                      </span>
+                    </div>
                   </div>
                 </div>
               </div>

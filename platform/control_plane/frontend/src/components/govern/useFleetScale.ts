@@ -17,6 +17,7 @@ import type { AgentScopeLevel } from './autonomyLadder';
 import {
   governFleetApi,
   type FleetSummaryResponse,
+  type FleetSegmentRow,
   type FleetSegmentsResponse,
   type FleetExceptionsResponse,
   type FleetInventoryResponse,
@@ -32,47 +33,116 @@ import {
   inventoryBy,
   type InventoryRow,
 } from './fleetScaleData';
+import { isOwnerUnmeasured } from './agentRegistryProvenance';
+
+/**
+ * Is this registry row's governance metadata INVENTED BY A MAPPER rather than recorded?
+ *
+ * `useAgentRegistry`'s live mappers stamp a constant onto every row they build:
+ * `scopeLevel: 3`, `securityClassification: 'confidential'`, `approvalState: 'approved'`,
+ * `incidents: {count90d: 0, openCount: 0}`, `guardrailId: undefined`,
+ * `rateLimit: {rpm: 100, tpm: 50000}`. Neither `ListAgents` nor `ListAgentRuntimes`
+ * publishes any of them — see the long comments on `discoveredAgentToAgent`.
+ *
+ * So every one of those fields is UNMEASURED for a mapper-built row, and this file used
+ * to read all of them as data: it derived an environment, a risk score and a
+ * `'compliant'` governance verdict from constants and handed them to `summarize` and
+ * `segmentBy` under a Live badge. Three of the four values were the same for every agent
+ * in the account, by construction.
+ *
+ * The prefixes are the mappers' own, assigned in `useAgentRegistry`:
+ *   `live-`     AWS-discovered agent or an AVA deployment
+ *   `frontier-` AWS Frontier catalog entry (no runtime)
+ *   `build-`    Build-module definition (no runtime)
+ * Seeded `AGENT_REGISTRY` / `EXTERNAL_AGENTS` rows carry no prefix, and for those the
+ * declared values ARE the data — the registry entry is where they were recorded.
+ */
+export function hasMapperInventedGovernance(agent: Pick<AgentRegistryEntry, 'id'>): boolean {
+  return /^(live-|frontier-|build-)/.test(agent.id);
+}
 
 /**
  * Convert an AgentRegistryEntry to a ScaleAgent for aggregation.
  * ScaleAgent is the minimal shape needed by the scale-view aggregation functions.
+ *
+ * EVERY UNMEASURED FIELD ARRIVES AS `null`. `ScaleAgent` was widened to allow that
+ * precisely so this mapper could say so; before, it filled each one with the most
+ * reassuring available value.
  */
 function toScaleAgent(agent: AgentRegistryEntry): ScaleAgent {
-  const governanceStatus: GovernanceStatus = agent.governanceStatus ?? deriveGovernanceStatus(agent);
-  const riskScore = agent.riskScore ?? deriveRiskScore(agent);
+  const invented = hasMapperInventedGovernance(agent);
+  const governanceStatus: GovernanceStatus =
+    agent.governanceStatus ?? deriveGovernanceStatus(agent, invented);
+  // `?? derive` keeps a DECLARED score (the seeded rows carry one); for a mapper row
+  // there is nothing to derive from, so it is null and the risk tile reads "not
+  // determined" instead of putting every agent in the same band.
+  const riskScore = agent.riskScore ?? deriveRiskScore(agent, invented);
 
   return {
     id: agent.id,
     name: agent.name,
-    businessUnit: agent.owner,
-    environment: statusToEnvironment(agent.status),
+    // A placeholder owner is not a business unit. `'AWS Account'`, `'Build Module'` and
+    // `'AWS Frontier Agents'` were segment KEYS on the compliance heatmap, so the rows
+    // read as measured organisational units. null groups them under 'not determined'.
+    businessUnit: isOwnerUnmeasured(agent.owner) ? null : agent.owner,
+    environment: statusToEnvironment(agent.status, invented),
     provider: agent.provider ?? 'aws',
-    scopeLevel: agent.scopeLevel,
-    status: agent.status,
+    scopeLevel: invented ? null : agent.scopeLevel,
+    status: invented ? null : agent.status,
     governanceStatus,
     riskScore,
-    openIncidents: agent.incidents.openCount,
-    hasPolicy: !!agent.guardrailId,
+    // The live mappers hardcode `openCount: 0`, so a 0 from one of them means "not
+    // measured", not "no open incidents". The measured per-agent count lives on
+    // `/govern/fleet/exceptions` and reaches this view through `toClientQueue`.
+    openIncidents: invented ? null : agent.incidents.openCount,
+    // `!!agent.guardrailId` turned "the mapper never set one" into a measured
+    // `false`, i.e. a confirmed missing policy — a finding manufactured from an
+    // unread field, and `attentionScore` charges 20 points for exactly that.
+    hasPolicy: agent.guardrailId ? true : (invented ? null : false),
     model: agent.model,
   };
 }
 
-function statusToEnvironment(status: AgentRegistryEntry['status']): 'prod' | 'pilot' | 'dev' {
+function statusToEnvironment(
+  status: AgentRegistryEntry['status'],
+  invented: boolean,
+): 'prod' | 'pilot' | 'dev' | null {
+  // null, not 'dev'. The default arm labelled an agent with no environment signal a DEV
+  // agent, which is the single most reassuring thing you can say about an ungoverned
+  // runtime — `toClientQueue` already fixed the identical ternary on the server path and
+  // documents it there. For a mapper row `status` is itself derived from the AWS
+  // deployment status, which is not an environment.
+  if (invented) return null;
   switch (status) {
     case 'production': return 'prod';
     case 'pilot': return 'pilot';
-    default: return 'dev';
+    case 'development': return 'dev';
+    default: return null;
   }
 }
 
-function deriveGovernanceStatus(agent: AgentRegistryEntry): GovernanceStatus {
+function deriveGovernanceStatus(
+  agent: AgentRegistryEntry,
+  invented: boolean,
+): GovernanceStatus {
+  // 'unknown', not 'compliant'. Every input below is a mapper constant on a live row, so
+  // the fall-through declared each of the account's discovered agents GOVERNANCE
+  // COMPLIANT — and `needsAttention` reads `!== 'compliant'`, so it also kept them out of
+  // the attention queue. The backend's `_derive_governance_status` reaches the same
+  // verdict for the same reason and names the five attributes a real `compliant`
+  // requires.
+  if (invented) return 'unknown';
   if (agent.approvalState === 'pending') return 'review_needed';
   if (agent.incidents.openCount > 0) return 'review_needed';
   if (!agent.guardrailId && agent.scopeLevel >= 3) return 'review_needed';
   return 'compliant';
 }
 
-function deriveRiskScore(agent: AgentRegistryEntry): number {
+function deriveRiskScore(agent: AgentRegistryEntry, invented: boolean): number | null {
+  // null, not a number. All five terms are mapper constants on a live row, so this
+  // returned an identical score for every agent in the account — and 0 is the lowest
+  // risk band, so even the honest-looking floor read as a clean bill of health.
+  if (invented) return null;
   let score = 0;
   score += (agent.scopeLevel - 1) * 16;
   score += agent.status === 'production' ? 18 : agent.status === 'pilot' ? 8 : 0;
@@ -200,45 +270,106 @@ function toClientSummary(r: FleetSummaryResponse): FleetSummary {
     },
     risk: { critical: s.risk.critical, high: s.risk.high, medium: s.risk.medium, low: s.risk.low },
     scope: { 1: s.scope['1'], 2: s.scope['2'], 3: s.scope['3'], 4: s.scope['4'] },
+    // Forwarded, never coalesced. These nulls are the server stating that the attribute
+    // has no AWS source on this estate; `?? 0` here would turn "nobody could check" back
+    // into "no unprotected agents, no prod full-agency exposure, 0% compliant".
+    riskNotDetermined: s.risk.not_determined,
+    scopeNotDetermined: s.scope.not_determined,
     prodFullAgency: s.prod_full_agency,
     openIncidents: s.open_incidents,
     unprotected: s.unprotected,
+    policyUnmeasured: s.policy_unmeasured,
+    publicNetwork: s.public_network,
+    inInventory: s.in_inventory,
+    notInInventory: s.not_in_inventory,
+    danglingUseCaseRefs: s.dangling_use_case_refs,
+    // Forwarded, not derived. `inventoryMeasured` must come from the server rather than
+    // be recomputed as `total - inventoryUnreadable` here: that subtraction is only
+    // correct while the four buckets partition the fleet, which is the server's
+    // invariant to assert, not this mapper's to assume.
+    inventoryUnreadable: s.inventory_unreadable,
+    inventoryMeasured: s.inventory_measured,
+    inventoryMethod: s.inventory_method,
+    useCaseResolutionMeasured: s.use_case_resolution_measured,
+    ownerless: s.ownerless,
     needsAttention: s.needs_attention,
     monthlyCostEstimate: 0,
     pctCompliant: s.pct_compliant,
   };
 }
 
-/** Map the server segments response to client-side SegmentRow[]. */
-function toClientSegments(r: FleetSegmentsResponse): SegmentRow[] {
-  return r.segments.map((s): SegmentRow => ({
+/**
+ * The segment row AS THE BACKEND NOW PUBLISHES IT.
+ *
+ * `client.ts`'s `FleetSegmentRow` still declares `pct_compliant: number` and carries no
+ * `unknown`, which is stale: `models/govern_fleet.SegmentRow` makes the first
+ * `Optional[int]` (None when no agent's governance could be determined) and adds the
+ * second as the fourth governance bucket. Widened locally rather than silently coerced,
+ * so the null arrives as a null instead of being read as a measured 0% — see
+ * `outside_file_edits_needed` for the one-line `client.ts` correction this stands in for.
+ */
+type ServerSegmentRow = Omit<FleetSegmentRow, 'pct_compliant'> & {
+  pct_compliant?: number | null;
+  unknown?: number;
+};
+
+/**
+ * Map the server segments response to client-side SegmentRow[].
+ *
+ * EXPORTED so the null-forwarding can be value-asserted. `tsc` cannot catch a `?? 0`,
+ * and a `?? 0` on `pct_compliant` is exactly the defect: it would turn the server's
+ * "no agent in this segment could be assessed" back into a measured 0% in a red cell.
+ */
+export function toClientSegments(r: FleetSegmentsResponse): SegmentRow[] {
+  return (r.segments as readonly ServerSegmentRow[]).map((s): SegmentRow => ({
     key: s.key,
     total: s.total,
     compliant: s.compliant,
     reviewNeeded: s.review_needed,
     blocked: s.blocked,
+    // `?? derived`, never `?? 0`: a backend that predates the field has not told us the
+    // segment is fully determined, and 0 unknown is a strong claim. The subtraction is
+    // only valid because the server asserts the four buckets partition the row.
+    unknown: s.unknown ?? Math.max(0, s.total - s.compliant - s.review_needed - s.blocked),
     critical: s.critical,
     high: s.high,
-    pctCompliant: s.pct_compliant,
+    // Forwarded, never coalesced. `?? 0` here would turn the server's "no agent in this
+    // segment could be assessed" back into a measured 0% in a red heatmap cell.
+    pctCompliant: s.pct_compliant ?? null,
   }));
 }
 
-/** Map the server exception queue to client-side ScaleAgent[]. */
-function toClientQueue(r: FleetExceptionsResponse): ScaleAgent[] {
+/** Map the server exception queue to client-side ScaleAgent[]. EXPORTED for the gate. */
+export function toClientQueue(r: FleetExceptionsResponse): ScaleAgent[] {
   return r.queue.map((e): ScaleAgent => ({
     id: e.id,
     name: e.name,
     businessUnit: e.business_unit,
     environment: e.environment,
     provider: e.provider as AgentProvider,
-    scopeLevel: e.scope_level as AgentScopeLevel,
-    status: e.environment === 'prod' ? 'production' : e.environment === 'pilot' ? 'pilot' : 'development',
+    scopeLevel: e.scope_level as AgentScopeLevel | null,
+    // 'unknown' when the environment is unmeasured. The old ternary chain ended in
+    // 'development', so an agent with no environment tag was labelled a dev agent — the
+    // single most reassuring thing you can say about an ungoverned runtime.
+    status: e.environment === 'prod' ? 'production'
+      : e.environment === 'pilot' ? 'pilot'
+      : e.environment === 'dev' ? 'development'
+      : null,
     governanceStatus: e.governance_status as GovernanceStatus,
     riskScore: e.risk_score,
     openIncidents: e.open_incidents,
     hasPolicy: e.has_policy,
+    networkMode: e.network_mode ?? null,
     // The exceptions endpoint does not carry model; it is unused in the queue view.
     model: '',
+    // FORWARDED, not dropped. The backend's nine-arm reason list was published, declared
+    // on `FleetExceptionAgent`, and thrown away here — so the view re-derived a shorter
+    // one from the same row and lost every arm that depends on server-only state
+    // (dangling use-case refs, the seeded-incident disclosure, scope/env combinations).
+    // Produced and not consumed, which is the identical defect the backend comment on
+    // these fields describes one level up.
+    reasons: e.reasons,
+    producer: 'server',
   }));
 }
 

@@ -67,6 +67,20 @@ resource "aws_wafv2_web_acl" "bot_control" {
       managed_rule_group_statement {
         vendor_name = "AWS"
         name        = "AWSManagedRulesCommonRuleSet"
+
+        # SizeRestrictions_BODY blocks any request body > 8 KB by default.
+        # AVA's App Factory wizard posts a free-form submission that
+        # routinely exceeds 8 KB (user prompts, UI spec, workflow
+        # description), which CloudFront was returning as a generic 403
+        # HTML page — the browser surfaced it as "Network Error". Downgrade
+        # that one sub-rule to COUNT so large JSON bodies pass while the
+        # rest of the common rule set still enforces.
+        rule_action_override {
+          name = "SizeRestrictions_BODY"
+          action_to_use {
+            count {}
+          }
+        }
       }
     }
 

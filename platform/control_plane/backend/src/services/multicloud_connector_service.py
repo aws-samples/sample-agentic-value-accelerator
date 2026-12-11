@@ -5,9 +5,11 @@ Provides unified access to:
 - Azure AI Foundry for agent inventory
 - GCP BigQuery billing export for spend data
 - GCP Vertex AI for agent inventory
-- ServiceNow AI Agent Studio for agent inventory
+- ServiceNow AI Agent Studio for agent inventory, plus the `incident` and
+  `change_request` tables for the AI Ops incident and change feeds
 - Salesforce Agentforce for agent inventory
 - Microsoft Copilot Studio (Power Platform) for agent inventory
+- Pega Infinity (Constellation DX API) for agent inventory
 
 Credentials stored in AWS Secrets Manager:
 - ava/connectors/azure: {tenant_id, client_id, client_secret, subscription_id}
@@ -15,6 +17,8 @@ Credentials stored in AWS Secrets Manager:
 - ava/connectors/servicenow: {instance_url, client_id, client_secret}
 - ava/connectors/salesforce: {client_id, client_secret, login_url}
 - ava/connectors/copilot-studio: {tenant_id, client_id, client_secret, environment_id}
+- ava/connectors/pega: {instance_url, client_id, client_secret, token_path?, dx_api_path?,
+  agent_data_view?, monthly_license_cost?}
 
 Each connector degrades gracefully: returns live=False with explanatory note
 when credentials are missing or APIs fail.
@@ -40,6 +44,17 @@ from pydantic import BaseModel, Field
 
 from core import safe_fetch
 from core.safe_fetch import SafeFetchError
+from core import aws_clients
+# The ServiceNow incident and change reads return the SAME row types the Operations
+# store already serves, so nothing downstream needs a new shape. See
+# ServiceNowConnector.get_incidents for why that constraint drove the field mapping.
+from models.govern_operations import (
+    ChangeRecord,
+    ChangeStatus,
+    Incident,
+    IncidentSeverity,
+    IncidentStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +66,7 @@ GCP_SECRET_NAME = "ava/connectors/gcp"
 SERVICENOW_SECRET_NAME = "ava/connectors/servicenow"
 SALESFORCE_SECRET_NAME = "ava/connectors/salesforce"
 COPILOT_STUDIO_SECRET_NAME = "ava/connectors/copilot-studio"
+PEGA_SECRET_NAME = "ava/connectors/pega"
 
 # safe_fetch reasons that describe a network condition rather than a verdict on the URL,
 # so they feed the transient cool-off. Everything else ("blocked_scheme",
@@ -431,6 +447,39 @@ class MultiCloudAgentInventory(BaseModel):
     note: Optional[str] = None
 
 
+class MultiCloudIncidentFeed(BaseModel):
+    """Incidents read from a SaaS ITSM provider.
+
+    `incidents` carries the Operations store's own `Incident` rows rather than a
+    provider-shaped type, so a caller can concatenate this feed with
+    IncidentsListResponse.incidents and no consumer needs a second row type. The
+    provenance triple is per-feed and is never inferred from `len(incidents)`: a
+    connected instance with nothing open in the window is live=True with a note saying
+    the zero was measured. See ServiceNowConnector.get_incidents.
+    """
+    provider: str
+    incidents: List[Incident] = Field(default_factory=list)
+    total: int = 0
+    window_days: int = 0
+    live: bool
+    source: str
+    note: Optional[str] = None
+
+
+class MultiCloudChangeFeed(BaseModel):
+    """Change requests read from a SaaS ITSM provider.
+
+    Same contract as MultiCloudIncidentFeed, carrying the store's `ChangeRecord` rows.
+    """
+    provider: str
+    changes: List[ChangeRecord] = Field(default_factory=list)
+    total: int = 0
+    window_days: int = 0
+    live: bool
+    source: str
+    note: Optional[str] = None
+
+
 class ConnectorStatus(BaseModel):
     """Status of a multi-cloud connector.
 
@@ -464,11 +513,233 @@ class TestConnectionResult(BaseModel):
     tested_at: str
 
 
+class ConnectorCensus(BaseModel):
+    """How many providers are in each measured state. Counted, never ORed.
+
+    This exists because `live=any(c.connected ...)` on the envelope below was wrong in the
+    way this codebase keeps finding: six independent providers were reduced to one boolean,
+    so a single working connector badged the whole multi-cloud surface live and five
+    unmeasured or rejected ones disappeared into the OR. A badge counts its sources.
+
+    Six of these eight fields PARTITION the fleet - every provider lands in exactly one of
+    them, in this order, and they sum to `total`:
+
+      connected     the provider answered and returned data (for GCP, see the caveat in
+                    `connector_fleet_provenance`)
+      unconfigured  no usable credentials are stored, so nothing was sent
+      rejected      credentials are stored and the provider refused them
+      unavailable   credentials are stored and the provider could not be reached, or
+                    answered 429/5xx
+      incomplete    required credential fields are absent, or a stored value was refused
+                    before anything was sent
+      unmeasured    credentials are stored and no verdict has been reached - "we have not
+                    looked", which is never the same fact as "nothing is there"
+
+    `configured` is deliberately NOT part of that partition. It answers a different question
+    - were the required fields present, which is measurable without touching the provider -
+    and so it overlaps every failure bucket above: the measured state of this account is 2
+    configured, 0 connected. `total` is the number of providers this platform knows how to
+    talk to, which is the denominator every one of these counts is against.
+    """
+    total: int
+    configured: int
+    connected: int
+    unconfigured: int
+    rejected: int
+    unavailable: int
+    incomplete: int
+    unmeasured: int
+
+
 class MultiCloudConnectorsResponse(BaseModel):
-    """Status of all multi-cloud connectors."""
+    """Status of all multi-cloud connectors.
+
+    `live` is true only when at least one provider actually returned data, and it is not the
+    whole answer: `counts` and `note` carry the split, because "1 of 6 connected" and "6 of 6
+    connected" are the same boolean and very different facts. See
+    `connector_fleet_provenance`.
+    """
     connectors: List[ConnectorStatus] = Field(default_factory=list)
     live: bool
     source: str = "multicloud-connectors"
+    counts: ConnectorCensus
+    note: str
+
+
+def connector_fleet_provenance(
+    connectors: List[ConnectorStatus],
+) -> Tuple[ConnectorCensus, bool, str]:
+    """Report (counts, live, note) for a set of connectors without collapsing them.
+
+    Deliberately the same shape as `GovernOperationsService._store_provenance`: one place
+    that turns several measured outcomes into a triple, rather than provenance logic
+    hand-rolled per call site. The defect here is the multi-provider twin of the one that
+    motivated that helper - there, `live = len(items) > 0` folded four store outcomes into
+    two; here, `live = any(c.connected)` folded six providers into one bit.
+
+    `live` is `connected >= 1`, which is the honest floor for "this envelope carries measured
+    provider data": with zero providers answering, nothing in the payload came from a
+    provider. It is NOT a claim about the other five, which is what the counts and the note
+    are for - a caller that badges on `live` alone is still overstating the surface, so both
+    are returned together rather than left for the caller to derive.
+
+    The note states the split in words so an operator can tell a credential problem from an
+    unconfigured one WITHOUT reading six per-connector details - the distinction the
+    per-provider notes already make correctly, aggregated rather than replaced. Providers are
+    named per bucket, in the order they were probed, because "2 configured but rejected" does
+    not say which two.
+
+    One caveat is stated here and not hidden: for GCP, `connected` means the service account
+    key loaded locally (see `GCPConnector.is_connected`) - no request reached Google. That is
+    weaker than the other five, where a token was actually issued. It is not silently folded
+    in: when GCP is the reason this returns live, the note says the key loaded rather than
+    that the provider answered.
+    """
+    def names(bucket: List[ConnectorStatus]) -> str:
+        return ", ".join(c.provider for c in bucket)
+
+    connected: List[ConnectorStatus] = []
+    unconfigured: List[ConnectorStatus] = []
+    rejected: List[ConnectorStatus] = []
+    unavailable: List[ConnectorStatus] = []
+    incomplete: List[ConnectorStatus] = []
+    unmeasured: List[ConnectorStatus] = []
+
+    for c in connectors:
+        # Ordered so the buckets partition rather than overlap. `connected` is tested first
+        # on purpose: a connector can hold a usable token while a non-auth field is missing
+        # (Azure needs subscription_id for its queries but not for its token), and a provider
+        # that answered is connected whatever else is absent.
+        if c.connected:
+            connected.append(c)
+        elif not c.configured:
+            unconfigured.append(c)
+        elif c.auth_state == "rejected":
+            rejected.append(c)
+        elif c.auth_state == "unavailable":
+            unavailable.append(c)
+        elif c.auth_state == "incomplete":
+            incomplete.append(c)
+        else:
+            unmeasured.append(c)
+
+    census = ConnectorCensus(
+        total=len(connectors),
+        configured=sum(1 for c in connectors if c.configured),
+        connected=len(connected),
+        unconfigured=len(unconfigured),
+        rejected=len(rejected),
+        unavailable=len(unavailable),
+        incomplete=len(incomplete),
+        unmeasured=len(unmeasured),
+    )
+
+    if not connectors:
+        # Not reachable from get_connector_status, which builds a fixed six. Answered anyway
+        # rather than dividing by a zero denominator and calling the result live.
+        return census, False, "No multi-cloud providers are defined, so nothing was measured."
+
+    clauses: List[str] = []
+    if rejected:
+        clauses.append(
+            f"{len(rejected)} configured with credentials the provider rejected "
+            f"({names(rejected)})"
+        )
+    if incomplete:
+        clauses.append(
+            f"{len(incomplete)} configured but with credentials this platform could not use "
+            f"as stored, so nothing was sent ({names(incomplete)})"
+        )
+    if unavailable:
+        clauses.append(
+            f"{len(unavailable)} configured but unreachable right now, retried automatically "
+            f"({names(unavailable)})"
+        )
+    if unmeasured:
+        clauses.append(
+            f"{len(unmeasured)} configured with no authentication measured yet "
+            f"({names(unmeasured)})"
+        )
+    if unconfigured:
+        clauses.append(f"{len(unconfigured)} not configured ({names(unconfigured)})")
+
+    note = f"{len(connected)} of {len(connectors)} multi-cloud providers returned data"
+    if connected:
+        note += f" ({names(connected)})"
+        if any(c.provider == "gcp" for c in connected):
+            # The one connector whose "connected" was measured locally. Left unsaid, this
+            # envelope would report a service account key that parses as a provider that
+            # answered.
+            note += (
+                " - for gcp that means the service account key loaded, which is measured "
+                "locally and is not a response from Google"
+            )
+    note += ". " if clauses else "."
+    if clauses:
+        note += "; ".join(clauses) + "."
+    return census, len(connected) >= 1, note
+
+
+def connector_status(
+    connector: "_SecretsBackedConnector",
+    *,
+    provider: str,
+    label: str,
+    source: str,
+    connected_detail: str,
+    config_hint: str,
+    unmeasured_detail: str = "Credentials present, but no successful authentication has been measured yet.",
+) -> ConnectorStatus:
+    """Build one ConnectorStatus, calling each probe exactly once.
+
+    Module-level rather than a method because it uses no service state, and because
+    connectors that are deliberately NOT part of the multi-cloud census need the same
+    three-state provenance wording - govern_pagerduty_service is the first. A second copy
+    of these branches would drift, and the branch wording is the whole point of them.
+
+    is_connected() drives a real token exchange for the OAuth connectors. An earlier
+    version of get_connector_status called it twice per connector - once for the
+    `connected` field and again inside the ternary that produced `detail` - so every poll
+    of GET /multicloud/status sent two token requests per connector, not one. That is why a
+    dashboard polling three times in fifteen minutes produced six warnings rather than
+    three.
+
+    The `detail` text below is also why this helper exists: the old string said
+    "Configured — authentication pending." for a connector whose credentials had already
+    been measured as rejected. "Pending" claims no verdict has been reached yet, which was
+    untrue and unmeasured. Each branch here now reports only what was actually observed.
+    """
+    configured = connector.is_configured()
+    connected = connector.is_connected()
+    state = connector.auth_state()
+    reason = connector.auth_detail()
+    suffix = f" ({reason})" if reason else ""
+
+    if connected:
+        detail = connected_detail
+    elif not configured:
+        detail = f"Not configured. {config_hint}"
+    elif state == "rejected":
+        detail = (f"Credentials present but rejected by the provider{suffix}. "
+                  f"Update them in Settings > Connectors.")
+    elif state == "unavailable":
+        detail = (f"Credentials present; the provider could not be reached{suffix}. "
+                  f"Retrying automatically.")
+    elif state == "incomplete":
+        detail = f"Credentials incomplete{suffix}. Re-save them in Settings > Connectors."
+    else:
+        detail = unmeasured_detail
+
+    return ConnectorStatus(
+        provider=provider,
+        label=label,
+        connected=connected,
+        configured=configured,
+        source=source,
+        detail=detail,
+        auth_state=state,
+        auth_detail=reason,
+    )
 
 
 class ConnectorWriteResult(NamedTuple):
@@ -499,7 +770,7 @@ class ConnectorWriteResult(NamedTuple):
 def _get_secret(secret_name: str, region: str = "us-east-1") -> Optional[Dict[str, Any]]:
     """Retrieve a secret from AWS Secrets Manager."""
     try:
-        client = boto3.client("secretsmanager", region_name=region)
+        client = aws_clients.client("secretsmanager", region)
         response = client.get_secret_value(SecretId=secret_name)
         secret_string = response.get("SecretString")
         if secret_string:
@@ -518,7 +789,7 @@ def _get_secret(secret_name: str, region: str = "us-east-1") -> Optional[Dict[st
 def _save_secret(secret_name: str, secret_data: Dict[str, Any], region: str = "us-east-1") -> bool:
     """Save a secret to AWS Secrets Manager."""
     try:
-        client = boto3.client("secretsmanager", region_name=region)
+        client = aws_clients.client("secretsmanager", region)
         secret_string = json.dumps(secret_data)
 
         try:
@@ -1743,11 +2014,215 @@ class GCPConnector(_SecretsBackedConnector):
 
 # ─── ServiceNow Connector ──────────────────────────────────────────────────────
 
+# One page, hard cap. The Table API pages with sysparm_offset, but an offset walk over a
+# customer's incident table is an unbounded read against a production ITSM instance, so
+# this reads the newest page and DISCLOSES the floor instead of walking. Same choice, and
+# the same disclosure, as the Pega agent read.
+_SERVICENOW_PAGE_SIZE = 100
+
+# The window a caller may ask for, in days. Clamped rather than validated-and-rejected:
+# every call site is internal and a silly number is a bug in the caller, not an operator
+# error worth surfacing. The clamp is also the injection guard - `days` is interpolated
+# into sysparm_query, and int() admits no encoded-query metacharacter.
+_SERVICENOW_MIN_WINDOW_DAYS = 1
+_SERVICENOW_MAX_WINDOW_DAYS = 365
+_SERVICENOW_DEFAULT_WINDOW_DAYS = 30
+
+# Columns requested explicitly, which is data minimisation and not just payload size.
+# Deliberately ABSENT: `work_notes`, `comments`, `close_notes`, `caller_id`. Those carry
+# free-text customer narrative and the caller's identity, this connector has no mask_*
+# helper in its path, and nothing in AI Ops renders them. `assigned_to` and `opened_by`
+# ARE requested because `Incident.owner` / `created_by` exist and are rendered.
+_SERVICENOW_INCIDENT_FIELDS = (
+    "sys_id,number,short_description,description,state,priority,severity,impact,urgency,"
+    "opened_at,sys_created_on,sys_updated_on,resolved_at,closed_at,assigned_to,opened_by,"
+    "business_service,cmdb_ci,category"
+)
+_SERVICENOW_CHANGE_FIELDS = (
+    "sys_id,number,short_description,description,type,category,state,approval,risk,impact,"
+    "opened_at,sys_created_on,sys_updated_on,start_date,end_date,work_start,work_end,"
+    "closed_at,requested_by,assigned_to,business_service,cmdb_ci,close_code"
+)
+
+# incident.state -> IncidentStatus. Numeric codes, not display labels: the codes are stable
+# and language-independent, the labels are neither (an instance can rename them and a
+# non-English session returns them translated).
+#
+# Only two ServiceNow states have an exact AVA counterpart. Every other non-terminal state
+# maps to OPEN, which is the least-claiming value in the enum - "On Hold" is NOT
+# `monitoring`, which asserts someone is watching a fix land. And `8 Canceled` maps to
+# RESOLVED because RESOLVED is the only terminal value IncidentStatus has; a cancelled
+# incident reported as `open` would sit in an open-incident count forever. Both losses are
+# recovered without a new type: the raw ServiceNow state is preserved in `tags`.
+_SERVICENOW_INCIDENT_STATUS = {
+    "1": IncidentStatus.OPEN,           # New
+    "2": IncidentStatus.INVESTIGATING,  # In Progress
+    "3": IncidentStatus.OPEN,           # On Hold
+    "6": IncidentStatus.RESOLVED,       # Resolved
+    "7": IncidentStatus.RESOLVED,       # Closed
+    "8": IncidentStatus.RESOLVED,       # Canceled
+}
+
+# incident.priority -> IncidentSeverity. ServiceNow's priority is derived from impact x
+# urgency and is the field an operator actually triages on, so it is the honest source for
+# a severity band; `severity` in ServiceNow is one of the two INPUTS to it.
+#
+# An unrecognised priority takes IncidentSeverity's own default (SEV3) rather than a band
+# at either end: guessing SEV1 invents an emergency and guessing SEV4 buries one. The raw
+# value is preserved in `tags` either way.
+_SERVICENOW_INCIDENT_SEVERITY = {
+    "1": IncidentSeverity.SEV1,  # Critical
+    "2": IncidentSeverity.SEV2,  # High
+    "3": IncidentSeverity.SEV3,  # Moderate
+    "4": IncidentSeverity.SEV4,  # Low
+    "5": IncidentSeverity.SEV4,  # Planning
+}
+
+# change_request.state -> ChangeStatus.
+#
+# `4 Canceled` maps to REJECTED, which is the lossiest mapping in this module and is made
+# with open eyes: ChangeStatus has exactly one "did not proceed" terminal value. A withdrawn
+# change is not the same as a declined one, so the true state is written into
+# ChangeRecord.notes, and ChangeManagement.tsx already renders `rejected` in slate rather
+# than an alarm colour - a cancelled change will not read as a failure.
+#
+# Nothing here ever produces ROLLED_BACK. ServiceNow's `close_code = unsuccessful` means the
+# change did not achieve its goal, which is NOT the claim "it was rolled back at time T";
+# the close code is reported verbatim in `notes` instead.
+_SERVICENOW_CHANGE_STATUS = {
+    "-5": ChangeStatus.PENDING,   # New
+    "-4": ChangeStatus.PENDING,   # Assess
+    "-3": ChangeStatus.PENDING,   # Authorize
+    "-2": ChangeStatus.APPROVED,  # Scheduled
+    "-1": ChangeStatus.DEPLOYED,  # Implement
+    "0": ChangeStatus.DEPLOYED,   # Review
+    "3": ChangeStatus.DEPLOYED,   # Closed
+    "4": ChangeStatus.REJECTED,   # Canceled
+}
+
+# change_request.risk -> the free-form risk_level string the Operations model documents as
+# low|medium|high|critical. An unrecognised value becomes "unknown", NOT "low": the model
+# default of "low" would render an unmeasured risk in the calmest band on the page.
+# ChangeManagement.tsx falls back to a neutral colour for any value it does not know, so
+# "unknown" renders honestly without a frontend change.
+_SERVICENOW_CHANGE_RISK = {
+    "1": "critical",  # Very High (present on instances that enable the 4-point scale)
+    "2": "high",
+    "3": "medium",    # Moderate
+    "4": "low",
+}
+
+# ServiceNow returns a GlideDateTime as "YYYY-MM-DD HH:MM:SS", always UTC in the `value`
+# half of a sysparm_display_value=all payload. The `display_value` half is rendered in the
+# requesting user's timezone, which is why every timestamp below reads `value` and every
+# label reads `display_value`.
+_SERVICENOW_DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+class _ServiceNowReadError(Exception):
+    """A ServiceNow Table API read that came back, but not with rows.
+
+    Carries the user-visible sentence rather than letting each call site re-derive it, so
+    get_incidents and get_changes report an identical condition identically.
+    """
+
+    def __init__(self, note: str) -> None:
+        super().__init__(note)
+        self.note = note
+
+
+def _servicenow_window_days(days: Any) -> int:
+    """Clamp a requested window to [1, 365] days. See _SERVICENOW_MAX_WINDOW_DAYS."""
+    try:
+        requested = int(days)
+    except (TypeError, ValueError):
+        requested = _SERVICENOW_DEFAULT_WINDOW_DAYS
+    return max(_SERVICENOW_MIN_WINDOW_DAYS, min(requested, _SERVICENOW_MAX_WINDOW_DAYS))
+
+
+def _sn_value(row: Dict[str, Any], field: str) -> str:
+    """The raw (code / sys_id / UTC timestamp) half of a ServiceNow field.
+
+    Tolerates both payload shapes on purpose. With sysparm_display_value=all every field
+    is `{"display_value": ..., "value": ...}`; with the default it is a bare string, and a
+    reference field is `{"link": ..., "value": ...}`. An instance or a proxy that ignores
+    the parameter must not turn into a mapping exception.
+    """
+    raw = row.get(field)
+    if isinstance(raw, dict):
+        raw = raw.get("value")
+    return "" if raw is None else str(raw).strip()
+
+
+def _sn_label(row: Dict[str, Any], field: str) -> str:
+    """The human-readable half of a ServiceNow field, falling back to the raw value."""
+    raw = row.get(field)
+    if isinstance(raw, dict):
+        display = raw.get("display_value")
+        # A reference field with no display_value resolves to a sys_id, which is not a
+        # label. Empty is more honest than a 32-character hex string in a UI.
+        if display is None:
+            return "" if "link" in raw else _sn_value(row, field)
+        raw = display
+    return "" if raw is None else str(raw).strip()
+
+
+def _sn_datetime(row: Dict[str, Any], field: str) -> Optional[datetime]:
+    """Parse a ServiceNow GlideDateTime into a NAIVE UTC datetime, or None.
+
+    Naive to match the Operations models, whose every timestamp default is
+    `datetime.utcnow()`. Returning an aware datetime here would put two different
+    serialisations of the same instant in one list - some rows with `+00:00`, some without -
+    and the frontend parses both, differently.
+
+    An unparseable or empty value returns None rather than a substituted `now`.
+    """
+    raw = _sn_value(row, field)
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(raw[:19], _SERVICENOW_DATETIME_FORMAT)
+    except ValueError:
+        # ISO-8601 with a T separator and/or an offset, which some instances and most
+        # proxies emit. Normalised to naive UTC for the reason in the docstring.
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
+
+
+def _sn_affected(row: Dict[str, Any]) -> List[str]:
+    """The service and configuration item a ServiceNow row names, as display labels.
+
+    These populate `affected_services`. `affected_agents` is deliberately left EMPTY on
+    every mapped row: there is no join key between a ServiceNow CI and an AVA agent id -
+    no CI field carries a runtime ARN and no AVA agent record carries a cmdb_ci sys_id.
+    Guessing a match would put a real incident against the wrong agent, which is worse
+    than putting it against none.
+    """
+    labels = [_sn_label(row, "business_service"), _sn_label(row, "cmdb_ci")]
+    seen: List[str] = []
+    for label in labels:
+        if label and label not in seen:
+            seen.append(label)
+    return seen
+
+
 class ServiceNowConnector(_SecretsBackedConnector):
     """ServiceNow Now Assist / AI Agent Studio connector.
 
     Auth: OAuth 2.0 with instance credentials
-    Data: Agent inventory from AI Agent Studio API, license-based cost
+    Data: Agent inventory from AI Agent Studio API, license-based cost, and the ITSM
+          `incident` / `change_request` tables for the AI Ops feeds
+
+    All four reads go through the SAME generic Table API (`/api/now/table/{table}`) with
+    the same bearer, the same safe_fetch call and the same SSRF guard - only the table name
+    and the field list differ. Nothing here uses the `sn_chg_rest_api` Change Management
+    scoped API: that API exists to CREATE and transition changes, and this connector only
+    reads, so the extra plugin dependency would buy nothing.
     """
 
     _label = "ServiceNow"
@@ -2049,6 +2524,484 @@ class ServiceNowConnector(_SecretsBackedConnector):
                 source="servicenow-ai-agent-studio",
                 note=f"API error: {str(e)[:100]}",
             )
+
+    # ── ITSM reads (incidents, changes) ───────────────────────────────────────
+
+    def _not_configured_note(self, subject: str) -> str:
+        """State 1 of 3: nothing was asked, so there is nothing to report but that."""
+        return (
+            f"ServiceNow connector not configured, so no {subject} lookup was attempted. "
+            "Add instance credentials in Settings > Connectors."
+        )
+
+    def _auth_failed_note(self, subject: str) -> str:
+        """State 2 of 3: the instance WAS asked and refused. Not a measured zero.
+
+        Worded to keep it distinguishable from state 3 in the UI, because the two are one
+        character apart in a payload and miles apart in meaning: an empty list under
+        live=False means "we could not look", an empty list under live=True means "we
+        looked and there are none". Azure and Copilot Studio sit in this state today with
+        credentials their provider 400s, which is exactly the case that must not be allowed
+        to render as "zero incidents".
+        """
+        return (
+            f"ServiceNow authentication failed ({self.auth_detail() or 'no token issued'}), "
+            f"so no {subject} could be read. This is not a measured zero - the instance was "
+            "asked and refused."
+        )
+
+    def _read_table(
+        self,
+        table: str,
+        *,
+        fields: str,
+        days: int,
+        order_by: str = "opened_at",
+    ) -> List[Dict[str, Any]]:
+        """Read one page of a ServiceNow table inside a time window.
+
+        `table`, `fields` and `order_by` are module constants, never caller input, so they
+        are interpolated directly; `days` is clamped to an int by the caller. The window is
+        an encoded query against `opened_at` (present on every table that extends `task`,
+        which both `incident` and `change_request` do) using `gs.daysAgoStart`, so the
+        boundary is resolved by the instance in its own timezone rather than by this process
+        guessing at it.
+
+        Raises _ServiceNowReadError for a non-200 or a body that is not a `result` list.
+        Returns [] for a 200 that carried an empty result - that is a measurement, and the
+        caller is responsible for reporting it as one.
+        """
+        creds = self._load_credentials()
+        if not creds:
+            # Reachable only if the secret was invalidated between the caller's
+            # is_configured() check and here. Reported as "cannot look", not as an error.
+            raise _ServiceNowReadError(self._not_configured_note(table))
+        instance_url = validate_connector_base_url(creds.get("instance_url"))
+        token = self._get_access_token()
+        if not token:
+            # Reachable only if the token expired between the caller's check and here.
+            raise _ServiceNowReadError(self._auth_failed_note(f"{table} rows"))
+
+        url = f"{instance_url}/api/now/table/{table}"
+        headers = {**_CONNECTOR_FETCH_HEADERS, "Authorization": f"Bearer {token}"}
+        params = {
+            "sysparm_query": f"opened_at>=javascript:gs.daysAgoStart({days})^ORDERBYDESC{order_by}",
+            "sysparm_fields": fields,
+            "sysparm_limit": str(_SERVICENOW_PAGE_SIZE),
+            # Both halves of every field: the code/sys_id/UTC-timestamp AND the label. The
+            # mapping needs codes (stable, untranslated) and the UI needs labels, and one
+            # request carrying both is cheaper and more consistent than two.
+            "sysparm_display_value": "all",
+            # Skip the total-row-count computation ServiceNow would otherwise do for the
+            # X-Total-Count header. This read is capped at one page and never consults that
+            # header, so paying for the count would be a count nothing reads - and on a
+            # large incident table it is the expensive half of the request.
+            "sysparm_no_count": "true",
+        }
+
+        response = safe_fetch.fetch(url, headers=headers, params=params, timeout=15)
+        if response.status != 200:
+            # Status only. A ServiceNow error body echoes the query and can name instance
+            # internals, and this sentence is user-visible.
+            logger.warning(f"ServiceNow {table} query failed: {response.status}")
+            if response.status in (401, 403):
+                raise _ServiceNowReadError(
+                    f"ServiceNow returned HTTP {response.status} for the {table} table. The "
+                    "token is valid but this integration user cannot read that table - grant "
+                    "it an ITSM read role."
+                )
+            raise _ServiceNowReadError(f"ServiceNow {table} query returned {response.status}.")
+
+        data = _json_body(response)
+        result = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(result, list):
+            # A 200 whose body is not a result list is not an empty table. Refusing here
+            # keeps it out of the measured-zero arm.
+            raise _ServiceNowReadError(
+                f"ServiceNow returned a 200 for the {table} table with no 'result' list - "
+                "the response did not come from the Table API."
+            )
+        return [row for row in result if isinstance(row, dict)]
+
+    def _page_floor_note(self, rows: List[Dict[str, Any]], subject: str) -> Optional[str]:
+        """Disclose that a full page is a floor, not a total. See _SERVICENOW_PAGE_SIZE."""
+        if len(rows) < _SERVICENOW_PAGE_SIZE:
+            return None
+        return (
+            f"Showing the newest {_SERVICENOW_PAGE_SIZE} {subject}; this read is capped at "
+            "one page, so the count is a floor rather than a total."
+        )
+
+    @staticmethod
+    def _skipped_note(skipped: int, total: int, subject: str) -> Optional[str]:
+        """Disclose rows that came back but could not be mapped.
+
+        Dropping them silently would under-report under a live badge, which is the same
+        defect as a fabricated number pointed the other way.
+        """
+        if not skipped:
+            return None
+        return (
+            f"{skipped} of {total} {subject} returned by ServiceNow could not be mapped and "
+            "are not shown."
+        )
+
+    @staticmethod
+    def _join_notes(*notes: Optional[str]) -> Optional[str]:
+        parts = [n for n in notes if n]
+        return " ".join(parts) if parts else None
+
+    def get_incidents(self, days: int = _SERVICENOW_DEFAULT_WINDOW_DAYS) -> MultiCloudIncidentFeed:
+        """Read ServiceNow incidents opened in the last `days` days.
+
+        Returns the Operations store's own `Incident` rows so this feed can be concatenated
+        with the store's without a new frontend type - see MultiCloudIncidentFeed.
+
+        Three states, never collapsed, following the four-outcome split in
+        govern_operations_service._store_provenance:
+
+          not configured  live=False - no lookup was attempted
+          auth rejected   live=False - the instance was asked and refused
+          connected       live=True  - including zero rows, which is a MEASURED zero and
+                                       must be rendered as "no incident in this window",
+                                       never as a 0 in success green
+        """
+        window = _servicenow_window_days(days)
+        source = "servicenow-incident"
+
+        if not self.is_configured():
+            return MultiCloudIncidentFeed(
+                provider="servicenow",
+                window_days=window,
+                live=False,
+                source=source,
+                note=self._not_configured_note("incident"),
+            )
+
+        if not self._get_access_token():
+            return MultiCloudIncidentFeed(
+                provider="servicenow",
+                window_days=window,
+                live=False,
+                source=source,
+                note=self._auth_failed_note("incidents"),
+            )
+
+        try:
+            rows = self._read_table(
+                "incident", fields=_SERVICENOW_INCIDENT_FIELDS, days=window
+            )
+            incidents: List[Incident] = []
+            skipped = 0
+            for row in rows:
+                mapped = _map_servicenow_incident(row)
+                if mapped is None:
+                    skipped += 1
+                    continue
+                incidents.append(mapped)
+
+            note = self._join_notes(
+                self._page_floor_note(rows, "incidents"),
+                self._skipped_note(skipped, len(rows), "incidents"),
+            )
+            if not rows:
+                note = (
+                    f"No ServiceNow incident was opened in the last {window} days - a "
+                    "measured zero from an instance that answered, not a failed lookup."
+                )
+            return MultiCloudIncidentFeed(
+                provider="servicenow",
+                incidents=incidents,
+                total=len(incidents),
+                window_days=window,
+                live=True,
+                source=source,
+                note=note,
+            )
+
+        except _ServiceNowReadError as e:
+            return MultiCloudIncidentFeed(
+                provider="servicenow", window_days=window, live=False, source=source, note=e.note
+            )
+        except SafeFetchError as e:
+            # e.detail names the instance host and the address it resolved to; the note is
+            # user-visible, so only the reason category goes into it. %r on the detail,
+            # which is derived from a stored, caller-supplied URL.
+            logger.warning(f"ServiceNow incident query refused or failed: {e.reason} ({e.detail!r})")
+            return MultiCloudIncidentFeed(
+                provider="servicenow",
+                window_days=window,
+                live=False,
+                source=source,
+                note=f"API error: {e.reason}",
+            )
+        except Exception as e:
+            # Type only, not str(e): an incident row is customer narrative and a parse
+            # failure can quote it.
+            logger.warning(f"ServiceNow incident read failed: {type(e).__name__}")
+            return MultiCloudIncidentFeed(
+                provider="servicenow",
+                window_days=window,
+                live=False,
+                source=source,
+                note=f"API error: {type(e).__name__}",
+            )
+
+    def get_changes(self, days: int = _SERVICENOW_DEFAULT_WINDOW_DAYS) -> MultiCloudChangeFeed:
+        """Read ServiceNow change requests opened in the last `days` days.
+
+        Same three states, same source of truth and the same measured-zero contract as
+        get_incidents; returns the store's own `ChangeRecord` rows.
+        """
+        window = _servicenow_window_days(days)
+        source = "servicenow-change-request"
+
+        if not self.is_configured():
+            return MultiCloudChangeFeed(
+                provider="servicenow",
+                window_days=window,
+                live=False,
+                source=source,
+                note=self._not_configured_note("change request"),
+            )
+
+        if not self._get_access_token():
+            return MultiCloudChangeFeed(
+                provider="servicenow",
+                window_days=window,
+                live=False,
+                source=source,
+                note=self._auth_failed_note("change requests"),
+            )
+
+        try:
+            rows = self._read_table(
+                "change_request", fields=_SERVICENOW_CHANGE_FIELDS, days=window
+            )
+            changes: List[ChangeRecord] = []
+            skipped = 0
+            for row in rows:
+                mapped = _map_servicenow_change(row)
+                if mapped is None:
+                    skipped += 1
+                    continue
+                changes.append(mapped)
+
+            note = self._join_notes(
+                self._page_floor_note(rows, "change requests"),
+                self._skipped_note(skipped, len(rows), "change requests"),
+            )
+            if not rows:
+                note = (
+                    f"No ServiceNow change request was opened in the last {window} days - a "
+                    "measured zero from an instance that answered, not a failed lookup."
+                )
+            return MultiCloudChangeFeed(
+                provider="servicenow",
+                changes=changes,
+                total=len(changes),
+                window_days=window,
+                live=True,
+                source=source,
+                note=note,
+            )
+
+        except _ServiceNowReadError as e:
+            return MultiCloudChangeFeed(
+                provider="servicenow", window_days=window, live=False, source=source, note=e.note
+            )
+        except SafeFetchError as e:
+            logger.warning(f"ServiceNow change query refused or failed: {e.reason} ({e.detail!r})")
+            return MultiCloudChangeFeed(
+                provider="servicenow",
+                window_days=window,
+                live=False,
+                source=source,
+                note=f"API error: {e.reason}",
+            )
+        except Exception as e:
+            logger.warning(f"ServiceNow change read failed: {type(e).__name__}")
+            return MultiCloudChangeFeed(
+                provider="servicenow",
+                window_days=window,
+                live=False,
+                source=source,
+                note=f"API error: {type(e).__name__}",
+            )
+
+
+# ─── ServiceNow row mapping ────────────────────────────────────────────────────
+
+def _sn_text(row: Dict[str, Any], field: str, limit: int) -> str:
+    """A free-text ServiceNow field, truncated to what the target model accepts.
+
+    `Incident.title` is max_length=500 and `Incident.description` is max_length=5000, so an
+    over-long ServiceNow value would raise ValidationError and drop the whole row. Truncated
+    with a marker rather than silently, so a reader can tell the text is not the full value.
+    """
+    value = _sn_label(row, field)
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1].rstrip() + "…"
+
+
+def _map_servicenow_incident(row: Dict[str, Any]) -> Optional[Incident]:
+    """Map one ServiceNow incident row onto the store's `Incident`, or None if unmappable.
+
+    None only when the row carries neither a number nor a sys_id, i.e. there is no stable
+    identity to render it under. Everything else degrades field by field.
+
+    What is deliberately NOT populated, and why:
+
+      ttd_minutes      No onset signal exists. `opened_at` is when the record was created,
+                       which is the same instant this maps to `created_at`, so any
+                       difference would be 0 by construction - the exact fabrication
+                       Incident.ttd_minutes documents.
+      detected_at      Same reason: it would only ever equal `created_at`, which invites
+                       that 0.
+      ttr_minutes      IS populated, from opened_at -> resolved_at. Both are ServiceNow's
+                       own timestamps, so this is measured, not derived.
+      affected_agents  No join key exists between a ServiceNow CI and an AVA agent id.
+                       See _sn_affected.
+      timeline         Would require reading `sys_journal_field` / work notes, which this
+                       connector deliberately does not request.
+      resolution_summary
+                       `close_notes` is free-text customer narrative and is not requested.
+    """
+    number = _sn_value(row, "number") or _sn_value(row, "sys_id")
+    if not number:
+        return None
+
+    state = _sn_value(row, "state")
+    priority = _sn_value(row, "priority")
+    opened = _sn_datetime(row, "opened_at") or _sn_datetime(row, "sys_created_on")
+    resolved = _sn_datetime(row, "resolved_at") or _sn_datetime(row, "closed_at")
+    updated = _sn_datetime(row, "sys_updated_on")
+
+    ttr_minutes: Optional[float] = None
+    if opened and resolved and resolved >= opened:
+        ttr_minutes = round((resolved - opened).total_seconds() / 60.0, 1)
+
+    # The raw ServiceNow state and priority, preserved so the two lossy mappings above
+    # (On Hold -> open, Canceled -> resolved, unrecognised priority -> sev3) lose nothing.
+    tags = ["servicenow"]
+    state_label = _sn_label(row, "state")
+    if state_label:
+        tags.append(f"sn-state:{state_label}")
+    priority_label = _sn_label(row, "priority")
+    if priority_label:
+        tags.append(f"sn-priority:{priority_label}")
+    category = _sn_label(row, "category")
+    if category:
+        tags.append(f"sn-category:{category}")
+
+    fields: Dict[str, Any] = {
+        "id": number,
+        # min_length=1, so a blank short_description needs a real fallback or the row dies.
+        "title": _sn_text(row, "short_description", 500) or f"ServiceNow incident {number}",
+        "description": _sn_text(row, "description", 5000),
+        "severity": _SERVICENOW_INCIDENT_SEVERITY.get(priority, IncidentSeverity.SEV3),
+        "status": _SERVICENOW_INCIDENT_STATUS.get(state, IncidentStatus.OPEN),
+        "affected_services": _sn_affected(row),
+        "owner": _sn_label(row, "assigned_to") or None,
+        "tags": tags,
+        "resolved_at": resolved,
+        "created_by": _sn_label(row, "opened_by") or None,
+        "ttr_minutes": ttr_minutes,
+    }
+    # Omitted rather than passed as None: both fields are non-optional with a utcnow()
+    # default, and passing None would fail validation while passing now() would invent a
+    # timestamp for a row ServiceNow gave no usable one for.
+    if opened:
+        fields["created_at"] = opened
+    if updated or opened:
+        fields["updated_at"] = updated or opened
+
+    try:
+        return Incident(**fields)
+    except Exception as e:
+        # Type only - the payload that failed is customer text.
+        logger.warning(f"ServiceNow incident row could not be mapped: {type(e).__name__}")
+        return None
+
+
+def _map_servicenow_change(row: Dict[str, Any]) -> Optional[ChangeRecord]:
+    """Map one ServiceNow change_request row onto the store's `ChangeRecord`, or None.
+
+    What is deliberately NOT populated, and why:
+
+      approved_by     ServiceNow keeps approvals in `sysapproval_approver`, a separate
+                      table this single read does not join. `approval` (the aggregate
+                      decision) goes into `notes` instead, so the decision is visible
+                      without naming an approver nobody measured.
+      deployed_by     No field on change_request identifies who implemented it.
+      rollback_at     See _SERVICENOW_CHANGE_STATUS - nothing here claims a rollback.
+      deployment_id   No join key to an AVA deployment exists, and `deployments` holds
+                      zero rows, so there is nothing to join to.
+      affected_agents Same missing join key as incidents. See _sn_affected.
+    """
+    number = _sn_value(row, "number") or _sn_value(row, "sys_id")
+    if not number:
+        return None
+
+    state = _sn_value(row, "state")
+    approval = _sn_value(row, "approval").lower()
+    status = _SERVICENOW_CHANGE_STATUS.get(state, ChangeStatus.PENDING)
+    # An explicit rejection outranks the state code: a change can sit in an Assess state
+    # with approval already rejected, and "pending" would misreport a decision that was
+    # actually taken.
+    if approval == "rejected":
+        status = ChangeStatus.REJECTED
+
+    opened = _sn_datetime(row, "opened_at") or _sn_datetime(row, "sys_created_on")
+    # Only for a change this read reports as DEPLOYED. Stamping a deployment time on a
+    # scheduled-but-not-implemented change would assert it went out.
+    deployed_at = None
+    if status == ChangeStatus.DEPLOYED:
+        deployed_at = _sn_datetime(row, "work_end") or _sn_datetime(row, "closed_at")
+
+    # Synthesised metadata only. No customer free text reaches this field: `close_notes` is
+    # not requested, and these three values are ServiceNow's own choice labels.
+    detail = [f"ServiceNow {number}"]
+    state_label = _sn_label(row, "state")
+    if state_label:
+        detail.append(f"state: {state_label}")
+    approval_label = _sn_label(row, "approval")
+    if approval_label:
+        detail.append(f"approval: {approval_label}")
+    close_code = _sn_label(row, "close_code")
+    if close_code:
+        detail.append(f"close code: {close_code}")
+
+    fields: Dict[str, Any] = {
+        "id": number,
+        "title": _sn_text(row, "short_description", 500) or f"ServiceNow change {number}",
+        "description": _sn_text(row, "description", 5000),
+        # ServiceNow's change `type` (standard | normal | emergency) is a DIFFERENT axis
+        # from the store's documented deployment|config|infrastructure|policy, so it is
+        # passed through verbatim rather than force-mapped into a category ServiceNow never
+        # asserted. ChangeManagement.tsx renders an unknown type in a neutral badge.
+        "change_type": _sn_value(row, "type") or _sn_label(row, "category") or "unspecified",
+        "status": status,
+        "risk_level": _SERVICENOW_CHANGE_RISK.get(_sn_value(row, "risk"), "unknown"),
+        "affected_services": _sn_affected(row),
+        "requested_by": (
+            _sn_label(row, "requested_by")
+            or _sn_label(row, "assigned_to")
+            or "unknown"
+        ),
+        "scheduled_at": _sn_datetime(row, "start_date"),
+        "deployed_at": deployed_at,
+        "notes": " · ".join(detail),
+    }
+    if opened:
+        fields["requested_at"] = opened
+
+    try:
+        return ChangeRecord(**fields)
+    except Exception as e:
+        logger.warning(f"ServiceNow change row could not be mapped: {type(e).__name__}")
+        return None
 
 
 # ─── Salesforce Connector ──────────────────────────────────────────────────────
@@ -2747,6 +3700,674 @@ class CopilotStudioConnector(_SecretsBackedConnector):
             )
 
 
+# ─── Pega Connector ────────────────────────────────────────────────────────────
+
+# Pega's OAuth 2.0 token endpoint. Verified against Pegasystems' own published code
+# (pegasystems/infinity-ai-agent-demonstrations and pegasystems/mashup-webcomponent),
+# not inferred: `{base}/prweb/PRRestService/oauth2/v1/token`.
+#
+# It stays overridable per tenant because the prefix is genuinely not fixed. Pega
+# documents a servlet form and an application-alias form
+# ("http://host/prweb/<servletname>/app/appAlias/api/..."), and multitenant
+# deployments insert a tenant hash, so a customer whose access group routes through an
+# alias has a different path with the same credentials. A hardcoded literal would have
+# made those tenants unconfigurable without a code change.
+_PEGA_DEFAULT_TOKEN_PATH = "/prweb/PRRestService/oauth2/v1/token"
+
+# Constellation DX API v2 base. Verified from Pega's own 2026 code
+# (`dx_base = f"{base_url}/prweb/api/application/v2"`). Pega renamed DX API v2 to
+# "Constellation DX API" after 8.8; the path did not change.
+#
+# Overridable for the same reason as the token path, plus one more: **Pega Launchpad is a
+# different product from Pega Platform / Infinity and documents its DX API endpoints
+# separately.** Everything verified here came from Infinity-era sources, and whether
+# Launchpad shares this prefix is UNVERIFIED - it is SaaS and may not expose a /prweb
+# servlet at all. A hardcoded constant would leave a Launchpad customer unable to connect
+# without a code change, which is the failure this platform's configurable-path convention
+# exists to avoid. Confirm the prefix against the tenant before assuming this default.
+_PEGA_DX_V2_PATH = "/prweb/api/application/v2"
+
+# Pega's documented AI-agent namespace under DX API v2. The namespace is verified;
+# whether a bare GET lists an inventory is NOT - the only endpoint Pega documents under
+# it is `POST /ai-agents/{agentID}/conversations`. That is precisely why
+# `agent_data_view` exists as a fallback, and why `source` below names which of the two
+# actually answered instead of claiming one shape for both.
+_PEGA_AI_AGENTS_PATH = "ai-agents"
+
+# Bounded read. Pega caps `pageSize` at 5,000 and - verified across its whole API - ships
+# no continuation token or cursor of any kind, while `POST /data_views/{id}/count` itself
+# refuses to report a total above 5,000. So there is no request that can honestly mean
+# "all agents". This asks for one page and, on a full page, says the count is a floor
+# rather than presenting a truncated list as complete.
+_PEGA_PAGE_SIZE = 500
+
+# A stored token path is interpolated into a URL, so it is validated like one: absolute,
+# no query or fragment (which would let a stored value smuggle parameters onto the token
+# request), and no traversal. Deliberately NOT validate_url_path_segment: that rejects
+# "/", and every real Pega token path has four or more segments.
+_PEGA_TOKEN_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]{0,256}")
+
+
+def _validate_pega_path(
+    value: Optional[str], field: str, default: str
+) -> str:
+    """Validate a stored Pega URL path, naming the field and grammar but never the value.
+
+    Shared by token_path and dx_api_path: both are absolute paths interpolated into a URL,
+    and both need the same refusals for the same reasons. Raises
+    InvalidConnectorIdentifierError so the configure route maps it to a 400 through the same
+    _reject_identifier path Copilot Studio's environment_id already uses.
+    """
+    if value is None or value == "":
+        return default
+    if not isinstance(value, str):
+        raise InvalidConnectorIdentifierError(
+            f"{field} must be a string path beginning with '/'"
+        )
+    if ".." in value or not _PEGA_TOKEN_PATH_RE.fullmatch(value):
+        raise InvalidConnectorIdentifierError(
+            f"{field} must begin with '/', contain only letters, digits, '.', '_', '~', "
+            f"'-' and '/', carry no query string or fragment, and contain no '..'"
+        )
+    return value
+
+
+def _validate_pega_token_path(value: Optional[str], field: str = "token_path") -> str:
+    """The OAuth token path, defaulting to Pega's documented /prweb location."""
+    return _validate_pega_path(value, field, _PEGA_DEFAULT_TOKEN_PATH)
+
+
+def _validate_pega_dx_path(value: Optional[str], field: str = "dx_api_path") -> str:
+    """The Constellation DX API base path, defaulting to the Infinity location."""
+    return _validate_pega_path(value, field, _PEGA_DX_V2_PATH)
+
+
+def _pega_rows(payload: Any) -> List[Dict[str, Any]]:
+    """Pull the row list out of a Pega response without assuming one envelope.
+
+    Pega returns list content under `pxResults` for data pages, sometimes nested under
+    `data`, and the ai-agents shape is unverified. Each candidate below is tried in order
+    and the first list wins; an unrecognised envelope yields [] rather than an exception,
+    so an unexpected shape degrades to "no rows" with live=False upstream instead of a 500.
+    """
+    if isinstance(payload, list):
+        return [r for r in payload if isinstance(r, dict)]
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    candidates = [
+        data.get("pxResults") if isinstance(data, dict) else None,
+        payload.get("pxResults"),
+        data if isinstance(data, list) else None,
+        payload.get("agents"),
+        payload.get("aiAgents"),
+        payload.get("results"),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, list):
+            return [r for r in candidate if isinstance(r, dict)]
+    return []
+
+
+def _pega_first_str(row: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[str]:
+    """First non-empty string value among `keys`, or None.
+
+    Pega property names differ per application and a customer-configured data view can
+    expose any of them, so the mapping below is best-effort over Pega's documented naming
+    conventions rather than a fixed schema.
+    """
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return str(value)
+    return None
+
+
+class _PegaReadError(Exception):
+    """A non-200 from a Pega read, carried so one handler can word every status.
+
+    Private to this module: it never escapes get_agents, which converts it into an
+    honest-degrade note. The wordings below name the customer-side prerequisite that
+    actually causes each status, because "API returned 403" sends an operator looking at
+    credentials that are working.
+    """
+
+    def __init__(self, status: int):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+    def note(self) -> str:
+        if self.status in (401, 403):
+            return (
+                f"Pega refused the request (HTTP {self.status}). The access group needs the "
+                f"PegaRULES:PegaAPI and PegaRULES:PegaAPIDX roles, and a nominated data view "
+                f"needs rule Status = API."
+            )
+        if self.status == 404:
+            return "Pega returned HTTP 404 - the data view or endpoint does not exist."
+        if self.status == 422:
+            return (
+                "Pega returned HTTP 422 - the nominated data view is not a queryable list "
+                "view. It needs structure List, mode read-only, and thread or requestor scope."
+            )
+        return f"API returned {self.status}"
+
+
+class PegaConnector(_SecretsBackedConnector):
+    """Pega Infinity connector - AI agent inventory over the Constellation DX API.
+
+    Auth: OAuth 2.0 client_credentials. This is the sanctioned grant, not a guess: Pega
+    deprecated HTTP Basic for inbound service packages in '26 and states that clients
+    "must transition to using the OAuth 2.0 Client Credential flow for authentication
+    when accessing Pega REST inbound API calls". Constellation DX API accepts only
+    OAuth 2.0.
+
+    Data: `GET {dx}/ai-agents` when the tenant exposes it, otherwise a customer-nominated
+    data view via `POST {dx}/data_views/{agent_data_view}`. Two sources rather than one
+    because Pega has no vendor-standard agent registry the way ServiceNow's
+    `sys_cs_ai_agent` table is standard - a data view is named `D_*` by the customer's own
+    application, and each one must be individually marked `Status = API` on their side
+    before it is readable at all.
+
+    Three things a reader should know before changing this class:
+
+      * **Pega never sends HTTP 429 and never sends Retry-After.** No inbound rate limit is
+        documented anywhere in Pega's API docs, and at the on-prem requestor cap the request
+        fails generically. The shared `_mark_auth_status` treats only 429/5xx as retryable,
+        so a Pega-side saturation that surfaces as a generic 4xx is classified "rejected"
+        and cooled off for the full 900s. That is the right call for a bad client_secret and
+        the wrong one for a busy instance, and it is not fixable here: the information
+        needed to tell them apart is absent from the response. Changing the shared
+        classification for one vendor would mis-classify the other five, so this is
+        documented rather than worked around.
+      * **Prerequisites are on the customer's side and no code change substitutes for them.**
+        The access roles `PegaRULES:PegaAPI` and `PegaRULES:PegaAPIDX` are not in any access
+        group by default from Pega Platform 25.1.2, and the DSS
+        `restrictDXAPIAccessToNonAPIDataPages` (default true) is what enforces the
+        `Status = API` requirement on data views. A correctly configured connector against
+        an unprepared tenant returns 401/403, which is why test_connection distinguishes
+        "token valid but API access denied" from an auth failure.
+      * **Pega Cloud is deny-by-default inbound**, with a 300-CIDR allowlist cap and changes
+        routed through the customer's designated Security Contact. safe_fetch imposing no
+        host allowlist does not make a tenant reachable.
+    """
+
+    _label = "Pega"
+    _secret_names = (PEGA_SECRET_NAME,)
+
+    # ── URL construction ──────────────────────────────────────────────────────
+
+    def _dx_base(self, instance_url: str, creds: Dict[str, Any]) -> str:
+        """The Constellation DX API base for this tenant, honouring a stored override.
+
+        Validated here rather than only at the write, for the same reason as token_path: a
+        secret edited directly in the Secrets Manager console applies no validation at all.
+        """
+        return f"{instance_url}{_validate_pega_dx_path(creds.get('dx_api_path'))}"
+
+    def _get_access_token(self) -> Optional[str]:
+        """Get a Pega OAuth 2.0 access token via the client_credentials grant."""
+        creds = self._load_credentials()
+        if not creds:
+            return None
+
+        cached = self._cached_token()
+        if cached:
+            return cached
+
+        # Same asymmetry as ServiceNow: the expiry above rate-limits success only, so the
+        # cool-off is what keeps a rejected exchange from going back out per call.
+        if self._auth_suppressed():
+            return None
+
+        instance_url = creds.get("instance_url")
+        client_id = creds.get("client_id")
+        client_secret = creds.get("client_secret")
+
+        if not all([instance_url, client_id, client_secret]):
+            self._mark_auth_incomplete("instance_url, client_id or client_secret missing")
+            return None
+
+        try:
+            # instance_url and token_path are stored config that arrived in a request body,
+            # so both are validated here and not only at the configure route: secrets
+            # written before those checks existed, or edited directly in the Secrets Manager
+            # console, are still what this reads.
+            base = validate_connector_base_url(instance_url)
+            token_path = _validate_pega_token_path(creds.get("token_path"))
+            response = safe_fetch.fetch(
+                f"{base}{token_path}",
+                method="POST",
+                headers=dict(_CONNECTOR_FETCH_HEADERS),
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                },
+                timeout=10,
+            )
+
+            if response.status == 200:
+                data = _json_body(response)
+                token = data.get("access_token") if isinstance(data, dict) else None
+                if not token:
+                    self._mark_auth_no_token()
+                    return None
+                self._token = token
+                expires_in = data.get("expires_in", 3600)
+                try:
+                    expires_in = int(expires_in)
+                except (TypeError, ValueError):
+                    expires_in = 3600
+                # Floor the skew at a positive window: a tenant returning expires_in=30
+                # would otherwise produce an already-expired token and re-exchange per call.
+                self._token_expires = datetime.now(timezone.utc) + timedelta(
+                    seconds=max(expires_in - 60, 30)
+                )
+                self._mark_auth_ok()
+                return self._token
+            self._mark_auth_status(response.status)
+        except InvalidConnectorIdentifierError as e:
+            # The message names the field and the grammar, never the stored value.
+            self._mark_auth_incomplete(str(e))
+        except SafeFetchError as e:
+            # %r on the detail: it carries the stored host, and an embedded CR/LF in a
+            # caller-supplied URL would otherwise forge a second log record.
+            logger.warning(f"Pega token request refused or failed: {e.reason} ({e.detail!r})")
+            self._mark_auth_fetch_error(e)
+        except Exception as e:
+            self._mark_auth_error(e)
+        return None
+
+    def is_configured(self) -> bool:
+        """Whether the Pega credential FIELDS are present - not whether they work.
+
+        Presence only; see AzureConnector.is_configured. Use auth_state() for the
+        measured outcome. `agent_data_view` is deliberately not required: a tenant that
+        exposes the ai-agents endpoint needs no data view, so demanding one here would
+        report a working connector as unconfigured.
+        """
+        creds = self._load_credentials()
+        return creds is not None and all([
+            creds.get("instance_url"),
+            creds.get("client_id"),
+            creds.get("client_secret"),
+        ])
+
+    def is_connected(self) -> bool:
+        """Whether Pega issued a usable token, as last measured."""
+        return self._get_access_token() is not None
+
+    # ── Agent inventory ───────────────────────────────────────────────────────
+
+    def _map_agent(self, row: Dict[str, Any], *, source: str) -> MultiCloudAgent:
+        """Map one Pega row onto MultiCloudAgent over documented naming conventions.
+
+        Nothing from `row` reaches a log line or a note: a customer data view can expose
+        arbitrary application data, and this connector has no mask_* helper in its path.
+        """
+        agent_id = _pega_first_str(
+            row, ("pyID", "ID", "agentID", "AgentID", "pzInsKey", "pyGUID", "name", "pyLabel")
+        )
+        name = _pega_first_str(
+            row, ("pyLabel", "label", "Name", "pyName", "name", "agentName", "description")
+        )
+        status = _pega_first_str(row, ("pyStatusWork", "status", "Status", "state"))
+        model = _pega_first_str(row, ("model", "modelName", "llmModel", "pyModel"))
+        created = _pega_first_str(row, ("pxCreateDateTime", "createdAt", "pyCreateDateTime"))
+        last_used = _pega_first_str(
+            row, ("pxUpdateDateTime", "lastInvoked", "pxCommitDateTime", "lastUsed")
+        )
+        return MultiCloudAgent(
+            agent_id=agent_id or "unknown",
+            name=name or agent_id or "Unnamed Agent",
+            provider="pega",
+            status=status.lower() if status else "active",
+            model=model,
+            created_at=created,
+            last_invoked=last_used,
+            region="Pega Infinity",
+        )
+
+    def _read_ai_agents(self, dx_base: str, token: str) -> Optional[List[Dict[str, Any]]]:
+        """Try the documented ai-agents namespace. None means "this tenant has no such list".
+
+        A 404/405 is the expected answer on a tenant that exposes only the conversation
+        sub-resource, and it is not an error worth surfacing - it is the signal to fall
+        back to the configured data view.
+        """
+        response = safe_fetch.fetch(
+            f"{dx_base}/{_PEGA_AI_AGENTS_PATH}",
+            headers={**_CONNECTOR_FETCH_HEADERS, "Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+        if response.status in (404, 405):
+            logger.info(
+                "Pega ai-agents endpoint not available on this tenant (HTTP %s); "
+                "falling back to the configured data view",
+                response.status,
+            )
+            return None
+        if response.status != 200:
+            raise _PegaReadError(response.status)
+        return _pega_rows(_json_body(response))
+
+    def _read_data_view(
+        self, dx_base: str, token: str, data_view: str
+    ) -> List[Dict[str, Any]]:
+        """Query a customer-nominated list data view.
+
+        POST, not GET: Pega returns 422 Error_Request_Validation_Pagelist_Type_Dataview for
+        a list data view fetched with GET, which is reserved for single-page views.
+        """
+        response = safe_fetch.fetch(
+            f"{dx_base}/data_views/{data_view}",
+            method="POST",
+            headers={
+                **_CONNECTOR_FETCH_HEADERS,
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            body=json.dumps({"paging": {"pageNumber": 1, "pageSize": _PEGA_PAGE_SIZE}}),
+            timeout=15,
+        )
+        if response.status != 200:
+            raise _PegaReadError(response.status)
+        return _pega_rows(_json_body(response))
+
+    def get_agents(self) -> MultiCloudAgentInventory:
+        """Get Pega AI agent inventory.
+
+        `source` names which of the two reads actually answered, because "Pega exposes an
+        agent list" and "an operator nominated a data view" are different claims and a
+        single label for both would make an unverified endpoint look confirmed.
+        """
+        if not self.is_configured():
+            return MultiCloudAgentInventory(
+                provider="pega",
+                live=False,
+                source="pega-dx-api",
+                note="Pega connector not configured.",
+            )
+
+        token = self._get_access_token()
+        if not token:
+            return MultiCloudAgentInventory(
+                provider="pega",
+                live=False,
+                source="pega-dx-api",
+                note=f"Pega authentication failed ({self.auth_detail() or 'no token issued'}).",
+            )
+
+        try:
+            creds = self._load_credentials()
+            dx_base = self._dx_base(
+                validate_connector_base_url(creds.get("instance_url")), creds
+            )
+
+            source = "pega-ai-agents"
+            rows = self._read_ai_agents(dx_base, token)
+            if rows is None:
+                data_view = creds.get("agent_data_view")
+                if not data_view:
+                    return MultiCloudAgentInventory(
+                        provider="pega",
+                        live=False,
+                        source="pega-dx-api",
+                        note=(
+                            "This tenant does not expose the ai-agents endpoint and no "
+                            "agent_data_view is configured. Nominate a list data view "
+                            "whose rule Status is API."
+                        ),
+                    )
+                # Interpolated into a URL path, so validated at the interpolation as well
+                # as at the write - same argument as _url_path_credential's docstring.
+                data_view = self._url_path_credential(creds, "agent_data_view")
+                rows = self._read_data_view(dx_base, token, data_view)
+                source = "pega-data-view"
+
+            agents = [self._map_agent(row, source=source) for row in rows]
+            note = None
+            if len(rows) >= _PEGA_PAGE_SIZE:
+                # Pega ships no cursor, so a full page means there may be more and this
+                # total cannot be stated as one. Same disclosure as the security posture
+                # service makes for a bounded finding walk.
+                note = (
+                    f"Read the first {_PEGA_PAGE_SIZE} rows; Pega provides no continuation "
+                    f"token, so this total is a floor, not a total."
+                )
+            return MultiCloudAgentInventory(
+                provider="pega",
+                agents=agents,
+                total=len(agents),
+                live=True,
+                source=source,
+                note=note,
+            )
+
+        except InvalidConnectorIdentifierError as e:
+            return MultiCloudAgentInventory(
+                provider="pega", live=False, source="pega-dx-api", note=str(e)
+            )
+        except _PegaReadError as e:
+            return MultiCloudAgentInventory(
+                provider="pega",
+                live=False,
+                source="pega-dx-api",
+                note=e.note(),
+            )
+        except SafeFetchError as e:
+            # e.detail names the host and its resolved address; the note is user-visible,
+            # so only the reason category goes into it.
+            logger.warning(f"Pega agent query refused or failed: {e.reason} ({e.detail!r})")
+            return MultiCloudAgentInventory(
+                provider="pega", live=False, source="pega-dx-api", note=f"API error: {e.reason}"
+            )
+        except Exception as e:
+            # Type only. A Pega response body can carry application data, so str(e) is not
+            # safe to surface from a parse failure.
+            logger.warning(f"Pega agent inventory failed: {type(e).__name__}")
+            return MultiCloudAgentInventory(
+                provider="pega",
+                live=False,
+                source="pega-dx-api",
+                note=f"API error: {type(e).__name__}",
+            )
+
+    # ── Cost ──────────────────────────────────────────────────────────────────
+
+    def get_cost_summary(self, days: int = 30) -> MultiCloudCostSummary:
+        """Get Pega cost summary (license-based).
+
+        Pega licensing is per-case/per-seat and is not exposed through the DX API, so this
+        reports the operator-entered figure and the note says so. Same shape and the same
+        disclosure as ServiceNow's.
+        """
+        today = date.today()
+        start = today - timedelta(days=days)
+
+        if not self.is_configured():
+            return MultiCloudCostSummary(
+                provider="pega",
+                total=0,
+                period_start=start.isoformat(),
+                period_end=today.isoformat(),
+                live=False,
+                source="pega-licensing",
+                note="Pega connector not configured. Add instance credentials.",
+            )
+
+        token = self._get_access_token()
+        if not token:
+            return MultiCloudCostSummary(
+                provider="pega",
+                total=0,
+                period_start=start.isoformat(),
+                period_end=today.isoformat(),
+                live=False,
+                source="pega-licensing",
+                note="Pega authentication failed. Check credentials.",
+            )
+
+        creds = self._load_credentials()
+        try:
+            monthly_license_cost = float(creds.get("monthly_license_cost", 0) or 0)
+        except (TypeError, ValueError):
+            monthly_license_cost = 0.0
+
+        return MultiCloudCostSummary(
+            provider="pega",
+            total=monthly_license_cost,
+            period_start=start.isoformat(),
+            period_end=today.isoformat(),
+            by_service=[
+                MultiCloudCostItem(service="Pega Infinity Licenses", amount=monthly_license_cost),
+            ],
+            live=True,
+            source="pega-licensing",
+            note="License-based cost from configuration.",
+        )
+
+    # ── Connection test ───────────────────────────────────────────────────────
+
+    def test_connection(self) -> TestConnectionResult:
+        """Test the Pega connection and return a detailed result."""
+        # Operator-triggered test: re-read the secret and drop any cool-off so this really
+        # measures the current credentials rather than replaying an old verdict.
+        self.invalidate_credentials()
+        start_time = time.time()
+        tested_at = datetime.now(timezone.utc).isoformat()
+
+        def elapsed() -> int:
+            return int((time.time() - start_time) * 1000)
+
+        if not self.is_configured():
+            return TestConnectionResult(
+                provider="pega",
+                success=False,
+                message="Not configured. Add Pega instance URL and OAuth client credentials.",
+                tested_at=tested_at,
+            )
+
+        try:
+            creds = self._load_credentials()
+            instance_url = validate_connector_base_url(creds.get("instance_url"))
+
+            token = self._get_access_token()
+            if not token:
+                return TestConnectionResult(
+                    provider="pega",
+                    success=False,
+                    message=(
+                        f"Authentication failed ({self.auth_detail() or 'no token issued'}). "
+                        f"Check the client ID and secret, and that the OAuth 2.0 client "
+                        f"registration uses the client_credentials grant."
+                    ),
+                    details={
+                        "error": "token_acquisition_failed",
+                        "auth_state": self.auth_state(),
+                        # The token path is the most common misconfiguration for an
+                        # alias-routed or multitenant instance, so it is echoed back. It is
+                        # operator-supplied config, not a credential.
+                        "token_path": _validate_pega_token_path(creds.get("token_path")),
+                    },
+                    latency_ms=elapsed(),
+                    tested_at=tested_at,
+                )
+
+            dx_path = _validate_pega_dx_path(creds.get("dx_api_path"))
+
+            # One authenticated read. data_objects is the cheapest DX API v2 GET that
+            # proves both the token and the access-group roles, and it needs no data view.
+            response = safe_fetch.fetch(
+                f"{instance_url}{dx_path}/data_objects",
+                headers={**_CONNECTOR_FETCH_HEADERS, "Authorization": f"Bearer {token}"},
+                timeout=15,
+            )
+
+            if response.status == 200:
+                return TestConnectionResult(
+                    provider="pega",
+                    success=True,
+                    message=f"Connected to Pega instance: {instance_url}",
+                    details={
+                        "instance_url": instance_url,
+                        "dx_api": dx_path,
+                        "agent_data_view": creds.get("agent_data_view") or None,
+                    },
+                    latency_ms=elapsed(),
+                    tested_at=tested_at,
+                )
+            if response.status in (401, 403):
+                return TestConnectionResult(
+                    provider="pega",
+                    success=False,
+                    message=(
+                        "Token issued but the DX API refused it. Add the access roles "
+                        "PegaRULES:PegaAPI and PegaRULES:PegaAPIDX to the access group - "
+                        "they are not included by default from Pega Platform 25.1.2."
+                    ),
+                    details={"status_code": response.status, "error": "api_access_denied"},
+                    latency_ms=elapsed(),
+                    tested_at=tested_at,
+                )
+            if response.status == 404:
+                return TestConnectionResult(
+                    provider="pega",
+                    success=False,
+                    message=(
+                        "Token issued but the Constellation DX API was not found at "
+                        f"{dx_path}. Set dx_api_path if this instance routes through an "
+                        "application alias, is multitenant, or is Pega Launchpad rather "
+                        "than Pega Platform - each documents a different API prefix."
+                    ),
+                    details={"status_code": 404, "error": "dx_api_not_found"},
+                    latency_ms=elapsed(),
+                    tested_at=tested_at,
+                )
+            return TestConnectionResult(
+                provider="pega",
+                success=False,
+                message=f"API request failed with status {response.status}.",
+                details={"status_code": response.status},
+                latency_ms=elapsed(),
+                tested_at=tested_at,
+            )
+
+        except InvalidConnectorIdentifierError as e:
+            return TestConnectionResult(
+                provider="pega",
+                success=False,
+                message=str(e),
+                details={"error": "invalid_stored_identifier"},
+                latency_ms=elapsed(),
+                tested_at=tested_at,
+            )
+        except SafeFetchError as e:
+            # Reason only. e.detail names the instance host and its resolved address, and
+            # this result is returned to the caller who supplied that host.
+            logger.warning(f"Pega connection test refused or failed: {e.reason} ({e.detail!r})")
+            return TestConnectionResult(
+                provider="pega",
+                success=False,
+                message=f"Connection failed: {e.reason}",
+                details={"error": e.reason},
+                latency_ms=elapsed(),
+                tested_at=tested_at,
+            )
+        except Exception as e:
+            return TestConnectionResult(
+                provider="pega",
+                success=False,
+                message=f"Connection failed: {type(e).__name__}",
+                details={"error": type(e).__name__},
+                latency_ms=elapsed(),
+                tested_at=tested_at,
+            )
+
+
 # ─── Multi-Cloud Connector Service ─────────────────────────────────────────────
 
 class MultiCloudConnectorService:
@@ -2761,6 +4382,7 @@ class MultiCloudConnectorService:
         self._servicenow = ServiceNowConnector(region)
         self._salesforce = SalesforceConnector(region)
         self._copilot_studio = CopilotStudioConnector(region)
+        self._pega = PegaConnector(region)
 
     def _connector_status(
         self,
@@ -2773,51 +4395,20 @@ class MultiCloudConnectorService:
         config_hint: str,
         unmeasured_detail: str = "Credentials present, but no successful authentication has been measured yet.",
     ) -> ConnectorStatus:
-        """Build one ConnectorStatus, calling each probe exactly once.
+        """Build one ConnectorStatus. Thin delegation to the module-level helper.
 
-        is_connected() drives a real token exchange for the OAuth connectors. The
-        previous version of get_connector_status called it twice per connector - once for
-        the `connected` field and again inside the ternary that produced `detail` - so
-        every poll of GET /multicloud/status sent two token requests per connector, not
-        one. That is why a dashboard polling three times in fifteen minutes produced six
-        warnings rather than three.
-
-        The `detail` text below is also why this helper exists: the old string said
-        "Configured — authentication pending." for a connector whose credentials had
-        already been measured as rejected. "Pending" claims no verdict has been reached
-        yet, which was untrue and unmeasured. Each branch here now reports only what was
-        actually observed.
+        Kept as a method so the six call sites below read unchanged; the branches live in
+        `connector_status` because govern_pagerduty_service needs the same wording without
+        being part of this census. See that function for why each branch says what it says.
         """
-        configured = connector.is_configured()
-        connected = connector.is_connected()
-        state = connector.auth_state()
-        reason = connector.auth_detail()
-        suffix = f" ({reason})" if reason else ""
-
-        if connected:
-            detail = connected_detail
-        elif not configured:
-            detail = f"Not configured. {config_hint}"
-        elif state == "rejected":
-            detail = (f"Credentials present but rejected by the provider{suffix}. "
-                      f"Update them in Settings > Connectors.")
-        elif state == "unavailable":
-            detail = (f"Credentials present; the provider could not be reached{suffix}. "
-                      f"Retrying automatically.")
-        elif state == "incomplete":
-            detail = f"Credentials incomplete{suffix}. Re-save them in Settings > Connectors."
-        else:
-            detail = unmeasured_detail
-
-        return ConnectorStatus(
+        return connector_status(
+            connector,
             provider=provider,
             label=label,
-            connected=connected,
-            configured=configured,
             source=source,
-            detail=detail,
-            auth_state=state,
-            auth_detail=reason,
+            connected_detail=connected_detail,
+            config_hint=config_hint,
+            unmeasured_detail=unmeasured_detail,
         )
 
     def get_connector_status(self) -> MultiCloudConnectorsResponse:
@@ -2869,12 +4460,27 @@ class MultiCloudConnectorService:
                 connected_detail="Connected — live agent inventory from Copilot Studio.",
                 config_hint="Add Azure AD credentials.",
             ),
+            self._connector_status(
+                self._pega,
+                provider="pega",
+                label="Pega Infinity (Constellation DX API)",
+                source="pega-dx-api",
+                connected_detail="Connected — live agent inventory from Pega.",
+                config_hint="Add Pega instance URL and OAuth client credentials.",
+            ),
         ]
 
+        # Counted, not ORed. `live=any(c.connected for c in connectors)` badged the whole
+        # six-provider surface live on one working connector, and said nothing about the
+        # other five - measured here as 0 connected, 2 configured-and-rejected, 4
+        # unconfigured. See connector_fleet_provenance.
+        census, live, note = connector_fleet_provenance(connectors)
         return MultiCloudConnectorsResponse(
             connectors=connectors,
-            live=any(c.connected for c in connectors),
+            live=live,
             source="multicloud-connectors",
+            counts=census,
+            note=note,
         )
 
     def get_all_costs(self, days: int = 30) -> Dict[str, MultiCloudCostSummary]:
@@ -2887,6 +4493,7 @@ class MultiCloudConnectorService:
             "servicenow": self._servicenow.get_cost_summary(days),
             "salesforce": self._salesforce.get_cost_summary(days),
             "copilot_studio": self._copilot_studio.get_cost_summary(days),
+            "pega": self._pega.get_cost_summary(days),
         }
 
     def get_all_agents(self) -> Dict[str, MultiCloudAgentInventory]:
@@ -2899,6 +4506,7 @@ class MultiCloudConnectorService:
             "servicenow": self._servicenow.get_agents(),
             "salesforce": self._salesforce.get_agents(),
             "copilot_studio": self._copilot_studio.get_agents(),
+            "pega": self._pega.get_agents(),
         }
 
     def test_connection(self, provider: str) -> TestConnectionResult:
@@ -2909,6 +4517,7 @@ class MultiCloudConnectorService:
             "servicenow": self._servicenow,
             "salesforce": self._salesforce,
             "copilot_studio": self._copilot_studio,
+            "pega": self._pega,
         }
         connector = connectors.get(provider)
         if not connector:
@@ -3091,6 +4700,59 @@ class MultiCloudConnectorService:
         if saved:
             self._copilot_studio.invalidate_credentials()
         return ConnectorWriteResult(saved=saved)
+
+    def configure_pega(
+        self,
+        instance_url: str,
+        client_id: str,
+        client_secret: str,
+        token_path: Optional[str] = None,
+        dx_api_path: Optional[str] = None,
+        agent_data_view: Optional[str] = None,
+        monthly_license_cost: float = 0,
+    ) -> ConnectorWriteResult:
+        """Configure Pega connector credentials.
+
+        Raises SafeFetchError for an instance_url this platform would refuse to fetch, and
+        InvalidConnectorIdentifierError for a token_path or agent_data_view that is not the
+        shape it is interpolated as. Callers must map the former to a 400 keeping `detail`
+        out of the response, and the latter to a 400 carrying its message - see
+        validate_connector_base_url and _reject_identifier.
+
+        `require_resolvable=False` for the same reason as configure_servicenow: DNS not
+        answering at this instant is not a verdict on the URL, and refusing the write would
+        leave an admin unable to store correct credentials while the resolver is down. Every
+        use re-validates and pins, which is why the result carries `url_verified`.
+
+        `token_path`, `dx_api_path` and `agent_data_view` are all optional, and each absence
+        means something specific rather than "unset": the two paths select their documented
+        Infinity defaults (correct for a standard /prweb deployment, wrong for an
+        alias-routed, multitenant, or Pega Launchpad instance), and no agent_data_view means
+        this tenant is expected to expose the ai-agents endpoint. Storing empty strings would
+        make those cases indistinguishable from a misconfiguration, so they are normalised to
+        absent.
+        """
+        instance_url, resolved = _validate_connector_base_url(
+            instance_url, require_resolvable=False
+        )
+        secret: Dict[str, Any] = {
+            "instance_url": instance_url,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "monthly_license_cost": monthly_license_cost,
+        }
+        if token_path:
+            secret["token_path"] = _validate_pega_token_path(token_path)
+        if dx_api_path:
+            secret["dx_api_path"] = _validate_pega_dx_path(dx_api_path)
+        if agent_data_view:
+            secret["agent_data_view"] = validate_url_path_segment(
+                agent_data_view, "agent_data_view"
+            )
+        saved = _save_secret(PEGA_SECRET_NAME, secret, self.region)
+        if saved:
+            self._pega.invalidate_credentials()
+        return ConnectorWriteResult(saved=saved, url_verified=resolved)
 
 
 # Singleton instance

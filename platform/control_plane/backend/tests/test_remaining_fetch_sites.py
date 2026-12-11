@@ -284,7 +284,7 @@ def _federate(agent_id: str = "aws-devops"):
     req = frontier_agents.FrontierAgentFederateRequest(
         agent_id=agent_id, operator_app_url="https://app.example.com/space-1"
     )
-    return asyncio.run(frontier_agents.federate_operator_app(req, None))
+    return frontier_agents.federate_operator_app(req, None)
 
 
 def test_signin_token_exchange_refuses_every_redirect(monkeypatch, federation_env):
@@ -571,7 +571,7 @@ def _deploy():
         deployment_name="devops-1", agent_id="aws-devops", iac_type="terraform",
         aws_region="us-east-2",
     )
-    return asyncio.run(frontier_agents.deploy_frontier_agent(req, None))
+    return frontier_agents.deploy_frontier_agent(req, None)
 
 
 def _error_ref(text: str) -> str:
@@ -682,17 +682,21 @@ def test_a_successful_deploy_stores_no_error_message(monkeypatch, deploy_env):
     pipeline = _FakePipelineSvc()
     monkeypatch.setattr(frontier_agents, "_get_pipeline_svc", lambda: pipeline)
 
-    resp = asyncio.run(
-        frontier_agents.deploy_frontier_agent(
-            frontier_agents.FrontierAgentDeployRequest(
-                deployment_name="devops-1", agent_id="aws-devops", iac_type="terraform",
-                aws_region="us-east-2",
-            ),
-            None,
-        )
+    resp = frontier_agents.deploy_frontier_agent(
+        frontier_agents.FrontierAgentDeployRequest(
+            deployment_name="devops-1", agent_id="aws-devops", iac_type="terraform",
+            aws_region="us-east-2",
+        ),
+        None,
     )
 
     assert resp.error_message is None
     assert svc.updates == []
-    assert resp.execution_arn == "arn:aws:states:us-east-2:000000000000:execution:x:y"
+    # The RESPONSE carries the execution's tail, not its ARN: DeploymentResponse masks
+    # every account-derived field at the boundary (see its docstring and
+    # tests/test_deployment_response_account_masking.py). The pipeline still returns the
+    # full ARN and the Deployment record still stores it - this assertion is about what a
+    # client is shown. Presence is what the two known consumers test, and presence is what
+    # survives, so pinning the tail still proves the happy path started an execution.
+    assert resp.execution_arn == "y"
     assert resp.s3_key.endswith("aws-devops-terraform.zip")

@@ -127,3 +127,73 @@ class PolicyMetrics(BaseModel):
     logged_count: int = 0
     enforce_rate: float = 0.0
     recent_events: List[PolicyAuditEvent] = Field(default_factory=list)
+
+
+# ─────────────────────── Attach preflight ───────────────────────
+#
+# WHY THESE EXIST
+# Attaching the reference policy engine to its gateway took that gateway from 9
+# advertised tools to 0 (measured 2026-10-07, recorded as NR-18 in the audit posture).
+# The cause is structural and statically detectable: two of the three policies forbid
+# when a context attribute is ABSENT -
+#
+#   forbid(...) when { !(context has guardrail_attached) || context.guardrail_attached == false };
+#
+# so if the gateway does not supply `guardrail_attached`, the condition is true for every
+# request and the forbid denies everything, including `tools/list`. That is why nothing is
+# attached in practice, and why Cedar enforces nothing anywhere in this platform.
+#
+# A preflight cannot tell you WHICH attributes a gateway supplies - AWS does not publish
+# that, and only a LOG_ONLY observation settles it. What it can do is name the hazard
+# before an operator discovers it as an outage.
+
+
+class HazardSeverity(str, Enum):
+    """How bad the consequence is if the hazard fires."""
+
+    TOTAL_DENY = "total_deny"       # denies every request, including tools/list
+    BROAD_DENY = "broad_deny"       # denies a wide class of requests
+    INFORMATIONAL = "informational"
+
+
+class PolicyHazard(BaseModel):
+    """A statically detected hazard in one Cedar statement."""
+
+    policy_id: str
+    policy_name: Optional[str] = None
+    severity: HazardSeverity
+    attribute: Optional[str] = Field(
+        None, description="The context attribute whose ABSENCE triggers the forbid."
+    )
+    detail: str = Field(
+        ...,
+        description=(
+            "What happens if this is attached in ENFORCE mode, stated as a consequence "
+            "rather than as a lint message."
+        ),
+    )
+    remediation: str
+
+
+class AttachPreflightResponse(BaseModel):
+    """What attaching this engine to this gateway would do."""
+
+    engine_id: str
+    gateway_id: str
+    policies_analyzed: int = 0
+    hazards: List[PolicyHazard] = Field(default_factory=list)
+    safe_to_enforce: bool = Field(
+        False,
+        description=(
+            "True only when NO hazard of severity total_deny was found. False is not a "
+            "prohibition - it means ENFORCE would deny broadly and LOG_ONLY should come "
+            "first. Defaults to False so an unanalysable engine is not reported as safe."
+        ),
+    )
+    recommended_mode: str = Field(
+        "LOG_ONLY",
+        description="LOG_ONLY whenever a total_deny hazard exists, otherwise ENFORCE.",
+    )
+    live: bool = False
+    source: str = "unavailable"
+    note: Optional[str] = None

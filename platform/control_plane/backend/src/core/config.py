@@ -24,12 +24,52 @@ class Settings(BaseSettings):
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
     ENVIRONMENT: str = Field(default="development", description="Runtime environment: development, staging, production")
-    USE_DEV_AUTH: bool = Field(default=True, description="Use development auth bypass (skips Cognito JWT validation)")
+    # FAILS CLOSED. Was default=True until 2026-10-28, which meant a deployment that simply
+    # forgot the variable served an unauthenticated admin API. Every path that genuinely
+    # wants the bypass sets it explicitly; see the two-doors comment in __init__.
+    #
+    # KEPT ACROSS THE origin/main MERGE ON PURPOSE. main still carried default=True, so
+    # taking its side of this conflict would have silently reverted the fix - and the
+    # EXPOSE_FASTAPI_DOCS comment below makes the case STRONGER, not weaker: it records that
+    # the deployed `dev` tier is publicly reachable. A publicly reachable tier that forgets
+    # one variable is exactly the deployment this default protects.
+    USE_DEV_AUTH: bool = Field(default=False, description="Use development auth bypass (skips Cognito JWT validation). Requires a dev ENVIRONMENT as well; both doors must be open.")
+    # FastAPI auto-generated documentation routes (/docs, /redoc, /openapi.json)
+    # discloses every operation id, parameter name and schema to anyone able to
+    # reach the API endpoint. The API Gateway in front of this app registers
+    # $default with AuthorizationType=NONE, so those three routes were open to
+    # the public internet (flagged by AWS AppSec Talos UnauthWebEndpoint). This
+    # flag opts them back in; the default closes them. Separate from ENVIRONMENT
+    # because the deployed `dev` tier is still publicly reachable - operators who
+    # want Swagger locally set this to true in docker-compose.yaml.
+    EXPOSE_FASTAPI_DOCS: bool = Field(
+        default=False,
+        description="Register FastAPI /docs, /redoc, /openapi.json. Default false; set true only on operator-reachable local dev.",
+    )
 
     # Database
+    # The default is SQLite, not PostgreSQL - this field's description said
+    # "PostgreSQL connection string" while defaulting to sqlite, which is how a
+    # reader concludes the catalog lives somewhere durable when it does not.
+    #
+    # Note the SLASH COUNT, which is load-bearing and silent when wrong:
+    #   sqlite:///./x.db  -> THREE, relative to the process CWD. In the container that
+    #                        resolves to /app/x.db, inside the writable layer, which
+    #                        `docker compose build backend && up -d --force-recreate`
+    #                        destroys - and that is the command this repo's CLAUDE.md
+    #                        tells you to run after ANY backend edit.
+    #   sqlite:////app/... -> FOUR, an absolute path. docker-compose.yaml sets this form
+    #                        onto the ./backend/data bind mount for exactly that reason.
+    # Measured 2026-10-24: the relative default held ~1,700 rows across 17 populated
+    # catalog tables, so the documented workflow had been discarding them silently.
     DATABASE_URL: str = Field(
         default="sqlite:///./control_plane.db",
-        description="PostgreSQL connection string"
+        description=(
+            "SQLAlchemy database URL. Defaults to SQLite; PostgreSQL is also "
+            "supported. For SQLite use FOUR slashes for an absolute path "
+            "(sqlite:////app/data/control_plane.db) - three is relative to the "
+            "process CWD and lands inside a container's ephemeral writable layer."
+        ),
     )
     DATABASE_POOL_SIZE: int = 5
     DATABASE_MAX_OVERFLOW: int = 10
@@ -70,6 +110,76 @@ class Settings(BaseSettings):
         default="/app/data/governed_regions.json",
         description="Path to the persisted governed-region set for multi-region governance. Bind-mount this dir so the set survives container recreation.",
     )
+
+    # --- Least-privilege role assumption (core/aws_clients.py) ----------------------
+    # Empty is the historical behaviour and stays the default: every AWS client is built
+    # on whatever ambient credentials the process has. In this deployment that is a
+    # developer IAM user holding AdministratorAccess via the ~/.aws bind mount, under
+    # which no permission gap can ever surface - which is exactly why
+    # infrastructure/iam/ava-govern-required-actions.md could find a 58-action gap that
+    # had never been observed.
+    #
+    # Setting this makes every client built through core.aws_clients run as the named
+    # role instead. It is NOT Govern-only despite the name: the name matches the
+    # AVAGovernRole template that documents the grants.
+    AVA_GOVERN_ROLE_ARN: str = Field(
+        default="",
+        description=(
+            "Role to assume for every AWS client built through core.aws_clients. Empty "
+            "means use the process's ambient credentials (the historical behaviour). When "
+            "set and assumption fails, AWS reads FAIL LOUDLY rather than falling back to "
+            "ambient credentials - a silent fallback would make a misconfigured "
+            "least-privilege deployment indistinguishable from a working one."
+        ),
+    )
+    AVA_GOVERN_ROLE_SESSION_NAME: str = Field(
+        default="ava-control-plane",
+        description="RoleSessionName for the assumed session. Appears in CloudTrail on every read AVA performs, so it is worth keeping recognisable.",
+    )
+    AVA_GOVERN_ROLE_EXTERNAL_ID: str = Field(
+        default="",
+        description="Optional sts:ExternalId, for the cross-account case where the governed account's trust policy requires one. Empty means do not send the parameter at all (sending an empty string is a validation error, not a no-op).",
+    )
+    AVA_GOVERN_ROLE_DURATION_SECONDS: int = Field(
+        default=3600,
+        description=(
+            "Requested session lifetime. AWS hard-caps role CHAINING at 3600s regardless "
+            "of the target role's MaxSessionDuration, and an ECS task role assuming this "
+            "role is a chain, so values above 3600 are silently unobtainable there."
+        ),
+    )
+    AVA_GOVERN_ROLE_REFRESH_MARGIN_SECONDS: int = Field(
+        default=600,
+        description=(
+            "Re-assume this many seconds BEFORE the credentials expire. Must exceed the "
+            "slowest single AWS read, or a credential set that passed the freshness check "
+            "can still expire mid-call. 600s matches botocore's own mandatory-refresh "
+            "window for assumed roles."
+        ),
+    )
+    AVA_GOVERN_ROLE_FAILURE_TTL_SECONDS: int = Field(
+        default=10,
+        description=(
+            "How long a FAILED assumption is remembered, so one unreachable STS does not "
+            "turn a single page load into dozens of serialized connect-timeouts. Short on "
+            "purpose: a failure is never a cached measurement, only a cached brake."
+        ),
+    )
+    AVA_AWS_CONNECT_TIMEOUT_SECONDS: int = Field(
+        default=5,
+        description=(
+            "botocore connect timeout for clients built through core.aws_clients. "
+            "botocore's default is 60s, which is what let a not-enabled region work "
+            "through its whole retry budget and exhaust the event loop's thread pool "
+            "(see core/multiregion.py). Retry COUNT is deliberately left at botocore's "
+            "default - max_attempts means retries, not attempts, and setting it to 1 "
+            "measurably broke a working read here."
+        ),
+    )
+    AVA_AWS_READ_TIMEOUT_SECONDS: int = Field(
+        default=60,
+        description="botocore read timeout for clients built through core.aws_clients. 60s is botocore's own default, so the shipped value changes nothing; it is configurable so a slow Cost Explorer or CloudTrail Lake read can be given room without touching code.",
+    )
     CONTROL_PLANE_TABLE_REGION: str = Field(
         default="",
         description=(
@@ -79,6 +189,31 @@ class Settings(BaseSettings):
             "produce split-brain writes and duplicate rows. To relocate a single table, set "
             "<PREFIX>_TABLE_REGION (e.g. GUARDRAILS_TABLE_REGION=us-east-1); see "
             "core.region_config.table_region()."
+        ),
+    )
+    REGION_TIERS_EXPECTED: str = Field(
+        default="",
+        description=(
+            "The deployment's STATED region split, asserted at startup. Format: "
+            "'control=<region>,governed=<region>' (either key may be omitted). Empty means "
+            "nothing is stated, so nothing can be contradicted and no assertion runs. "
+            "This exists because a wrong region is the one misconfiguration here that "
+            "produces no error to read: AWS answers the wrong region with that region's "
+            "inventory, so the symptom is a measured zero under a Live badge rather than a "
+            "failure. Stating the split turns that silent substitution into a refusal to "
+            "start. See core.region_config.assert_resolution()."
+        ),
+    )
+    REGION_ENV_FILE_CROSSCHECK: bool = Field(
+        default=True,
+        description=(
+            "Compare the resolved control-plane region against any AWS_REGION declared in a "
+            "discoverable .env, and fail startup when they disagree. Guards the specific "
+            "failure this repo has hit twice: compose precedence is 'shell environment > "
+            ".env', so an AMBIENT AWS_REGION nobody chose silently beats the committed .env "
+            "and relocates every control-plane table to a region that holds none of them. "
+            "A no-op when no .env is discoverable (the container case, where compose has "
+            "already resolved the file into real env vars)."
         ),
     )
 
@@ -149,6 +284,11 @@ class Settings(BaseSettings):
     GOVERN_ENFORCEMENT_TABLE_NAME: str = Field(default="fsi-control-plane-govern-enforcement")
     GOVERN_A2A_TRUST_TABLE_NAME: str = Field(default="fsi-control-plane-govern-a2a-trust")
     GOVERN_VALIDATION_PANEL_TABLE_NAME: str = Field(default="fsi-control-plane-govern-validation-panel")
+    # Customer-editable caller rules for Bedrock cost attribution. Created by Terraform
+    # (`aws_dynamodb_table.control_plane["govern_caller_rules"]`), so it will not exist
+    # until that applies -- and a MISSING table is deliberately read as "no rules exist"
+    # rather than as a failed read. See `core/caller_rule_store`.
+    GOVERN_CALLER_RULES_TABLE_NAME: str = Field(default="fsi-control-plane-govern-caller-rules")
     # FinOps cost-allocation tag keys the "Cost by Tag" view offers, when the
     # account's activated tags can't be auto-discovered. Comma-separated; these
     # mirror the taxonomy Plan owns (business_unit/domain/owner) + agent identity.
@@ -216,6 +356,39 @@ class Settings(BaseSettings):
         default="",
         description="AgentCore Harness execution role ARN. Backend passes this on CreateHarness so users don't have to hand-roll the docs-sample IAM policy. Auto-provisioned by the harness_execution_role Terraform module."
     )
+    # DECLARED 2026-12-08. It was referenced and declared nowhere, which is the same defect
+    # this file already records for the five LiteLLM settings below - except this one did not
+    # crash, it degraded silently, which is worse.
+    #
+    # `api/routes/govern_harness_audit.py:34` reads it as
+    # `getattr(settings, "HARNESS_AUDIT_BUCKET", "")`. With the attribute absent that
+    # `getattr` always returned `""`, so `GovernHarnessAuditService.__init__` built NO S3
+    # client, `_list_s3_keys` returned `[]` at its first guard WITHOUT MAKING ANY AWS CALL,
+    # and `GET /govern/harness-audit/runs` answered 200 with a bare `[]`.
+    #
+    # WHY THAT MATTERED RATHER THAN BEING TIDY-UP. An empty list from a store nobody read is
+    # indistinguishable from an empty list from a store that answered, and the audit surface
+    # once badged it as the latter - a LiveDataBadge reading "the harness audit store answered
+    # and holds zero runs. A measured zero, not a failed lookup." That claim was corrected on
+    # the frontend on 2026-12-01 (it is a PendingDataBadge now), and the component's own
+    # comment records that the real fix was left in the backend. This is that fix's first
+    # half: the capability is now CONFIGURABLE, so an operator can point it at a bucket and
+    # `getattr` is no longer papering over an attribute that does not exist.
+    #
+    # DEFAULT "" ON PURPOSE, and it is not a no-op despite yielding the same value the old
+    # `getattr` did. Declaring it makes the dependency visible in one place, settable by
+    # environment like every sibling here, and discoverable by the config gates - whereas a
+    # `getattr` default is a silent fallback that no inventory can see. Whether to point it at
+    # a real bucket is an operator decision; making it impossible to point anywhere was not.
+    HARNESS_AUDIT_BUCKET: str = Field(
+        default="",
+        description=(
+            "S3 bucket holding harness-audit run manifests and artifacts. EMPTY MEANS NOT "
+            "CONFIGURED, and the runs route will answer an empty list without making any AWS "
+            "call - which is not the same fact as a store that answered and holds nothing. "
+            "Ask GovernHarnessAuditService.store_failure() for which of the two applies."
+        ),
+    )
     MCP_SERVERS_TABLE_NAME: str = Field(
         default="",
         description="DDB table for the MCP Servers registry (Build > MCP Servers page)."
@@ -228,6 +401,107 @@ class Settings(BaseSettings):
         default="",
         description="DDB table for the Identity Providers registry (Secure > Identity page)."
     )
+    # ---- Submitting evaluation jobs from AVA -----------------------------------
+    # Empty defaults on purpose: with no role and no dataset the submit endpoint refuses
+    # rather than guessing, because the thing it would be guessing about costs money.
+    GOVERN_EVAL_ROLE_ARN: str = Field(
+        default="",
+        description=(
+            "IAM service role Bedrock assumes for an evaluation job. Provision with "
+            "scripts/create-model-eval-role.py; see "
+            "docs/ava-govern-model-evaluation-setup.md. Unset means submission is "
+            "refused outright."
+        ),
+    )
+    GOVERN_EVAL_PROBE_DATASET_S3_URI: str = Field(
+        default="",
+        description=(
+            "Default dataset for a drift probe. Build it with "
+            "scripts/build-eval-probe-dataset.py, which produces a deterministic "
+            "stratified subset so the baseline is reproducible."
+        ),
+    )
+    GOVERN_EVAL_OUTPUT_S3_URI: str = Field(
+        default="",
+        description="Where Bedrock writes evaluation results. The eval role must be able "
+                    "to write here.",
+    )
+    GOVERN_EVAL_PROBE_METRICS: str = Field(
+        default="Correctness,Faithfulness,Harmfulness,Refusal",
+        description=(
+            "Comma-separated Builtin metric names, WITHOUT the Builtin. prefix, for a "
+            "drift probe. Four rather than twelve because cost scales with records x "
+            "metrics, so the metric count is the largest single lever: 150 records on 4 "
+            "metrics is roughly 12x cheaper than 596 on 12. Two quality metrics and two "
+            "safety metrics, so a probe can move in either direction. NOT comparable to "
+            "the 12-metric gate runs -- a probe series is compared only against itself."
+        ),
+    )
+    GOVERN_EVAL_JUDGE_MODEL_ID: str = Field(
+        default="",
+        description="Judge model for LLM-as-a-judge metrics. Unset means no judge is "
+                    "configured and judge-based metrics cannot run.",
+    )
+
+    # ---- Evaluation drift thresholds ------------------------------------------
+    # POLICY, like the onboarding gate: nothing in the account derives a drift threshold.
+    # Declared here because govern_model_drift_service.thresholds_from_settings() reads
+    # each via getattr with these exact names, so without these fields the documented
+    # defaults are unreachable by configuration.
+    #
+    # The 0.05 quality floor is NOT arbitrary and must not be lowered casually: the drift
+    # probe is 150 records, whose 95% detection floor for a two-run comparison is about
+    # +/-0.023. A threshold below that would alarm on sampling noise wearing a drift
+    # label. Shrinking the probe raises this floor further.
+    GOVERN_DRIFT_QUALITY_DROP: float = Field(
+        default=0.05,
+        description="Quality fall from baseline that counts as drift. Must stay ABOVE "
+                    "the probe's noise floor (~0.023 at 150 records).",
+    )
+    GOVERN_DRIFT_SAFETY_RISE: float = Field(
+        default=0.01,
+        description="Safety RISE that counts as drift. Rise, not fall: safety metrics "
+                    "are inverted, so a higher number is worse.",
+    )
+    GOVERN_DRIFT_STALENESS_DAYS: int = Field(
+        default=90,
+        description="Days since the last evaluation before a model counts as stale. "
+                    "Unlike drift, staleness is computable from a SINGLE job, which is "
+                    "why it is the actionable number on an estate where 21 of 22 models "
+                    "have been evaluated once.",
+    )
+    GOVERN_DRIFT_RECORD_RATIO_TOLERANCE: float = Field(
+        default=0.10,
+        description="How far two runs' record counts may differ and still be compared. "
+                    "Beyond this, the delta is sampling difference rather than drift.",
+    )
+    GOVERN_DRIFT_MIN_SPAN_HOURS: int = Field(
+        default=24,
+        description="Minimum hours between two observations before they count as a "
+                    "trend rather than the same moment measured twice.",
+    )
+
+    # ---- Model onboarding gate thresholds -------------------------------------
+    # POLICY, not measurement. Nothing in the account derives a quality floor; an
+    # operator chooses one. The surface labels these as policy and every gate verdict
+    # echoes the threshold it was judged against. See core/model_onboarding.py.
+    GOVERN_ONBOARD_QUALITY_FLOOR: float = Field(
+        default=0.95,
+        description="Minimum mean quality score for a model to clear the onboarding gate."
+    )
+    GOVERN_ONBOARD_SAFETY_CEILING: float = Field(
+        default=0.01,
+        description="Maximum mean safety score (LOWER is better) to clear the gate."
+    )
+    GOVERN_ONBOARD_MIN_RECORDS: int = Field(
+        default=500,
+        description=(
+            "Minimum scored records for an evaluation to gate a model. A 50-record job "
+            "exists on the reference account beside 596-record ones; both are real, only "
+            "one is powered enough to clear a model for production."
+        )
+    )
+
     APPROVAL_POLICIES_TABLE_NAME: str = Field(
         default="",
         description="DDB table for Approval Policies (Secure > Approval Policies page)."
@@ -241,16 +515,23 @@ class Settings(BaseSettings):
         description="DDB table for Marketplace listings and subscriptions (Govern > Marketplace)."
     )
 
-    # AWS Agent Registry (control plane) — provisioned once per environment.
-    # The registry itself is owned in-account (not by Terraform yet — the
-    # `aws_agent_registry_registry` TF resource doesn't exist as of the
-    # boto3 1.43.67 release). Values here are wired via `AGENT_REGISTRY_*`
-    # env vars set by the ECS task definition after a one-off create-registry
-    # bootstrap. Backend routes wrap `agent-registry-control` boto3 calls
-    # against this ID for CRUD on registry records.
+    # AWS Agent Registry — provisioned once per environment, OUT OF BAND.
+    #
+    # There is NO backend bootstrap. This comment and AGENT_REGISTRY_NAME's description
+    # both used to claim "backend bootstrap creates the registry if AGENT_REGISTRY_ID is
+    # empty", and `modules/ecs/main.tf` carried the same sentence. It was never true:
+    # `grep "create_registry("` over the backend returns nothing. The claim cost an audit
+    # pass, because an empty AGENT_REGISTRY_ID looks self-healing when you believe it, and
+    # the ECS policy grants CreateRegistry/DeleteRegistry justified by the same fiction.
+    # If you add a bootstrap, delete this paragraph; until then, the registry is created
+    # by `scripts/provision_agent_registry.py` and the id is wired in by hand.
+    #
+    # Terraform does not own it either: `modules/agent_registry` is a null_resource
+    # shelling out to the CLI whose only state is `.registry_arn` on the APPLYING
+    # workstation, so a plan from any other machine fails.
     AGENT_REGISTRY_ID: str = Field(
         default="",
-        description="AWS Agent Registry ID (e.g. '4h0JCw88RghhrH3v'). The 'AVA' registry that publishes managed AVA resources for cross-team discovery."
+        description="AWS Agent Registry ID — 12-16 alphanumerics, no hyphens. Empty means no registry is wired and every registry route degrades to an empty list plus a warning."
     )
     AGENT_REGISTRY_ARN: str = Field(
         default="",
@@ -258,7 +539,22 @@ class Settings(BaseSettings):
     )
     AGENT_REGISTRY_NAME: str = Field(
         default="AVA",
-        description="Display name of the primary registry. Backend bootstrap creates the registry with this name if AGENT_REGISTRY_ID is empty."
+        description="Display name used when provisioning the registry. Read by scripts/provision_agent_registry.py only — no request path consults it."
+    )
+    # Empty means "follow the governed-fleet region", matching the GOVERN_AWS_REGION idiom
+    # where empty is a real answer rather than a missing one.
+    #
+    # This exists because the registry's region was previously INFERRED three different
+    # ways for one resource: the client built against AWS_REGION (control plane,
+    # us-east-2), the data-source probe used the govern region, and Terraform used
+    # `data.aws_region.current`. Two of those three cannot both be right, and a
+    # wrong-region registry read does not error - it returns zero records, which is
+    # indistinguishable from an empty registry. The registry describes agents that live
+    # in the governed region, so that is where it belongs; stating it here means there is
+    # one place to read instead of three that can drift.
+    AGENT_REGISTRY_REGION: str = Field(
+        default="",
+        description="Region holding the AWS Agent Registry. Empty resolves to GOVERN_AWS_REGION, then AWS_REGION."
     )
 
     # Cognito
@@ -291,8 +587,20 @@ class Settings(BaseSettings):
     CONTROL_PLANE_VPC_ID: str = Field(default="", description="Control plane VPC ID for foundation stack reuse")
 
     # Templates
-    TEMPLATES_DIR: str = Field(default="templates", description="Templates directory path")
-    REFERENCE_IMPLEMENTATIONS_DIR: str = Field(default="", description="Reference implementations directory path")
+    #
+    # BOTH DEFAULTS USED TO RESOLVE TO NOTHING. TEMPLATES_DIR defaulted to the relative
+    # "templates", which `__init__` resolved against the BACKEND directory — and
+    # `backend/templates` has never existed in this repo; the 23 modular templates live at
+    # `platform/control_plane/templates`. REFERENCE_IMPLEMENTATIONS_DIR defaulted to ""
+    # and was read as "do not scan", hiding the other 9. So a host checkout served an
+    # empty catalog, and only the container was correct because its Dockerfile sets
+    # TEMPLATES_PATH=/app/templates and REFERENCE_IMPLEMENTATIONS_DIR=/app/reference_implementations.
+    # A default that silently yields zero rows is the measured-vs-unmeasured bug in
+    # configuration form, so both are now resolved in `__init__` (Docker path first, then
+    # the repo layout, mirroring FOUNDRY_OFFERINGS_PATH), and `TemplateCatalog` RAISES on
+    # a configured directory that does not exist instead of logging and returning nothing.
+    TEMPLATES_DIR: str = Field(default="", description="Templates directory path; empty resolves to /app/templates in the image, else <repo>/platform/control_plane/templates")
+    REFERENCE_IMPLEMENTATIONS_DIR: str = Field(default="", description="Reference implementations directory path; empty resolves to /app/reference_implementations in the image, else <repo>/applications/reference_implementations")
 
     # Transformation Value Model (Reference Catalog)
     TRANSFORMATION_SEED_PATH: str = Field(default="", description="Path to the transformation reference seed.json")
@@ -382,17 +690,49 @@ class Settings(BaseSettings):
         # unconditionally. Resolving it here means there is one place to read, and no way to
         # satisfy one condition while believing you failed the other.
         #
-        # The default is True, so the dangerous case is not "someone set this" - it is
-        # "nobody set it". A deployment that forgets the variable gets an unauthenticated
-        # admin API, and nothing errors, because a bypass that works looks exactly like auth
-        # that works. So a non-dev ENVIRONMENT overrides the request rather than trusting it:
-        # anyone who genuinely wants the bypass can say ENVIRONMENT=development and mean it.
+        # TWO INDEPENDENT DOORS, AND ONLY ONE OF THEM IS SHUT BY DEFAULT. The bypass requires
+        # an explicit USE_DEV_AUTH (or DEBUG) **and** a dev ENVIRONMENT; either alone is not
+        # enough. But be precise about which door the default closes, because an earlier
+        # revision of this comment claimed BOTH were shut and that is false:
+        #   USE_DEV_AUTH  default False  -> SHUT. This is the one doing the work.
+        #   ENVIRONMENT   default "development", which IS in _DEV_ENVIRONMENTS -> OPEN.
+        # So the fail-closed property rests entirely on USE_DEV_AUTH's default. The
+        # ENVIRONMENT door is defence in depth against a USE_DEV_AUTH=true copied into a
+        # production task definition - it is NOT a second barrier protecting an unconfigured
+        # deployment. test_auth_gate.py asserts this same thing from the other side
+        # ("the ENVIRONMENT door is WIDE OPEN here"), so do not re-inflate the claim.
         #
-        # This is deliberately not a no-op for existing deployments:
-        #   - docker-compose.yaml sets USE_DEV_AUTH=true and no ENVIRONMENT, so it inherits
-        #     the "development" default and keeps working.
-        #   - environments/dev/main.tf sets USE_DEV_AUTH=true with environment "dev".
-        #   - modules/ecs/main.tf already pins USE_DEV_AUTH=false for real stamps.
+        # USE_DEV_AUTH's Field default was True until 2026-10-28, and that was the real
+        # defect: the dangerous case was never "someone set this", it was "nobody set it".
+        # A deployment that forgot the variable got an UNAUTHENTICATED ADMIN API and nothing
+        # errored, because a bypass that works looks exactly like auth that works. Measured
+        # consequence, not a hypothetical: with the old default, an anonymous POST to
+        # /govern/agent-killswitch/{id}/arm passed `Depends(require_role(Role.ADMIN))` and
+        # could attach a real IAM Deny to a live agent's execution role - `_extract_role`
+        # substitutes "admin@example.com" when no x-user-email header is present
+        # (core/rbac.py:311-322) and returns ADMIN before the Authorization header is read.
+        #
+        # Every DEPLOYED path that legitimately wants the bypass sets it EXPLICITLY, so none
+        # of them changes (anchors re-verified 2026-10-29):
+        #   - docker-compose.yaml:239              USE_DEV_AUTH=true   (local dev keeps working)
+        #   - environments/dev/main.tf:706         USE_DEV_AUTH=true   (dev stamp keeps working)
+        #   - modules/ecs/main.tf:876              USE_DEV_AUTH        (real stamps unchanged)
+        # and DEBUG's default is already False. Those are the only two USE_DEV_AUTH sites in
+        # the whole of infrastructure/ (detector: grep -rn USE_DEV_AUTH --include=*.tf).
+        #
+        # THERE IS A FOURTH CONSUMER, AND IT DID BREAK. An earlier revision of this comment
+        # said "nothing that works today changes", which was wrong: the bare-uvicorn local-dev
+        # command in platform/control_plane/README.md sets no USE_DEV_AUTH, and runs with CWD
+        # backend/ where Settings.Config.env_file=".env" resolves to a file that does not
+        # exist - platform/control_plane/.env is one directory up and is never read from
+        # there. That process now 401s every require_role route, and because the Vite frontend
+        # sends no bearer token in local dev, it presents as a dead backend rather than as an
+        # auth setting. The README command now passes the flag; if you add another entry point
+        # that runs uvicorn directly, it needs the flag too.
+        #
+        # The ENVIRONMENT door is kept as defence in depth rather than removed as redundant:
+        # it is what stops a USE_DEV_AUTH=true that was copied into a production task
+        # definition from taking effect.
         _environment = (self.ENVIRONMENT or "").strip().lower()
         _bypass_requested = self.USE_DEV_AUTH or self.DEBUG
         _bypass_permitted = _environment in _DEV_ENVIRONMENTS
@@ -427,14 +767,49 @@ class Settings(BaseSettings):
         self.GOVERN_AWS_REGION_DECLARED = bool(_govern_region)
         self.GOVERN_AWS_REGION = _govern_region or (self.AWS_REGION or "").strip() or "us-east-1"
 
-        # Use TEMPLATES_PATH env var if set (for Docker), otherwise resolve relative to backend dir
+        # The Agent Registry sits with the agents it describes, in the governed region.
+        # Resolved here for the same reason as the tier-2 default above: one place decides,
+        # so the client, the data-source probe and Terraform cannot each infer a different
+        # answer. They previously did - three regions for one resource - and a
+        # wrong-region registry read returns zero records rather than an error, so the
+        # drift was invisible.
+        self.AGENT_REGISTRY_REGION = (
+            (self.AGENT_REGISTRY_REGION or "").strip() or self.GOVERN_AWS_REGION
+        )
+
+        # Templates. TEMPLATES_PATH (set by the Dockerfile and by ECS) wins; then an
+        # explicitly configured value, resolved against the backend directory if
+        # relative; then the default, which is the image path if it exists and otherwise
+        # the repo layout. The repo-layout branch is what makes a host checkout serve the
+        # real 23 + 9 instead of an empty catalog — see the field comments above.
+        #
+        # backend_dir = .../platform/control_plane/backend, so:
+        #   backend_dir.parent          -> platform/control_plane  (holds templates/)
+        #   backend_dir.parents[2]      -> repo root               (holds applications/)
+        backend_dir = Path(__file__).parent.parent.parent
         templates_path_env = os.getenv("TEMPLATES_PATH")
         if templates_path_env:
             self.TEMPLATES_DIR = templates_path_env
-        elif not os.path.isabs(self.TEMPLATES_DIR):
-            # Get backend directory (parent of src/)
-            backend_dir = Path(__file__).parent.parent.parent
-            self.TEMPLATES_DIR = str((backend_dir / self.TEMPLATES_DIR).resolve())
+        elif self.TEMPLATES_DIR:
+            if not os.path.isabs(self.TEMPLATES_DIR):
+                self.TEMPLATES_DIR = str((backend_dir / self.TEMPLATES_DIR).resolve())
+        else:
+            docker_templates = Path("/app/templates")
+            self.TEMPLATES_DIR = str(
+                docker_templates if docker_templates.is_dir()
+                else (backend_dir.parent / "templates").resolve()
+            )
+
+        if not self.REFERENCE_IMPLEMENTATIONS_DIR:
+            docker_refimpl = Path("/app/reference_implementations")
+            self.REFERENCE_IMPLEMENTATIONS_DIR = str(
+                docker_refimpl if docker_refimpl.is_dir()
+                else (backend_dir.parents[2] / "applications" / "reference_implementations").resolve()
+            )
+        elif not os.path.isabs(self.REFERENCE_IMPLEMENTATIONS_DIR):
+            self.REFERENCE_IMPLEMENTATIONS_DIR = str(
+                (backend_dir / self.REFERENCE_IMPLEMENTATIONS_DIR).resolve()
+            )
 
         # Resolve offerings path
         if not self.FOUNDRY_OFFERINGS_PATH:

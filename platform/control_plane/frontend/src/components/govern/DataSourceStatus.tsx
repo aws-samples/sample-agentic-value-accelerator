@@ -16,10 +16,22 @@ const STATUS_CONFIG: Record<Status, { label: string; color: string; bg: string; 
   unknown: { label: 'Unknown', color: 'text-slate-500', bg: 'bg-slate-50', dot: 'bg-slate-300' },
 };
 
-const HEALTH_CONFIG: Record<'healthy' | 'degraded' | 'offline', { label: string; color: string; bg: string; icon: IconName }> = {
-  healthy: { label: 'All Systems Live', color: 'text-emerald-700', bg: 'bg-emerald-50 border-emerald-200', icon: 'check-circle' },
+/**
+ * `healthy` was labelled "All Systems Live" and rendered next to its own live fraction,
+ * producing the self-contradicting chip "All Systems Live (7/11)". Two separate causes:
+ * the reducer counted `demo` and `unknown` sources as healthy (fixed in
+ * DataSourceContext), and the label asserted totality where the component only ever had a
+ * fraction to show. Both arms of that bug are closed by stating the fraction instead of
+ * claiming "all" — the label can no longer disagree with the number beside it.
+ *
+ * `pending` is the reading arm: before any critical source reports there is no verdict,
+ * so the chip must not open on "Degraded Mode", which is an alarm.
+ */
+const HEALTH_CONFIG: Record<'healthy' | 'degraded' | 'offline' | 'pending', { label: string; color: string; bg: string; icon: IconName }> = {
+  healthy: { label: 'Live', color: 'text-emerald-700', bg: 'bg-emerald-50 border-emerald-200', icon: 'check-circle' },
   degraded: { label: 'Degraded Mode', color: 'text-amber-700', bg: 'bg-amber-50 border-amber-200', icon: 'exclamation-triangle' },
   offline: { label: 'Offline Mode', color: 'text-rose-700', bg: 'bg-rose-50 border-rose-200', icon: 'x-circle' },
+  pending: { label: 'Reading sources', color: 'text-slate-600', bg: 'bg-slate-50 border-slate-200', icon: 'arrow-path' },
 };
 
 function formatAge(ms: number): string {
@@ -109,19 +121,25 @@ export default function DataSourceStatus({ compact = false }: Props) {
   }, [sources]);
 
   const cfg = HEALTH_CONFIG[health.overall];
+  // Nothing has answered yet, so there is no fraction to print. An em dash, never "0/11":
+  // a zero here is read as "none of your sources are live", which is a measurement, and
+  // no measurement has been taken.
+  const pending = health.overall === 'pending';
+  const fraction = pending ? '—' : `${health.counts.live} of ${sources.size} live`;
+  const tip = pending
+    ? 'Reading data sources — no source has reported yet, so there is nothing to summarise. This is not a connectivity result.'
+    : `${health.counts.live} live, ${health.counts.cached} cached, ${health.counts.demo} demo, ${health.counts.unknown} not yet reported, ${health.counts.error} errors`;
 
   if (compact) {
     return (
       <button
         onClick={() => setExpanded(!expanded)}
         className={`inline-flex items-center gap-1.5 text-[10px] font-medium px-2 py-1 rounded-lg border transition-colors ${cfg.bg} ${cfg.color}`}
-        title={`${health.counts.live} live, ${health.counts.cached} cached, ${health.counts.demo} demo, ${health.counts.error} errors`}
+        title={tip}
       >
-        <Icon name={cfg.icon} className="w-3.5 h-3.5" />
+        <Icon name={cfg.icon} className={`w-3.5 h-3.5 ${pending ? 'animate-spin' : ''}`} />
         <span>{cfg.label}</span>
-        <span className="text-[9px] opacity-70">
-          ({health.counts.live}/{sources.size})
-        </span>
+        <span className="text-[9px] opacity-70">({fraction})</span>
       </button>
     );
   }
@@ -132,12 +150,22 @@ export default function DataSourceStatus({ compact = false }: Props) {
         onClick={() => setExpanded(!expanded)}
         className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors ${cfg.bg} ${cfg.color}`}
       >
-        <Icon name={cfg.icon} className="w-4 h-4" />
+        <Icon name={cfg.icon} className={`w-4 h-4 ${pending ? 'animate-spin' : ''}`} />
         <div className="text-left">
-          <div className="text-[11px] font-semibold">{cfg.label}</div>
+          <div className="text-[11px] font-semibold">
+            {cfg.label}
+            {!pending && <span className="font-normal opacity-70"> · {fraction}</span>}
+          </div>
           <div className="text-[9px] opacity-80">
-            {health.counts.live} live · {health.counts.cached} cached · {health.counts.demo} demo
-            {health.counts.error > 0 && <span className="text-rose-600"> · {health.counts.error} errors</span>}
+            {pending ? (
+              'no source has reported yet'
+            ) : (
+              <>
+                {health.counts.live} live · {health.counts.cached} cached · {health.counts.demo} demo
+                {health.counts.unknown > 0 && <span> · {health.counts.unknown} not yet reported</span>}
+                {health.counts.error > 0 && <span className="text-rose-600"> · {health.counts.error} errors</span>}
+              </>
+            )}
           </div>
         </div>
         <Icon
@@ -193,8 +221,9 @@ export default function DataSourceStatus({ compact = false }: Props) {
 
           <div className="px-4 py-2 bg-slate-50 border-t border-slate-100">
             <div className="text-[9px] text-slate-500">
+              {health.overall === 'pending' && 'Reading data sources. No source has reported yet, so nothing below is a connectivity result.'}
               {health.overall === 'offline' && 'All data is illustrative. Connect to AWS or other providers to see live data.'}
-              {health.overall === 'degraded' && 'Some data sources unavailable. Using cached or demo data where needed.'}
+              {health.overall === 'degraded' && 'Some sources are cached, seeded, or have not reported. Each row below says which.'}
               {health.overall === 'healthy' && 'All data sources connected and returning live data.'}
             </div>
           </div>

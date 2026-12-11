@@ -58,7 +58,7 @@ observability or a functioning LLM-as-Judge as *live*.
 ## RESOLUTION — 2026-07-13
 
 **GAP 2 (LLM-judge) — RESOLVED.** Deployed the real scorer as stack `kyc-gov-llm-judge`
-(`https://xyz.execute-api.us-east-1.amazonaws.com/llm-judge`). Fixed a parse bug (the
+(`https://<api-id>.execute-api.us-east-1.amazonaws.com/llm-judge`). Fixed a parse bug (the
 model wraps JSON in markdown fences) in both `template.yaml` and `lambda_function.py` — now
 extracts the JSON object before `json.loads`. Verified live: returns real per-dimension scores
 (e.g. correctness 0.85, faithfulness 0.9, tone 0.95). Remaining (optional): wire it into the
@@ -89,7 +89,7 @@ evaluations pipeline / Advanced mode and retire the old `kyc-llm-judge` stub sta
   created them. I created both via CLI (PK `review_id`, PAY_PER_REQUEST, ACTIVE, seeded 2 demo
   reviews — CLI scan returns Count=2). **However the HITL API still 500s** with
   `ResourceNotFoundException`, even though the deployed Lambda's env `PENDING_TABLE=hitl-pending-reviews`
-  and its code scans that env var. Root cause is a deployment inconsistency (the `j64az3x7g7` API's
+  and its code scans that env var. Root cause is a deployment inconsistency (the `<old-api-id>` API's
   integration likely invokes a stale/mismatched Lambda, or region/warm-container) that CFN can't
   reconcile — **`cloudformation deploy` to `kyc-hitl-review` is blocked by an account-level
   `AWS::EarlyValidation::ResourceExistenceCheck` hook.** Frontend falls back gracefully (Review Queue

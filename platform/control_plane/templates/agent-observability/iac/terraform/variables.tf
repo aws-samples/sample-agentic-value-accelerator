@@ -40,7 +40,7 @@ variable "langfuse_admin_email" {
 
 variable "langfuse_image_tag" {
   type        = string
-  default     = "2"
+  default     = "4"
   description = "Langfuse Docker image tag"
 }
 

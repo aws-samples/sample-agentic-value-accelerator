@@ -27,6 +27,53 @@ import {
 import { useDataSources } from './DataSourceContext';
 
 /**
+ * The ONE Cost Explorer window every cost figure on /govern/command-center uses, in
+ * calendar months.
+ *
+ * WHY THIS EXISTS: that page used to render THREE different cost windows at once, each
+ * badged Live — `governCostApi.byModel(3)` in GovernanceCommandCenter.tsx, `byModel(12)`
+ * in metrics/useLiveMetrics.ts, and `byModel(12)` in useLiveKPIs.ts. A ~4x discrepancy
+ * between two numbers on one screen, with nothing on the screen saying the periods
+ * differed.
+ *
+ * WHY 3 AND NOT 12: the Command Center's primary cost feed is NOT any of those frontend
+ * calls — it is the backend aggregator (`govern_command_center.py` `fetch_cost`), which is
+ * hardcoded to `get_by_model(months=3)` and whose payload the page prefers; the frontend
+ * `byModel` calls are the fallback path. Standardising on anything other than 3 would
+ * leave the page's own primary feed disagreeing with every other tile, and the brief for
+ * this fix is call sites and labels, not the API. 3 months is also the window that makes
+ * these cards honest next to their neighbours: invocations are a 7-day count and guardrail
+ * telemetry a 30-day one, whereas a trailing-12-month total is dominated by spend from
+ * model generations that are no longer deployed, so it reads as current spend while
+ * describing last year's fleet.
+ *
+ * Note `months=3` includes the current PARTIAL month (the route ends the window at the
+ * first of next month), which is why no consumer may assume 90 days — derive the actual
+ * span with `deriveCostWindowDays` below.
+ */
+export const COMMAND_CENTER_COST_MONTHS = 3;
+
+/**
+ * Actual days a cost response covers, from the response's OWN `period_start`/`period_end`.
+ *
+ * Returns null when the period is absent or unparseable, and callers must treat that as
+ * UNMEASURED rather than defaulting it: anything that divides by this (cost per
+ * invocation) produces a fabricated rate if the span is guessed. This replaced a
+ * hardcoded `COST_WINDOW_DAYS = 365` in useLiveMetrics, which silently became wrong the
+ * moment the window changed - exactly the drift this module is meant to prevent.
+ */
+export function deriveCostWindowDays(
+  periodStart?: string | null,
+  periodEnd?: string | null,
+): number | null {
+  if (!periodStart || !periodEnd) return null;
+  const start = new Date(periodStart).getTime();
+  const end = new Date(periodEnd).getTime();
+  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return null;
+  return Math.ceil((end - start) / (1000 * 60 * 60 * 24));
+}
+
+/**
  * Stale-while-revalidate phase for the window-driven cost hooks.
  *
  * `loading` used to go true on EVERY fetch, so changing the spend period blanked every
@@ -229,7 +276,21 @@ export interface UseAwsCostEnhancedResult {
   byRegion: AwsCostRegionBreakdown | null;
   byOperation: AwsCostOperationBreakdown | null;
   tokenCosts: AwsTokenCostBreakdown | null;
-  agentCosts: AwsAgentCostResponse | null;
+  // `agentCosts` WAS HERE AND IS GONE, along with the request behind it.
+  //
+  // `/cost/agent-costs` was fetched on every cold mount of the dashboard tab — three AWS
+  // fan-outs including a TAG-GroupBy `GetCostAndUsage` — and the sole caller
+  // (`EnhancedCostBreakdown` in FinOps.tsx) does not destructure the field. So the answer
+  // was paid for and discarded.
+  //
+  // Two things made it worse than a wasted call. `should_cache=lambda r: r.live` with
+  // `live=len(agents) > 0` means the EMPTY case is never cached, so it re-ran in full on
+  // every mount. And because `end()` sits in the `allSettled().finally()`, the unused
+  // request gated the render of the four panels that ARE used — the slowest of the five
+  // calls set the panel's time-to-paint, and it was the one nobody looked at.
+  //
+  // The endpoint stays published; the Agent Costs tab reads it through
+  // `useAgentCoreCosts`. This hook simply stops asking.
   commitmentCoverage: AwsCommitmentCoverage | null;
 }
 
@@ -238,7 +299,6 @@ export function useAwsCostEnhanced(months = 6, monthsOffset = 0): UseAwsCostEnha
   const [byRegion, setByRegion] = useState<AwsCostRegionBreakdown | null>(null);
   const [byOperation, setByOperation] = useState<AwsCostOperationBreakdown | null>(null);
   const [tokenCosts, setTokenCosts] = useState<AwsTokenCostBreakdown | null>(null);
-  const [agentCosts, setAgentCosts] = useState<AwsAgentCostResponse | null>(null);
   const [commitmentCoverage, setCommitmentCoverage] = useState<AwsCommitmentCoverage | null>(null);
   const { updateSource } = useDataSources();
 
@@ -249,23 +309,20 @@ export function useAwsCostEnhanced(months = 6, monthsOffset = 0): UseAwsCostEnha
       governCostApi.byRegion(months, monthsOffset),
       governCostApi.byOperation(months, monthsOffset),
       governCostApi.tokenCosts(months, monthsOffset),
-      governCostApi.agentCosts(months, monthsOffset),
       governCostApi.commitmentCoverage(),
-    ]).then(([r, o, t, a, c]) => {
+    ]).then(([r, o, t, c]) => {
       if (cancelled) return;
       const regionData = r.status === 'fulfilled' ? r.value : null;
       const operationData = o.status === 'fulfilled' ? o.value : null;
       const tokenData = t.status === 'fulfilled' ? t.value : null;
-      const agentData = a.status === 'fulfilled' ? a.value : null;
       const commitmentData = c.status === 'fulfilled' ? c.value : null;
 
       setByRegion(regionData);
       setByOperation(operationData);
       setTokenCosts(tokenData);
-      setAgentCosts(agentData);
       setCommitmentCoverage(commitmentData);
 
-      if (regionData?.live || operationData?.live || tokenData?.live || agentData?.live || commitmentData?.live) {
+      if (regionData?.live || operationData?.live || tokenData?.live || commitmentData?.live) {
         updateSource('aws-cost-explorer', { status: 'live', lastFetch: Date.now() });
       }
     }).finally(() => { if (!cancelled) end(); });
@@ -275,7 +332,7 @@ export function useAwsCostEnhanced(months = 6, monthsOffset = 0): UseAwsCostEnha
   // showing the previous period under the new label.
   }, [months, monthsOffset, updateSource]);
 
-  return { loading, refreshing, byRegion, byOperation, tokenCosts, agentCosts, commitmentCoverage };
+  return { loading, refreshing, byRegion, byOperation, tokenCosts, commitmentCoverage };
 }
 
 export interface UseAgentCoreCostsResult {

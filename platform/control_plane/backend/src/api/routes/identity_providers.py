@@ -12,32 +12,32 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
-import boto3
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, HTTPException, Depends as RBACDepends, Header
+from fastapi import APIRouter, HTTPException, Depends as RBACDepends, Header, Request
 from pydantic import BaseModel, Field
 
+from core import aws_clients
 from core import safe_fetch
 from core.config import settings
-from core.rbac import Role, require_role
+from core.rbac import Role, audit_actor, require_role
 from core.safe_fetch import SafeFetchError
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/identity-providers", tags=["identity-providers"])
 
-_ddb = None
-
-
 def _table():
-    global _ddb
-    if _ddb is None:
-        _ddb = boto3.resource("dynamodb", region_name=settings.AWS_REGION).Table(
+    # process_cached, not a module-level global: the handle is built through
+    # core.aws_clients, so under a scoped role it holds assumed credentials STATICALLY
+    # and a process-lifetime memo starts raising ExpiredToken ~50 minutes in.
+    return aws_clients.process_cached(
+        "identity_providers:table",
+        lambda: aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
             settings.IDENTITY_PROVIDERS_TABLE_NAME
-        )
-    return _ddb
+        ),
+    )
 
 
 # ─── Shapes ─────────────────────────────────────────────────────────────────
@@ -186,8 +186,12 @@ _SYSTEM_CACHE: Dict[str, Any] = {"at": 0.0, "value": None}
 _SYSTEM_CACHE_TTL_SECONDS = 60
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/system")
-async def get_system_provider(_=RBACDepends(require_role(Role.VIEWER))):
+def get_system_provider(_=RBACDepends(require_role(Role.VIEWER))):
     """Synthetic Cognito provider derived from live pool state.
 
     Cached for 60s in-process so repeated page loads don't hammer Cognito
@@ -234,7 +238,7 @@ async def get_system_provider(_=RBACDepends(require_role(Role.VIEWER))):
     groups: List[str] = []
 
     try:
-        idp = boto3.client("cognito-idp", region_name=region)
+        idp = aws_clients.client("cognito-idp", region)
         try:
             pool = idp.describe_user_pool(UserPoolId=pool_id).get("UserPool", {}) or {}
             if pool.get("Name"):
@@ -298,7 +302,7 @@ async def get_system_provider(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.post("/test-discovery")
-async def test_discovery(req: DiscoveryTestRequest, _=RBACDepends(require_role(Role.VIEWER))):
+def test_discovery(req: DiscoveryTestRequest, _=RBACDepends(require_role(Role.VIEWER))):
     """Fetch the OIDC discovery document so the wizard can validate before saving.
 
     Returns the parsed metadata (issuer, authorization_endpoint, token_endpoint,
@@ -346,7 +350,7 @@ async def test_discovery(req: DiscoveryTestRequest, _=RBACDepends(require_role(R
 
 
 @router.get("/list")
-async def list_providers(_=RBACDepends(require_role(Role.VIEWER))):
+def list_providers(_=RBACDepends(require_role(Role.VIEWER))):
     if not settings.IDENTITY_PROVIDERS_TABLE_NAME:
         return {"providers": [], "warning": "IDENTITY_PROVIDERS_TABLE_NAME not configured"}
     try:
@@ -361,7 +365,7 @@ async def list_providers(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/{provider_id}")
-async def get_provider(provider_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_provider(provider_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     try:
         resp = _table().get_item(Key={"provider_id": provider_id})
         item = resp.get("Item")
@@ -374,8 +378,9 @@ async def get_provider(provider_id: str, _=RBACDepends(require_role(Role.VIEWER)
 
 
 @router.post("", status_code=201)
-async def register_provider(
+def register_provider(
     req: ProviderCreate,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     # VIEWER floor — Approval Policies decide who has to sign off.
     # Default seed requires ADMIN (identity registration has high blast
@@ -402,7 +407,14 @@ async def register_provider(
             status_code=403,
             detail=f"Approval Policy denies identity registration for '{req.name.strip()}': {verdict.reason or 'no reason given'}",
         )
-    approved = verdict.mode == policy.MODE_AUTO_APPROVE
+    # ONE DERIVATION for the record status and the queue-row status. `approved` stays as the
+    # local the rest of this handler reads (the DDB `status` at :429), but it is now derived
+    # from the same table every other route uses rather than from a fourth spelling of the
+    # same comparison. See `statuses_for_mode` in agent_registry_client.py.
+    from services.agent_registry_client import statuses_for_mode
+
+    _record_status, _row_status = statuses_for_mode(verdict.mode)
+    approved = _record_status == "APPROVED"
 
     now = datetime.now(timezone.utc).isoformat()
     provider_id = str(uuid.uuid4())
@@ -438,26 +450,36 @@ async def register_provider(
     # approve/deny handler will flip the DDB status when the decision
     # lands (see approval_requests.py::_record_decision hook — extended
     # below to handle the 'identity:*' kind).
-    if not approved:
-        try:
-            from services.agent_registry_client import enqueue_approval
-            # Adapt: enqueue_approval was written for registry records —
-            # here we pass a small dict shaped like a record so the queue
-            # writer picks up the same fields.
-            enqueue_approval(
-                record={
-                    "recordId": provider_id,
-                    "recordArn": "",
-                    "displayName": req.name.strip(),
-                    "name": req.name.strip(),
-                },
-                kind="identity",
-                requested_by=x_user_email or "unknown",
-                justification=f"Register IdP '{req.name.strip()}' ({req.provider_type}) — discovery {req.discovery_url.strip()}",
-                verdict=verdict,
-            )
-        except Exception as e:
-            logger.warning(f"enqueue_approval for identity {provider_id} failed: {e}")
+    # AUDIT-ONLY ROW ON AUTO-APPROVE, added 2026-11-16. This read `if not approved:`, so an
+    # auto-approved IdP registration left NO queue row -- invisible in the Approval Queue
+    # and absent from the audit trail. Six of seven registration routes had this shape;
+    # `deployments.py` was the only one already writing an audit-only row, which is why the
+    # helper's `initial_status='approved'` branch existed and nothing here reached it.
+    #
+    # An IdP is the sharpest case for it: registering an identity provider auto-approved
+    # because no rule mentions `identity` is exactly the decision an auditor most needs to
+    # find, and it was the one leaving no trace. `enqueue_approval` is best-effort and
+    # returns None without a table, so this cannot fail a registration.
+    try:
+        from services.agent_registry_client import enqueue_approval
+        # Adapt: enqueue_approval was written for registry records —
+        # here we pass a small dict shaped like a record so the queue
+        # writer picks up the same fields.
+        enqueue_approval(
+            initial_status=_row_status,
+            record={
+                "recordId": provider_id,
+                "recordArn": "",
+                "displayName": req.name.strip(),
+                "name": req.name.strip(),
+            },
+            kind="identity",
+            requested_by=audit_actor(request, x_user_email),
+            justification=f"Register IdP '{req.name.strip()}' ({req.provider_type}) — discovery {req.discovery_url.strip()}",
+            verdict=verdict,
+        )
+    except Exception as e:
+        logger.warning(f"enqueue_approval for identity {provider_id} failed: {e}")
 
     # Response should not echo the secret back.
     item.pop("client_secret", None)
@@ -465,7 +487,7 @@ async def register_provider(
 
 
 @router.patch("/{provider_id}")
-async def update_provider(provider_id: str, req: ProviderUpdate, _=RBACDepends(require_role(Role.OPERATOR))):
+def update_provider(provider_id: str, req: ProviderUpdate, _=RBACDepends(require_role(Role.OPERATOR))):
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
@@ -489,7 +511,7 @@ async def update_provider(provider_id: str, req: ProviderUpdate, _=RBACDepends(r
 
 
 @router.delete("/{provider_id}", status_code=204)
-async def delete_provider(provider_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def delete_provider(provider_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
     try:
         _table().delete_item(Key={"provider_id": provider_id})
     except ClientError as e:

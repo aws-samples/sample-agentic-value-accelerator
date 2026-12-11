@@ -33,6 +33,7 @@ from models.govern_harness_audit import (
     HarnessRunSummary,
     HarnessVerdict,
 )
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,20 @@ class GovernHarnessAuditService:
         self.bucket_name = bucket_name
         self.region = region
         self.prefix = prefix
-        self._s3 = boto3.client("s3", region_name=region) if bucket_name else None
+        self._s3 = aws_clients.client("s3", region) if bucket_name else None
+        # PER-INSTANCE, not on the class like `_s3_ok`. `_s3_ok` is deliberately shared so
+        # one failure short-circuits every instance, but a REASON is about one call on one
+        # service and sharing it across instances would let a stale explanation outlive the
+        # call it describes. Starts as the unconfigured reason when there is no bucket,
+        # because that is already true before any call is made.
+        self._store_error: Optional[str] = (
+            None
+            if bucket_name
+            else (
+                "HARNESS_AUDIT_BUCKET is not configured, so no S3 call will be made. This "
+                "is NOT a measured zero - nothing was asked."
+            )
+        )
         # Local filesystem fallback path
         self._local_path = Path(tempfile.gettempdir()) / "ava-harness-audit"
 
@@ -102,11 +116,60 @@ class GovernHarnessAuditService:
         except ClientError:
             return None
 
+    def store_failure(self) -> Optional[str]:
+        """Why the last key listing could not reach S3, or None if it did.
+
+        FOUR DIFFERENT FACTS USED TO COLLAPSE INTO ONE `[]` and the most common of
+        them was "nobody asked S3 anything". `_list_s3_keys` returns an empty list
+        when there is no client, when the bucket is unconfigured, when a previous
+        call failed, when this call failed - and when the bucket genuinely holds
+        nothing. Only the last of those is a measurement.
+
+        WHY THAT WAS NOT ACADEMIC. `HARNESS_AUDIT_BUCKET` was read through a
+        `getattr` default for an attribute that did not exist on Settings until
+        2026-12-08, so the live answer was ALWAYS the unconfigured arm, and the
+        audit surface badged the result as "the store answered and holds zero runs.
+        A measured zero, not a failed lookup." It answered nothing. The frontend
+        claim was corrected on 2026-12-01 and its comment records that the backend
+        half was deferred; this is that half.
+
+        FOLLOWS `GuardrailService.store_failure()` rather than inventing a shape -
+        same name, same `Optional[str]` reason-or-None contract, same rule that it
+        describes the LAST call and so must be read immediately after one.
+
+        DELIBERATELY NOT A `store_status()` WIRE SHAPE. Publishing the triple means
+        changing what `GET /runs` returns, and that route currently answers a bare
+        `List[HarnessRunManifest]`, so the shape change has a frontend half. Kept to
+        the in-process reader here so the distinction EXISTS and can be consumed
+        next, rather than shipping one side of a seam - which is the defect class
+        this very method is fixing.
+        """
+        return self._store_error
+
     def _list_s3_keys(self, prefix: str) -> List[str]:
-        """List keys under a prefix in S3."""
-        if not self._s3 or not self.bucket_name:
+        """List keys under a prefix in S3.
+
+        Records WHY an empty result is empty in `self._store_error`, which
+        `store_failure()` reads. Cleared on a successful list, so an empty list with
+        `store_failure() is None` is a genuine measured zero and anything else is not.
+        """
+        if not self.bucket_name:
+            self._store_error = (
+                "HARNESS_AUDIT_BUCKET is not configured, so no S3 call was made. This is "
+                "NOT a measured zero - nothing was asked."
+            )
+            return []
+        if not self._s3:
+            self._store_error = (
+                f"no S3 client was constructed for bucket '{self.bucket_name}' in "
+                f"{self.region}, so no call was made."
+            )
             return []
         if type(self)._s3_ok is False:
+            self._store_error = (
+                f"a previous S3 call against '{self.bucket_name}' in {self.region} failed, "
+                "so this one was skipped. The last known state is unreadable, not empty."
+            )
             return []
         try:
             paginator = self._s3.get_paginator("list_objects_v2")
@@ -115,9 +178,16 @@ class GovernHarnessAuditService:
                 for obj in page.get("Contents", []):
                     keys.append(obj["Key"])
             type(self)._s3_ok = True
+            # CLEARED ONLY HERE. An empty `keys` past this point is the one arm that
+            # is a measurement: S3 answered and the prefix holds nothing.
+            self._store_error = None
             return keys
-        except ClientError:
+        except ClientError as exc:
             type(self)._s3_ok = False
+            self._store_error = (
+                f"listing '{self.bucket_name}' in {self.region} failed: "
+                f"{exc.response.get('Error', {}).get('Code', 'ClientError')}."
+            )
             return []
 
     def _write_local(self, path: Path, body: str) -> None:

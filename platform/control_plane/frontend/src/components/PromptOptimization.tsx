@@ -1107,13 +1107,19 @@ function ResultsTab({
 
   // One polar series per model; raw values in native units (chart normalizes per-axis).
   // When pricing is enabled, append a `cost` dimension (optimized cost/request).
+  // `costFor` returns null when the per-1M price has not been entered for that model, and
+  // `prices` starts EMPTY — so `?? 0` put every model on the cost spoke at $0.00 the instant
+  // pricing was toggled on, i.e. a confident "free" unit cost for a price nobody had typed.
+  // The axis is now appended only once every plotted model has a real price; until then the
+  // chart shows the four measured dimensions and the pricing panel asks for the rest.
   const optimizedCosts = firstTemplate
-    ? firstTemplate.results.map((r) => costFor(r.modelId, r.inTokAfter, r.outTokAfter) ?? 0)
+    ? firstTemplate.results.map((r) => costFor(r.modelId, r.inTokAfter, r.outTokAfter))
     : [];
-  const maxCost = optimizedCosts.length ? Math.max(...optimizedCosts) : 0;
+  const allPriced = optimizedCosts.length > 0 && optimizedCosts.every((c) => c !== null);
+  const maxCost = allPriced ? Math.max(...(optimizedCosts as number[])) : 0;
 
   const chartAxes: PolarAxis[] = useMemo(() => {
-    if (!pricingOn) return POLAR_AXES;
+    if (!pricingOn || !allPriced) return POLAR_AXES;
     return [
       ...POLAR_AXES,
       {
@@ -1126,14 +1132,16 @@ function ResultsTab({
       },
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pricingOn, maxCost]);
+  }, [pricingOn, allPriced, maxCost]);
 
   const polarSeries: PolarSeries[] = useMemo(() => {
     if (!firstTemplate) return [];
     return firstTemplate.results.map((r, i) => {
       const values = metricValues(r);
       if (pricingOn) {
-        values.cost = costFor(r.modelId, r.inTokAfter, r.outTokAfter) ?? 0;
+        // Key stays ABSENT when the price is unknown; a measured $0 is still assigned.
+        const cost = costFor(r.modelId, r.inTokAfter, r.outTokAfter);
+        if (cost !== null) values.cost = cost;
       }
       return {
         id: r.modelId,

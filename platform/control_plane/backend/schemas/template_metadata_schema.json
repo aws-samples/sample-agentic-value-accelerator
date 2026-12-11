@@ -2,15 +2,31 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://ava/control-plane/template-metadata.schema.json",
   "title": "Template Metadata Schema",
-  "description": "Schema for Control Plane template metadata (template.json)",
+  "description": "Schema for Control Plane template metadata (template.json). DERIVED FROM THE SHIPPED DATA, NOT THE OTHER WAY ROUND: every constrained value set below was surveyed across all 32 template.json files the product ships (23 under platform/control_plane/templates/, 9 under applications/reference_implementations/, both loaded into the same catalog by TemplateCatalog.__init__). Before that survey this schema rejected all 32 of them, so POST /api/v1/templates/{id}/validate failed for every template in the catalog; tests/test_shipped_templates_match_their_schema.py is the gate that keeps it honest. Two generations of template.json ship simultaneously and models/template.py is their union (read its docstring before narrowing anything here). BOTH GENERATIONS ARE NOW DECLARED. The modular catalog's eleven fields (tier, category, iac_options, includes, aws_services, frameworks_list, built_with, resources, learn_more, pattern_description, hidden) were present on disk and declared nowhere, so they were validated by nothing even though they are the fields that drive the catalog UI and, in the case of tier and includes, the directory requirements that TemplateValidator.validate_structure enforces. Each was surveyed across all 32 manifests before being added: enumerated where the value space is finite (tier, category, iac_options, frameworks_list, and the key set of includes), typed without an enum where it is genuinely open (aws_services, built_with, pattern_description). Every one is OPTIONAL — no template declares all eleven, and an undeclared field is UNCHECKED rather than failed. additionalProperties is still left open, because the CodeCommit seeder adds _source and _registry_id to the manifests it synthesizes; with the eleven declared there are no other undeclared top-level keys anywhere in the shipped set.",
   "type": "object",
   "required": [
     "id",
     "name",
     "description",
-    "version",
-    "pattern_type"
+    "version"
   ],
+  "definitions": {
+    "relative_path": {
+      "description": "A path relative to the template directory, in POSIX form. Shared by frameworks[].path and deployment_patterns[].path. OPEN VALUE SPACE, DELIBERATELY NOT AN ENUM: each template picks its own layout, and the 12 values observed across the shipped set (agent, agents, agent-backend, agentcore_sars, concierge_agent, sample-agent, src/infrastructure, src/strands, agent/use_cases/kyc_governance_insights/src/langchain_langgraph for frameworks; '.', iac/terraform, infrastructure for deployment patterns) share no prefix. The shape is still constrained, because a path is consumed by s3_delivery_service/zip_service as a ZIP entry name and by TemplateValidator.validate_structure as template_path / path: it must be relative (no leading separator, no drive letter), must use '/' and not '\\\\' (str(path).startswith('iac/') silently never matches a backslash path on Windows, which was a real shipped bug), and must not traverse out of the template with '..'.",
+      "type": "string",
+      "minLength": 1,
+      "allOf": [
+        {
+          "pattern": "^[A-Za-z0-9._][A-Za-z0-9._/-]*$"
+        },
+        {
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)"
+          }
+        }
+      ]
+    }
+  },
   "properties": {
     "id": {
       "type": "string",
@@ -36,6 +52,150 @@
       "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
       "description": "Semantic version (e.g., 1.0.0)"
     },
+    "tier": {
+      "type": "string",
+      "enum": [
+        "infrastructure",
+        "starter",
+        "code"
+      ],
+      "description": "What kind of thing the template is, and therefore what is required of its directory. Measured across the shipped set: infrastructure (9), starter (8), code (6); the 9 reference implementations declare none, so this is OPTIONAL and absence is unchecked rather than failed. NO DEFAULT, HERE OR ON THE MODEL: TemplateMetadata.tier used to default to \"module\", a value no template declares, which published 9 templates under a tier they never asserted and made GET /api/v1/templates?tier=module return them as real matches. TemplateValidator.validate_structure reads this to decide tier-dependent file requirements (tier=starter ships a Dockerfile, 8/8; code is 2/6 and infrastructure is 0/9, so neither has one), and reports UNCHECKED for a tier that is absent or outside this enum."
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "agent_pattern",
+        "agent_scaffold",
+        "api",
+        "auth",
+        "compute",
+        "integration",
+        "knowledge",
+        "memory",
+        "observability",
+        "security",
+        "tools"
+      ],
+      "description": "Catalog facet used to group templates in the UI. The 11 values are exactly those measured across the 23 modular templates (agent_pattern 8, tools 3, agent_scaffold 2, observability 2, security 2, api/auth/compute/integration/knowledge/memory 1 each); the 9 reference implementations declare none. Enumerated rather than left open so a 12th value is a deliberate decision — TemplateCatalog.get_statistics publishes this as a facet and the frontend derives its category filter from it, so a typo would silently create a group of one."
+    },
+    "iac_options": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "terraform",
+          "cdk",
+          "cloudformation"
+        ]
+      },
+      "description": "Flat spelling of the IaC options the template supports; `deployment_patterns[].id` is the structured spelling of the same fact, and Template.supports_deployment_pattern plus get_statistics read BOTH. Measured: terraform (17), cdk (1, agent-runtime-agentcore, which declares both), and six templates declare an EMPTY array — hence no minItems. cloudformation is carried because TemplateMetadata.iac_options documents it as an option; no template ships it. Note the structured spelling additionally carries `bash` (2 reference implementations), which is why deployment_patterns[].id is a pattern and not this enum."
+    },
+    "includes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "infra": {
+          "type": "boolean",
+          "description": "Ships IaC. true requires an IaC directory on disk (iac/ or infrastructure/) — 17/17 of the declaring templates satisfy it with iac/."
+        },
+        "agent_code": {
+          "type": "boolean",
+          "description": "Ships agent code. true requires src/, or a directory the template names in frameworks[].path — 14/14 of the declaring templates satisfy it with src/."
+        },
+        "ui": {
+          "type": "boolean",
+          "description": "Ships a UI. Declared true by exactly one template, so the catalog establishes no directory convention; validate_structure reports the claim as UNCHECKED rather than guessing at ui/ vs frontend/ vs web-ui/, all three of which are real spellings here."
+        },
+        "tests": {
+          "type": "boolean",
+          "description": "Ships tests. Declared true by exactly one template (agent-test-harness), which ships NO tests/ directory — its tests live under src/. So \"tests: true\" demonstrably does not mean \"there is a tests/ directory\", and validate_structure reports the claim as UNCHECKED."
+        }
+      },
+      "description": "THE TEMPLATE'S OWN STATEMENT OF WHAT IT SHIPS, and the input TemplateValidator.validate_structure uses to decide what is required of it — one global required-directory list cannot be right for a catalog that holds both infrastructure-only modules and code-only scaffolds, and the one that existed returned valid=false for all 32. All 23 declaring templates carry exactly these four keys with boolean values; the 9 reference implementations declare no `includes` at all, which is unchecked, not failed. The sub-keys are individually OPTIONAL (a partial declaration is honest and is handled per-key), but additionalProperties is FALSE on purpose: an unrecognised key would be a claim this validator silently never evaluates, and silence is what this schema exists to stop."
+    },
+    "aws_services": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]*$"
+      },
+      "description": "AWS services the template provisions, as lowercase slugs. OPEN VALUE SPACE, DELIBERATELY NOT AN ENUM: AWS ships new services continuously and a closed list would reject a correct template. 22 distinct values are shipped (bedrock 16, cloudwatch 11, bedrock-agentcore 10, iam 10, xray 9, ...), all of which match the pattern, and the pattern is the constraint that survives: a slug cannot carry a space, an uppercase letter or an ARN fragment. No declaring template ships an empty array."
+    },
+    "frameworks_list": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "langgraph",
+          "strands"
+        ]
+      },
+      "description": "Flat spelling of the agent frameworks the template supports; `frameworks[].id` is the structured spelling, and Template.supports_framework reads BOTH. Measured: langgraph (12), strands (11), and ten templates declare an EMPTY array — hence no minItems. THE TWO SPELLINGS DISAGREE AND THE DISAGREEMENT IS IN THE DATA: this field says `langgraph` while frameworks[].id says `langchain_langgraph`, so GET /api/v1/templates/stats publishes both as separate framework facets. Recorded here rather than silently normalised, because normalising would change which templates an existing ?framework= query returns."
+    },
+    "built_with": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "What this template is composed from. NOT ENUMERATED, because the shipped data holds TWO VOCABULARIES: 14 of the 18 entries are catalog template ids (agent-runtime-agentcore 10, agent-observability 2, auth-cognito, knowledge-base-bedrock) which is what TemplateMetadata.built_with documents, and 4 are prose product names (\"Amazon Bedrock\", \"Aurora PostgreSQL\", \"ElastiCache Valkey\", \"LiteLLM\") which are not ids of anything. Constraining this to template ids would reject llm-gateway; constraining it to prose would reject the other ten. The mixture is a data defect worth fixing in the manifests, and pinning the schema to either vocabulary before that happens would just move the failure. Fourteen templates declare an empty array."
+    },
+    "resources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "description"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Human-readable resource name, free text (e.g. \"Aurora PostgreSQL\", \"ECS Fargate (Langfuse + Worker)\")"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "description": "What the resource is for"
+          }
+        }
+      },
+      "description": "AWS resources the template creates, for the catalog detail view. All 77 shipped entries carry exactly {name, description} as non-empty strings, so both are required; two templates declare an empty array, hence no minItems. The values are display prose, not identifiers, so neither key is patterned."
+    },
+    "learn_more": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "title",
+          "url"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Link text"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https?://",
+            "description": "Absolute http(s) URL. All 76 shipped links are https; http is permitted rather than banned because that is a hosting fact about a third-party doc site, not a property of the template. The pattern is the enforced half — `format` is documentary, as Draft 7 does not check formats without a format checker — and it is what stops a relative path or a file:// reference being rendered as an external documentation link."
+          }
+        }
+      },
+      "description": "Reference documentation links shown in the catalog detail view. All 76 shipped entries carry exactly {title, url}; no declaring template ships an empty array."
+    },
+    "pattern_description": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Prose explanation of the architectural pattern, rendered verbatim in the catalog. GENUINELY OPEN VALUE SPACE, so it is typed and not enumerated: the 8 shipped values are 224 to 297 characters of free text. Distinct from `pattern_type`, which is the enumerated facet; 24 templates declare neither, 8 declare this, and only the 9 that declare pattern_type are counted in the stats breakdown."
+    },
+    "hidden": {
+      "type": "boolean",
+      "description": "Suppress the template from GET /api/v1/templates. Declared by 3 templates (foundation-stack true, llm-gateway and sales-recommend false); 29 declare nothing. NO SCHEMA DEFAULT, in keeping with the rest of this file — but note that TemplateMetadata.hidden does default to False, and that default is legitimate rather than an invented measurement: this is a two-state behavioural switch whose absence has one correct meaning (not suppressed), not a fact about the template that could be either way and was not measured."
+    },
     "pattern_type": {
       "type": "string",
       "enum": [
@@ -44,9 +204,12 @@
         "rag",
         "tool_calling",
         "conversational",
-        "batch_processing"
+        "batch_processing",
+        "human-in-the-loop",
+        "multi-agent-demo",
+        "evaluation"
       ],
-      "description": "Architectural pattern category"
+      "description": "Architectural pattern category. OPTIONAL, and not in `required`: 23 of the 32 shipped templates declare none, and TemplateCatalog.get_statistics deliberately omits those from its pattern_types breakdown rather than counting them under a guessed pattern (so the counts do not sum to total_templates). Values observed on disk: orchestration (6), human-in-the-loop (1), multi-agent-demo (1), rag (1). The other four are the canonical vocabulary carried by models/template.py PatternType and are kept so the schema and the model agree. The two hyphenated spellings are genuinely what ships; the inconsistency with the snake_case four is in the data, not here."
     },
     "frameworks": {
       "type": "array",
@@ -69,9 +232,12 @@
             "description": "Human-readable framework name"
           },
           "path": {
-            "type": "string",
-            "pattern": "^src/[a-z][a-z0-9_]*$",
-            "description": "Relative path to framework code (e.g., src/langchain_langgraph)"
+            "allOf": [
+              {
+                "$ref": "#/definitions/relative_path"
+              }
+            ],
+            "description": "Relative path to framework code. Was pinned to ^src/[a-z][a-z0-9_]*$, which only 3 of the 11 declaring templates satisfy; see #/definitions/relative_path for the shape that is still enforced and why the prefix is not."
           },
           "description": {
             "type": "string",
@@ -106,9 +272,21 @@
             "description": "Pattern description"
           },
           "path": {
-            "type": "string",
-            "pattern": "^iac/[a-z][a-z0-9_]*$",
-            "description": "Relative path to IaC code (e.g., iac/terraform)"
+            "allOf": [
+              {
+                "$ref": "#/definitions/relative_path"
+              }
+            ],
+            "description": "Relative path to IaC code. Was pinned to ^iac/[a-z][a-z0-9_]*$; the shipped values are 'iac/terraform' (4), '.' (6, a template whose IaC sits at its root) and 'infrastructure' (1). '.' is the reason this is not an enum of the three: the destroy and deliver paths fall back to 'iac/terraform' when the pattern declares no path, so the empty case is already handled and the non-empty case is open.",
+            "examples": [
+              "iac/terraform",
+              ".",
+              "infrastructure"
+            ]
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether this pattern is disabled (coming soon). Declared by no shipped template; present because models/template.py DeploymentPattern carries it, so the two stay in agreement."
           }
         }
       },
@@ -120,25 +298,32 @@
         "type": "object",
         "required": [
           "name",
-          "type",
           "description"
         ],
         "properties": {
           "name": {
             "type": "string",
-            "pattern": "^[a-z][a-z0-9_]*$",
-            "description": "Parameter name (lowercase, alphanumeric, underscores)"
+            "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
+            "description": "Parameter name. BOTH CASES ARE REAL: 150 of the 157 shipped parameter definitions are lower_snake, and 7 are UPPER_SNAKE (MODEL_ID, AWS_REGION and LOG_LEVEL in agent-scaffold-langgraph and agent-scaffold-strands, APPROVAL_TABLE_NAME in human-in-the-loop). This used to be pinned to ^[a-z][a-z0-9_]*$ and an old Parameter.validate_name lower-cased what it validated, which rewrote those 7 into names that no ${PLACEHOLDER} in any template matches. lower_snake remains the convention for new parameters, and BootstrapEngine still crosses definition names into the UPPER_SNAKE placeholder namespace with .upper() (identity for the 7), but the schema records what ships. The constraint that survives is the one that matters: a leading letter, then letters, digits and underscores only, so a name cannot contain a separator, a space or a ${} fragment."
           },
           "type": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "enum": [
               "string",
               "integer",
               "boolean",
               "array",
-              "object"
+              "object",
+              "number",
+              "list(string)",
+              "list(object)",
+              "map(string)",
+              null
             ],
-            "description": "Parameter data type"
+            "description": "Parameter data type. TWO VOCABULARIES IN ONE FIELD, both shipped: the JSON-schema names that TemplateValidator._validate_parameter_type actually implements (string 131, integer, boolean 3, array, object) and Terraform type expressions that it does not (number 10, list(string) 7, list(object) 3, map(string) 2). A Terraform-typed value is therefore reported as unchecked by validate_parameters, not as a violation. null and absence both mean 'undeclared', which is also unchecked rather than failed, hence `type` is NOT in this object's `required` list: human-in-the-loop's first parameter declares no type, and failing it there failed the whole deploy. The null member additionally lets a Parameter.model_dump() round-trip validate."
           },
           "description": {
             "type": "string",
@@ -203,10 +388,11 @@
       "type": "string",
       "enum": [
         "foundation",
-        "usecase"
+        "usecase",
+        "reference",
+        "module"
       ],
-      "default": "usecase",
-      "description": "Template type for layering (foundation or usecase)"
+      "description": "Template type for layering. Observed on disk: reference (9, every reference implementation), foundation (1, foundation-stack), module (1, llm-gateway); 21 templates declare none. 'usecase' is unused on disk but is the canonical third value in models/template.py TemplateType and is what TemplateCatalog.list_templates(template_type=...) is documented to filter on. The former \"default\": \"usecase\" annotation has been REMOVED: an undeclared type is unmeasured, and a default would turn the 21 silent templates into asserted use cases for any consumer that applies schema defaults. TemplateMetadata.type is Optional[str] = None for the same reason."
     },
     "outputs": {
       "type": "object",

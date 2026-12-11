@@ -8,11 +8,10 @@ Endpoints:
 """
 
 import logging
-from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from models.govern_guardduty_ai import GuardDutyAIFindingsResponse
@@ -24,19 +23,21 @@ router = APIRouter(prefix="/govern/guardduty-ai", tags=["govern-guardduty-ai"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_guardduty_ai", region_scope.SINGLE_REGION, prefix="/govern/guardduty-ai")
 
-_svc: Optional[GovernGuardDutyAIService] = None
-
 
 def get_service() -> GovernGuardDutyAIService:
     """Lazy-init the service singleton with config from settings."""
-    global _svc
-    if _svc is None:
-        _svc = GovernGuardDutyAIService(region=settings.GOVERN_AWS_REGION)
-    return _svc
+    def _build() -> GovernGuardDutyAIService:
+        return GovernGuardDutyAIService(region=settings.GOVERN_AWS_REGION)
+
+    return aws_clients.process_cached("govern_guardduty_ai:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/findings", response_model=GuardDutyAIFindingsResponse)
-async def get_guardduty_ai_findings(
+def get_guardduty_ai_findings(
     limit: int = Query(default=50, ge=1, le=200, description="Max findings to return"),
     _=Depends(require_role(Role.VIEWER)),
 ):

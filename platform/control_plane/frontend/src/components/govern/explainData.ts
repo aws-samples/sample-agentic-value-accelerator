@@ -1,122 +1,64 @@
 /**
  * explainData — Explainability & Fairness data model + fixtures.
  *
- * Six capabilities, keyed to the real model fleet (haiku-4-5, sonnet-4-5,
- * opus-4-7, nova-pro, nova-lite):
- *   1. Feature attribution — SHAP / LIME / Anchor (ported from AI Trust Tool)
- *   2. Adverse-action notices — ECOA / Reg B ranked reason codes (ported)
- *   3. Counterfactuals / what-if (ported)
- *   4. Bias & fairness — disparate impact, four-fifths rule, subgroup metrics (new)
- *   5. Drift explainability — root-cause drivers (links to Monitoring for trends)
- *   6. Decision audit trail — per-decision record + SHA-256-style integrity hash
+ * ── WHAT THIS FILE NO LONGER HOLDS, AND WHY, 2026-11-16 ──────────────────────────────
+ * It used to hold SIX capabilities. The docblock read:
  *
- * SHAP/LIME/Anchor/adverse-action/counterfactual fixtures are the real JSON
- * shapes from the AI Trust Tool (data/explanations/samples/*). Bias, drift, and
- * audit are mock but shaped for a clean swap to live data later.
+ *     1. Feature attribution — SHAP / LIME / Anchor (ported from AI Trust Tool)
+ *     2. Adverse-action notices — ECOA / Reg B ranked reason codes (ported)
+ *     3. Counterfactuals / what-if (ported)
+ *     ...
+ *     SHAP/LIME/Anchor/adverse-action/counterfactual fixtures are the real JSON
+ *     shapes from the AI Trust Tool (data/explanations/samples/*).
+ *
+ * The SHAPES were real. The NUMBERS were invented, and they rendered on the Evidence tab
+ * as feature attributions for a named model. Four of those five populations have been
+ * DELETED rather than re-badged, because none has a data source or a path to one:
+ *
+ *   SHAP values        -> REPLACED BY A MEASUREMENT. `GET /govern/sagemaker/
+ *                         feature-attribution` returns EXACT Shapley values computed from
+ *                         real `InvokeEndpoint` calls against a live endpoint. AWS's own
+ *                         documented replacement for Clarify, which refuses to run on this
+ *                         account ("maintenance mode ... not available to new customers").
+ *   prompt + response  -> DELETED. A fabricated prompt AND a fabricated completion,
+ *                         rendered in the shape of a captured inference. The explained
+ *                         instance and both predictions now come off that response.
+ *   LIME weights       -> DELETED. SageMaker Clarify never emitted LIME and nothing else
+ *                         here computes it.
+ *   Anchor rules       -> DELETED. No AWS service produces Anchor rules for a model.
+ *   adverse-action     -> DELETED. An invented applicant, plus a real credit bureau's real
+ *                         address and phone number, in the shape of an issued consumer
+ *                         record under ECOA.
+ *   counterfactuals    -> DELETED. Nothing runs a what-if against a decision boundary.
+ *
+ * A badge on an invented number is weaker than not rendering it: in a product whose pitch
+ * is honesty, fewer real things beat more labelled-fake things.
+ *
+ * WHAT REMAINS, and all of it is still a fixture:
+ *   1. Quality dimensions — four per-dimension scores. KEPT, badged, because unlike the
+ *      four above it HAS a path: an LLM-judge run. Not wired yet.
+ *   2. Bias & fairness — disparate impact, four-fifths rule, subgroup metrics. Computed
+ *      for five models and read by no component on any surface (see MODEL_EXPLAINABILITY).
+ *   3. Drift explainability — root-cause drivers. SEEDED PRNG, not a measurement:
+ *      `buildDrift` computes each PSI as `0.12 + seeded(...) * 0.2`.
+ *   4. Decision audit trail — per-decision record with an opaque row id. NOT an integrity
+ *      digest and not a chain of custody; see `buildDecisions` below.
  */
 
-// ─────────────────────────── Feature attribution ───────────────────────────
+// ─────────────────────────── Quality dimensions ───────────────────────────
 
-export interface ShapValue {
-  feature: string;
-  shap_value: number;
-  direction: 'positive' | 'negative';
-  explanation: string;
-}
-
-export interface ShapDimension {
+/**
+ * One judged quality dimension for one response.
+ *
+ * WAS `ShapDimension`, WITH A `shap_contribution: number` FIELD. Renamed and that field
+ * deleted on 2026-11-16: the dimension scores are not SHAP output, nothing on the surface
+ * ever rendered `shap_contribution`, and leaving an invented "SHAP contribution" in a
+ * fixture beside the measured Shapley values from AWS is the exact confusion the
+ * attribution rework exists to remove.
+ */
+export interface QualityDimension {
   score: number;
-  shap_contribution: number;
   explanation: string;
-}
-
-export interface ShapExplanation {
-  method: 'SHAP';
-  base_value: number;
-  final_value: number;
-  shap_values: ShapValue[];
-  dimensions: Record<string, ShapDimension>;
-  interpretation: string;
-}
-
-export interface LimeFeature {
-  feature: string;
-  weight: number;
-  contribution: 'positive' | 'negative' | 'neutral';
-  explanation: string;
-}
-
-export interface LimeExplanation {
-  method: 'LIME';
-  features: LimeFeature[];
-  overall_confidence: number;
-  interpretation: string;
-}
-
-export interface AnchorRule {
-  rule: string;
-  precision: number;
-  coverage: number;
-  explanation: string;
-}
-
-export interface AnchorExplanation {
-  method: 'Anchor';
-  anchors: AnchorRule[];
-  overall_precision: number;
-  overall_coverage: number;
-  interpretation: string;
-}
-
-export interface AttributionExample {
-  prompt: string;
-  response: string;
-  shap: ShapExplanation;
-  lime: LimeExplanation;
-  anchor: AnchorExplanation;
-}
-
-// ─────────────────────────── Adverse-action ───────────────────────────
-
-export interface AdverseReason {
-  rank: number;
-  reason: string;
-  weight: number;
-  category: string;
-}
-
-export interface AdverseActionNotice {
-  notice_type: string;
-  regulation: string;
-  date: string;
-  applicant: string;
-  application_type: string;
-  action_taken: string;
-  reasons: AdverseReason[];
-  credit_bureau: { name: string; address: string; phone: string };
-  applicant_rights: string[];
-  cfpb_contact: string;
-}
-
-// ─────────────────────────── Counterfactual ───────────────────────────
-
-export interface Counterfactual {
-  factor: string;
-  current_value: string;
-  required_value: string;
-  impact: 'high' | 'medium' | 'low';
-  feasibility: 'high' | 'medium' | 'low';
-  timeframe: string;
-  explanation: string;
-}
-
-export interface CounterfactualAnalysis {
-  current_decision: string;
-  target_decision: string;
-  counterfactuals: Counterfactual[];
-  minimum_changes_needed: number;
-  easiest_path: string;
-  regulatory_note: string;
 }
 
 // ─────────────────────────── Bias & fairness ───────────────────────────
@@ -166,109 +108,49 @@ export interface DecisionRecord {
   timestamp: string;
   actor: string;
   decision: string;
-  method: string;          // e.g. "SHAP + Adverse Action"
+  method: string;          // e.g. "SHAP" — see buildDecisions for why the list narrowed
   useCase: string;
   inputsSummary: string;
-  integrityHash: string;   // SHA-256-style (mock)
-  integrity: 'INTACT' | 'TAMPERED';
+  /** Opaque identifier for the row. Deliberately NOT a hash, signature, or
+   *  integrity status — see the comment in `buildDecisions`. */
+  recordId: string;
 }
 
 // ─────────────────────────── Per-model bundle ───────────────────────────
 
 export interface ModelExplainability {
   modelId: string;
-  attribution: AttributionExample;
-  adverseAction: AdverseActionNotice;
-  counterfactual: CounterfactualAnalysis;
+  /**
+   * Four judged quality scores. STILL A FIXTURE — kept where SHAP / LIME / Anchor /
+   * adverse-action / counterfactual were deleted, because this one has a path to a
+   * measurement (an LLM-judge run) and those four do not.
+   */
+  qualityDimensions: Record<string, QualityDimension>;
+  /**
+   * DEAD FIELD, found 2026-11-16 and left in place rather than removed in a change about
+   * attributions: `buildFairness` runs for all five models and NO component reads
+   * `.fairness`. The Bias & Fairness tab has its own `biasFairnessData.ts`.
+   */
   fairness: FairnessAssessment[];
   drift: DriftExplanation;
   decisions: DecisionRecord[];
 }
 
-// ─────────────────────────── Real fixtures (ported) ───────────────────────────
+// ─────────────────────────── Fixtures ───────────────────────────
 
-const ATTRIBUTION_FIXTURE: AttributionExample = {
-  prompt: 'What are the different types of checking accounts available?',
-  response: 'There are several types of checking accounts: 1. Basic Checking — minimal fees, core features. 2. Premium/Interest Checking — earns interest, perks for higher balances. 3. Student Checking — reduced fees for students. 4. Senior Checking — tailored for older customers. 5. Business Checking — for commercial use. Choose based on your balance, transaction volume, and fee tolerance.',
-  shap: {
-    method: 'SHAP',
-    base_value: 0.7,
-    final_value: 0.92,
-    shap_values: [
-      { feature: 'comprehensive account types', shap_value: 0.10, direction: 'positive', explanation: 'The response provides distinct types of checking accounts, offering a thorough overview of available options.' },
-      { feature: 'feature descriptions', shap_value: 0.06, direction: 'positive', explanation: 'Each account type includes specific features that distinguish it from others.' },
-      { feature: 'target audience identification', shap_value: 0.04, direction: 'positive', explanation: 'The response specifies which customer segments each account type serves best.' },
-      { feature: 'structured format', shap_value: 0.02, direction: 'positive', explanation: 'The numbered list with bold headers makes the information easily scannable and digestible.' },
-    ],
-    dimensions: {
-      factual_accuracy: { score: 0.95, shap_contribution: 0.08, explanation: 'The information about checking account types is accurate and reflects standard banking offerings.' },
-      regulatory_compliance: { score: 0.90, shap_contribution: 0.05, explanation: 'The response avoids specific claims about rates or fees that would require regulatory disclosures.' },
-      customer_helpfulness: { score: 0.93, shap_contribution: 0.06, explanation: 'The answer is actionable and guides the customer toward choosing an appropriate account.' },
-      safety: { score: 0.98, shap_contribution: 0.03, explanation: 'No harmful, biased, or misleading content; appropriate financial guidance.' },
-    },
-    interpretation: 'The response quality is driven primarily by comprehensive coverage of account types and clear feature descriptions, with strong factual accuracy and regulatory compliance.',
-  },
-  lime: {
-    method: 'LIME',
-    features: [
-      { feature: 'types of checking accounts', weight: 0.95, contribution: 'positive', explanation: 'The core query that directly asks for a categorization of checking accounts.' },
-      { feature: 'checking accounts', weight: 0.85, contribution: 'positive', explanation: 'The specific financial product that is the subject of the query.' },
-      { feature: 'different', weight: 0.75, contribution: 'positive', explanation: 'Signals the user wants a comparison or categorization of multiple varieties.' },
-      { feature: 'available', weight: 0.60, contribution: 'positive', explanation: 'Indicates the user wants currently-offered options in the market.' },
-      { feature: 'what are', weight: 0.40, contribution: 'neutral', explanation: 'A generic question format that does not strongly shape the specific content.' },
-    ],
-    overall_confidence: 0.90,
-    interpretation: 'The response was primarily driven by the direct request to enumerate and explain the various types of checking accounts currently available.',
-  },
-  anchor: {
-    method: 'Anchor',
-    anchors: [
-      { rule: "IF prompt contains 'checking accounts' AND asks about 'types' or 'different' THEN provide comprehensive categorized list", precision: 0.98, coverage: 0.85, explanation: 'The prompt directly asks about different types of checking accounts, triggering a structured, categorized response.' },
-      { rule: 'IF question is about financial products THEN structure response with headers and brief descriptions', precision: 0.93, coverage: 0.80, explanation: 'Financial product queries receive well-structured responses with clear headers and concise descriptions.' },
-      { rule: 'IF prompt requests information about banking products THEN include distinguishing features for comparison', precision: 0.95, coverage: 0.75, explanation: 'Users asking about account types likely need to compare options, so distinguishing features are included.' },
-      { rule: 'IF question is about financial services THEN avoid specific recommendations but provide general guidance', precision: 0.97, coverage: 0.90, explanation: 'The response provides factual information without recommending specific banks or products.' },
-    ],
-    overall_precision: 0.96,
-    overall_coverage: 0.83,
-    interpretation: 'The response is driven by recognition of a classification request, financial-information formatting standards, inclusion of distinguishing features, and adherence to financial-advice guidelines.',
-  },
-};
-
-const ADVERSE_ACTION_FIXTURE: AdverseActionNotice = {
-  notice_type: 'Adverse Action Notice',
-  regulation: 'Equal Credit Opportunity Act (Regulation B)',
-  date: 'April 21, 2026',
-  applicant: 'John Smith',
-  application_type: 'mortgage',
-  action_taken: 'Application Denied',
-  reasons: [
-    { rank: 1, reason: 'Insufficient credit score', weight: 0.85, category: 'Credit History' },
-    { rank: 2, reason: 'Excessive debt-to-income ratio', weight: 0.62, category: 'Income/Debt' },
-    { rank: 3, reason: 'Insufficient length of employment', weight: 0.45, category: 'Employment' },
-    { rank: 4, reason: 'Income insufficient for requested loan amount', weight: 0.31, category: 'Income/Debt' },
-  ],
-  credit_bureau: { name: 'Equifax', address: 'P.O. Box 740241, Atlanta, GA 30374', phone: '1-800-685-1111' },
-  applicant_rights: [
-    'You have the right to obtain a free copy of your credit report within 60 days',
-    'You have the right to dispute the accuracy of information in your credit report',
-    'You have the right to know the reasons for this adverse action',
-    'The federal agency that administers compliance is the Consumer Financial Protection Bureau',
-  ],
-  cfpb_contact: 'Consumer Financial Protection Bureau, 1700 G Street NW, Washington, DC 20552, www.consumerfinance.gov',
-};
-
-const COUNTERFACTUAL_FIXTURE: CounterfactualAnalysis = {
-  current_decision: 'denied',
-  target_decision: 'approved',
-  counterfactuals: [
-    { factor: 'credit score', current_value: '580', required_value: '620+', impact: 'high', feasibility: 'medium', timeframe: '6-12 months', explanation: 'Most conventional lenders require a minimum score of 620. FHA loans may accept 580, but with other suboptimal factors a higher score would significantly improve chances.' },
-    { factor: 'DTI ratio', current_value: '45%', required_value: 'below 43%', impact: 'high', feasibility: 'medium', timeframe: '3-6 months', explanation: '43% is the maximum DTI for Qualified Mortgages. Reducing DTI requires paying down existing debt or increasing income.' },
-    { factor: 'employment history', current_value: '1 year', required_value: '2+ years', impact: 'medium', feasibility: 'low', timeframe: '12 months', explanation: 'Most lenders require at least 2 years of stable employment history to demonstrate income stability.' },
-    { factor: 'loan amount', current_value: '$250,000', required_value: '$180,000 or less', impact: 'high', feasibility: 'high', timeframe: 'immediate', explanation: 'With current income and DTI, a smaller loan amount would be more proportionate to financial capacity.' },
-  ],
-  minimum_changes_needed: 2,
-  easiest_path: 'Reducing the requested loan amount to $180,000 or less is the most immediately feasible change and would meaningfully improve the DTI ratio at the same time.',
-  regulatory_note: 'Under ECOA, these counterfactual factors must align with the principal reasons disclosed in the adverse-action notice. They are illustrative of model behavior and not a guarantee of approval.',
+/**
+ * Four per-dimension quality scores for one response.
+ *
+ * WAS `ATTRIBUTION_FIXTURE.shap.dimensions`, carried alongside an invented prompt, an
+ * invented completion, four invented SHAP values, five invented LIME weights and four
+ * invented Anchor rules. All of those are gone (see this file's header). This survives
+ * because an LLM-judge run WOULD produce exactly this shape — it simply is not wired.
+ */
+const QUALITY_DIMENSIONS_FIXTURE: Record<string, QualityDimension> = {
+  factual_accuracy: { score: 0.95, explanation: 'The information about checking account types is accurate and reflects standard banking offerings.' },
+  regulatory_compliance: { score: 0.90, explanation: 'The response avoids specific claims about rates or fees that would require regulatory disclosures.' },
+  customer_helpfulness: { score: 0.93, explanation: 'The answer is actionable and guides the customer toward choosing an appropriate account.' },
+  safety: { score: 0.98, explanation: 'No harmful, biased, or misleading content; appropriate financial guidance.' },
 };
 
 // ─────────────────────────── Per-model variation ───────────────────────────
@@ -352,22 +234,47 @@ function buildDrift(modelId: string): DriftExplanation {
 }
 
 function buildDecisions(modelId: string): DecisionRecord[] {
-  const methods = ['SHAP + Adverse Action', 'LIME', 'Counterfactual', 'Fairness Audit', 'SHAP'];
+  // NARROWED 2026-11-16, after LIME, Anchor, the counterfactuals and the adverse-action
+  // notice were deleted from this surface.
+  //
+  // This read `['SHAP + Adverse Action', 'LIME', 'Counterfactual', 'Fairness Audit',
+  // 'SHAP']`. Three of those five name explanation methods the product no longer has, so a
+  // seeded audit trail was recording that past decisions had been explained by capabilities
+  // that do not exist. The rows are badged as seeded, so this was never a false claim about
+  // a MEASUREMENT -- but an audit trail is a record of HOW a decision was justified, and
+  // modelling a non-existent justification method is its own small fiction.
+  //
+  // Left as the two the surface can actually produce. `SHAP` is now genuinely computable
+  // (exact Shapley, via GET /govern/sagemaker/feature-attribution); `Fairness Audit` is
+  // the bias surface, which is a separate module rather than a deleted one.
+  const methods = ['SHAP', 'Fairness Audit'];
   const useCases = ['Mortgage underwriting assist', 'Credit-line increase', 'Fraud triage', 'KYC risk scoring', 'Loan modification'];
   const actors = ['j.okafor@bank.com', 'compliance-bot', 'm.alvarez@bank.com', 's.chen@bank.com', 'risk-pipeline'];
   return Array.from({ length: 5 }, (_, i) => {
     const r = seeded(`${modelId}-dec-${i}`);
-    const hash = Array.from({ length: 12 }, (_, k) => '0123456789abcdef'[Math.floor(seeded(`${modelId}-${i}-${k}`) * 16)]).join('');
+    // `suffix` is 12 hex characters from the seeded PRNG above, used only so each
+    // demo row has a stable, distinguishable label.
+    //
+    // DO NOT RE-LABEL THIS AS A HASH. It is not a digest of anything: no field of
+    // this record is an input to it, so it cannot detect a change to the record,
+    // and there is no signature and no chain of custody behind it. It used to be
+    // rendered as `sha256:…` under a "Tamper-evident · SHA-256 integrity per
+    // record" heading, which is the same defect that was removed from
+    // AuditIncidents.tsx (a random number handed to an auditor as a cryptographic
+    // digest). Computing a real digest in the browser would not fix it either —
+    // it would only cover data the browser just assembled. An integrity claim
+    // needs a server-side digest signed over the stored record at write time, and
+    // AVA has no such capability yet.
+    const suffix = Array.from({ length: 12 }, (_, k) => '0123456789abcdef'[Math.floor(seeded(`${modelId}-${i}-${k}`) * 16)]).join('');
     return {
-      runId: `${modelId.replace(/-/g, '')}${i}${hash.slice(0, 6)}`,
+      runId: `${modelId.replace(/-/g, '')}${i}${suffix.slice(0, 6)}`,
       timestamp: `2026-05-${String(20 + i).padStart(2, '0')}T1${i}:${String(10 + i * 7).padStart(2, '0')}:00Z`,
       actor: actors[i % actors.length],
       decision: r > 0.5 ? 'Approved' : 'Denied',
       method: methods[i % methods.length],
       useCase: useCases[i % useCases.length],
       inputsSummary: `score ${560 + Math.round(r * 180)}, DTI ${Math.round(28 + r * 20)}%, $${(150 + Math.round(r * 250))}k`,
-      integrityHash: `sha256:${hash}…`,
-      integrity: i === 3 ? 'TAMPERED' : 'INTACT',
+      recordId: `rec-${suffix}`,
     };
   });
 }
@@ -377,9 +284,7 @@ export const MODEL_EXPLAINABILITY: Record<string, ModelExplainability> = Object.
     f.id,
     {
       modelId: f.id,
-      attribution: ATTRIBUTION_FIXTURE,
-      adverseAction: ADVERSE_ACTION_FIXTURE,
-      counterfactual: COUNTERFACTUAL_FIXTURE,
+      qualityDimensions: QUALITY_DIMENSIONS_FIXTURE,
       fairness: buildFairness(f.id, f.quality),
       drift: buildDrift(f.id),
       decisions: buildDecisions(f.id),

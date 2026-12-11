@@ -3,9 +3,9 @@
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
-from core.rbac import require_role, Role
+from core.rbac import audit_actor, require_role, Role
 
 from core.config import settings
 from models.organization_design import (
@@ -41,21 +41,20 @@ from models.organization_design import (
     SCENARIO_GATES,
 )
 from services.organization_design_service import OrganizationDesignService, NameTakenError
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/organization-designs", tags=["organization-design"])
 
-_svc: Optional[OrganizationDesignService] = None
-
 
 def get_service() -> OrganizationDesignService:
-    global _svc
-    if _svc is None:
-        _svc = OrganizationDesignService(
+    def _build() -> OrganizationDesignService:
+        return OrganizationDesignService(
             table_name=settings.ORGANIZATION_DESIGN_TABLE_NAME,
             region=settings.AWS_REGION,
         )
-    return _svc
+
+    return aws_clients.process_cached("organization_design:get_service", _build)
 
 
 # --- Reference / framework metadata ---
@@ -94,31 +93,37 @@ async def get_framework(_=Depends(require_role(Role.VIEWER))):
 
 # --- CRUD ---
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("", response_model=OrganizationDesign, status_code=201)
-async def create_organization_design(
+def create_organization_design(
     req: OrganizationDesignCreate,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=Depends(require_role(Role.OPERATOR)),
 ):
-    # created_by from the x-user-email header, or "unknown" - require_role returns only
-    # a Role, never a principal. The literal "user" read like a real principal, so a
-    # record with no captured author looked fully attributed.
+    # created_by from the VERIFIED token's email, falling back to the x-user-email header
+    # (which only carries an identity under the dev-auth bypass), then "unknown" -
+    # require_role returns only a Role, never a principal. The literal "user" read like a
+    # real principal, so a record with no captured author looked fully attributed.
     svc = get_service()
     try:
-        return svc.create(req, created_by=x_user_email or "unknown")
+        return svc.create(req, created_by=audit_actor(request, x_user_email))
     except NameTakenError as e:
         raise HTTPException(status_code=409, detail=str(e))
 
 
 @router.get("", response_model=List[OrganizationDesign])
-async def list_organization_designs(status: Optional[str] = Query(default=None), _=Depends(require_role(Role.VIEWER))):
+def list_organization_designs(status: Optional[str] = Query(default=None), _=Depends(require_role(Role.VIEWER))):
     svc = get_service()
     status_filter = OrganizationDesignStatus(status) if status else None
     return svc.list(status=status_filter)
 
 
 @router.get("/{organization_design_id}", response_model=OrganizationDesign)
-async def get_organization_design(organization_design_id: str, _=Depends(require_role(Role.VIEWER))):
+def get_organization_design(organization_design_id: str, _=Depends(require_role(Role.VIEWER))):
     svc = get_service()
     m = svc.get(organization_design_id)
     if not m:
@@ -127,7 +132,7 @@ async def get_organization_design(organization_design_id: str, _=Depends(require
 
 
 @router.put("/{organization_design_id}", response_model=OrganizationDesign)
-async def update_organization_design(organization_design_id: str, req: OrganizationDesignUpdate, _=Depends(require_role(Role.OPERATOR))):
+def update_organization_design(organization_design_id: str, req: OrganizationDesignUpdate, _=Depends(require_role(Role.OPERATOR))):
     svc = get_service()
     try:
         m = svc.update(organization_design_id, req)
@@ -139,7 +144,7 @@ async def update_organization_design(organization_design_id: str, req: Organizat
 
 
 @router.delete("/{organization_design_id}", response_model=OrganizationDesign)
-async def delete_organization_design(organization_design_id: str, _=Depends(require_role(Role.OPERATOR))):
+def delete_organization_design(organization_design_id: str, _=Depends(require_role(Role.OPERATOR))):
     svc = get_service()
     m = svc.delete(organization_design_id)
     if not m:

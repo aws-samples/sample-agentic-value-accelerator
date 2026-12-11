@@ -251,7 +251,13 @@ def test_a_gateway_whose_targets_fail_is_counted_not_silently_skipped():
 
 def test_unreadable_gateway_list_is_not_zero_targets():
     """Without the gateway list there is nothing to count, so "0 across 0" would be a
-    fabricated zero. It must degrade to live=False instead."""
+    fabricated zero. It must degrade to live=False instead, NAMING the refused call.
+
+    The note used to read "Gateway targets unavailable or not permitted" because the
+    failure reached the handler as a synthetic ClientError coded "PagedListFailed" - an
+    error code AWS does not have - which discarded the real one. A reader could not tell
+    a denial from an outage, and an operator had no action to take.
+    """
     ac = Stubber(c := _client("bedrock-agentcore-control"))
     ac.add_client_error("list_gateways", service_error_code="AccessDeniedException")
 
@@ -260,7 +266,11 @@ def test_unreadable_gateway_list_is_not_zero_targets():
 
     assert result.live is False
     assert result.source == "unavailable"
-    assert "unavailable or not permitted" in result.note
+    assert "could not be read" in result.note
+    assert "AccessDeniedException" in result.note
+    assert "bedrock-agentcore:ListGateways" in result.note
+    assert "not a count of zero" in result.note
+    assert "PagedListFailed" not in result.note          # the invented code is gone
     assert "discovered across 0 gateway(s)" not in (result.note or "")
 
 
@@ -317,4 +327,45 @@ def test_policy_engine_failure_degrades_rather_than_publishing_a_partial_count()
 
     assert result.live is False
     assert result.total == 0
-    assert "unavailable or not permitted" in result.note
+    # The policy totals are UNKNOWN, not zero: a 0 here would say the account enforces no
+    # Cedar policy, which is the opposite finding from "we could not read the engines".
+    assert result.total_policies is None
+    assert result.total_enforcing_policies is None
+    # ...and the note names the refused call rather than the synthetic "PagedListFailed"
+    # code this path used to raise at itself.
+    assert "AccessDeniedException" in result.note
+    assert "bedrock-agentcore:ListPolicyEngines" in result.note
+    assert "not a count of zero" in result.note
+
+
+def test_an_engine_whose_policies_are_refused_reports_the_aws_code():
+    """The fan-out leg. One engine answers, one is refused: the refused one's policy
+    counts stay unknown and the note carries the code AWS returned, not a guess at which
+    grant to check."""
+    ac = Stubber(c := _client("bedrock-agentcore-control"))
+
+    def engine(suffix):
+        pe_id = f"PE{suffix}".ljust(14, "0")
+        return {
+            "policyEngineId": pe_id, "name": f"pe-{suffix}", "createdAt": NOW, "updatedAt": NOW,
+            "policyEngineArn": (
+                "arn:aws:bedrock-agentcore:us-east-1:123456789012:policy-engine/" + pe_id
+            ),
+            "status": "READY", "statusReasons": [],
+        }
+
+    ac.add_response("list_policy_engines", {"policyEngines": [engine(1), engine(2)]})
+    ac.add_response("list_policy_summaries", {"policies": []})
+    ac.add_client_error("list_policy_summaries", service_error_code="ThrottlingException")
+
+    with ac:
+        result = _service(agentcore=c)._fetch_policy_engines_list()
+
+    assert result.live is True                       # one engine genuinely answered
+    assert result.total == 2
+    assert result.engines_with_unread_policies == 1
+    refused = [e for e in result.policy_engines if not e.policies_read]
+    assert len(refused) == 1
+    assert refused[0].policy_count is None           # unknown, never 0
+    assert "ThrottlingException" in result.note
+    assert "bedrock-agentcore:ListPolicySummaries" in result.note

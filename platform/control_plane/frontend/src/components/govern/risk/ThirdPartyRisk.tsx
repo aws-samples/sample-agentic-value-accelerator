@@ -55,12 +55,40 @@ interface Vendor {
   tier: VendorTier;
   status: VendorStatus;
   services: string[];
-  riskScore: number;
+  /* There is deliberately NO stored `riskScore` here.
+   *
+   * This interface used to carry one, populated on all six vendors (32/25/48/55/38/72), and
+   * not one of those literals reproduced from the five domain scores under the weighted
+   * formula this page prints in the detail drawer — the formula yields 28/23/47/54/37/71, so
+   * the deltas were 4 (Anthropic), 2 (AWS Bedrock) and 1 on the other four. Nothing read the
+   * field, so nothing wrong rendered HERE, but it was a loaded gun: any later surface binding
+   * `vendor.riskScore` would have shown a number that contradicts the caption sitting right
+   * beside it, and the portfolio average would move 43 -> 45.
+   *
+   * It was not hypothetical. `risk/VendorMonitoring.tsx` held the same six literals in
+   * `MOCK_RISK_TRENDS.currentScore` and RENDERED them as the headline of a panel titled
+   * "6-month risk score progression", one tab click away — so Anthropic read 28 in the vendor
+   * table and 32 on the trend panel. Those are now derived from the trend series instead.
+   *
+   * The single derivation in `weightedRiskScore()` is the only source of a vendor risk
+   * score. Recomputed 2026-10-22: 27.85 / 22.70 / 46.75 / 53.55 / 36.70 / 71.35, mean 43.33. */
   domainScores: DomainRiskScores;
   tpia: TPIAAssessment;
-  lastAssessment: string;
-  nextAssessment: string;
-  contractExpiry: string;
+  /* Day offsets from load time, NOT date literals.
+   *
+   * These three used to be hardcoded ISO dates, and all six vendors' `nextAssessment` had
+   * gone into the past (2026-07-10 through 2026-10-01, read on 2026-10-22) while Cohere's
+   * `contractExpiry` of 2026-06-30 was four months expired. Both render as plain text in the
+   * vendor table and the drawer's "Key Dates", so the table showed six vendors whose next
+   * assessment had already passed next to an "Overdue Assessments" tile reading 2. A seeded
+   * date becomes a false statement the moment it is overtaken, and these had been.
+   *
+   * Negative means in the past. The sign is load-bearing: the two vendors with
+   * `ddqStatus: 'overdue'` are the two with a negative `nextAssessmentInDays`, so the dates
+   * and the tile cannot disagree. Rendered through `offsetDate()`. */
+  lastAssessmentDaysAgo: number;
+  nextAssessmentInDays: number;
+  contractExpiryInDays: number;
   ddqStatus: 'complete' | 'pending' | 'overdue';
   findings: number;
   criticalFindings: number;
@@ -74,7 +102,6 @@ const VENDORS: Vendor[] = [
     tier: 'critical',
     status: 'approved',
     services: ['Claude 3.5 Sonnet', 'Claude 3 Opus', 'Claude API'],
-    riskScore: 32,
     domainScores: { financial: 25, operational: 30, compliance: 28, reputation: 20, cyber: 35 },
     tpia: {
       dataAccessLevel: 'confidential',
@@ -84,9 +111,9 @@ const VENDORS: Vendor[] = [
       inherentRiskLevel: 'higher',
       assessedDate: '2026-03-15',
     },
-    lastAssessment: '2026-03-15',
-    nextAssessment: '2026-09-15',
-    contractExpiry: '2027-12-31',
+    lastAssessmentDaysAgo: 221,
+    nextAssessmentInDays: 38,
+    contractExpiryInDays: 435,
     ddqStatus: 'complete',
     findings: 2,
     criticalFindings: 0,
@@ -98,7 +125,6 @@ const VENDORS: Vendor[] = [
     tier: 'critical',
     status: 'approved',
     services: ['Model Hosting', 'Guardrails', 'Knowledge Bases', 'Agents'],
-    riskScore: 25,
     domainScores: { financial: 20, operational: 25, compliance: 22, reputation: 18, cyber: 28 },
     tpia: {
       dataAccessLevel: 'restricted',
@@ -108,9 +134,9 @@ const VENDORS: Vendor[] = [
       inherentRiskLevel: 'higher',
       assessedDate: '2026-04-01',
     },
-    lastAssessment: '2026-04-01',
-    nextAssessment: '2026-10-01',
-    contractExpiry: '2027-06-30',
+    lastAssessmentDaysAgo: 204,
+    nextAssessmentInDays: 55,
+    contractExpiryInDays: 251,
     ddqStatus: 'complete',
     findings: 1,
     criticalFindings: 0,
@@ -122,7 +148,6 @@ const VENDORS: Vendor[] = [
     tier: 'high',
     status: 'conditional',
     services: ['GPT-4o', 'Embeddings API'],
-    riskScore: 48,
     domainScores: { financial: 45, operational: 42, compliance: 55, reputation: 38, cyber: 52 },
     tpia: {
       dataAccessLevel: 'confidential',
@@ -132,9 +157,9 @@ const VENDORS: Vendor[] = [
       inherentRiskLevel: 'moderate',
       assessedDate: '2026-02-20',
     },
-    lastAssessment: '2026-02-20',
-    nextAssessment: '2026-08-20',
-    contractExpiry: '2026-12-31',
+    lastAssessmentDaysAgo: 245,
+    nextAssessmentInDays: 14,
+    contractExpiryInDays: 70,
     ddqStatus: 'pending',
     findings: 4,
     criticalFindings: 1,
@@ -146,7 +171,6 @@ const VENDORS: Vendor[] = [
     tier: 'medium',
     status: 'under-review',
     services: ['Code Assistant', 'AI IDE'],
-    riskScore: 55,
     domainScores: { financial: 48, operational: 52, compliance: 60, reputation: 45, cyber: 62 },
     tpia: {
       dataAccessLevel: 'internal',
@@ -156,9 +180,9 @@ const VENDORS: Vendor[] = [
       inherentRiskLevel: 'moderate',
       assessedDate: '2026-01-10',
     },
-    lastAssessment: '2026-01-10',
-    nextAssessment: '2026-07-10',
-    contractExpiry: '2026-12-31',
+    lastAssessmentDaysAgo: 285,
+    nextAssessmentInDays: -104,
+    contractExpiryInDays: 70,
     ddqStatus: 'overdue',
     findings: 3,
     criticalFindings: 0,
@@ -170,7 +194,6 @@ const VENDORS: Vendor[] = [
     tier: 'high',
     status: 'approved',
     services: ['Code Completion', 'Chat', 'PR Summaries'],
-    riskScore: 38,
     domainScores: { financial: 30, operational: 35, compliance: 42, reputation: 32, cyber: 45 },
     tpia: {
       dataAccessLevel: 'internal',
@@ -180,9 +203,9 @@ const VENDORS: Vendor[] = [
       inherentRiskLevel: 'moderate',
       assessedDate: '2026-03-01',
     },
-    lastAssessment: '2026-03-01',
-    nextAssessment: '2026-09-01',
-    contractExpiry: '2027-03-31',
+    lastAssessmentDaysAgo: 235,
+    nextAssessmentInDays: 24,
+    contractExpiryInDays: 160,
     ddqStatus: 'complete',
     findings: 2,
     criticalFindings: 0,
@@ -194,7 +217,6 @@ const VENDORS: Vendor[] = [
     tier: 'low',
     status: 'blocked',
     services: ['Embed v3', 'Rerank'],
-    riskScore: 72,
     domainScores: { financial: 68, operational: 70, compliance: 78, reputation: 65, cyber: 75 },
     tpia: {
       dataAccessLevel: 'public',
@@ -204,9 +226,9 @@ const VENDORS: Vendor[] = [
       inherentRiskLevel: 'lower',
       assessedDate: '2025-11-15',
     },
-    lastAssessment: '2025-11-15',
-    nextAssessment: '2026-05-15',
-    contractExpiry: '2026-06-30',
+    lastAssessmentDaysAgo: 341,
+    nextAssessmentInDays: -160,
+    contractExpiryInDays: -114,
     ddqStatus: 'overdue',
     findings: 6,
     criticalFindings: 2,
@@ -268,6 +290,29 @@ function riskScoreColor(score: number): string {
   return getRiskScoreTextColor(score);
 }
 
+/**
+ * Renders a `*InDays` / `*DaysAgo` offset as an ISO date relative to module load.
+ *
+ * `LOADED_AT` is captured once rather than per call so every date in one session is
+ * anchored to the same instant — otherwise a drawer opened either side of midnight
+ * could show a "last assessment" one day newer than the row that launched it.
+ *
+ * The date is seeded, and the offsets exist precisely so it cannot silently rot into a
+ * false claim (see the comment on `lastAssessmentDaysAgo`). It is still seeded, so every
+ * surface that prints one carries a MockDataBadge.
+ */
+const LOADED_AT = Date.now();
+
+function offsetDate(days: number): string {
+  return new Date(LOADED_AT + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** How a seeded date reads once the offset puts it in the past. */
+function relativeDayLabel(days: number): string {
+  if (days === 0) return 'today';
+  return days > 0 ? `in ${days}d` : `${Math.abs(days)}d ago`;
+}
+
 // The overall vendor risk score is the weighted roll-up of the 5 domain scores
 // using the exact weights shown in the detail-drawer caption. Deriving it here
 // (rather than trusting an independent stored literal) keeps every displayed
@@ -325,29 +370,71 @@ export default function ThirdPartyRisk() {
 
   return (
     <div className="space-y-6">
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
-          <div className="text-xs text-slate-500 mb-1">AI Vendors</div>
-          <div className="text-2xl font-bold text-slate-900">{VENDORS.length}</div>
-          <div className="text-xs text-emerald-600 mt-1">{approvedCount} approved</div>
-        </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
-          <div className="text-xs text-slate-500 mb-1">Critical Vendors</div>
-          <div className="text-2xl font-bold text-rose-600">{criticalVendors}</div>
-          <div className="text-xs text-slate-500 mt-1">Tier 1 dependency</div>
-        </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
-          <div className="text-xs text-slate-500 mb-1">Avg Risk Score</div>
-          <div className={`text-2xl font-bold ${riskScoreColor(avgRiskScore)}`}>{avgRiskScore}</div>
-          <div className="text-xs text-slate-500 mt-1">Portfolio average</div>
-        </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
-          <div className="text-xs text-slate-500 mb-1">Overdue Assessments</div>
-          <div className={`text-2xl font-bold ${overdueAssessments > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-            {overdueAssessments}
+      {/* KPI Cards
+       *
+       * Every number in this row is counted or derived from the `VENDORS` fixture at the top
+       * of this file. Nothing on this tab reads AWS or a vendor-risk platform — there is no
+       * TPRM endpoint in this build at all — so each tile carries its own Demo badge instead
+       * of leaning on a disclosure somewhere else on the page.
+       *
+       * Two reasons the badges are per-tile rather than once at the top:
+       *
+       *   1. The only disclosure this tab used to have sat beside the vendor-table filters,
+       *      which render in the `inventory` branch ONLY. On the Ongoing Monitoring and
+       *      Analytics sub-tabs the KPI row appeared with no provenance marking anywhere on
+       *      screen, so "AI Vendors 6" and "Avg Risk Score 43" read as measurements of the
+       *      customer's own estate.
+       *   2. The parent (`RiskManagement`) deliberately renders NO header badge for this tab,
+       *      which is correct — its `hasLiveRiskData` signal covers the Dashboard and Register
+       *      tabs only. A header cannot speak for a source it does not read, so the numbers
+       *      have to speak for themselves. */}
+      <div>
+        <div className="flex items-center justify-between gap-3 mb-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-semibold text-slate-800">Vendor Portfolio</h3>
+            <MockDataBadge integration="Connect a TPRM / vendor-risk platform — this build has no vendor-inventory endpoint" />
           </div>
-          <div className="text-xs text-slate-500 mt-1">DDQ/assessment due</div>
+          <p className="text-[10px] text-slate-500">
+            Counted from {VENDORS.length} illustrative vendors defined in this page — not your estate.
+          </p>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <div className="flex items-start justify-between gap-2 mb-1">
+              <span className="text-xs text-slate-500">AI Vendors</span>
+              <MockDataBadge integration="Demo vendor list defined in this page — no TPRM inventory endpoint" />
+            </div>
+            <div className="text-2xl font-bold text-slate-900">{VENDORS.length}</div>
+            <div className="text-xs text-emerald-600 mt-1">{approvedCount} approved</div>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <div className="flex items-start justify-between gap-2 mb-1">
+              <span className="text-xs text-slate-500">Critical Vendors</span>
+              <MockDataBadge integration="Demo vendor tiers — vendor criticality is not read from any system" />
+            </div>
+            <div className="text-2xl font-bold text-rose-600">{criticalVendors}</div>
+            <div className="text-xs text-slate-500 mt-1">Tier 1 dependency</div>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <div className="flex items-start justify-between gap-2 mb-1">
+              <span className="text-xs text-slate-500">Avg Risk Score</span>
+              <MockDataBadge integration="Derived from demo domain scores — no vendor-risk platform is connected" />
+            </div>
+            <div className={`text-2xl font-bold ${riskScoreColor(avgRiskScore)}`}>{avgRiskScore}</div>
+            <div className="text-xs text-slate-500 mt-1">
+              Weighted mean of {VENDORS.length} demo vendors
+            </div>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <div className="flex items-start justify-between gap-2 mb-1">
+              <span className="text-xs text-slate-500">Overdue Assessments</span>
+              <MockDataBadge integration="Demo DDQ statuses — no questionnaire system is connected" />
+            </div>
+            <div className={`text-2xl font-bold ${overdueAssessments > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+              {overdueAssessments}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">DDQ/assessment due</div>
+          </div>
         </div>
       </div>
 
@@ -501,7 +588,16 @@ export default function ThirdPartyRisk() {
                               {vendor.ddqStatus}
                             </span>
                           </td>
-                          <td className="px-4 py-3 text-slate-600">{vendor.nextAssessment}</td>
+                          <td className="px-4 py-3 text-slate-600">
+                            {offsetDate(vendor.nextAssessmentInDays)}
+                            {/* Says so when the date has passed, so the column cannot
+                                contradict the Overdue Assessments tile above it. */}
+                            <span className={`ml-1.5 text-[10px] ${vendor.nextAssessmentInDays < 0 ? 'text-rose-600 font-medium' : 'text-slate-400'}`}>
+                              {vendor.nextAssessmentInDays < 0
+                                ? `overdue ${relativeDayLabel(vendor.nextAssessmentInDays)}`
+                                : relativeDayLabel(vendor.nextAssessmentInDays)}
+                            </span>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -533,9 +629,15 @@ export default function ThirdPartyRisk() {
             <div className="space-y-4">
               {/* Third-Party Risks */}
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                {/* `RISKS` comes from `riskData.ts`, whose own header declares it "Risk
+                 * Management mock data". "From Risk Register" named the upstream table but
+                 * not its provenance, so the residual scores below read as assessed values. */}
                 <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
-                  <h3 className="text-sm font-semibold text-slate-800">Third-Party Risks</h3>
-                  <p className="text-[10px] text-slate-500 mt-0.5">From Risk Register</p>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-800">Third-Party Risks</h3>
+                    <MockDataBadge integration="Seeded risk register — residual scores are illustrative, not assessed" />
+                  </div>
+                  <p className="text-[10px] text-slate-500 mt-0.5">From Risk Register (demo entries)</p>
                 </div>
                 <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
                   {thirdPartyRisks.slice(0, 5).map(risk => (
@@ -571,9 +673,14 @@ export default function ThirdPartyRisk() {
 
               {/* Vendor Controls */}
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                {/* Same seeded source as above (`CONTROLS` in `riskData.ts`). "Implemented"
+                 * here is a fixture label, not an attested or measured control state. */}
                 <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
-                  <h3 className="text-sm font-semibold text-slate-800">Vendor Controls</h3>
-                  <p className="text-[10px] text-slate-500 mt-0.5">Implemented mitigations</p>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-800">Vendor Controls</h3>
+                    <MockDataBadge integration="Seeded control library — status is not attested or measured" />
+                  </div>
+                  <p className="text-[10px] text-slate-500 mt-0.5">Demo mitigations</p>
                 </div>
                 <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
                   {thirdPartyControls.slice(0, 5).map(control => (
@@ -733,21 +840,37 @@ export default function ThirdPartyRisk() {
                 </div>
               </div>
 
-              {/* Key Dates */}
+              {/* Key Dates — all three rendered from load-time offsets, and each one says
+                  how it sits relative to today so a seeded date cannot read as a current
+                  fact once it has been overtaken. */}
               <div>
-                <div className="text-xs font-medium text-slate-700 mb-2">Key Dates</div>
+                <div className="flex items-center gap-2 mb-2">
+                  <div className="text-xs font-medium text-slate-700">Key Dates</div>
+                  <MockDataBadge integration="Demo assessment and contract dates, offset from today — no vendor-contract system is connected" />
+                </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div className="bg-slate-50 rounded-lg p-3">
                     <div className="text-[10px] text-slate-500">Last Assessment</div>
-                    <div className="text-sm font-medium text-slate-900">{selectedVendor.lastAssessment}</div>
+                    <div className="text-sm font-medium text-slate-900">{offsetDate(-selectedVendor.lastAssessmentDaysAgo)}</div>
+                    <div className="text-[10px] text-slate-400">{relativeDayLabel(-selectedVendor.lastAssessmentDaysAgo)}</div>
                   </div>
                   <div className="bg-slate-50 rounded-lg p-3">
                     <div className="text-[10px] text-slate-500">Next Assessment</div>
-                    <div className="text-sm font-medium text-slate-900">{selectedVendor.nextAssessment}</div>
+                    <div className="text-sm font-medium text-slate-900">{offsetDate(selectedVendor.nextAssessmentInDays)}</div>
+                    <div className={`text-[10px] ${selectedVendor.nextAssessmentInDays < 0 ? 'text-rose-600 font-medium' : 'text-slate-400'}`}>
+                      {selectedVendor.nextAssessmentInDays < 0
+                        ? `overdue ${relativeDayLabel(selectedVendor.nextAssessmentInDays)}`
+                        : relativeDayLabel(selectedVendor.nextAssessmentInDays)}
+                    </div>
                   </div>
                   <div className="bg-slate-50 rounded-lg p-3">
                     <div className="text-[10px] text-slate-500">Contract Expiry</div>
-                    <div className="text-sm font-medium text-slate-900">{selectedVendor.contractExpiry}</div>
+                    <div className="text-sm font-medium text-slate-900">{offsetDate(selectedVendor.contractExpiryInDays)}</div>
+                    <div className={`text-[10px] ${selectedVendor.contractExpiryInDays < 0 ? 'text-rose-600 font-medium' : 'text-slate-400'}`}>
+                      {selectedVendor.contractExpiryInDays < 0
+                        ? `expired ${relativeDayLabel(selectedVendor.contractExpiryInDays)}`
+                        : relativeDayLabel(selectedVendor.contractExpiryInDays)}
+                    </div>
                   </div>
                   <div className="bg-slate-50 rounded-lg p-3">
                     <div className="text-[10px] text-slate-500">DDQ Status</div>
@@ -769,7 +892,10 @@ export default function ThirdPartyRisk() {
 
               {/* Findings */}
               <div>
-                <div className="text-xs font-medium text-slate-700 mb-2">Open Findings</div>
+                <div className="text-xs font-medium text-slate-700 mb-2 flex items-center justify-between gap-2">
+                  <span>Open Findings</span>
+                  <MockDataBadge integration="Demo finding counts — no vendor-finding or issue-tracker feed is connected" />
+                </div>
                 <div className="flex items-center gap-4">
                   <div className="flex items-center gap-2">
                     <span className="text-2xl font-bold text-slate-900">{selectedVendor.findings}</span>

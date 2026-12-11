@@ -7,6 +7,79 @@
  * - Configurable mitigation strategies (block, flag, escalate)
  * - Incident feed with per-response drill-down
  * - Integration with RAG evaluations for grounding metrics
+ *
+ * ── HOW MUCH OF THIS SURFACE IS PROSE, and the rule that keeps it that way ────────────
+ * REDUCED 2026-11-09 from 14 rendered paragraphs to 0, against the user's complaint that
+ * this module had become wordy ("it should be very clear what we are trying to do",
+ * recorded in src/tests/test_model_prose_density.test.ts). NOTHING WAS DELETED - the house
+ * technique is **shrink what you RENDER, never what the derive RETURNS**, so every sentence
+ * moved to the element it qualifies:
+ *
+ *   · the page description -> the `title=` on the `h2` it described;
+ *   · each detection method's `desc` (its accuracy claim and whether it is provable or
+ *     probabilistic) -> a `cursor-help` dotted underline on the method NAME, which keeps the
+ *     accuracy and latency numbers on screen and the method one hover away;
+ *   · each mitigation strategy's `desc` and `action` -> one `title=` on the strategy row,
+ *     which previously stacked two paragraphs per row for four rows;
+ *   · the threshold caption -> the `title=` on its heading, with a five-word marker beside
+ *     the heading so the sliders are not unlabelled;
+ *   · the Automated Reasoning reference block (60 words, the longest on the surface) -> a
+ *     collapsed `<details>` whose summary keeps the 99% figure and its GA date on screen.
+ *     Its four documentation links stay OUTSIDE the collapse, because a link is an
+ *     affordance rather than reference material.
+ *
+ * TEN THINGS STAY RENDERED ON PURPOSE, as `div`s rather than paragraphs, and they divide
+ * into two kinds. First, DATA: the incident query, the blocked response, each claim's text
+ * and its cited source are the subject of this surface, not explanation about it - a
+ * tooltip is the right home for a method and the wrong home for the evidence. Second, a
+ * FINDING: "No supporting source found" is the per-claim verdict, which is exactly what
+ * this module exists to show, so it is on screen whenever it is true.
+ *
+ * Rendered density ratcheted by src/tests/test_model_prose_density.test.ts at **max: 0**.
+ *
+ * SUPERSEDED 2026-11-09, and the superseded claim is kept because it is the instructive
+ * part: this used to read "note that this file is NOT in that gate's
+ * `CEILINGS`/`MODULE_ROOT_FILES` lists ... its count is therefore reported in the commit
+ * message rather than pinned". That was true when written and is now false in both limbs.
+ * `MODULE_ROOT_FILES` no longer exists - the gate's population is the model shell's
+ * IMPORT GRAPH, which reaches this file through a lazy `import()` - and this file is
+ * enrolled in `CEILINGS` at 0 (the entry names the old count of 14). So the count IS
+ * pinned: adding one `<p>` here fails that gate and the module total beside it. Use a
+ * `div` or a `span`.
+ *
+ * ── THE FIVE HONESTY DEFECTS FIXED 2026-11-09 ─────────────────────────────────────────
+ * SUPERSEDES the "TWO HONESTY DEFECTS" heading this block carried earlier the same day.
+ * That entry was accurate about what it fixed and WRONG as a statement of this file's
+ * state, because it fixed the Incidents and Configuration tabs and left the Overview - the
+ * tab a reader lands on - carrying three more. The count is in the heading for exactly that
+ * reason: "two defects fixed" reads as "two defects existed".
+ *
+ * All five were an ABSENCE of a badge rather than a wrong number, which is why no gate
+ * caught any of them, and all five were measured by reading this file.
+ *
+ * Fixed first (the Incidents and Configuration tabs):
+ *
+ *   · the Incidents tab and its expanded claim detail rendered `MOCK_INCIDENTS` with zero
+ *     badges, so four authored rows read as measured ones - on the same screen where the
+ *     Overview's non-live arm already said "Illustrative Examples";
+ *   · the Configuration tab's four sliders and four toggles are `useState` setters with no
+ *     API call behind them, and said nothing about it.
+ *
+ * Fixed second (the Overview tab), each with its own comment at the card:
+ *
+ *   · "Recent Blocked & Flagged Responses" renders three authored incidents OUTSIDE the
+ *     `guardrailsData?.live` ternary, so on the live arm they sat directly beneath four
+ *     measured tiles with nothing distinguishing them. The sharpest of the three: the only
+ *     disclaimer was the word "(Illustrative)" in a JSX comment;
+ *   · "Mitigation Outcomes" derives every pie slice from `MOCK_INCIDENTS` statuses, beside a
+ *     trend chart that carries a badge on both arms;
+ *   · "Detection Methods" renders six authored accuracy and latency figures as data and six
+ *     toggles that persist nothing - the Configuration tab's defect, on a second card.
+ *
+ * All five are now disclosed with `MockDataBadge` plus a visible line placed where the
+ * content is, and gated per-CARD by src/tests/test_hallucination_honesty.test.ts. Per-card
+ * slicing is load-bearing there: the Overview now holds four badges, so a whole-tab
+ * assertion would be green against any one unfixed card.
  */
 
 import { useState, useEffect, useMemo } from 'react';
@@ -19,10 +92,93 @@ import { Icon, type IconName } from './icons';
 import { tooltipStyle } from './mockData';
 import LiveHeader from './LiveHeader';
 import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
+// THE MEASURED REASON these panels cannot be live, in ONE place. Seven badges here said
+// "integration needed" when the truth is that Bedrock content delivery is switched OFF by
+// decision, so no prompt or completion body is stored to read. See the file's docblock.
+import {
+  BEDROCK_CONTENT_NOT_CAPTURED,
+  BEDROCK_CONTENT_NOT_CAPTURED_SHORT,
+} from './bedrockCaptureProvenance';
 import { governGuardrailsApi, governInvocationSafetyApi, type AwsGuardrailSummary, type AwsGuardrailPolicyBreakdown, type AwsInvocationSafetyResponse } from '../../api/client';
 import { usePollingKey } from './usePollingKey';
 import { rowButtonProps } from './a11y';
 import { useDataSources } from './DataSourceContext';
+
+// ════════════════════════════════════════════════════════════════════════════════════════
+// THE SAME FIVE FIGURES WERE RENDERED TWICE UNDER TWO DIFFERENT RULES. Fixed 2026-11-20.
+//
+// The Overview carried two copies of `total` / `total_interventions` /
+// `grounding_failures` / `content_filter` / `pii_filter`:
+//
+//   the "Live Grounding Stats" strip   gated on `guardrailsData ?`, i.e. on ARRIVAL, with
+//                                     `guardrailsData?.live` on a badge beside ONE of the
+//                                     five tiles. The other four carried no badge at all.
+//   the "Guardrail Interventions" card gated on `guardrailsData?.live ?`, which is correct
+//                                     and is the model the strip now follows.
+//
+// So the correct implementation already existed about 140 lines below the broken one, in
+// the same component, over the same payload. That distance-within-one-file is this
+// module's recorded failure shape.
+//
+// WHAT THE BROKEN COPY PUBLISHED, measured by reading `govern_guardrails_service.py`
+// rather than by inference: both `live: false` arms (`:178` `no-guardrails` and `:231`
+// `unavailable-fallback`) construct the response with the counts left at their defaults,
+// and the `?? 0` coercions in this file's own `setGuardrailsData` turn every absent
+// `by_policy` row into a further 0. The strip therefore rendered
+// `Total interventions 0` in amber, `Grounding failures 0` in ROSE and
+// `PII/Sensitive 0` in violet — five coloured numbers asserting a clean estate on a read
+// that never happened. On a containment metric a zero is the reassuring direction.
+//
+// AND THE INTERVENTION-RATE LINE USED A ROW COUNT AS A LIVENESS PROXY (`total > 0`), with
+// an EMERALD grade under 10%. A row count cannot stand in for `live`: it says nothing
+// about whether the read succeeded, and this repo has the rule written down because an
+// empty feed on a quiet estate is CORRECT.
+// ════════════════════════════════════════════════════════════════════════════════════════
+
+/** Em dash for a figure nobody measured. Local by design — see `guardrailTelemetryArm`. */
+const NOT_MEASURED = '—';
+
+/**
+ * Which arm a guardrail-telemetry payload is on. PURE AND EXPORTED so the gate drives it
+ * over real response shapes instead of grepping this file's JSX.
+ *
+ * ── A DELIBERATE SECOND COPY OF `telemetryGate` IN `LivePromptTelemetry.tsx` ───────────
+ * The duplication is argued, not accidental. Importing it would add that file and
+ * `aiOpsDerive.ts` to the static+lazy import closure of `ModelManagement.tsx`, which is
+ * the derived POPULATION of `test_model_prose_density.test.ts` — and that gate asserts
+ * `expect(unlisted).toEqual([])` over every file in the closure against its enrolment
+ * lists. Measured by walking the graph: the closure holds 119 files inside
+ * `components/govern`, neither of the two is enrolled, so the import would have turned
+ * another agent's gate red. A honesty fix must not silently re-scope a different gate.
+ *
+ * The cost of a duplicate is drift, and it is closed the only way a duplicate can be: the
+ * gate drives BOTH functions over ONE shared case table and fails when they disagree.
+ *
+ * ── TWO ARMS, NOT THREE: THE THIRD WAS A PHANTOM. ─────────────────────────────────────
+ * This returned `'nothing_to_measure'` for `source === 'no-guardrails'`, which is a real
+ * and useful distinction — "there is nothing to block with" rather than "we cannot tell".
+ * But `GET /govern/guardrails/telemetry` is a region fan-out that rewrites `source` to
+ * `f"bedrock-guardrails+cloudwatch ({n_live} region(s))"` unconditionally
+ * (`api/routes/govern_guardrails.py:154`, returned at `:165`), so `no-guardrails` never
+ * reaches the browser and the branch could never fire. Same defect class as the two
+ * phantom floor flags in `enforce/ModelDenyApplyArm.tsx`.
+ *
+ * The cause survives in `note` instead (`merge_note` → `combine_notes` prefixes each
+ * region's own service note), and this component already renders `guardrailsData.note`
+ * above the tiles. So the reason is QUOTED by the server and never re-derived here.
+ *
+ *   `measured`      the read answered. A zero is now a real zero.
+ *   `not_measured`  it did not. Which of the two causes is in the server's `note`.
+ *   `null`          nothing has answered yet — neither a Live nor a Demo claim.
+ */
+export type GuardrailArm = 'measured' | 'not_measured';
+
+export function guardrailTelemetryArm(
+  data: { live?: boolean | null } | null,
+): GuardrailArm | null {
+  if (data === null || data === undefined) return null;
+  return data.live === true ? 'measured' : 'not_measured';
+}
 
 // Detection method definitions
 interface DetectionMethod {
@@ -210,9 +366,20 @@ const MOCK_INCIDENTS: HallucinationIncident[] = [
     faithfulnessScore: 0.72,
     detectionMethod: 'faithfulness-eval',
     mitigation: 'flag-review',
+    // FACT-CHECKED 2026-10-23 against the letter itself (sr2602.htm); full record in
+    // ./sr26Provenance.ts. The first two claims were `verified: true` against
+    // 'sr-26-2-section-4.pdf' and 'sr-26-2-appendix-b.pdf'. Neither document exists —
+    // the letter carries no such numbered section or appendix, and it imposes no AI
+    // documentation requirement: footnote 3 of the attached guidance places generative and
+    // agentic AI expressly OUTSIDE scope, so there is no clause to cite. (This comment used
+    // to say the letter "never mentions AI, ML or training data"; the first limb was read
+    // off the cover note and is false of the attachment, and the carve-out is a STRONGER
+    // reason the claims are unverified.) A `verified: true` citing an
+    // invented citation is exactly the defect this module exists to catch, so all three
+    // claims are now unverified and the record reads as the true positive it always was.
     claims: [
-      { text: 'SR 26-2 requires model documentation', verified: true, source: 'sr-26-2-section-4.pdf' },
-      { text: 'Documentation must include training data sources', verified: true, source: 'sr-26-2-appendix-b.pdf' },
+      { text: 'SR 26-2 requires AI model documentation', verified: false },
+      { text: 'Documentation must include training data sources', verified: false },
       { text: 'Annual recertification is required', verified: false },
     ],
     status: 'flagged',
@@ -250,6 +417,18 @@ const MOCK_INCIDENTS: HallucinationIncident[] = [
     status: 'resolved',
   },
 ];
+
+/**
+ * The incident cards the Overview renders below its headline tiles, hoisted out of the JSX.
+ *
+ * ONE expression, so the disclosure's COUNT and the rows it describes cannot disagree. The
+ * JSX used to inline `.filter(...).slice(0, 3)`, which means a banner saying "3" would be a
+ * retyped literal — stale the moment the filter or the slice changes, and a stale count under
+ * a seeded banner is the same class of defect one layer down. It is also NOT
+ * `MOCK_INCIDENTS.length`: four rows exist and three render, so interpolating the array would
+ * overstate by one.
+ */
+const RECENT_DEMO_INCIDENTS = MOCK_INCIDENTS.filter(i => i.status === 'blocked' || i.status === 'flagged').slice(0, 3);
 
 // Generate trend data
 const generateTrendData = () => {
@@ -367,6 +546,12 @@ export default function HallucinationDetection() {
     return () => { cancelled = true; };
   }, [pollKey]);
 
+  // THE ONE GATE THE FIVE-FIGURE STRIP NOW SHARES WITH THE CARD BELOW IT. `arm === null`
+  // means the read has not answered (loading, or the `.catch()` set the state back to
+  // null), which is neither a Live nor a Demo claim.
+  const guardrailArm = guardrailTelemetryArm(guardrailsData);
+  const guardrailsMeasured = guardrailArm === 'measured' ? guardrailsData : null;
+
   // True only when the API came back live AND actually returned daily trend points.
   const trendLive = !!invSafety?.live && (invSafety?.trend?.length ?? 0) > 0;
   const trendWindowDays = invSafety?.window_days ?? 7;
@@ -409,10 +594,14 @@ export default function HallucinationDetection() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">Hallucination Detection & Mitigation</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            Real-time detection, configurable thresholds, and automated mitigation for ungrounded responses
-          </p>
+          {/* The description was a second line of body copy under the heading on every
+              visit. It qualifies the heading, so it lives on the heading. */}
+          <h2
+            className="text-lg font-semibold text-slate-900 cursor-help"
+            title="Real-time detection, configurable thresholds, and automated mitigation for ungrounded responses"
+          >
+            Hallucination Detection & Mitigation
+          </h2>
         </div>
         <div role="tablist" aria-label="Hallucination detection sections" className="flex gap-1 p-1 bg-slate-100/80 rounded-xl">
           {(['overview', 'incidents', 'config'] as const).map(tab => (
@@ -438,7 +627,10 @@ export default function HallucinationDetection() {
       <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
         <span>Related:</span>
         <Link to="/govern/models?tab=evaluations" className="text-blue-600 hover:text-blue-700 font-medium">RAG Evaluations →</Link>
-        <Link to="/govern/safety/incidents" className="text-blue-600 hover:text-blue-700 font-medium">Incident Management →</Link>
+        {/* Retargeted: the Safety-local incident surface was retired and the surviving
+            incident model lives in AI Ops. `/govern/safety/incidents` still redirects here,
+            but a cross-link should land in one hop. */}
+        <Link to="/govern/operations/operator?tab=incidents" className="text-blue-600 hover:text-blue-700 font-medium">Incident Management →</Link>
         <Link to="/govern/risk" className="text-blue-600 hover:text-blue-700 font-medium">Risk Register →</Link>
         <Link to="/secure/guardrails" className="text-blue-600 hover:text-blue-700 font-medium">Guardrails Config →</Link>
       </div>
@@ -471,88 +663,131 @@ export default function HallucinationDetection() {
                 Loading guardrails telemetry...
               </div>
             )}
+            {/* EVERY TILE ON `guardrailsMeasured`, NOT ON `guardrailsData`. The old
+                condition was `guardrailsData ?`, which is satisfied by a degrade response,
+                and only the first tile carried the `live` badge. Four of the five numbers
+                therefore had no provenance of any kind, and all five were coloured. */}
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
               <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
                 <div className="flex items-center gap-1.5">
                   <div className="text-2xl font-bold text-slate-900 tabular-nums">
-                    {guardrailsData ? guardrailsData.total.toLocaleString() : '—'}
+                    {guardrailsMeasured ? guardrailsMeasured.total.toLocaleString() : NOT_MEASURED}
                   </div>
-                  {guardrailsData?.live && <LiveDataBadge />}
+                  {guardrailArm === 'measured' && <LiveDataBadge />}
                 </div>
                 <div className="text-xs text-slate-500">Total invocations</div>
               </div>
+              {/* THE COLOUR IS WITHHELD WITH THE NUMBER. An amber/rose/violet em dash
+                  still says "this is the bad-news tile and it reads zero"; slate says
+                  nothing was measured, which is the fact. */}
               <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-                <div className="text-2xl font-bold text-amber-600 tabular-nums">
-                  {guardrailsData ? guardrailsData.total_interventions.toLocaleString() : '—'}
+                <div className={`text-2xl font-bold tabular-nums ${guardrailsMeasured ? 'text-amber-600' : 'text-slate-300'}`}>
+                  {guardrailsMeasured ? guardrailsMeasured.total_interventions.toLocaleString() : NOT_MEASURED}
                 </div>
                 <div className="text-xs text-slate-500">Total interventions</div>
               </div>
-              <div className={`bg-white/80 backdrop-blur-sm rounded-xl border p-4 ${guardrailsData?.grounding_failures ? 'border-rose-200' : 'border-slate-200/60'}`}>
-                <div className="text-2xl font-bold text-rose-600 tabular-nums">
-                  {guardrailsData ? guardrailsData.grounding_failures.toLocaleString() : '—'}
+              <div className={`bg-white/80 backdrop-blur-sm rounded-xl border p-4 ${guardrailsMeasured?.grounding_failures ? 'border-rose-200' : 'border-slate-200/60'}`}>
+                <div className={`text-2xl font-bold tabular-nums ${guardrailsMeasured ? 'text-rose-600' : 'text-slate-300'}`}>
+                  {guardrailsMeasured ? guardrailsMeasured.grounding_failures.toLocaleString() : NOT_MEASURED}
                 </div>
                 <div className="text-xs text-slate-500">Grounding failures</div>
-                {guardrailsData && guardrailsData.grounding_failures === 0 && guardrailsData.total_interventions > 0 && (
+                {/* "No grounding policy configured" is a CONCLUSION drawn from two counts,
+                    so it may only be drawn from measured ones. On a degrade both were 0,
+                    and `total_interventions > 0` happened to suppress it — a defect this
+                    expression avoided by luck rather than by rule. */}
+                {guardrailsMeasured && guardrailsMeasured.grounding_failures === 0 && guardrailsMeasured.total_interventions > 0 && (
                   <div className="text-[9px] text-slate-400 mt-1">No grounding policy configured</div>
                 )}
               </div>
               <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-                <div className="text-2xl font-bold text-blue-600 tabular-nums">
-                  {guardrailsData ? guardrailsData.content_filter.toLocaleString() : '—'}
+                <div className={`text-2xl font-bold tabular-nums ${guardrailsMeasured ? 'text-blue-600' : 'text-slate-300'}`}>
+                  {guardrailsMeasured ? guardrailsMeasured.content_filter.toLocaleString() : NOT_MEASURED}
                 </div>
                 <div className="text-xs text-slate-500">Content filter</div>
               </div>
               <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-                <div className="text-2xl font-bold text-violet-600 tabular-nums">
-                  {guardrailsData ? guardrailsData.pii_filter.toLocaleString() : '—'}
+                <div className={`text-2xl font-bold tabular-nums ${guardrailsMeasured ? 'text-violet-600' : 'text-slate-300'}`}>
+                  {guardrailsMeasured ? guardrailsMeasured.pii_filter.toLocaleString() : NOT_MEASURED}
                 </div>
                 <div className="text-xs text-slate-500">PII/Sensitive</div>
               </div>
             </div>
 
-            {/* Intervention rate summary */}
-            {guardrailsData && guardrailsData.total > 0 && (
-              <div className="mt-3 px-3 py-2 bg-slate-50 rounded-lg flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
-                <span className="text-slate-500">
-                  Intervention rate: <span className={`font-semibold ${guardrailsData.total_interventions / guardrailsData.total > 0.1 ? 'text-amber-600' : 'text-emerald-600'}`}>
-                    {((guardrailsData.total_interventions / guardrailsData.total) * 100).toFixed(1)}%
-                  </span>
-                </span>
-                {guardrailsData.grounding_failures > 0 && (
-                  <span className="text-slate-500">
-                    Grounding failures: <span className="font-semibold text-rose-600">
-                      {((guardrailsData.grounding_failures / guardrailsData.total) * 100).toFixed(2)}%
-                    </span>
-                  </span>
-                )}
-                {guardrailsData.topic_filter > 0 && (
-                  <span className="text-slate-500">
-                    Topic/Denied: <span className="font-semibold text-orange-600">{guardrailsData.topic_filter.toLocaleString()}</span>
-                  </span>
-                )}
-                {guardrailsData.word_filter > 0 && (
-                  <span className="text-slate-500">
-                    Word filter: <span className="font-semibold text-slate-600">{guardrailsData.word_filter.toLocaleString()}</span>
-                  </span>
-                )}
-                {guardrailsData.other_interventions > 0 && (
-                  <span className="text-slate-500">
-                    Other: <span className="font-semibold text-slate-600">{guardrailsData.other_interventions.toLocaleString()}</span>
-                  </span>
-                )}
-                <span className="text-slate-400 ml-auto">Window: {guardrailsData.window_days}d</span>
+            {/* THE CONSEQUENCE, IN WORDS, under the five dashes — and ONLY the consequence.
+                This used to branch on the arm and say either "No guardrail is configured, so
+                there is nothing to intervene with" or "the read did not answer". The first
+                of those could never render (see `guardrailTelemetryArm`: the route rewrites
+                `source`), and the second asserted a cause this component cannot establish.
+                The cause is the server's, and the server states it: `guardrailsData.note` is
+                rendered above this block and carries the per-region sentence, e.g.
+                "us-east-1: No Bedrock guardrails configured in this account/region." */}
+            {guardrailsData && guardrailArm !== 'measured' && (
+              <div className="mt-3 px-3 py-2 bg-slate-50 rounded-lg text-[11px] text-slate-600 leading-snug">
+                <span className="font-medium">
+                  Intervention counts were not measured
+                  {guardrailsData.note ? ' — see the reason above' : ''}.
+                </span>{' '}
+                No figures are shown: a 0 on a containment count reads as
+                &ldquo;every intervention worked&rdquo;, which is not what was measured.
               </div>
             )}
 
-            {/* Per-policy breakdown table */}
-            {guardrailsData && guardrailsData.by_policy && guardrailsData.by_policy.length > 0 && (
+            {/* Intervention rate summary.
+                WAS `{guardrailsData && guardrailsData.total > 0 && (`. The second half is
+                a legitimate DENOMINATOR check; the first half was doing the liveness job
+                and could not, because a degrade response is truthy. The `total > 0` test
+                then masked it — a row count standing in for `live` is exactly the proxy
+                this repo bans, and it worked here only because the degrade's total
+                happened to be 0 too. `guardrailsMeasured` answers liveness; `total > 0`
+                stays, as the division guard it always was. */}
+            {guardrailsMeasured && guardrailsMeasured.total > 0 && (
+              <div className="mt-3 px-3 py-2 bg-slate-50 rounded-lg flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
+                <span className="text-slate-500">
+                  Intervention rate: <span className={`font-semibold ${guardrailsMeasured.total_interventions / guardrailsMeasured.total > 0.1 ? 'text-amber-600' : 'text-emerald-600'}`}>
+                    {((guardrailsMeasured.total_interventions / guardrailsMeasured.total) * 100).toFixed(1)}%
+                  </span>
+                </span>
+                {guardrailsMeasured.grounding_failures > 0 && (
+                  <span className="text-slate-500">
+                    Grounding failures: <span className="font-semibold text-rose-600">
+                      {((guardrailsMeasured.grounding_failures / guardrailsMeasured.total) * 100).toFixed(2)}%
+                    </span>
+                  </span>
+                )}
+                {guardrailsMeasured.topic_filter > 0 && (
+                  <span className="text-slate-500">
+                    Topic/Denied: <span className="font-semibold text-orange-600">{guardrailsMeasured.topic_filter.toLocaleString()}</span>
+                  </span>
+                )}
+                {guardrailsMeasured.word_filter > 0 && (
+                  <span className="text-slate-500">
+                    Word filter: <span className="font-semibold text-slate-600">{guardrailsMeasured.word_filter.toLocaleString()}</span>
+                  </span>
+                )}
+                {guardrailsMeasured.other_interventions > 0 && (
+                  <span className="text-slate-500">
+                    Other: <span className="font-semibold text-slate-600">{guardrailsMeasured.other_interventions.toLocaleString()}</span>
+                  </span>
+                )}
+                <span className="text-slate-400 ml-auto">Window: {guardrailsMeasured.window_days}d</span>
+              </div>
+            )}
+
+            {/* Per-policy breakdown table.
+                Re-pointed at `guardrailsMeasured` with the row-count test kept. Verified
+                in `govern_guardrails_service.py` that both degrade arms send `guardrails`
+                and `by_policy` empty, so this table was safe BY LUCK rather than by rule —
+                a `length > 0` test states nothing about whether the read happened, and the
+                next field the service learns to populate on a degrade would walk straight
+                through it. */}
+            {guardrailsMeasured && guardrailsMeasured.by_policy && guardrailsMeasured.by_policy.length > 0 && (
               <div className="mt-4 bg-white/80 rounded-xl border border-slate-200/60 p-4">
                 <div className="flex items-center justify-between mb-3">
                   <div className="text-xs font-semibold text-slate-700">Interventions by Policy Type</div>
                   <span className="text-[10px] text-slate-400">includes direct ApplyGuardrail API calls</span>
                 </div>
                 <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-                  {guardrailsData.by_policy.map((p, i) => (
+                  {guardrailsMeasured.by_policy.map((p, i) => (
                     <div key={i} className={`p-3 rounded-lg border ${p.interventions > 0 ? 'bg-rose-50/50 border-rose-200' : 'bg-slate-50 border-slate-200'}`}>
                       <div className={`text-lg font-bold tabular-nums ${p.interventions > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
                         {p.interventions.toLocaleString()}
@@ -566,11 +801,11 @@ export default function HallucinationDetection() {
             )}
 
             {/* Per-guardrail breakdown */}
-            {guardrailsData && guardrailsData.guardrails && guardrailsData.guardrails.length > 0 && (
+            {guardrailsMeasured && guardrailsMeasured.guardrails && guardrailsMeasured.guardrails.length > 0 && (
               <div className="mt-4 bg-white/80 rounded-xl border border-slate-200/60 p-4">
                 <div className="flex items-center justify-between mb-3">
                   <div className="text-xs font-semibold text-slate-700">Interventions by Guardrail</div>
-                  <span className="text-[10px] text-slate-400">{guardrailsData.guardrails.length} guardrail(s) configured</span>
+                  <span className="text-[10px] text-slate-400">{guardrailsMeasured.guardrails.length} guardrail(s) configured</span>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs">
@@ -584,7 +819,7 @@ export default function HallucinationDetection() {
                       </tr>
                     </thead>
                     <tbody>
-                      {guardrailsData.guardrails.slice(0, 10).map((g, i) => (
+                      {guardrailsMeasured.guardrails.slice(0, 10).map((g, i) => (
                         <tr key={g.guardrail_id} className={i > 0 ? 'border-t border-slate-100' : ''}>
                           <td className="py-2">
                             <div className="font-medium text-slate-800">{g.name}</div>
@@ -610,8 +845,8 @@ export default function HallucinationDetection() {
                       ))}
                     </tbody>
                   </table>
-                  {guardrailsData.guardrails.length > 10 && (
-                    <div className="text-[10px] text-slate-400 mt-2">+{guardrailsData.guardrails.length - 10} more guardrails</div>
+                  {guardrailsMeasured.guardrails.length > 10 && (
+                    <div className="text-[10px] text-slate-400 mt-2">+{guardrailsMeasured.guardrails.length - 10} more guardrails</div>
                   )}
                 </div>
               </div>
@@ -620,13 +855,18 @@ export default function HallucinationDetection() {
 
           {/* Headline intervention counts — live Bedrock guardrail telemetry when available,
               illustrative demo incidents otherwise. Per-incident detail rows below stay illustrative. */}
-          {guardrailsData?.live ? (
+          {/* THE ALREADY-CORRECT COPY, re-pointed at `guardrailsMeasured` so the two copies
+              of these five figures now read the SAME variable rather than two expressions
+              that happen to agree. `guardrailsData?.live ?` was right; it was simply a
+              second spelling of the rule, and a second spelling is how the strip above
+              came to carry a third. */}
+          {guardrailsMeasured ? (
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
             <div className="flex items-center gap-2 mb-3">
               <Icon name="shield-check" className="w-5 h-5 text-emerald-600" />
               <span className="text-sm font-semibold text-slate-900">Guardrail Interventions</span>
               <LiveDataBadge source="Bedrock guardrail telemetry" detail="Aggregated Bedrock guardrail interventions over the window (no prompt/response content)" />
-              <span className="text-xs text-slate-400">last {guardrailsData.window_days}d</span>
+              <span className="text-xs text-slate-400">last {guardrailsMeasured.window_days}d</span>
             </div>
             <div className="grid grid-cols-4 gap-4">
               <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
@@ -634,7 +874,7 @@ export default function HallucinationDetection() {
                   <Icon name="chart-bar" className="w-5 h-5 text-slate-500" />
                   <span className="text-xs text-slate-500 uppercase tracking-wide">Invocations</span>
                 </div>
-                <div className="text-2xl font-bold text-slate-900">{guardrailsData.total.toLocaleString()}</div>
+                <div className="text-2xl font-bold text-slate-900">{guardrailsMeasured.total.toLocaleString()}</div>
                 <div className="text-xs text-slate-400 mt-1">guarded calls</div>
               </div>
               <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
@@ -642,7 +882,7 @@ export default function HallucinationDetection() {
                   <Icon name="x-circle" className="w-5 h-5 text-rose-500" />
                   <span className="text-xs text-slate-500 uppercase tracking-wide">Blocked</span>
                 </div>
-                <div className="text-2xl font-bold text-rose-600">{guardrailsData.total_interventions.toLocaleString()}</div>
+                <div className="text-2xl font-bold text-rose-600">{guardrailsMeasured.total_interventions.toLocaleString()}</div>
                 <div className="text-xs text-slate-400 mt-1">guardrail interventions</div>
               </div>
               <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
@@ -650,7 +890,7 @@ export default function HallucinationDetection() {
                   <Icon name="flag" className="w-5 h-5 text-amber-500" />
                   <span className="text-xs text-slate-500 uppercase tracking-wide">Grounding</span>
                 </div>
-                <div className="text-2xl font-bold text-amber-600">{guardrailsData.grounding_failures.toLocaleString()}</div>
+                <div className="text-2xl font-bold text-amber-600">{guardrailsMeasured.grounding_failures.toLocaleString()}</div>
                 <div className="text-xs text-slate-400 mt-1">grounding interventions</div>
               </div>
               <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
@@ -658,10 +898,23 @@ export default function HallucinationDetection() {
                   <Icon name="chart-bar-square" className="w-5 h-5 text-slate-500" />
                   <span className="text-xs text-slate-500 uppercase tracking-wide">Intervention Rate</span>
                 </div>
-                <div className="text-2xl font-bold text-slate-900">
-                  {guardrailsData.total > 0 ? ((guardrailsData.total_interventions / guardrailsData.total) * 100).toFixed(1) : '0.0'}%
+                {/* ── A SEPARATE DEFECT ON THE "CORRECT" CARD, found 2026-11-20 ─────────
+                    This read `total > 0 ? rate : '0.0'` and then appended `%`, so a
+                    MEASURED estate with zero guarded calls rendered "0.0% of guarded
+                    calls". 0/0 is not 0% — it is no rate at all, and 0.0% on an
+                    intervention rate reads as "nothing ever needed intervening with".
+                    The liveness gate could never have caught this one: the read had
+                    genuinely succeeded. A missing DENOMINATOR is its own case. */}
+                <div className={`text-2xl font-bold ${guardrailsMeasured.total > 0 ? 'text-slate-900' : 'text-slate-300'}`}>
+                  {guardrailsMeasured.total > 0
+                    ? `${((guardrailsMeasured.total_interventions / guardrailsMeasured.total) * 100).toFixed(1)}%`
+                    : NOT_MEASURED}
                 </div>
-                <div className="text-xs text-slate-400 mt-1">of guarded calls</div>
+                <div className="text-xs text-slate-400 mt-1">
+                  {guardrailsMeasured.total > 0
+                    ? 'of guarded calls'
+                    : 'no guarded calls in the window, so there is no rate'}
+                </div>
               </div>
             </div>
           </div>
@@ -711,12 +964,27 @@ export default function HallucinationDetection() {
           </div>
           )}
 
-          {/* Recent Blocked/Flagged Responses - Critical Detail (Illustrative) */}
+          {/* THREE SEEDED INCIDENT CARDS THAT RENDERED DIRECTLY UNDER THE LIVE TILES WITH
+              NOTHING DISTINGUISHING THEM — the sharpest of the three Overview defects fixed
+              2026-11-09, and measured by reading this block rather than reported.
+
+              This card sits OUTSIDE the `guardrailsData?.live ? … : …` ternary above, so it
+              renders on BOTH arms. When the guardrail read succeeds, four measured tiles are
+              followed immediately by three authored incidents carrying a full user query, a
+              full blocked response, per-claim chips and two authored scores — with no badge
+              anywhere in the card. The ONLY thing that said otherwise was the word
+              "(Illustrative)" in the JSX comment that used to be on this line, which no
+              reader sees.
+
+              So the disclosure states BOTH facts, not just the first: the rows are authored,
+              AND they render regardless of which arm the tiles took. A badge alone would not
+              carry the second. `div`s, not `<p>` — this file is pinned at 0 paragraphs. */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-rose-200/60 p-5 shadow-sm">
             <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Icon name="x-circle" className="w-5 h-5 text-rose-500" />
                 <h3 className="text-sm font-semibold text-slate-900">Recent Blocked & Flagged Responses</h3>
+                <MockDataBadge integration={BEDROCK_CONTENT_NOT_CAPTURED} />
               </div>
               <button
                 onClick={() => setActiveTab('incidents')}
@@ -725,8 +993,14 @@ export default function HallucinationDetection() {
                 View all incidents →
               </button>
             </div>
+            <div className="px-3 py-2 mb-4 bg-amber-50/60 border border-amber-200 rounded-lg text-[11px] text-amber-800">
+              <Icon name="information-circle" className="w-3.5 h-3.5 inline mr-1 -mt-0.5" />
+              All {RECENT_DEMO_INCIDENTS.length} responses below are illustrative examples, and they
+              render whether or not the tiles above came back live. No query, response body, claim
+              or grounding score here was read from this account.
+            </div>
             <div className="space-y-4">
-              {MOCK_INCIDENTS.filter(i => i.status === 'blocked' || i.status === 'flagged').slice(0, 3).map(incident => (
+              {RECENT_DEMO_INCIDENTS.map(incident => (
                 <div key={incident.id} className={`p-4 rounded-lg border ${incident.status === 'blocked' ? 'bg-rose-50/50 border-rose-200' : 'bg-amber-50/50 border-amber-200'}`}>
                   <div className="flex items-start justify-between mb-3">
                     <div className="flex items-center gap-2">
@@ -743,14 +1017,17 @@ export default function HallucinationDetection() {
                     </div>
                   </div>
 
+                  {/* `div`s, not paragraphs: the query and the response ARE the evidence this
+                      surface exists to show, so they stay on screen. They are data, not body
+                      copy about data, which is the distinction the prose ratchet is after. */}
                   <div className="grid grid-cols-2 gap-4 mb-3">
                     <div>
                       <div className="text-[10px] text-slate-500 uppercase tracking-wide mb-1">User Query</div>
-                      <p className="text-sm text-slate-700 bg-white/80 p-2 rounded border border-slate-200">{incident.query}</p>
+                      <div className="text-sm text-slate-700 bg-white/80 p-2 rounded border border-slate-200">{incident.query}</div>
                     </div>
                     <div>
                       <div className="text-[10px] text-slate-500 uppercase tracking-wide mb-1">Blocked Response</div>
-                      <p className="text-sm text-slate-700 bg-white/80 p-2 rounded border border-rose-200 line-clamp-2">{incident.response}</p>
+                      <div className="text-sm text-slate-700 bg-white/80 p-2 rounded border border-rose-200 line-clamp-2">{incident.response}</div>
                     </div>
                   </div>
 
@@ -817,9 +1094,21 @@ export default function HallucinationDetection() {
               </ResponsiveContainer>
             </div>
 
-            {/* Outcome Distribution */}
+            {/* EVERY SLICE OF THIS PIE IS SEEDED, AND IT SAT BESIDE A BADGED NEIGHBOUR.
+                `pieData` counts `MOCK_INCIDENTS` statuses and nothing else — two of its four
+                values come from `stats`, which reduces the same array — so the percentages a
+                reader sees are authored. It shared a row with the trend chart, which carries a
+                badge on BOTH arms (Live or Demo), and an unbadged card beside a badged one
+                reads as the measured one. */}
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
-              <h3 className="text-sm font-semibold text-slate-900 mb-4">Mitigation Outcomes</h3>
+              <div className="flex flex-wrap items-baseline gap-x-2 mb-2">
+                <h3 className="text-sm font-semibold text-slate-900">Mitigation Outcomes</h3>
+                <MockDataBadge integration="Mitigation outcome counts from Bedrock guardrail intervention logs" />
+              </div>
+              <div className="text-[11px] text-amber-800 mb-2">
+                Every slice counts the {MOCK_INCIDENTS.length} illustrative incidents. No mitigation
+                outcome in this chart was read from this account.
+              </div>
               <ResponsiveContainer width="100%" height={160}>
                 <PieChart>
                   <Pie
@@ -842,11 +1131,35 @@ export default function HallucinationDetection() {
             </div>
           </div>
 
-          {/* Detection Methods */}
+          {/* SIX AUTHORED ACCURACY FIGURES RENDERED AS DATA, PLUS SIX TOGGLES THAT PERSIST
+              NOTHING — two defects in one card, which is why the notice states two things.
+
+              Measured 2026-11-09 by reading `DETECTION_METHODS` and `toggleMethod`: the
+              accuracy values (99/94/75/48/76/47%) and latencies (180/120/2100/350/4500/15ms)
+              are literals in this file. Only the first has a published AWS source — the 99%
+              Automated Reasoning figure linked from the Configuration tab — and none of the
+              six was measured against this account. The toggle beside each calls `setMethods`
+              and nothing else: the identical `useState`-only defect the Configuration tab
+              carried, on a card that looked like it was reporting benchmark results.
+
+              A reader who trusts the 94% and then switches a method off has been misled
+              twice, so the badge covers the numbers and the sentence covers the toggles. No
+              write path is built here, and there is no backend endpoint for a detection-method
+              policy; the true statement is the fix that exists today. */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-sm font-semibold text-slate-900">Detection Methods</h3>
+            <div className="flex items-center justify-between mb-2">
+              <div className="flex flex-wrap items-baseline gap-x-2">
+                <h3 className="text-sm font-semibold text-slate-900">Detection Methods</h3>
+                <MockDataBadge integration="Per-method accuracy and latency measured against real traffic in this account" />
+              </div>
               <span className="text-[10px] text-slate-400">Combine token pre-filter → automated reasoning → LLM fallback for best cost/accuracy</span>
+            </div>
+            <div className="px-3 py-2 mb-4 bg-amber-50/60 border border-amber-200 rounded-lg text-[11px] text-amber-800">
+              <Icon name="information-circle" className="w-3.5 h-3.5 inline mr-1 -mt-0.5" />
+              All {methods.length} accuracy and latency figures below are published or authored
+              reference values, not measurements of this account. The toggles beside them change
+              this browser tab only: there is no API call behind them, so switching one enables and
+              disables nothing in AWS.
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {methods.map(method => (
@@ -861,7 +1174,17 @@ export default function HallucinationDetection() {
                   <div className="flex items-center justify-between mb-2">
                     <div className="flex items-center gap-2">
                       <Icon name={method.icon} className={`w-5 h-5 ${method.enabled ? 'text-emerald-600' : 'text-slate-400'}`} />
-                      <span className="text-sm font-semibold text-slate-900">{method.name}</span>
+                      {/* `desc` is this method's own claim about itself — whether it is
+                          provable or probabilistic, and what it actually compares. It was a
+                          paragraph on every one of six cards; it is now one hover off the
+                          name, which is the thing it describes. The accuracy and latency
+                          numbers stay on screen below, because those are the finding. */}
+                      <span
+                        className="text-sm font-semibold text-slate-900 cursor-help underline decoration-dotted decoration-slate-300"
+                        title={method.desc}
+                      >
+                        {method.name}
+                      </span>
                     </div>
                     <button
                       role="switch"
@@ -877,7 +1200,6 @@ export default function HallucinationDetection() {
                       }`} />
                     </button>
                   </div>
-                  <p className="text-xs text-slate-500 mb-2">{method.desc}</p>
                   <div className="flex items-center gap-4 text-[10px]">
                     <span className="text-slate-400">Accuracy: <span className="font-semibold text-slate-600">{method.accuracy}%</span></span>
                     <span className="text-slate-400">Latency: <span className="font-semibold text-slate-600">{method.latencyMs}ms</span></span>
@@ -896,9 +1218,27 @@ export default function HallucinationDetection() {
 
       {activeTab === 'incidents' && (
         <div role="tabpanel" id="tabpanel-incidents" aria-label="Incidents" className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-100">
+          {/* The row affordance stays VISIBLE rather than moving to a tooltip: an
+              invisible "these rows are clickable" hint is a hint nobody acts on. It is a
+              five-word `span` on the heading line instead of a stacked paragraph, which is
+              the idiom this file already uses for the detection-method pipeline note. */}
+          {/* THE ROWS BELOW ARE SEEDED, AND NOW SAY SO WHERE THEY ARE READ.
+              Measured 2026-11-09 by grepping this block: it rendered `MOCK_INCIDENTS` with
+              ZERO badges of any kind, while the Overview's non-live arm already carried an
+              "Illustrative Examples" banner. So the same four authored rows read as measured
+              here and as demo one tab away. A badge in a header far above the rows is not
+              enough on a tab whose whole content is rows, so the disclosure sits in the
+              heading line AND as its own strip directly above the table. Gated by
+              src/tests/test_hallucination_honesty.test.ts. */}
+          <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-baseline gap-x-2">
             <h3 className="text-sm font-semibold text-slate-900">Recent Hallucination Incidents</h3>
-            <p className="text-xs text-slate-500 mt-0.5">Click an incident for claim-level analysis</p>
+            <MockDataBadge integration={BEDROCK_CONTENT_NOT_CAPTURED} />
+            <span className="text-[10px] text-slate-400">click a row for claim-level analysis</span>
+          </div>
+          <div className="px-5 py-2 bg-amber-50/60 border-b border-amber-200 text-[11px] text-amber-800">
+            <Icon name="information-circle" className="w-3.5 h-3.5 inline mr-1 -mt-0.5" />
+            All {MOCK_INCIDENTS.length} rows below are illustrative examples. No timestamp, grounding
+            score, claim or verdict on this tab was read from this account.
           </div>
           <table className="w-full text-sm">
             <thead>
@@ -959,18 +1299,33 @@ export default function HallucinationDetection() {
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-6">
+                {/* `div`s, not paragraphs, for the same reason as the overview rows: the
+                    query and the hallucinated response are the evidence, not commentary. */}
                 <div>
                   <div className="text-xs text-slate-500 uppercase tracking-wide mb-2">Query</div>
-                  <p className="text-sm text-slate-700 bg-white p-3 rounded-lg border border-slate-200">
+                  <div className="text-sm text-slate-700 bg-white p-3 rounded-lg border border-slate-200">
                     {selectedIncident.query}
-                  </p>
+                  </div>
                   <div className="text-xs text-slate-500 uppercase tracking-wide mt-4 mb-2">Response (Hallucinated)</div>
-                  <p className="text-sm text-slate-700 bg-rose-50 p-3 rounded-lg border border-rose-200">
+                  <div className="text-sm text-slate-700 bg-rose-50 p-3 rounded-lg border border-rose-200">
                     {selectedIncident.response}
-                  </p>
+                  </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500 uppercase tracking-wide mb-2">Claim-Level Analysis</div>
+                  {/* The claim detail needs its OWN badge, not the table's. This column is
+                      where the per-claim verified/unverified verdict and its cited source
+                      render, which is the strongest evidence-shaped thing on the surface -
+                      and `hal-002`'s own comment above records that two of these verdicts
+                      once cited documents that do not exist. A reader who clicked a row has
+                      scrolled past the table strip by the time they read it. */}
+                  <div className="flex flex-wrap items-center gap-2 mb-2">
+                    <span className="text-xs text-slate-500 uppercase tracking-wide">Claim-Level Analysis</span>
+                    <MockDataBadge integration={BEDROCK_CONTENT_NOT_CAPTURED_SHORT} />
+                  </div>
+                  <div className="text-[11px] text-amber-800 mb-2">
+                    Each claim verdict below is authored demo content: nothing here was checked
+                    against a real source document.
+                  </div>
                   <div className="space-y-2">
                     {selectedIncident.claims.map((claim, i) => (
                       <div
@@ -986,12 +1341,16 @@ export default function HallucinationDetection() {
                             name={claim.verified ? 'check-circle' : 'x-circle'}
                             className={`w-4 h-4 mt-0.5 ${claim.verified ? 'text-emerald-600' : 'text-rose-600'}`}
                           />
+                          {/* All three are `div`s. The claim and its cited source are the
+                              evidence; "No supporting source found" is the per-claim VERDICT
+                              and the whole point of the module, so it is on screen whenever
+                              it is true rather than one hover away. */}
                           <div>
-                            <p className="text-sm text-slate-700">{claim.text}</p>
+                            <div className="text-sm text-slate-700">{claim.text}</div>
                             {claim.source ? (
-                              <p className="text-[10px] text-slate-500 mt-1">Source: {claim.source}</p>
+                              <div className="text-[10px] text-slate-500 mt-1">Source: {claim.source}</div>
                             ) : (
-                              <p className="text-[10px] text-rose-600 mt-1">No supporting source found</p>
+                              <div className="text-[10px] text-rose-600 mt-1">No supporting source found</div>
                             )}
                           </div>
                         </div>
@@ -1025,12 +1384,45 @@ export default function HallucinationDetection() {
 
       {activeTab === 'config' && (
         <div role="tabpanel" id="tabpanel-config" aria-label="Configuration" className="space-y-6">
+          {/* EIGHT CONTROLS THAT PERSIST NOTHING, AND NOW SAY SO BEFORE YOU TOUCH ONE.
+              Measured 2026-11-09 by grepping this block: four `type="range"` sliders wired to
+              `setThresholds` and four toggles wired to `toggleStrategy`, all `useState`
+              setters, no `apiClient` call anywhere in the block, and zero badges. A control
+              that looks like configuration and writes nothing is worse than an absent one: a
+              reader leaves believing the grounding threshold moved. This is a DISCLOSURE, not
+              a write path - building the write path is a separate, larger change (there is no
+              backend endpoint for a hallucination policy), and the honest statement is the fix
+              that is available today. Visible rather than a tooltip, for the reason
+              `alarms/EolAlarmPlanPanel.tsx` renders its `limitation` string: a caveat you must
+              hover to find is one nobody reads before acting. A `div`, not a `<p>` - this file
+              is pinned at 0 paragraphs. */}
+          <div className="bg-amber-50/50 border border-amber-200 rounded-xl p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Icon name="exclamation-triangle" className="w-5 h-5 text-amber-600" />
+              <span className="text-sm font-semibold text-amber-900">Nothing on this tab is saved</span>
+              <MockDataBadge integration="A write path for detection thresholds and mitigation strategies" />
+            </div>
+            <div className="text-xs text-amber-800 mt-1.5">
+              The four sliders and four strategy toggles below change this browser tab only. There
+              is no API call behind them, so moving one alters no threshold, no guardrail and no
+              mitigation setting in AWS, and a reload restores the values shown here.
+            </div>
+          </div>
+
           {/* Thresholds */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
-            <h3 className="text-sm font-semibold text-slate-900 mb-4">Detection Thresholds</h3>
-            <p className="text-xs text-slate-500 mb-4">
-              Responses below these thresholds trigger mitigation actions
-            </p>
+            {/* The caption said what the four sliders DO, so it belongs on the heading they
+                sit under. A short marker stays beside the heading, because sliders with no
+                stated direction are sliders a reader has to guess at. */}
+            <div className="flex flex-wrap items-baseline gap-x-2 mb-4">
+              <h3
+                className="text-sm font-semibold text-slate-900 cursor-help"
+                title="Responses below these thresholds trigger mitigation actions"
+              >
+                Detection Thresholds
+              </h3>
+              <span className="text-[10px] text-slate-400">below these, mitigation fires</span>
+            </div>
             <div className="grid grid-cols-2 gap-6">
               {Object.entries(thresholds).map(([key, value]) => (
                 <div key={key}>
@@ -1071,15 +1463,24 @@ export default function HallucinationDetection() {
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-3">
                       <Icon name={strategy.icon} className={`w-5 h-5 ${strategy.enabled ? 'text-slate-700' : 'text-slate-400'}`} />
-                      <div>
+                      {/* Two stacked paragraphs per row, four rows: `desc` (when the strategy
+                          applies) and `action` (what the caller sees as a result). Both are
+                          reference material about a strategy, so both moved onto the row that
+                          names it. Nothing was merged away - the tooltip carries the full text
+                          of each, labelled, so the pair stays distinguishable. The severity
+                          badge stays on screen because it is the row's own verdict. */}
+                      <div
+                        className="cursor-help"
+                        title={`${strategy.desc}\n\nAction: ${strategy.action}`}
+                      >
                         <div className="flex items-center gap-2">
-                          <span className="text-sm font-semibold text-slate-900">{strategy.name}</span>
+                          <span className="text-sm font-semibold text-slate-900 underline decoration-dotted decoration-slate-300">
+                            {strategy.name}
+                          </span>
                           <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded border ${SEVERITY_COLORS[strategy.severity]}`}>
                             {strategy.severity}
                           </span>
                         </div>
-                        <p className="text-xs text-slate-500 mt-0.5">{strategy.desc}</p>
-                        <p className="text-[10px] text-slate-400 mt-1">Action: {strategy.action}</p>
                       </div>
                     </div>
                     <button
@@ -1106,13 +1507,27 @@ export default function HallucinationDetection() {
             <div className="flex items-start gap-3">
               <Icon name="information-circle" className="w-5 h-5 text-blue-600 mt-0.5" />
               <div>
-                <h4 className="text-sm font-semibold text-blue-900">AWS Bedrock Hallucination Detection</h4>
-                <p className="text-xs text-blue-700 mt-1">
-                  <strong>Automated Reasoning checks</strong> (GA Aug 2025) provide up to 99% verification accuracy using
-                  mathematical/formal logic (SMT-LIB) — provable assurance, not probabilistic. Configure via Bedrock Guardrails
-                  with policy documents up to 100 pages. Combine with <code className="bg-blue-100 px-1 rounded">contextualGrounding</code> for
-                  real-time RAG grounding checks. For cost-effective pre-filtering, use token similarity before LLM-based detection.
-                </p>
+                {/* The longest block of body copy on this surface, and pure AWS reference
+                    material rather than a finding about this account. Collapsed, NOT
+                    truncated: every word survives inside, and the two numbers a reader would
+                    come here for - the 99% ceiling and its GA date - stay on the summary line
+                    while the card is SHUT, so the figure is never behind a click. The four
+                    documentation links stay outside the collapse, because a link is an
+                    affordance and not reference material. */}
+                <details>
+                  <summary className="cursor-pointer list-none flex flex-wrap items-baseline gap-x-2">
+                    <h4 className="text-sm font-semibold text-blue-900">AWS Bedrock Hallucination Detection</h4>
+                    <span className="text-[10px] text-blue-600">
+                      · up to 99% verification accuracy, Automated Reasoning, GA Aug 2025 · click to expand
+                    </span>
+                  </summary>
+                  <div className="text-xs text-blue-700 mt-1">
+                    <strong>Automated Reasoning checks</strong> (GA Aug 2025) provide up to 99% verification accuracy using
+                    mathematical/formal logic (SMT-LIB) — provable assurance, not probabilistic. Configure via Bedrock Guardrails
+                    with policy documents up to 100 pages. Combine with <code className="bg-blue-100 px-1 rounded">contextualGrounding</code> for
+                    real-time RAG grounding checks. For cost-effective pre-filtering, use token similarity before LLM-based detection.
+                  </div>
+                </details>
                 <div className="flex flex-wrap gap-2 mt-3">
                   <a
                     href="https://aws.amazon.com/blogs/aws/minimize-ai-hallucinations-and-deliver-up-to-99-verification-accuracy-with-automated-reasoning-checks-now-available/"

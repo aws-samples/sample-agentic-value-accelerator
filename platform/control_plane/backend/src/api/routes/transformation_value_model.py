@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.database import get_db
+from core.rbac import audit_actor
 from models.transformation_value_model import CatalogGraph, ENTITY_REGISTRY, SeedImportReport
 from services import catalog_meta
 from services.seed_importer import SeedImporter, run_seed_import
@@ -79,11 +80,17 @@ class CatalogImportRequest(BaseModel):
 
 
 def _dev_actor(request: Request) -> str:
-    """Resolve the acting identity under the local dev-auth bypass (Req 12.3)."""
-    return (
-        request.headers.get("x-user-email")
-        or request.headers.get("x-user-id")
-        or "dev-user"
+    """Resolve the acting identity: verified token first, dev-auth headers second.
+
+    `audit_actor` prefers the `email` claim of a VERIFIED bearer token, so a real caller
+    can no longer set the stored actor by sending any `x-user-email` it likes. With no
+    verified token the header chain is reached unchanged, in its original order, which is
+    the local dev-auth bypass path (Req 12.3) - hence the name.
+    """
+    return audit_actor(
+        request,
+        request.headers.get("x-user-email") or request.headers.get("x-user-id"),
+        default="dev-user",
     )
 
 
@@ -190,8 +197,12 @@ async def get_registry():
     }
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/seed/status")
-async def seed_status(db: Session = Depends(get_db)):
+def seed_status(db: Session = Depends(get_db)):
     """Catalog population status: current lifecycle mode, whether the shipped seed
     has been applied, and per-type counts split by provenance (examples vs user)."""
     by_type: Dict[str, Any] = {}
@@ -213,7 +224,7 @@ async def seed_status(db: Session = Depends(get_db)):
 
 
 @router.get("/seed/library")
-async def seed_library(db: Session = Depends(get_db)):
+def seed_library(db: Session = Depends(get_db)):
     """Browse the shipped example catalog (from seed.json, not the DB). Per type,
     each example row with its local ref, name, a few display attrs, and an
     ``imported`` flag. Feeds the 'add examples' picker for selective reuse."""
@@ -221,7 +232,7 @@ async def seed_library(db: Session = Depends(get_db)):
 
 
 @router.post("/seed/import", response_model=SeedImportReport)
-async def trigger_seed_import(
+def trigger_seed_import(
     body: Optional[SelectiveSeedImportRequest] = None,
     db: Session = Depends(get_db),
 ):
@@ -249,7 +260,7 @@ async def trigger_seed_import(
 
 
 @router.post("/import", response_model=SeedImportReport)
-async def import_catalog_document(
+def import_catalog_document(
     body: CatalogImportRequest,
     request: Request,
     db: Session = Depends(get_db),
@@ -280,7 +291,7 @@ async def import_catalog_document(
 
 
 @router.get("/export")
-async def export_catalog(
+def export_catalog(
     scope: str = Query(default="all", pattern="^(all|user|examples)$"),
     db: Session = Depends(get_db),
 ):
@@ -292,7 +303,7 @@ async def export_catalog(
 
 
 @router.post("/lifecycle")
-async def catalog_lifecycle(
+def catalog_lifecycle(
     body: LifecycleRequest,
     request: Request,
     db: Session = Depends(get_db),
@@ -344,7 +355,7 @@ async def catalog_lifecycle(
 # --- relationship graph (must precede /{entity_type} routes) ----------------
 
 @router.get("/graph", response_model=CatalogGraph)
-async def get_graph(
+def get_graph(
     db: Session = Depends(get_db),
     scope_type: str = Query(..., pattern="^(segment|domain)$",
                             description="Scope kind: 'segment' or 'domain'"),
@@ -379,7 +390,7 @@ async def get_graph(
 # --- cross-entity version search (must precede /{entity_type} routes) -------
 
 @router.get("/versions/search")
-async def search_versions(
+def search_versions(
     db: Session = Depends(get_db),
     type: Optional[str] = Query(default=None),
     actor: Optional[str] = Query(default=None),
@@ -397,7 +408,7 @@ async def search_versions(
 # --- generic resource CRUD -------------------------------------------------
 
 @router.get("/{entity_type}")
-async def list_entities(
+def list_entities(
     entity_type: str,
     db: Session = Depends(get_db),
     q: Optional[str] = Query(default=None),
@@ -423,7 +434,7 @@ async def list_entities(
 
 
 @router.get("/{entity_type}/{entity_id}")
-async def get_entity(
+def get_entity(
     entity_type: str,
     entity_id: str,
     db: Session = Depends(get_db),
@@ -437,7 +448,7 @@ async def get_entity(
 
 
 @router.post("/{entity_type}", status_code=201)
-async def create_entity(
+def create_entity(
     entity_type: str,
     payload: Dict[str, Any],
     request: Request,
@@ -457,7 +468,7 @@ async def create_entity(
 
 
 @router.put("/{entity_type}/{entity_id}")
-async def update_entity(
+def update_entity(
     entity_type: str,
     entity_id: str,
     payload: Dict[str, Any],
@@ -479,7 +490,7 @@ async def update_entity(
 
 
 @router.delete("/{entity_type}/{entity_id}")
-async def delete_entity(
+def delete_entity(
     entity_type: str,
     entity_id: str,
     request: Request,
@@ -503,13 +514,13 @@ async def delete_entity(
 # --- per-entity version history --------------------------------------------
 
 @router.get("/{entity_type}/{entity_id}/versions")
-async def list_versions(entity_type: str, entity_id: str, db: Session = Depends(get_db)):
+def list_versions(entity_type: str, entity_id: str, db: Session = Depends(get_db)):
     _require_spec(entity_type)
     return [r.model_dump() for r in _svc.list_versions(db, entity_type, entity_id)]
 
 
 @router.get("/{entity_type}/{entity_id}/versions/diff")
-async def diff_versions(
+def diff_versions(
     entity_type: str,
     entity_id: str,
     db: Session = Depends(get_db),
@@ -524,7 +535,7 @@ async def diff_versions(
 
 
 @router.get("/{entity_type}/{entity_id}/versions/{version_no}")
-async def get_version(entity_type: str, entity_id: str, version_no: int,
+def get_version(entity_type: str, entity_id: str, version_no: int,
                       db: Session = Depends(get_db)):
     _require_spec(entity_type)
     rec = _svc.get_version(db, entity_type, entity_id, version_no)

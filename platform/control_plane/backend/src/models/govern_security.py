@@ -95,7 +95,27 @@ class VulnerabilitiesResponse(BaseModel):
     medium: int = 0
     low: int = 0
     by_type: Dict[str, int] = Field(default_factory=dict, description="Finding count keyed by finding TYPE")
-    covered_resources: int = Field(0, description="Resources under Inspector2 scan coverage")
+    # None, NOT 0, when the `inspector2:ListCoverage` walk failed. A measured 0 is a real
+    # statement ("Inspector2 has nothing under scan here"); a 0 standing in for a refused
+    # read made that statement without measuring it, and the only thing separating the two
+    # was a clause in `note`. `0` still survives and still means zero.
+    covered_resources: Optional[int] = Field(
+        None,
+        description=(
+            "Resources under Inspector2 scan coverage. None = the coverage read FAILED "
+            "and was EXCLUDED, not zero. 0 = measured, nothing under scan."
+        ),
+    )
+    # The three-bucket count for `covered_resources`: measured + unmeasured == attempted.
+    # Single-region responses report 1/1 (or 0/1 on a failed read, 0/0 when the walk never
+    # ran); the aggregating route sums them, so a reader can tell a complete fleet total
+    # from a floor assembled out of the regions that answered.
+    coverage_reads_measured: int = Field(
+        0, description="Coverage reads that returned a number and are inside covered_resources"
+    )
+    coverage_reads_attempted: int = Field(
+        0, description="Coverage reads tried. > measured means covered_resources is a FLOOR"
+    )
     live: bool = False
     source: str = "inspector2"
     note: Optional[str] = None

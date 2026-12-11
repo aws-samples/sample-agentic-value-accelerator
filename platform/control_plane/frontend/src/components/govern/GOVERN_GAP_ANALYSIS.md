@@ -1,5 +1,63 @@
 # Govern Branch — Gap Analysis (removed features / dead imports / broken links)
 
+> ## STATUS HEADER — added 2026-10-26
+>
+> **What this doc is a snapshot of, and when.** Two stacked point-in-time reviews, newest
+> first, both of *branch deltas* that have long since merged:
+>
+> - the **2026-09-02** "pre-release gate (policy round)" section — a narrow reachability and
+>   completeness check on the four seeded A2A trust policies and six seeded agent identities;
+> - the **2026-08-31** original (`0c4a8d13`, refined `8f9d1689`) — a "did any change remove a
+>   feature / leave a dead import / break a link?" sweep of uncommitted changes.
+>
+> Last commit touching this file: `8f9d1689`, **2026-09-02**. Nothing in it describes the
+> module as it stands today.
+>
+> ### Both completeness GAPs are now CLOSED
+>
+> | Finding | Verdict 2026-10-26 | Evidence |
+> |---|---|---|
+> | **GAP 1** — Cedar export unreachable from the UI; "ZERO callers of `exportCedar` anywhere in `src/`" | **FIXED** | `A2AGovernance.tsx:728-733` defines `loadCedar`, calling `governA2AApi.exportCedar(policyId)` at `:732`; the button is at `:1221-1227` ("Export as Cedar" / "Hide Cedar statement") and renders the returned statement at `:1228-1245`. The only remaining `exportCedar` hits in the tree outside the client are this document's own lines 29, 30, 35 and 42. |
+> | **GAP 2** — the 6 seeded agent identities have NO UI surface; no `listIdentities`, no `AgentIdentity` type | **FIXED** | `governA2AApi` (`api/client.ts:2542-2554`) now has four methods including `listIdentities` (`:2545-2546`); the type exists as `A2AAgentIdentity` (`:2531-2540`) — note the name, not `AgentIdentity`. UI: a `{ id: 'identities', label: 'Registered Identities' }` tab at `A2AGovernance.tsx:499`, fetch at `:691`, provenance at `:705-706`, table and sections at `:818-1030` and `:1269-1310`. |
+> | **MUST-FIX 1** — `App.tsx:2` imports an UNTRACKED `./components/ErrorBoundary` | **FIXED** | `git ls-files` returns `frontend/src/components/ErrorBoundary.tsx`; the import is still present at `App.tsx:2`. (This was already marked resolved inside `GOVERN_INTEGRATION_ANALYSIS.md`; recording it here too so this file does not re-raise it.) |
+>
+> ### Still OPEN
+>
+> - **The "Related NOTE — evaluator default IDs may floor to L1".** `A2ATrustEvaluator.tsx:16-17`
+>   still hardcodes `useState('agt-00001')` / `useState('agt-00002')`. GAP 2's fix was
+>   supposed to remove exactly this guesswork by backing the source/target inputs with the
+>   registered-identity list; the identities surface landed, the evaluator inputs did not.
+>   This is the one live row left in this document.
+> - **The discoverability note** (no deep-link to `?tab=a2a`; a separate `/a2a` route is the
+>   Build-module registry, a different surface). Not re-verified; the `?tab=` convention is now
+>   used elsewhere in Govern, so it may be partly addressed.
+>
+> ### Actively misleading
+>
+> - **"ReportsLanding — all 6 tabs intact" is now wrong on the count.** `ReportsLanding.tsx:41-85`
+>   defines **7** tabs: `overview` (`:43`), `assessments` (`:49`), `inventory` (`:55`),
+>   `attestation` (`:61`), `trends` (`:67`), `playbooks` (`:73`), `framework` (`:79`), and the
+>   default tab is now `overview` (`:107`). Nothing was dropped — a tab was *added*. The
+>   section's verdict (no feature removed) still stands; only the number is stale.
+> - **Every line citation in this document has drifted.** Spot-checked: the `a2a` tab is now
+>   `AgentRegistry.tsx:84` (was `:67`) with its `TabId` union member at `:74` and its render at
+>   `:1854`; `/govern/agents` is now `App.tsx:222` (was `:218`); `<AIQualityMonitor compact />`
+>   is now `GovernanceCommandCenter.tsx:758` (was `:487`) and the standalone is
+>   `ModelManagement.tsx:1314` (was `:854`). Treat every `file:line` below as a 2026-09-02
+>   coordinate, and re-grep before acting on one.
+> - **The `tsc`-based claims** ("ZERO TS2307 across all 100+ touched files", "the only TS6133
+>   in a touched file is `App.tsx:112 RoleProvider`") were true of a 2026-08-31 working tree
+>   and were **not** re-run for this header. The `RoleProvider` import has since been removed
+>   from `App.tsx` entirely (it is still exported at `RoleBasedDashboard.tsx:114`), so that
+>   specific finding is closed. The rest is unverified.
+>
+> ### What this document never covered, and still does not
+>
+> It predates the honesty doctrine, so "gap" here means a missing *surface*, never a
+> fabricated *number*. A surface that renders a derived value under a Live badge passes every
+> check in this file. For that dimension read `GOVERN_DATA_QUALITY.md` and
+> `GOVERN_DESIGN_STANDARDS.md` Section 0.
+
 Read-only pre-merge review of UNCOMMITTED changes on the Govern branch.
 Scope: did any change REMOVE a feature/tab/route or leave a dead import / broken
 link? Verified with grep + an actual `tsc -p tsconfig.app.json --noEmit` run
@@ -23,7 +81,11 @@ seeded policies but renders nothing. Everything that IS wired renders real conte
 
 ## Completeness gaps — 2 of 4 seeded artifact types have NO UI surface
 
-### GAP 1 (highest) — Cedar export is unreachable from the UI
+> **BOTH RESOLVED since this was written. Verified 2026-10-26 — see the status header for
+> the evidence.** Do not action GAP 1 or GAP 2; the fixes they ask for have shipped. The
+> "Related NOTE" below them is the only row still open.
+
+### GAP 1 (highest) — Cedar export is unreachable from the UI — **RESOLVED 2026-10-26**
 The seed's per-policy Cedar export exists end-to-end on the backend
 (`GET /govern/a2a-trust/policies/{id}/cedar`) and in the client
 (`governA2AApi.exportCedar`, client.ts:2256-2257), but **grep finds ZERO callers
@@ -35,7 +97,7 @@ Fix: add an Export Cedar action to each live policy card (and/or the expanded
 detail) that calls `governA2AApi.exportCedar(policy.id)` and shows/downloads the
 returned `cedar` string. Only meaningful on the live path (`policiesLive`).
 
-### GAP 2 — The 6 seeded agent identities have NO UI surface at all
+### GAP 2 — The 6 seeded agent identities have NO UI surface at all — **RESOLVED 2026-10-26**
 Backend exposes `GET /govern/a2a-trust/identities` (govern_a2a_trust.py:96-98) and
 these identities carry the `scope_level` that drives the evaluator's autonomy
 ceiling. But **the frontend has no client method for it** — `governA2AApi`
@@ -48,7 +110,7 @@ Fix: add `governA2AApi.listIdentities()` + an "Agent Identities" surface in
 A2AGovernance (a small table of agent_id → scope_level), and ideally back the
 evaluator's source/target inputs with that list so the demo shows real scopes.
 
-### Related NOTE — evaluator default IDs may floor to L1
+### Related NOTE — evaluator default IDs may floor to L1 — **STILL OPEN 2026-10-26**
 `A2ATrustEvaluator` defaults source/target to `agt-00001` / `agt-00002`
 (A2ATrustEvaluator.tsx:16-17). Those IDs match the *graduation* service's demo
 agents, a DIFFERENT table; whether the A2A identity table was seeded with the same
@@ -105,7 +167,7 @@ untracked module (only `src/components/ErrorBoundary.tsx` is untracked under `sr
 - `AIQualityMonitor` also renders in `ModelManagement.tsx:854` (its own `quality`
   subtab) — a distinct view, not a duplicate within the Command Center.
 
-### ReportsLanding — all 6 tabs intact
+### ReportsLanding — all 6 tabs intact *(count superseded: 7 tabs as of 2026-10-26)*
 - Tab set unchanged: `assessments | inventory | attestation | trends | playbooks
   | framework` (ReportsLanding.tsx:30). `TABS` array (lines 39-72) still defines
   all 6; all 6 are rendered (lines 165-170). The diff only touched the HEADER

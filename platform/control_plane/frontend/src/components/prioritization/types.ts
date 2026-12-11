@@ -83,6 +83,29 @@ export const DEFAULT_SCORES: PrioritizationScores = {
   cost_efficiency: { implementation_cost: 3, ongoing_operational_cost: 3, roi_timeline: 3 },
 };
 
+/**
+ * How many sub-criteria the scoring model has, DERIVED from the model rather than typed.
+ *
+ * WHY THIS IS NOT THE LITERAL 26. The backend's `Scores` docstring said "all 25
+ * sub-criterion scores" from the day it was written until 2026-11-30, while the six
+ * dimension models declared 5+5+5+5+3+3 = 26 - and `UseCaseDrawer` rendered the wrong
+ * number to the user as its step label ("Score 25 sub-criteria"). The discrepancy had
+ * even been measured and written into `components/govern/README.md` in a parenthesis, so
+ * the arithmetic was done and simply never reached either the source or the screen.
+ *
+ * A hand-typed 26 would be the same defect with a better value: adding a sub-criterion to
+ * any dimension above changes the truth without changing the string. Counting the leaves of
+ * `DEFAULT_SCORES` makes the label structural - it cannot disagree with the form it labels,
+ * because it is computed from the same object the form iterates.
+ *
+ * `DEFAULT_SCORES` is the right population (not `SCORE_CRITERIA`): it is what seeds the
+ * drawer's state and what gets POSTed, so it is the set of values a user can actually move.
+ */
+export const SUB_CRITERION_COUNT: number = Object.values(DEFAULT_SCORES).reduce(
+  (n, dimension) => n + Object.keys(dimension as Record<string, number>).length,
+  0,
+);
+
 export const DEFAULT_WEIGHTS: DimensionWeights = {
   business_value: 0.30,
   technical_feasibility: 0.20,

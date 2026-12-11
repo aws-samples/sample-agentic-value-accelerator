@@ -1,5 +1,21 @@
 /**
- * DataMaturity — Maturity journey with assessment and roadmap
+ * DataMaturity — Maturity journey with self-assessment and roadmap
+ *
+ * AN UNANSWERED DIMENSION IS OMITTED FROM THE RADAR, NOT PLOTTED AS ZERO
+ * ---------------------------------------------------------------------
+ * The radar used to build its series with `score: answers[q.dimension] ?? 0`,
+ * so every dimension the reader had not answered yet was drawn at the origin —
+ * visually identical to a dimension genuinely assessed at the floor, and on
+ * first load the chart collapsed to a point claiming total immaturity. The
+ * header summary already got this right ("Not Started" until `answered > 0`),
+ * so the two halves of the same panel disagreed.
+ *
+ * Now `radarData` contains only answered dimensions; with none answered the
+ * chart is replaced by an empty state, and the count of omitted dimensions is
+ * stated under the chart.
+ *
+ * The green dashed ring is NOT a measurement either: it is the fixed "Defined"
+ * level of the 4-level framework (3 of 4), labelled as such.
  */
 
 import { useState } from 'react';
@@ -14,6 +30,14 @@ import { computeMaturityAssessment } from './dataReadinessEngine';
 
 type SubTab = 'assessment' | 'roadmap' | 'raci';
 
+/**
+ * The framework's target level, not an observation about this account: score 3
+ * of 4 is the "Defined" band in MATURITY_LEVELS. Kept as a named constant so the
+ * dashed ring on the radar can be labelled honestly wherever it is rendered.
+ */
+const FRAMEWORK_TARGET_SCORE = 3;
+const FRAMEWORK_TARGET_LABEL = 'Framework target (Defined, 3/4)';
+
 const SUB_TABS: { id: SubTab; label: string }[] = [
   { id: 'assessment', label: 'Self-Assessment' },
   { id: 'roadmap', label: 'Roadmap' },
@@ -27,11 +51,16 @@ export default function DataMaturity() {
   // Shared readiness/maturity engine: ONE consistent avgScore + level computation.
   const { answered: answeredCount, avgScore, level: currentLevel } = computeMaturityAssessment(answers);
 
-  const radarData = MATURITY_QUESTIONS.map(q => ({
-    dimension: q.dimension.split(' ').slice(0, 2).join(' '),
-    score: answers[q.dimension] ?? 0,
-    target: 3,
-  }));
+  // Only answered dimensions are plotted. An unanswered dimension is absent from
+  // the series entirely — it is NOT a zero, and must not be drawn as one.
+  const radarData = MATURITY_QUESTIONS
+    .filter(q => answers[q.dimension] !== undefined)
+    .map(q => ({
+      dimension: q.dimension.split(' ').slice(0, 2).join(' '),
+      score: answers[q.dimension],
+      target: FRAMEWORK_TARGET_SCORE,
+    }));
+  const unansweredCount = MATURITY_QUESTIONS.length - radarData.length;
 
   return (
     <div className="min-h-[calc(100vh-4rem)] relative">
@@ -136,15 +165,38 @@ export default function DataMaturity() {
             <div className="space-y-4">
               <div className="bg-white rounded-xl border border-slate-200 p-5 sticky top-4">
                 <h4 className="text-sm font-semibold text-slate-900 mb-4">Maturity Radar</h4>
-                <ResponsiveContainer width="100%" height={250}>
-                  <RadarChart data={radarData}>
-                    <PolarGrid stroke="#e2e8f0" />
-                    <PolarAngleAxis dataKey="dimension" tick={{ fill: '#475569', fontSize: 9 }} />
-                    <PolarRadiusAxis angle={30} domain={[0, 4]} tick={{ fill: '#94a3b8', fontSize: 8 }} />
-                    <Radar name="Score" dataKey="score" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.3} />
-                    <Radar name="Target" dataKey="target" stroke="#10b981" fill="none" strokeDasharray="4 4" />
-                  </RadarChart>
-                </ResponsiveContainer>
+                {radarData.length === 0 ? (
+                  // Nothing answered: an empty state, never a radar pinned at the origin.
+                  <div className="h-[250px] flex flex-col items-center justify-center text-center px-4 rounded-lg border border-dashed border-slate-200 bg-slate-50/50">
+                    <div className="text-sm font-medium text-slate-600">Nothing assessed yet</div>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Answer a dimension on the left and it appears here. Unanswered dimensions are left
+                      off the chart rather than plotted as zero.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <ResponsiveContainer width="100%" height={250}>
+                      <RadarChart data={radarData}>
+                        <PolarGrid stroke="#e2e8f0" />
+                        <PolarAngleAxis dataKey="dimension" tick={{ fill: '#475569', fontSize: 9 }} />
+                        <PolarRadiusAxis angle={30} domain={[0, 4]} tick={{ fill: '#94a3b8', fontSize: 8 }} />
+                        <Radar name="Self-assessed score" dataKey="score" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.3} />
+                        <Radar name={FRAMEWORK_TARGET_LABEL} dataKey="target" stroke="#10b981" fill="none" strokeDasharray="4 4" />
+                      </RadarChart>
+                    </ResponsiveContainer>
+                    <div className="mt-1 space-y-1">
+                      <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+                        <span className="w-3 border-t-2 border-dashed border-emerald-500" />
+                        <span>{FRAMEWORK_TARGET_LABEL} — a fixed framework level, not a measurement</span>
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        {radarData.length} of {MATURITY_QUESTIONS.length} dimensions plotted
+                        {unansweredCount > 0 && ` · ${unansweredCount} unanswered and omitted`}
+                      </div>
+                    </div>
+                  </>
+                )}
 
                 {answeredCount === MATURITY_QUESTIONS.length && (
                   <div className="mt-4 p-4 rounded-lg" style={{ backgroundColor: `${currentLevel.color}15`, borderColor: `${currentLevel.color}40`, borderWidth: 1 }}>

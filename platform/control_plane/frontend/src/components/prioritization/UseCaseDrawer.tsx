@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCasePortfolioApi } from '../../api/client';
 import type {
   UseCase,
   UseCaseCreate,
   PrioritizationScores,
   DimensionWeights,
+  TierProposalRequest,
+  UseCaseTierProposal,
 } from '../../api/client';
 import {
   AI_TYPES,
@@ -15,16 +18,60 @@ import {
   INTEGRATION_DEPTHS,
   STATUSES,
   SUB_CRITERIA,
+  SUB_CRITERION_COUNT,
 } from './types';
 import { computeLocal, verdictColor } from './scoring';
 import { buildUseCaseReport } from './report';
 import ExportReportButton from '../ExportReportButton';
+import GovernanceDeclarations, {
+  declarationsFromRecord,
+  parseRegions,
+  toPayload as declarationsToPayload,
+} from './GovernanceDeclarations';
+import type { DeclarationState } from './GovernanceDeclarations';
+import TierFactorScoring, {
+  SaveOutcomeNotice,
+  countScoredFactors,
+} from './TierFactorScoring';
+import type {
+  TierFactorScores,
+  TieringMethodologyState,
+  TierProposalOutcome,
+  UseCaseSaveOutcome,
+} from './TierFactorScoring';
+import type { UseCaseSaveResult } from './store';
 
 interface Props {
   open: boolean;
   initial?: UseCase | null;
   onClose: () => void;
-  onSubmit: (req: UseCaseCreate, id?: string) => Promise<void>;
+  /**
+   * Save the use case and REPORT WHERE IT LANDED.
+   *
+   * Returning `UseCaseSaveResult` rather than `void` is what makes the risk-tier proposal
+   * possible: a proposal is a SECOND server write, keyed on the use case's own id, and for a
+   * brand-new use case that id does not exist until this resolves. `source` comes back with
+   * it because the store has an offline localStorage fallback - an id from that path is not a
+   * server record, and POSTing a proposal against it would fail while the UI congratulated
+   * itself.
+   */
+  onSubmit: (req: UseCaseCreate, id?: string) => Promise<UseCaseSaveResult>;
+}
+
+/**
+ * The server's own refusal text when there is one, rather than axios's "Request failed with
+ * status code 422".
+ *
+ * The 400 this route can return names the exact problem (an id that is not a use-case anchor,
+ * i.e. `uc-` plus ten lowercase hex characters) and the 422 names the forbidden key.
+ * Collapsing either into a generic message would throw away the only sentence that tells the
+ * operator what to do next.
+ */
+function apiReason(e: unknown, fallback: string): string {
+  const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (e instanceof Error && e.message.trim()) return e.message;
+  return fallback;
 }
 
 const DIM_ACCENTS: Record<string, { bar: string; pill: string; thumb: string }> = {
@@ -54,11 +101,52 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
   const [status, setStatus] = useState<UseCaseCreate['status']>('Concept');
   const [scores, setScores] = useState<PrioritizationScores>(DEFAULT_SCORES);
   const [weights, setWeights] = useState<DimensionWeights>(DEFAULT_WEIGHTS);
+  // The four governance declarations, held as ONE state object rather than four pieces of
+  // state. Deliberate: they are reset, submitted and reported together, and four more
+  // useState pairs would have to be threaded through MetaForm's hand-written prop list -
+  // eleven pairs already, which is exactly where a new field gets dropped.
+  //
+  // `declarationsFromRecord(null)` (no argument) is the empty state. There is NO default
+  // value for any of the four, unlike every field above: each is a DECLARATION, so the
+  // only honest initial value for a new use case is absent.
+  const [declarations, setDeclarations] = useState<DeclarationState>(
+    declarationsFromRecord(null)
+  );
+
+  // ── RISK TIERING ─────────────────────────────────────────────────────────────────────────
+  // A SECOND, SEPARATE MODEL, held in its own state and submitted by its own call. The ten
+  // factors are NOT folded into `scores`: that object is the 1-5 prioritisation model whose
+  // weighted mean produces the go/no-go verdict, these are 1-3 where high is WORSE, and a
+  // single state object would be one `?? 1` away from a default that reads as low risk.
+  //
+  // The empty object is the honest initial value. Every factor starts UNSCORED - not at the
+  // bottom of the scale - because the tier rule is a max and the bottom of the scale is the
+  // single most consequential wrong default available here.
+  const [tierScores, setTierScores] = useState<TierFactorScores>({});
+  const [tierRationale, setTierRationale] = useState('');
+  const [tierMethod, setTierMethod] = useState<TieringMethodologyState>({ kind: 'loading' });
+  const [priorProposal, setPriorProposal] = useState<UseCaseTierProposal | null>(null);
+  // A FAILED pre-fill read, kept separate from "there is no proposal". Blank means both, and
+  // saving over the first one destroys somebody's assessment.
+  const [priorProposalError, setPriorProposalError] = useState<string | null>(null);
+  // The outcome of the last save: the use case AND the proposal, separately. Non-null keeps
+  // the drawer open, because a partial outcome the operator never sees is the same as not
+  // reporting it.
+  const [outcome, setOutcome] = useState<UseCaseSaveOutcome | null>(null);
+  // The id a SERVER save landed under, so a refused proposal can be retried without
+  // re-creating the use case. Null after an offline save - there is nothing to retry against.
+  const [savedServerId, setSavedServerId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setStep('meta');
     setError(null);
+    setTierScores({});
+    setTierRationale('');
+    setPriorProposal(null);
+    setPriorProposalError(null);
+    setOutcome(null);
+    setSavedServerId(null);
     setName(initial?.name ?? '');
     setDescription(initial?.description ?? '');
     setAiType(initial?.ai_type ?? 'Generative AI');
@@ -72,6 +160,8 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
     setStatus(initial?.status ?? 'Concept');
     setScores(initial?.scores ?? DEFAULT_SCORES);
     setWeights(initial?.weights ?? DEFAULT_WEIGHTS);
+    // `initial ?? null`, which maps to the empty state - never to a plausible default.
+    setDeclarations(declarationsFromRecord(initial ?? null));
   }, [open, initial]);
 
   useEffect(() => {
@@ -80,6 +170,70 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  /**
+   * THE FACTOR SET IS FETCHED, NEVER TYPED HERE.
+   *
+   * Hand-typing ten factor ids would mean scoring against anchors the methodology may have
+   * recalibrated, and the ids are the keys the server joins on - a drifted one is a score
+   * silently attached to nothing. The response also carries the PROVENANCE that says the set
+   * is unconfirmed, which a local copy could not.
+   */
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setTierMethod({ kind: 'loading' });
+    useCasePortfolioApi
+      .tieringMethodology()
+      .then((m) => { if (!cancelled) setTierMethod({ kind: 'ok', methodology: m }); })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setTierMethod({
+          kind: 'error',
+          message: apiReason(e, 'The tiering methodology endpoint did not answer.'),
+        });
+      });
+    return () => { cancelled = true; };
+  }, [open]);
+
+  /**
+   * PRE-FILL FROM AN EXISTING PROPOSAL WHEN EDITING, and this is a correctness matter rather
+   * than a convenience.
+   *
+   * A proposal write REPLACES this use case's previous proposal. Opening the form blank
+   * against a use case that already carries a complete assessment, scoring one factor and
+   * saving would overwrite nine real scores with nulls and publish the result as a
+   * provisional tier - a downgrade nobody chose, with no visible symptom.
+   *
+   * A NULL IS NOT READ AS "nobody proposed one": the endpoint's null covers both that and a
+   * store that did not answer, so it seeds nothing and claims nothing. `priorProposal` stays
+   * null and the section renders no sentence about absence.
+   */
+  useEffect(() => {
+    if (!open) return;
+    const id = initial?.use_case_id;
+    if (!id) return;
+    let cancelled = false;
+    useCasePortfolioApi
+      .tierProposal(id)
+      .then((p) => {
+        if (cancelled || !p) return;
+        setPriorProposal(p);
+        setTierScores(p.factor_scores);
+        setTierRationale(p.rationale ?? '');
+      })
+      .catch((e: unknown) => {
+        // NOT SWALLOWED. A failed pre-fill is indistinguishable from "never tiered" by
+        // looking at the form - both are blank - and the two have opposite consequences,
+        // because saving over the first one destroys an assessment. So the read failure is
+        // carried into the section and said out loud there.
+        if (cancelled) return;
+        setPriorProposalError(
+          apiReason(e, 'The existing tier proposal for this use case could not be read.'),
+        );
+      });
+    return () => { cancelled = true; };
+  }, [open, initial]);
 
   const computed = useMemo(() => computeLocal(scores, weights), [scores, weights]);
   const weightSum = useMemo(
@@ -91,13 +245,60 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
     setScores((prev) => ({ ...prev, [dim]: { ...prev[dim], [sub]: value } }));
   };
 
+  /** An empty selection is NULL, never the bottom of the scale. */
+  const setTierScore = useCallback((factorId: string, score: number | null) => {
+    setTierScores((prev) => ({ ...prev, [factorId]: score }));
+  }, []);
+
+  const scoredFactorCount = useMemo(() => countScoredFactors(tierScores), [tierScores]);
+
+  /**
+   * POST the ten factor scores as an UNSIGNED PROPOSAL against a server use-case id.
+   *
+   * `TierProposalRequest` IS THE GUARD. It declares no `approver` and no `tier`, so adding
+   * either here is a compile error rather than a 422 discovered in production - and the
+   * server refuses both by name, which is the guarantee that survives a body assembled at
+   * runtime. Nothing in this function derives a tier: the one that comes back is the only
+   * one that is ever shown.
+   *
+   * No role gate in front of it, and that is an argument rather than an omission: this route
+   * and `POST /prioritization` are both `Role.OPERATOR`, so anyone who just got a use case
+   * saved to the server is already at the level this needs. A VIEWER never reaches here,
+   * because the save itself would have failed first. A refusal is still reported in full
+   * rather than assumed impossible.
+   */
+  const proposeTierFor = useCallback(
+    async (useCaseId: string): Promise<TierProposalOutcome> => {
+      try {
+        const body: TierProposalRequest = {
+          factor_scores: tierScores,
+          rationale: tierRationale.trim() ? tierRationale.trim() : undefined,
+        };
+        const proposal = await useCasePortfolioApi.proposeTier(useCaseId, body);
+        return { kind: 'proposed', proposal };
+      } catch (e: unknown) {
+        return { kind: 'failed', reason: apiReason(e, 'the server refused the tier proposal') };
+      }
+    },
+    [tierRationale, tierScores],
+  );
+
+  /** Retry just the proposal, against the id the use case was already saved under. */
+  const retryProposal = useCallback(async () => {
+    if (!savedServerId) return;
+    setSubmitting(true);
+    const tier = await proposeTierFor(savedServerId);
+    setOutcome({ savedTo: 'api', tier });
+    setSubmitting(false);
+  }, [proposeTierFor, savedServerId]);
+
   const handleSubmit = async () => {
     if (!name.trim()) { setError('Name is required'); setStep('meta'); return; }
     if (Math.abs(weightSum - 1) > 0.001) { setError('Dimension weights must total 100%'); return; }
     setSubmitting(true);
     setError(null);
     try {
-      await onSubmit(
+      const saved = await onSubmit(
         {
           name: name.trim(),
           description,
@@ -112,10 +313,42 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
           status,
           scores,
           weights,
+          // Spread LAST and spread CONDITIONALLY: `declarationsToPayload` omits every
+          // undeclared field rather than sending '' or [], so an undeclared one never
+          // appears in the body at all. See its docstring for why [] is the wrong shape.
+          ...declarationsToPayload(declarations),
         },
         initial?.use_case_id,
       );
-      onClose();
+
+      // NOTHING SCORED MEANS NOTHING PROPOSED, and the drawer closes exactly as it always
+      // did. An untouched tiering section is not an assessment, and submitting ten nulls as
+      // one would hand this use case a tier nobody judged.
+      if (scoredFactorCount === 0) {
+        onClose();
+        return;
+      }
+
+      // THE SECOND WRITE, AND IT IS REPORTED SEPARATELY FROM THE FIRST. The offline store
+      // fallback returns `local`: the use case exists in this browser only, under an id the
+      // server has never seen - and one the anchor validator will usually reject outright,
+      // since `genId` mints ten base36 characters where the server wants ten hex. There is
+      // nothing to attach a proposal to, so NO POST IS ISSUED and the UI says so rather than
+      // reporting a tier.
+      const serverId = saved.source === 'api' ? saved.use_case_id : null;
+      setSavedServerId(serverId);
+      const tier: TierProposalOutcome = serverId
+        ? await proposeTierFor(serverId)
+        : {
+          kind: 'not-attempted',
+          reason:
+            'the use case was saved to this browser only, so there is no server record to '
+            + 'attach a proposal to. Nothing was sent.',
+        };
+      // The drawer stays OPEN on purpose. The tier is derived by the server and is the whole
+      // point of having scored, and a partial outcome the operator never sees is the same as
+      // not reporting one.
+      setOutcome({ savedTo: saved.source, tier });
     } catch (e: any) {
       setError(e?.message || 'Save failed');
     } finally {
@@ -161,6 +394,19 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
                 scores,
                 weights,
                 computed,
+                // `?? null` with NO fallback value. The report renders these as
+                // "Not declared" when null, so substituting a plausible model id or
+                // region here would print a governance fact into a PDF an auditor reads.
+                selected_model_id: declarations.selectedModelId.trim() || null,
+                deployment_regions: parseRegions(declarations.deploymentRegionsRaw).length
+                  ? parseRegions(declarations.deploymentRegionsRaw)
+                  : null,
+                data_classifications: declarations.dataClassifications.length
+                  ? declarations.dataClassifications
+                  : null,
+                regulatory_frameworks: declarations.regulatoryFrameworks.length
+                  ? declarations.regulatoryFrameworks
+                  : null,
               })}
             />
             <button onClick={onClose} className="p-2 rounded-lg hover:bg-slate-100" aria-label="Close">
@@ -188,7 +434,15 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
               }`}>
                 {i + 1}
               </span>
-              {s === 'meta' ? 'Use case details' : 'Score 25 sub-criteria'}
+              {/* COUNT DERIVED, NOT TYPED. This label read "Score 25 sub-criteria" and the
+                  form has 26 - see SUB_CRITERION_COUNT for why the literal was the defect
+                  rather than the value. */}
+              {/* THE SECOND MODEL IS NAMED ON THE TAB, without a count. The sub-criterion
+                  count is interpolated because it is derivable; the factor count is NOT,
+                  because the factor set is fetched - a literal here would be a hand-typed
+                  cardinality for a set the operator has not confirmed, and the tab would go
+                  stale the moment it is recalibrated. */}
+              {s === 'meta' ? 'Use case details' : `Score ${SUB_CRITERION_COUNT} sub-criteria + risk tier`}
             </button>
           ))}
           <div className="ml-auto flex items-center gap-2">
@@ -202,6 +456,10 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          {/* AT THE TOP OF THE BODY, ON BOTH STEPS. The outcome covers two writes that fail
+              independently, and the tiering section it belongs to is the LAST thing on the
+              scrollable Score step - a notice down there is one a user scrolled past. */}
+          {outcome && <SaveOutcomeNotice outcome={outcome} state={tierMethod} />}
           {step === 'meta' && <MetaForm
             name={name} setName={setName}
             description={description} setDescription={setDescription}
@@ -215,11 +473,34 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
             targetGoLive={targetGoLive} setTargetGoLive={setTargetGoLive}
             status={status} setStatus={setStatus}
           />}
+          {/* After the identity fields, because a declaration about a use case only makes
+              sense once the use case has been named. Still on the META step rather than on
+              SCORE: these are declared facts, not 1-5 judgements, and putting them beside
+              the scoring would invite them to be read as inputs to the composite - which
+              they deliberately are not. */}
+          {step === 'meta' && <GovernanceDeclarations
+            state={declarations} setState={setDeclarations}
+          />}
           {step === 'score' && <ScoreForm
             scores={scores} setSub={setSub}
             weights={weights} setWeights={setWeights}
             weightSum={weightSum}
             computed={computed}
+          />}
+          {/* AFTER the 1-5 sub-criteria and visually separated from them, because it is a
+              DIFFERENT MODEL with the opposite polarity. Not interleaved with the dimension
+              cards at any price: the one thing that must not happen on this screen is a
+              reader carrying "5 is good" into a scale where the top is the worst answer. */}
+          {step === 'score' && <TierFactorScoring
+            state={tierMethod}
+            scores={tierScores}
+            setScore={setTierScore}
+            rationale={tierRationale}
+            setRationale={setTierRationale}
+            priorProposal={priorProposal}
+            priorProposalError={priorProposalError}
+            isExistingUseCase={!!initial?.use_case_id}
+            disabled={submitting}
           />}
         </div>
 
@@ -230,30 +511,82 @@ export default function UseCaseDrawer({ open, initial, onClose, onSubmit }: Prop
           ) : (
             <div className="text-xs text-slate-500">
               Composite <span className="font-bold text-slate-800 tabular-nums">{computed.composite.toFixed(2)}</span>
-              {' · '}Risk <span className="font-bold text-slate-800 tabular-nums">{computed.risk_score}</span>
+              {/* QUALIFIED AS THE *PLAN* RISK NOW THAT TWO RISK MODELS SHARE THIS SCREEN.
+                  This number is `likelihood * impact` over the risk & governance
+                  sub-criteria, clamped to 1-25 (`scoring.ts:36-38`); the risk TIER is a
+                  different quantity on a different scale, derived by the server from the ten
+                  factors. A bare "Risk" in the footer of a drawer that now also scores a tier
+                  is an invitation to read one as the other. */}
+              {' · '}
+              <span title="The Plan model's likelihood × impact score over the risk & governance sub-criteria, clamped to 1-25. NOT the governance risk TIER, which is derived by the server from the ten tiering factors further down the Score step.">
+                Plan risk <span className="font-bold text-slate-800 tabular-nums">{computed.risk_score}</span>
+              </span>
               {' · '}Readiness <span className="font-bold text-slate-800 tabular-nums">{computed.readiness_score.toFixed(2)}</span>
             </div>
           )}
+          {/* ONCE A SAVE HAS LANDED, THE SAVE BUTTON GOES. The drawer stays open to show the
+              tier the server derived, and leaving "Create use case" live on a record that
+              already exists is how one assessment becomes two use cases. What replaces it is
+              a retry for the half that failed - available only when there IS a server id to
+              retry against. */}
           <div className="flex items-center gap-2">
-            <button onClick={onClose} className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-800 rounded-lg hover:bg-slate-100">
-              Cancel
-            </button>
-            {step === 'meta' && (
-              <button
-                onClick={() => setStep('score')}
-                className="px-4 py-2 bg-slate-900 text-white text-sm font-semibold rounded-lg hover:bg-slate-800"
-              >
-                Next: Score →
-              </button>
-            )}
-            {step === 'score' && (
-              <button
-                onClick={handleSubmit}
-                disabled={submitting}
-                className="px-5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 text-white text-sm font-semibold rounded-lg hover:shadow-lg disabled:opacity-50"
-              >
-                {submitting ? 'Saving…' : (initial ? 'Save changes' : 'Create use case')}
-              </button>
+            {outcome ? (
+              <>
+                {/* SHOWN AFTER A SUCCESS TOO, not only after a failure. The factor buttons
+                    stay live once the outcome is up, and with the save button gone there
+                    would otherwise be no way to send an edited score - a form that accepts
+                    input and has nowhere to send it reads as saved. Disabled at zero scored,
+                    because an all-null proposal would quietly replace the one just made. */}
+                {savedServerId && (
+                  <button
+                    onClick={retryProposal}
+                    disabled={submitting || scoredFactorCount === 0}
+                    title={scoredFactorCount === 0
+                      ? 'No factor is scored, so there is nothing to propose'
+                      : 'Send the factor scores again, replacing this use case’s proposal'}
+                    className="px-4 py-2 text-sm font-semibold text-amber-800 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    {submitting
+                      ? 'Proposing…'
+                      : outcome.tier.kind === 'proposed'
+                        ? 'Re-propose tier'
+                        : 'Retry tier proposal'}
+                  </button>
+                )}
+                <button
+                  onClick={onClose}
+                  className="px-5 py-2 bg-slate-900 text-white text-sm font-semibold rounded-lg hover:bg-slate-800"
+                >
+                  Done
+                </button>
+              </>
+            ) : (
+              <>
+                <button onClick={onClose} className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-800 rounded-lg hover:bg-slate-100">
+                  Cancel
+                </button>
+                {step === 'meta' && (
+                  <button
+                    onClick={() => setStep('score')}
+                    className="px-4 py-2 bg-slate-900 text-white text-sm font-semibold rounded-lg hover:bg-slate-800"
+                  >
+                    Next: Score →
+                  </button>
+                )}
+                {step === 'score' && (
+                  <button
+                    onClick={handleSubmit}
+                    disabled={submitting}
+                    className="px-5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 text-white text-sm font-semibold rounded-lg hover:shadow-lg disabled:opacity-50"
+                  >
+                    {submitting
+                      ? 'Saving…'
+                      : scoredFactorCount > 0
+                        ? (initial ? 'Save changes and propose tier' : 'Create use case and propose tier')
+                        : (initial ? 'Save changes' : 'Create use case')}
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>

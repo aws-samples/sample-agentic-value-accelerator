@@ -1,36 +1,77 @@
 /**
- * AlertCenter - Comprehensive Alerting System for Agentic AI Platform
+ * AlertCenter - Alerting surface for the agentic AI platform
  *
- * Features:
- * - KPI row: Active alerts by severity, firing rules, noise ratio, MTTA, channels
- * - Active alerts list grouped by severity (Critical at top)
- * - Alert rules management with CRUD, templates, enable/disable
- * - Notification routing visualization
- * - Alert history with resolution and frequency analysis
- * - Silence management for maintenance windows
+ * Tabs:
+ * - Active Alerts  LIVE  - CloudWatch alarms in ALARM state, plus AVA-side ack/silence
+ * - Alert Rules    LIVE  - rows recorded in the operations DynamoDB table
+ * - Routing        MIXED - the PagerDuty connector state is read live; the Slack/email
+ *                          channels and all routing rules are seeded
+ * - History        DEMO  - resolved-alert history is seeded
+ * - Silences       LIVE  - stored silences from the operations table
  *
- * Live data integration:
- * - Alerts come from CloudWatch Alarms when connected
- * - Alarm state (ALARM, OK, INSUFFICIENT_DATA) maps to status
- * - Severity based on alarm configuration
- * - Real metric values that triggered the alarm
+ * ## The PagerDuty channel used to be fabricated
  *
- * FSI-appropriate thresholds and realistic mock data for AI agent workloads.
+ * `MOCK_CHANNELS` carried `{ id: 'pagerduty', name: 'PagerDuty - Platform', config: {
+ * service: 'platform' } }`, so the Routing tab presented a configured paging integration
+ * that does not exist. Of everything on that tab, PagerDuty is the ONE channel whose state
+ * is observable: `GET /govern/pagerduty/status` answers for it. That row is now read from
+ * that endpoint and the invented one is gone.
+ *
+ * The seeded Slack and email channels, the routing rules and the resolved history have no
+ * backend at all and stay seeded and Mock-badged. The live PagerDuty row is rendered in its
+ * own card, deliberately apart from the seeded channel table, so it cannot lend them
+ * provenance by sitting next to them.
+ *
+ * ## The one thing to understand about a "rule" here
+ *
+ * A rule recorded in AVA describes a threshold. It does NOT arm a CloudWatch alarm:
+ * `cloudwatch:PutMetricAlarm` exists only inside a write policy that is off by default, so a
+ * saved rule is a recorded intent and nothing evaluates it. Every piece of copy on the rules
+ * tab has to keep saying that, because a table of rules looks exactly like a table of alarms.
+ *
+ * ## Which hook file each hook comes from, and why it matters
+ *
+ * Fourteen hook names collide across the five hook files in this directory with opposite
+ * contracts. `useAlertRules` exists in BOTH ./useAlerts (a TODO that set 15 mock rules and
+ * never called the API) and ./useOperationsApi (the real useApiHook factory). This file
+ * imports the real one explicitly and says so at the import site.
  */
 
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import { Icon, type IconName } from '../icons';
 import StatCard from '../StatCard';
-import { MockDataBadge, LiveDataBadge } from '../DataSourceIndicator';
+import { MockDataBadge, LiveDataBadge, PendingDataBadge } from '../DataSourceIndicator';
+import { NOT_MEASURED, NotMeasuredChip } from '../KpiProvenance';
 import { useUser } from '../../../contexts/UserContext';
 import {
+  governPagerDutyApi,
+  type MultiCloudConnectorStatus,
+  type MultiCloudAuthState,
+} from '../../../api/client';
+// THE REAL alert-rules hook: the useApiHook factory over
+// GET /api/v1/govern/operations/alerts/rules, whose `live` is the response payload's own
+// flag. The same-named hook in './useAlerts' was a TODO that set MOCK_ALERT_RULES and
+// live:false without ever issuing a request, so this import specifier is the difference
+// between a live rules tab and a fabricated one. Do not "simplify" it into the block below.
+import { useAlertRules } from './useOperationsApi';
+import { describeReadFailure, type ReadFailureKind } from './readFailure';
+// From './useAlerts', deliberately, NOT './useOperationsApi' — which also exports a
+// `useActiveAlerts`. The one here maps the wire alarm onto ActiveAlert (severity collapse,
+// silenced/acknowledged status, UTC normalisation) and its mutations return the
+// AlertWriteResult union that the notices below are built from; the factory version returns
+// the raw payload with no write provenance. `useSilences` and `useAlertMutations` exist only
+// here. `mapWireAlertRule` is the wire→UI mapping for the rules hook imported above.
+import {
   useActiveAlerts,
-  useAlertRules,
   useAlertMutations,
   useSilences,
   MAX_SILENCE_MINUTES,
+  comparisonSymbol,
+  evaluationWindow,
+  mapWireAlertRule,
   type ActiveAlert,
   type AlertRule,
+  type AlertsAbsence,
   type AlertSeverity,
   type AlertStatus,
   type AlertWriteResult,
@@ -39,6 +80,7 @@ import {
   type Operator,
   type Silence,
 } from './useAlerts';
+import { alertRuleProvenance } from './alertRuleProvenance';
 
 // Types are now imported from useAlerts.ts
 
@@ -81,17 +123,39 @@ interface AlertHistoryEntry {
 // ─── Mock Data for static items (channels, routing, history) ───────────────────
 // Alert rules and active alerts now come from useAlerts hooks
 
+/**
+ * Seeded notification channels. Nothing in this platform configures, stores or delivers to
+ * any of them — there is no channel endpoint — so every row here is illustrative.
+ *
+ * The PagerDuty row that used to sit in the middle of this list is GONE. It read
+ * `{ id: 'pagerduty', name: 'PagerDuty - Platform', config: { service: 'platform' } }`,
+ * which presented a configured paging integration against a backend that reports PagerDuty
+ * as not configured at all. PagerDuty is the one channel with an observable state, so it is
+ * read from `GET /govern/pagerduty/status` and rendered in its own card instead. Do not
+ * re-add it here: a seeded row cannot carry a connector's real state, and a Mock badge over
+ * the table would then be covering a claim the backend contradicts.
+ */
 const MOCK_CHANNELS: NotificationChannel[] = [
   { id: 'slack-ops', name: 'Slack - #ops-alerts', type: 'slack', config: { channel: '#ops-alerts' }, severities: ['critical', 'high', 'warning', 'info'], businessHoursOnly: false },
   { id: 'slack-security', name: 'Slack - #security-alerts', type: 'slack', config: { channel: '#security-alerts' }, severities: ['critical', 'high'], businessHoursOnly: false },
   { id: 'slack-finops', name: 'Slack - #finops-alerts', type: 'slack', config: { channel: '#finops-alerts' }, severities: ['warning', 'info'], businessHoursOnly: true },
   { id: 'slack-compliance', name: 'Slack - #compliance', type: 'slack', config: { channel: '#compliance' }, severities: ['high', 'warning'], businessHoursOnly: false },
-  { id: 'pagerduty', name: 'PagerDuty - Platform', type: 'pagerduty', config: { service: 'platform' }, severities: ['critical', 'high'], businessHoursOnly: false },
   { id: 'email-oncall', name: 'Email - On-Call Team', type: 'email', config: { to: 'oncall@bank.com' }, severities: ['critical'], businessHoursOnly: false },
   { id: 'email-finance', name: 'Email - Finance Ops', type: 'email', config: { to: 'finance.ops@bank.com' }, severities: ['warning'], businessHoursOnly: true },
   { id: 'email-compliance', name: 'Email - Compliance', type: 'email', config: { to: 'compliance@bank.com' }, severities: ['high', 'warning'], businessHoursOnly: false },
 ];
 
+/**
+ * Seeded routing rules. There is NO routing endpoint — nothing stores these, nothing
+ * evaluates them, and no alert has ever been routed by one. They stay here, and stay
+ * Mock-badged, because the intended routing model is still worth showing.
+ *
+ * Note the `channels` arrays still name `'pagerduty'`, which is no longer a row in
+ * `MOCK_CHANNELS`. That is deliberate and harmless: `channels` is never resolved against a
+ * channel object anywhere in this file, so nothing renders from it. Resolving it would be
+ * the wrong fix — it would make a seeded rule appear to route to the real, unconfigured
+ * PagerDuty connector, which is exactly the borrowed provenance this tab had before.
+ */
 const MOCK_ROUTING_RULES: RoutingRule[] = [
   { id: 'route-1', name: 'Critical to All', conditions: { severity: ['critical'] }, channels: ['slack-ops', 'pagerduty', 'email-oncall'] },
   { id: 'route-2', name: 'Security Alerts', conditions: { rules: ['rule-8'] }, channels: ['slack-security', 'pagerduty'] },
@@ -159,11 +223,62 @@ type Tab = 'active' | 'rules' | 'routing' | 'history' | 'silences';
 
 // ─── Utility Functions ─────────────────────────────────────────────────────────
 
-function timeSince(iso: string): string {
-  const mins = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+/**
+ * How long ago, or that we do not know.
+ *
+ * `undefined` in means `UNKNOWN_AGE` out. The old signature took a required string and the
+ * mapper fed it `new Date().toISOString()` whenever CloudWatch reported no transition time,
+ * so an alarm of unknown vintage printed "0m ago".
+ */
+function timeSince(iso: string | undefined): string {
+  if (!iso) return UNKNOWN_AGE;
+  const ms = new Date(iso).getTime();
+  if (!Number.isFinite(ms)) return UNKNOWN_AGE;
+  const mins = Math.floor((Date.now() - ms) / 60000);
+  // A negative age means the timestamp is in the future - a clock skew, not a measurement.
+  if (mins < 0) return UNKNOWN_AGE;
   if (mins < 60) return `${mins}m ago`;
   if (mins < 1440) return `${Math.floor(mins / 60)}h ${mins % 60}m ago`;
-  return `${Math.floor(mins / 1440)}d ago`;
+  const days = Math.floor(mins / 1440);
+  // Day-granular past ~2 months reads as noise ("270d ago" is hard to size at a glance),
+  // so months are spelled out and the day count is kept alongside rather than replaced.
+  if (days < 60) return `${days}d ago`;
+  return `${Math.floor(days / 30)}mo ago (${days}d)`;
+}
+
+/** What an alarm with no reported transition time renders as. Never "0m ago". */
+const UNKNOWN_AGE = 'age unknown';
+
+/**
+ * D11 - HOW OLD IS "OPEN"?
+ *
+ * Measured 2026-10-24: the four firing alarms on this account (`Amazon Q-Availability-Alert`
+ * and siblings) crossed their thresholds on 26/01/26 - 270 days ago - and the UI presented
+ * `OPEN ALERTS 4` as a current operational state. The age WAS on the row ("Fired: 270d
+ * ago") but nothing graded it, so four nine-month-old alarms were visually identical to
+ * four that fired this morning.
+ *
+ * 7 days is the threshold: an alarm that has been in ALARM for a week is not an incident
+ * anyone is working, it is a monitor nobody has tuned, and those are different problems.
+ * Deliberately NOT a severity: a stale alarm is not more or less urgent, it is less
+ * trustworthy, so it reads slate-and-amber rather than rose.
+ */
+const STALE_ALERT_DAYS = 7;
+
+/**
+ * Is this alarm stale? `null` when its age is unknown.
+ *
+ * Tri-state on purpose. `false` would be a claim that the alarm is recent, which is exactly
+ * the claim the old `new Date()` default made without evidence. Note `mins < 0` and a
+ * non-finite parse both land on `null`, never on `false`.
+ */
+function alertIsStale(iso: string | undefined): boolean | null {
+  if (!iso) return null;
+  const ms = new Date(iso).getTime();
+  if (!Number.isFinite(ms)) return null;
+  const days = (Date.now() - ms) / 86_400_000;
+  if (days < 0) return null;
+  return days >= STALE_ALERT_DAYS;
 }
 
 function timeUntil(iso: string): string {
@@ -177,6 +292,108 @@ function formatDuration(minutes: number): string {
   if (minutes < 60) return `${minutes}m`;
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
+
+/**
+ * Human label for the rule store's raw `source` string.
+ *
+ * The backend splits a store read into four outcomes and names them in `source`
+ * (`dynamodb` / `not-configured` / `memory`). Printing those verbatim in the header strip
+ * makes "memory" look like a deliberate choice rather than a failed DynamoDB call, so each
+ * one is spelled out. `live` is read first because it is the only flag that says whether a
+ * count of zero was measured.
+ */
+function ruleStoreLabel(live: boolean, source: string | null, failureKind: ReadFailureKind | null): string {
+  if (live) return 'Operations table (DynamoDB)';
+  if (source === 'not-configured') return 'Operations table not configured';
+  if (source === 'memory') return 'Operations table unreachable';
+  /* The arm that used to be a bare "Unavailable".
+   *
+   * Measured: this header rendered `Rules: Unavailable timeout of 60000ms exceeded` —
+   * "Unavailable" from here, immediately followed by axios's raw exception from the error
+   * span to its right. "Unavailable" is also simply wrong for the timeout case: the store
+   * was not unavailable, AVA stopped waiting for it. Naming the cause here means the
+   * header is a complete statement on its own and the raw transport string has nowhere
+   * left to leak into. */
+  if (failureKind === 'client-timeout') return 'Read exceeded AVA’s request limit — not measured';
+  if (failureKind === 'forbidden' || failureKind === 'unauthorized') return 'Read not permitted for this session';
+  if (failureKind === 'network') return 'AVA backend unreachable';
+  if (failureKind !== null) return 'Read did not complete';
+  return 'Unavailable';
+}
+
+// ─── PagerDuty connector state ─────────────────────────────────────────────────
+
+/**
+ * Outcome of the PagerDuty connector status read.
+ *
+ * `failed` is a separate arm from any answer the backend gives, and that separation is the
+ * point: "PagerDuty is not configured" is a MEASURED fact the backend asserted, while "the
+ * status read did not complete" is an absence of information. Collapsing them would let a
+ * dead backend render as a clean "not configured", which is the same class of defect as
+ * rendering a failed read as a measured zero.
+ */
+type PagerDutyRead =
+  | { kind: 'loading' }
+  | { kind: 'read'; status: MultiCloudConnectorStatus }
+  | { kind: 'failed'; error: string };
+
+/**
+ * `auth_state` spelled out. Mirrors `_SecretsBackedConnector.auth_state()` on the backend.
+ *
+ * Rendered ALWAYS, not only on failure, and never folded into `connected`: a connector can
+ * be configured with credentials PagerDuty has already rejected, and `rejected` versus
+ * `unavailable` versus `incomplete` are three different things to go and fix.
+ */
+const AUTH_STATE_COPY: Record<MultiCloudAuthState, { label: string; detail: string; tone: 'good' | 'bad' | 'neutral' }> = {
+  ok: {
+    label: 'auth ok',
+    detail: 'PagerDuty issued a token for the stored credentials.',
+    tone: 'good',
+  },
+  rejected: {
+    label: 'auth rejected',
+    detail: 'PagerDuty refused the stored credentials with a non-retryable status. The token needs replacing.',
+    tone: 'bad',
+  },
+  unavailable: {
+    label: 'auth unavailable',
+    detail: 'PagerDuty could not be reached, or answered 429/5xx. Nothing is known about whether the credentials are valid.',
+    tone: 'bad',
+  },
+  incomplete: {
+    label: 'auth incomplete',
+    detail: 'Required credential fields are absent, so no exchange was attempted.',
+    tone: 'bad',
+  },
+  unknown: {
+    label: 'auth not attempted',
+    detail: 'No token exchange has been attempted with the credentials in hand, so nothing is known either way.',
+    tone: 'neutral',
+  },
+};
+
+/**
+ * The connector's headline state, derived from `connected` and `configured` TOGETHER.
+ *
+ * Three outcomes, not two. `configured && !connected` is a real and distinct state — a
+ * stored token PagerDuty will not accept — and it must not read as either "connected" or
+ * "not set up".
+ */
+function pagerDutyHeadline(s: MultiCloudConnectorStatus): {
+  headline: string;
+  tone: 'connected' | 'broken' | 'absent';
+} {
+  if (s.connected) return { headline: 'Connected', tone: 'connected' };
+  if (s.configured) return { headline: 'Configured, but not connected', tone: 'broken' };
+  return { headline: 'Not configured', tone: 'absent' };
+}
+
+/** A rule is a recorded threshold, not an armed alarm. Said wherever rules are shown. */
+const RULE_SCOPE_CAVEAT =
+  'Rules recorded here describe a threshold; they do not arm a CloudWatch alarm. Nothing ' +
+  'evaluates a recorded rule and nothing pages from it — cloudwatch:PutMetricAlarm sits ' +
+  'inside a write policy that is off by default. The Active Alerts tab reads real ' +
+  'CloudWatch alarms, which are a separate population.';
 
 // ─── Action feedback ───────────────────────────────────────────────────────────
 
@@ -351,16 +568,19 @@ export default function AlertCenter() {
     error: alertsError,
     live: alertsLive,
     source: alertsSource,
+    absence: alertsAbsence,
     refresh: refreshAlerts,
   } = useActiveAlerts(30_000); // Poll every 30 seconds
 
+  // Alert rules from the operations DynamoDB table. `live` is the payload's own flag, so a
+  // reachable-but-empty store is a measured zero and stays badged Live at zero; an
+  // unreachable or unconfigured store is live:false and says which.
   const {
-    rules: liveRules,
+    data: rulesPayload,
     loading: rulesLoading,
     error: rulesError,
     live: rulesLive,
-    source: rulesSource,
-    refresh: refreshRules,
+    refetch: refreshRules,
   } = useAlertRules();
 
   // Silences come from the operations DynamoDB table. Expired ones are included so the
@@ -376,6 +596,27 @@ export default function AlertCenter() {
   } = useSilences(true);
 
   const { acknowledgeAlert, createSilence, expireSilence, mutating } = useAlertMutations();
+
+  // PagerDuty connector state. Read once: this is configuration, not telemetry, so there is
+  // nothing to poll. A rejection is kept as its own state rather than coerced into a
+  // "not configured" answer the backend never gave.
+  const [pagerDuty, setPagerDuty] = useState<PagerDutyRead>({ kind: 'loading' });
+
+  useEffect(() => {
+    let cancelled = false;
+    governPagerDutyApi
+      .status()
+      .then(status => { if (!cancelled) setPagerDuty({ kind: 'read', status }); })
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          setPagerDuty({
+            kind: 'failed',
+            error: e instanceof Error ? e.message : 'The PagerDuty status read did not complete.',
+          });
+        }
+      });
+    return () => { cancelled = true; };
+  }, []);
 
   // Acknowledgements and silences are attributed to the signed-in user. With no known
   // identity we withhold the controls rather than attributing a paging-suppression action
@@ -394,11 +635,58 @@ export default function AlertCenter() {
   // reflected only by refetching, so what is on screen is what the backend reports.
   const alerts = liveAlerts;
 
-  // Use live rules
-  const rules = liveRules;
+  // Wire → UI. Mapped here rather than inside the hook because the hook is the shared
+  // generic factory used by every operations surface. mapWireAlertRule drops the five
+  // fields the old mock carried and the wire does not (fireCount, lastFired, channels,
+  // escalationPolicy, runbookUrl) instead of defaulting them, so no column below can
+  // assert a number nothing measured.
+  const rules = useMemo(
+    () => (rulesPayload?.rules ?? []).map(mapWireAlertRule),
+    [rulesPayload]
+  );
+  // Classify the two reads' failures ONCE, here, so no renderer below reaches a raw
+  // transport string. `describeReadFailure` also masks any ARN or account id a backend
+  // `detail` carried: the backend masks every response, and that protection ended the
+  // moment this component printed `{alertsError || rulesError}` verbatim.
+  const alertsFailure = useMemo(
+    () => (alertsError === null ? null : describeReadFailure(alertsError, 'The CloudWatch alarm read')),
+    [alertsError]
+  );
+  const rulesFailure = useMemo(
+    () => (rulesError === null ? null : describeReadFailure(rulesError, 'The alert rules read')),
+    [rulesError]
+  );
 
-  // Combined loading state
-  const loading = alertsLoading || rulesLoading;
+  const rulesSource = ruleStoreLabel(rulesLive, rulesPayload?.source ?? null, rulesFailure?.kind ?? null);
+  const rulesNote = rulesPayload?.note ?? null;
+
+  /* THE 84-SECOND SPINNER.
+   *
+   * This was `const loading = alertsLoading || rulesLoading` and it gated the ENTIRE page
+   * body — every KPI tile and every tab panel. Measured as an isolated cold navigation:
+   * the shell painted at 4.7s, then `Loading alert data...` held the viewport through
+   * 77.8s and the tab finally painted at 83.8s. `alerts/active` answers in ~27.5s cold;
+   * the rules read is what took the rest, and an OR over two independent reads always
+   * waits for the slower one. For 56 seconds there was measured CloudWatch alarm data in
+   * memory and a spinner on screen.
+   *
+   * Two changes. The spinner now requires that NEITHER read has settled (`&&`, not `||`),
+   * which is the `loading && !data` gate applied across two sources: as soon as one
+   * answers there is something true to show. And each surface below gates on ITS OWN
+   * read, so a slow rules table cannot blank the alarm tiles.
+   *
+   * `rulesSettled` is deliberately not `!rulesLoading`: a read that failed has also
+   * settled, and its tile must say so rather than spin forever. */
+  const alertsSettled = !alertsLoading;
+  const rulesSettled = !rulesLoading;
+  const nothingSettled = !alertsSettled && !rulesSettled;
+
+  /* Row-level provenance for the rule store, so a rules badge can stop borrowing the
+     payload's transport flag. See alertRuleProvenance.ts for the defect this closes. */
+  const ruleProvenance = useMemo(
+    () => alertRuleProvenance(rules, rulesLive, rulesSource),
+    [rules, rulesLive, rulesSource]
+  );
 
   // ─── Computed Stats ────────────────────────────────────────────────────────────
 
@@ -410,33 +698,79 @@ export default function AlertCenter() {
       warning: activeAlerts.filter(a => a.severity === 'warning').length,
       info: activeAlerts.filter(a => a.severity === 'info').length,
     };
-    const firingRules = new Set(alerts.filter(a => a.status === 'firing').map(a => a.ruleId)).size;
-    const enabledRules = rules.filter(r => r.status === 'enabled').length;
 
-    // MTTR: mean time to resolve. The active alert feed has no acknowledged/
-    // resolved timestamps, so we derive from the (demo) resolved history using
-    // its fire->resolve duration. Silenced entries are excluded since silencing
-    // is not a resolution. Labeled MTTR (not MTTA) to reflect what we measure.
+    // Distinct CloudWatch ALARMS currently firing. This used to be called "firing rules"
+    // and shown as "n of m enabled", comparing it against the AVA rule count - two
+    // unrelated populations. An alert's `ruleId` is the CloudWatch alarm name, never an AVA
+    // rule id, so on this account the tile read "3 of 0 enabled". The two counts now sit in
+    // separate tiles and neither is a denominator for the other.
+    const firingAlarms = new Set(alerts.filter(a => a.status === 'firing').map(a => a.ruleId)).size;
+    const enabledRules = rules.filter(r => r.enabled).length;
+
+    // MTTR: mean fire→resolve time over the SEEDED resolved history, which is the only
+    // source of resolution durations on this tab - the active alarm feed carries no
+    // resolved timestamp and cloudwatch:DescribeAlarmHistory is not read anywhere.
+    // Silenced entries are excluded because silencing is not a resolution.
+    //
+    // null, never 0, when there is nothing to average: a 0 here renders "0m" and reads as
+    // "we resolve every alert instantly", the exact opposite of "we have never resolved
+    // one". It is also why the tile below cannot use a threshold comparison — `null > 30`
+    // is false in JS, so the old `mttr > 30 ? 'warning' : 'success'` painted an unmeasured
+    // value success green.
     const resolvedHistory = MOCK_ALERT_HISTORY.filter(h => h.resolution === 'auto_resolved' || h.resolution === 'manual');
-    const mttrMinutes = resolvedHistory.length > 0
+    const mttrMinutes: number | null = resolvedHistory.length > 0
       ? Math.round(resolvedHistory.reduce((sum, h) => sum + h.durationMinutes, 0) / resolvedHistory.length)
-      : 0;
+      : null;
+
+    /* D11. Three buckets over the active set: stale + recent + unknown-age === total.
+     * Counted here rather than in the renderer so the tile and the rows cannot disagree
+     * about what "stale" means. `unknownAge` is its own bucket and is NOT folded into
+     * `recent`: an alarm CloudWatch gave no transition time for has not been shown to be
+     * recent, and putting it in the reassuring bucket is the defect being fixed. */
+    let staleAlerts = 0;
+    let unknownAgeAlerts = 0;
+    for (const a of activeAlerts) {
+      const stale = alertIsStale(a.firedAt);
+      if (stale === true) staleAlerts += 1;
+      else if (stale === null) unknownAgeAlerts += 1;
+    }
 
     return {
       total: activeAlerts.length,
+      staleAlerts,
+      unknownAgeAlerts,
       bySeverity,
-      firingRules,
+      firingAlarms,
       totalRules: rules.length,
       enabledRules,
-      mttr: mttrMinutes,
+      mttrMinutes,
       channels: MOCK_CHANNELS.length,
       // The backend reports active_count over the whole store, which is authoritative even
-      // when the list is filtered; fall back to counting the demo rows when not live.
-      activeSilences: silencesLive
-        ? liveActiveSilenceCount
-        : silences.filter(s => s.status === 'active').length,
+      // when the list is filtered.
+      //
+      // CHANGED 2026-10-26: the non-live arm used to count the rows in `silences`, which
+      // were the fabricated MOCK_SILENCES - so an unreachable store produced a confident
+      // "2 silences active". Those rows are gone and `useSilences` now reports
+      // `activeCount: null` when it measured nothing, so this forwards the null rather
+      // than substituting a count. `null` must stay null all the way to the renderer:
+      // `?? 0` here would re-create the original defect in one character.
+      activeSilences: silencesLive ? liveActiveSilenceCount : null,
     };
   }, [alerts, rules, silences, silencesLive, liveActiveSilenceCount]);
+
+  /**
+   * Severity breakdown for the Active Alerts sub-line, listing only non-empty buckets.
+   *
+   * The old sub-line was a fixed `${critical} critical, ${high} high`, which on this account
+   * printed "0 critical, 0 high" directly under the number 3 - a tile that contradicted
+   * itself. Naming the buckets that actually hold something is both shorter and true.
+   */
+  const severityBreakdown = useMemo(() => {
+    const parts = (['critical', 'high', 'warning', 'info'] as const)
+      .filter(sev => stats.bySeverity[sev] > 0)
+      .map(sev => `${stats.bySeverity[sev]} ${sev}`);
+    return parts.length > 0 ? parts.join(', ') : 'none firing or acknowledged';
+  }, [stats.bySeverity]);
 
   // ─── Filtered Alerts ───────────────────────────────────────────────────────────
 
@@ -451,13 +785,12 @@ export default function AlertCenter() {
   }, [alerts, severityFilter]);
 
   // ─── Noisy Rules Detection ─────────────────────────────────────────────────────
-
-  const noisyRules = useMemo(() => {
-    return rules
-      .filter(r => r.fireCount > 10)
-      .sort((a, b) => b.fireCount - a.fireCount)
-      .slice(0, 5);
-  }, [rules]);
+  //
+  // Removed. It ranked rules by `fireCount > 10`, a field that exists on no backend model -
+  // it came entirely from MOCK_ALERT_RULES. AVA's rule store holds a rule's threshold
+  // definition and nothing about how often it fired, and cloudwatch:DescribeAlarmHistory is
+  // not read anywhere in the service, so there is no fire count to rank by. The History tab
+  // now says that in words instead of ranking invented counts.
 
   // ─── Handlers ──────────────────────────────────────────────────────────────────
 
@@ -534,85 +867,221 @@ export default function AlertCenter() {
     [expireSilence, putNotice, refreshSilences, refreshAlerts]
   );
 
+  /**
+   * The silence count as a phrase, with the unmeasured case spelled out.
+   *
+   * Exists because `activeSilences` is nullable and the three call sites below put it
+   * inside a template literal, where a null does not vanish - it stringifies to the word
+   * "null". Computed once here so the three sites cannot drift, and so the unmeasured
+   * wording is a stated branch rather than an accident of interpolation.
+   *
+   * A measured zero deliberately reads as "no silences active", which is a finding. Only a
+   * genuinely unmeasured count says so.
+   */
+  const silencePhrase =
+    stats.activeSilences === null
+      ? 'silences not measured'
+      : stats.activeSilences === 0
+        ? 'no silences active'
+        : `${stats.activeSilences} silences active`;
+
   // ─── Render ────────────────────────────────────────────────────────────────────
 
   return (
     <div className="space-y-6">
-      {/* Data Source Indicator */}
+      {/* Data Source Indicator.
+       *
+       * Both dots were a two-way `live ? emerald : amber`. Because `live` is false until
+       * the response lands, the first paint of the Alert Center showed an AMBER dot
+       * reading "Alerts: Mock data" — a warning colour and a seeded-data claim over a
+       * CloudWatch read that had not come back yet. The reading arm is a slate pulse: no
+       * colour that grades anything, because nothing has been graded. */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2">
-            <div className={`w-2 h-2 rounded-full ${alertsLive ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+            <div className={`w-2 h-2 rounded-full ${alertsLoading ? 'bg-slate-400 animate-pulse' : alertsLive ? 'bg-emerald-500' : 'bg-amber-500'}`} />
             <span className="text-xs text-slate-500">
               Alerts: {alertsSource}
             </span>
           </div>
           <div className="flex items-center gap-2">
-            <div className={`w-2 h-2 rounded-full ${rulesLive ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+            <div className={`w-2 h-2 rounded-full ${rulesLoading ? 'bg-slate-400 animate-pulse' : rulesLive ? 'bg-emerald-500' : 'bg-amber-500'}`} />
             <span className="text-xs text-slate-500">
-              Rules: {rulesSource}
+              Rules: {rulesLoading ? 'reading operations table…' : rulesSource}
             </span>
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {(alertsError || rulesError) && (
-            <span className="text-xs text-rose-600">
-              {alertsError || rulesError}
+          {/* Was `{alertsError || rulesError}` — the raw axios `Error.message`, which is how
+              `timeout of 60000ms exceeded` reached the DOM. Now the classified sentence,
+              with the masked original available on hover for whoever is actually debugging. */}
+          {(alertsFailure ?? rulesFailure) && (
+            <span
+              className="text-xs text-rose-600 max-w-xl"
+              title={(alertsFailure ?? rulesFailure)?.detail ?? undefined}
+            >
+              {(alertsFailure ?? rulesFailure)?.message}
             </span>
           )}
           <button
             onClick={() => { refreshAlerts(); refreshRules(); }}
-            disabled={loading}
+            disabled={nothingSettled}
             className="flex items-center gap-1 px-2 py-1 text-xs text-slate-600 hover:text-slate-800 hover:bg-slate-100 rounded transition-colors disabled:opacity-50"
           >
-            <Icon name="arrow-path" className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <Icon name="arrow-path" className={`w-3.5 h-3.5 ${alertsLoading || rulesLoading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
         </div>
       </div>
 
-      {/* Loading State */}
-      {loading && (
+      {/* Loading State — only while NEITHER read has settled. See `nothingSettled`. */}
+      {nothingSettled && (
         <div className="flex items-center justify-center py-8">
           <Icon name="arrow-path" className="w-6 h-6 text-indigo-500 animate-spin" />
-          <span className="ml-2 text-sm text-slate-600">Loading alert data...</span>
+          <span className="ml-2 text-sm text-slate-600">Reading CloudWatch alarms and the alert rules table…</span>
         </div>
       )}
 
       {/* KPI Row */}
-      {!loading && (
+      {!nothingSettled && (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
           <StatCard
             label="Active Alerts"
-            value={stats.total.toString()}
-            sub={`${stats.bySeverity.critical} critical, ${stats.bySeverity.high} high`}
-            variant={stats.bySeverity.critical > 0 ? 'danger' : stats.bySeverity.high > 0 ? 'warning' : 'success'}
+            value={alertsSettled ? stats.total.toString() : NOT_MEASURED}
+            /* D11. The severity breakdown alone said nothing about vintage, and on this
+               account all four active alarms crossed their thresholds 270 days ago. An
+               operator reading "4" needs to know whether that is four things happening or
+               four things that have been true since January. */
+            sub={
+              <span className="flex flex-col gap-0.5">
+                <span>{severityBreakdown}</span>
+                {alertsSettled && stats.total > 0 && (stats.staleAlerts > 0 || stats.unknownAgeAlerts > 0) && (
+                  <span className="text-amber-700">
+                    {stats.staleAlerts > 0 && `${stats.staleAlerts} firing ${STALE_ALERT_DAYS}d+`}
+                    {stats.staleAlerts > 0 && stats.unknownAgeAlerts > 0 && ' · '}
+                    {stats.unknownAgeAlerts > 0 && `${stats.unknownAgeAlerts} age unknown`}
+                  </span>
+                )}
+              </span>
+            }
+            /* Success green needs BOTH a zero and a live read. The old ternary fell through
+               to 'success' whenever critical and high were both 0, so this account — 3 active
+               alerts, 0 critical, 0 high — showed a green "all clear" tile while alarms were
+               firing. Any non-zero total is at least amber, and a zero that came from the
+               mock fallback is muted rather than green, because nothing measured it. */
+            variant={
+              stats.bySeverity.critical > 0
+                ? 'danger'
+                : stats.total > 0
+                  ? 'warning'
+                  : alertsLive
+                    ? 'success'
+                    : 'muted'
+            }
+            icon={
+              <LiveDataBadge
+                live={alertsLive}
+                source="CloudWatch Alarms"
+                detail="Alarms in ALARM state from cloudwatch:DescribeAlarms"
+              />
+            }
           />
           <StatCard
-            label="Firing Rules"
-            value={stats.firingRules.toString()}
-            sub={`of ${stats.enabledRules} enabled`}
-            variant={stats.firingRules > 3 ? 'warning' : 'info'}
+            label="Firing Alarms"
+            /* Was "Firing Rules … of N enabled", which divided CloudWatch alarm names by
+               the AVA rule count — two unrelated populations, reading "3 of 0 enabled". */
+            value={alertsSettled ? stats.firingAlarms.toString() : NOT_MEASURED}
+            sub="distinct CloudWatch alarms"
+            /* Same gate as above: a zero is only good news if a live read produced it. */
+            variant={stats.firingAlarms > 0 ? 'warning' : alertsLive ? 'success' : 'muted'}
+            icon={
+              <LiveDataBadge
+                live={alertsLive}
+                source="CloudWatch Alarms"
+                detail="Distinct alarm names in ALARM state"
+              />
+            }
           />
+          {/* Now that the KPI row paints as soon as EITHER read settles, this tile can be
+              on screen while the rules read is still in flight — and `rules` is `[]` until
+              it lands, so it would have rendered a confident "0" for an unmeasured count.
+              An unmeasured input is excluded, never zeroed: em dash plus a Pending badge
+              until the store answers. A measured zero still renders "0" (the test is
+              `rulesSettled`, not `totalRules > 0`), which is the other half of the rule. */}
           <StatCard
             label="Alert Rules"
-            value={stats.totalRules.toString()}
-            sub={`${stats.enabledRules} enabled`}
-            variant="info"
+            value={rulesSettled ? stats.totalRules.toString() : NOT_MEASURED}
+            sub={
+              rulesSettled
+                ? `${stats.enabledRules} enabled, recorded in AVA`
+                : 'reading the operations table'
+            }
+            /* A count of recorded rules judges nothing, and zero recorded rules is neither
+               good nor bad — it is the expected first-run state, so it stays muted rather
+               than borrowing a colour. */
+            variant={rulesSettled && stats.totalRules > 0 ? 'info' : 'muted'}
+            icon={
+              rulesSettled ? (
+                /* Bound to `badgeLive`, NOT `rulesLive`. `rulesLive` is the payload's own
+                   flag and answers "was the table reachable", which is not the question a
+                   Live badge appears to answer. Two seeded demo rules in this partition
+                   were rendering a green Live badge over a store containing nothing else.
+                   `alertRuleProvenance` keeps the measured-zero behaviour this tile
+                   already documents: an empty live read is still Live. */
+                <LiveDataBadge
+                  live={ruleProvenance.badgeLive}
+                  source={rulesSource}
+                  detail={ruleProvenance.detail}
+                />
+              ) : (
+                <PendingDataBadge api="GET /govern/operations/alerts/rules" />
+              )
+            }
           />
           <StatCard
             label="MTTR"
-            value={`${stats.mttr}m`}
-            sub="mean time to resolve"
-            variant={stats.mttr > 30 ? 'warning' : 'success'}
-            icon={<MockDataBadge integration="Resolved alert history (DescribeAlarmHistory / PagerDuty)" />}
+            value={typeof stats.mttrMinutes === 'number' ? `${stats.mttrMinutes}m` : NOT_MEASURED}
+            sub={
+              typeof stats.mttrMinutes === 'number'
+                ? 'mean fire-to-resolve, seeded history'
+                : 'no resolved alert on record'
+            }
+            /* Never a threshold colour. When the mean exists it is computed over seeded
+               history, so green would be judging demo data; when it does not exist there is
+               nothing to judge at all. Measured-ness is `typeof === 'number'`, not
+               truthiness — a genuine mean of 0 minutes would be falsy. */
+            variant="muted"
+            icon={
+              typeof stats.mttrMinutes === 'number' ? (
+                <MockDataBadge integration="Resolved alert history (DescribeAlarmHistory / PagerDuty)" />
+              ) : (
+                <NotMeasuredChip title="No alert has been recorded as resolved, so there is no fire-to-resolve duration to average. Needs cloudwatch:DescribeAlarmHistory or a PagerDuty incident feed." />
+              )
+            }
           />
+          {/* Was "Channels: 8" over a MockDataBadge, counting the invented PagerDuty row
+              among them. The count is now explicitly of SEEDED channels — none of which is
+              configured anywhere — and the one channel with a measured state is named
+              beside it rather than being silently added to the total. A connector that is
+              not configured must not increment a channel count. */}
           <StatCard
-            label="Channels"
+            label="Seeded Channels"
             value={stats.channels.toString()}
-            sub={`${stats.activeSilences} silences active`}
-            variant="info"
-            icon={<MockDataBadge integration="Notification channels & silence store" />}
+            sub={
+              /* `silencePhrase` rather than interpolating the number directly: with
+                 activeSilences now nullable, `${stats.activeSilences} silences active`
+                 renders the literal string "null silences active" when the store was not
+                 read. Template interpolation is the one place a null does NOT stay
+                 visibly absent - it stringifies - so the branch has to happen before the
+                 template, not inside it. */
+              pagerDuty.kind === 'read'
+                ? `PagerDuty: ${pagerDutyHeadline(pagerDuty.status).headline.toLowerCase()} · ${silencePhrase}`
+                : pagerDuty.kind === 'failed'
+                  ? `PagerDuty: state unread · ${silencePhrase}`
+                  : silencePhrase
+            }
+            variant="muted"
+            icon={<MockDataBadge integration="Notification channels — none is configured; PagerDuty's real state is on the Routing tab" />}
           />
         </div>
       )}
@@ -644,7 +1113,15 @@ export default function AlertCenter() {
                 {stats.total}
               </span>
             )}
-            {tab.id === 'silences' && stats.activeSilences > 0 && (
+            {/* `!== null && > 0`, not `> 0`. `null > 0` is false in JS so the bare
+                comparison happened to hide the badge, but it hid it for the WRONG reason
+                and the next edit to this line would not know that: `null <= 2` and
+                `null < 1` are both TRUE, so any threshold written the other way round
+                would silently treat "not measured" as a small measured number. The
+                explicit null test makes the unmeasured case a stated branch. A measured 0
+                also renders nothing here, which is correct - the badge is a count, and
+                "no silences in force" needs no pill. */}
+            {tab.id === 'silences' && stats.activeSilences !== null && stats.activeSilences > 0 && (
               <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">
                 {stats.activeSilences}
               </span>
@@ -653,14 +1130,22 @@ export default function AlertCenter() {
         ))}
       </div>
 
-      {/* Tab Content */}
-      {!loading && activeTab === 'active' && (
+      {/* Tab Content.
+       *
+       * Each panel is gated on ITS OWN read, not on the OR of both. The Routing, History
+       * and Silences tabs are gated on nothing at all now: Routing renders seeded channels
+       * plus the PagerDuty connector read (its own state machine), History renders the
+       * seeded history, and Silences has its own `useSilences` hook. None of the three
+       * reads CloudWatch alarms or the rules table, so none of them had any business being
+       * blanked for 84 seconds while those two were in flight. */}
+      {activeTab === 'active' && (
         <ActiveAlertsTab
           alerts={filteredAlerts}
           severityFilter={severityFilter}
           onSeverityFilterChange={setSeverityFilter}
           loading={alertsLoading}
           live={alertsLive}
+          absence={alertsAbsence}
           notices={notices}
           onDismissNotice={key => putNotice(key, null)}
           onAcknowledge={handleAcknowledge}
@@ -670,33 +1155,41 @@ export default function AlertCenter() {
         />
       )}
 
-      {!loading && activeTab === 'rules' && (
+      {!rulesSettled && activeTab === 'rules' && (
+        <div className="flex items-center justify-center py-8 gap-2">
+          <Icon name="arrow-path" className="w-5 h-5 text-indigo-500 animate-spin" />
+          <span className="text-sm text-slate-600">Reading the alert rules table…</span>
+          <PendingDataBadge api="GET /govern/operations/alerts/rules" />
+        </div>
+      )}
+
+      {rulesSettled && activeTab === 'rules' && (
         <AlertRulesTab
           rules={rules}
           showCreate={showCreateRule}
           onShowCreate={setShowCreateRule}
           selectedRule={selectedRule}
           onSelectRule={setSelectedRule}
-          loading={rulesLoading}
           live={rulesLive}
+          source={rulesSource}
+          note={rulesNote}
+          error={rulesFailure?.message ?? null}
         />
       )}
 
-      {!loading && activeTab === 'routing' && (
+      {activeTab === 'routing' && (
         <RoutingTab
           channels={MOCK_CHANNELS}
           routingRules={MOCK_ROUTING_RULES}
+          pagerDuty={pagerDuty}
         />
       )}
 
-      {!loading && activeTab === 'history' && (
-        <HistoryTab
-          history={MOCK_ALERT_HISTORY}
-          noisyRules={noisyRules}
-        />
+      {activeTab === 'history' && (
+        <HistoryTab history={MOCK_ALERT_HISTORY} />
       )}
 
-      {!loading && activeTab === 'silences' && (
+      {activeTab === 'silences' && (
         <SilencesTab
           silences={silences}
           showCreate={showCreateSilence}
@@ -726,6 +1219,16 @@ interface ActiveAlertsTabProps {
   onSeverityFilterChange: (filter: AlertSeverity | 'all') => void;
   loading?: boolean;
   live?: boolean;
+  /**
+   * Why there are no alerts, when the reason is not "none are firing".
+   *
+   * Carried as a prop rather than re-derived from `live` because `live === false` has two
+   * causes that need different words: the backend answered and said it is not reading
+   * CloudWatch here, or the read did not complete. The empty state used to say "could not
+   * be read" for both, which is a claim about the backend that the non-live case has no
+   * evidence for.
+   */
+  absence?: AlertsAbsence | null;
   notices: Record<string, ActionNotice>;
   onDismissNotice: (key: string) => void;
   onAcknowledge: (alert: ActiveAlert) => void;
@@ -740,6 +1243,7 @@ function ActiveAlertsTab({
   severityFilter,
   onSeverityFilterChange,
   live,
+  absence,
   notices,
   onDismissNotice,
   onAcknowledge,
@@ -802,10 +1306,42 @@ function ActiveAlertsTab({
       {/* Alert List */}
       <div className="space-y-3">
         {alerts.length === 0 ? (
+          /* Was a large emerald check over "All systems operating normally". Zero alarms in
+             ALARM state means no alarm fired; it does not mean nothing is wrong. An unhealthy
+             metric with no alarm configured against it produces no alert on this tab, so the
+             old copy turned an absence of coverage into a clean bill of health. */
           <div className="text-center py-12 bg-white/80 rounded-xl border border-slate-200/60">
-            <Icon name="check-circle" className="w-12 h-12 mx-auto mb-3 text-emerald-400" />
-            <div className="text-sm font-medium text-slate-600">No active alerts</div>
-            <div className="text-xs text-slate-400 mt-1">All systems operating normally</div>
+            <Icon name="bell-alert" className="w-12 h-12 mx-auto mb-3 text-slate-300" />
+            {/* The HEADLINE must not assert an absence of alarms unless one was measured.
+                "No CloudWatch alarm is in ALARM state" is a finding; printing it when the
+                read failed states the reassuring half of the very thing we did not
+                establish. So the unmeasured case changes the headline too, not just the
+                caption underneath it. */}
+            <div className="text-sm font-medium text-slate-600">
+              {!live
+                ? 'Firing alarms could not be determined.'
+                : severityFilter === 'all'
+                  ? 'No CloudWatch alarm is in ALARM state.'
+                  : `No ${severityFilter} alert is firing.`}
+            </div>
+            <p className="text-xs text-slate-400 mt-2 max-w-md mx-auto">
+              {live
+                ? 'A measured zero from cloudwatch:DescribeAlarms. It says no alarm fired, not that nothing is wrong — a failing metric with no alarm configured against it raises nothing here.'
+                : /* The hook's own sentence, which distinguishes a read failure from a
+                     backend that reported it is not measuring alarms. Falls back only if
+                     `absence` was not supplied, and the fallback claims nothing about
+                     which of the two happened. */
+                  (absence?.message ??
+                    'This is not a measured zero: no CloudWatch alarm read completed, so whether any alarm is firing is unknown.')}
+            </p>
+            {absence?.reason === 'read-failed' && (
+              /* Amber, not rose. A failed read is not itself an incident, and colouring it
+                 like one competes with the real alarms this tab exists to show. */
+              <p className="text-[11px] text-amber-700 mt-2 max-w-md mx-auto">
+                This is a read failure in AVA, not a finding about the fleet. Retry before
+                drawing any conclusion from this tab.
+              </p>
+            )}
           </div>
         ) : (
           alerts.map(alert => {
@@ -843,6 +1379,25 @@ function ActiveAlertsTab({
                       <div className="flex items-center gap-4 mt-2 text-[11px] text-slate-500">
                         <span>Rule: {alert.ruleName}</span>
                         <span>Fired: {timeSince(alert.firedAt)}</span>
+                        {/* D11. The age was already printed; what was missing was any
+                            statement about whether that age means the row is actionable. */}
+                        {alertIsStale(alert.firedAt) === true && (
+                          <span
+                            className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200"
+                            title={`This alarm has been in ALARM for at least ${STALE_ALERT_DAYS} days. It is a standing condition, not a new event - and quite possibly a monitor that needs tuning rather than an incident to work.`}
+                          >
+                            <Icon name="clock" className="w-3 h-3" />
+                            Stale
+                          </span>
+                        )}
+                        {alertIsStale(alert.firedAt) === null && (
+                          <span
+                            className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200"
+                            title="CloudWatch reported no state-transition time for this alarm, so its age is unknown. It is not therefore recent."
+                          >
+                            Age unknown
+                          </span>
+                        )}
                         {alert.acknowledgedBy && (
                           <span>Ack by: {alert.acknowledgedBy.split('@')[0]}</span>
                         )}
@@ -975,16 +1530,40 @@ interface AlertRulesTabProps {
   onShowCreate: (show: boolean) => void;
   selectedRule: AlertRule | null;
   onSelectRule: (rule: AlertRule | null) => void;
-  loading?: boolean;
-  live?: boolean;
+  /** The rules payload's OWN live flag, never request success. */
+  live: boolean;
+  /** Human label for where the rows came from. */
+  source: string;
+  /** Backend degradation note, e.g. why a zero is or is not measured. */
+  note: string | null;
+  error: string | null;
 }
 
-function AlertRulesTab({ rules, showCreate, onShowCreate, selectedRule, onSelectRule }: AlertRulesTabProps) {
+function AlertRulesTab({
+  rules,
+  showCreate,
+  onShowCreate,
+  selectedRule,
+  onSelectRule,
+  live,
+  source,
+  note,
+  error,
+}: AlertRulesTabProps) {
   const [statusFilter, setStatusFilter] = useState<RuleStatus | 'all'>('all');
+
+  /* Computed over ALL `rules`, deliberately not `filteredRules`: the badge sits above the
+     tab and vouches for the store, so narrowing it to the current filter would let
+     "enabled only" hide every seeded row and flip the badge back to Live. */
+  const provenance = useMemo(
+    () => alertRuleProvenance(rules, live, source),
+    [rules, live, source]
+  );
 
   const filteredRules = useMemo(() => {
     if (statusFilter === 'all') return rules;
-    return rules.filter(r => r.status === statusFilter);
+    // The wire field is a boolean `enabled`; "enabled"/"disabled" is only the filter label.
+    return rules.filter(r => r.enabled === (statusFilter === 'enabled'));
   }, [rules, statusFilter]);
 
   return (
@@ -1008,6 +1587,16 @@ function AlertRulesTab({ rules, showCreate, onShowCreate, selectedRule, onSelect
               </button>
             ))}
           </div>
+          {/* A reachable-but-empty rule store is a measured zero, so this stays Live at zero
+              - `alertRuleProvenance` preserves that, because seeded is 0 on an empty list.
+              When the read did not happen, `live={false}` renders as a Demo badge instead.
+              Bound to `badgeLive` rather than the raw `live` prop: `live` says the table
+              answered, which is not the same claim as "these rules describe this estate". */}
+          <LiveDataBadge
+            live={provenance.badgeLive}
+            source={source}
+            detail={provenance.detail}
+          />
         </div>
         <button
           onClick={() => onShowCreate(true)}
@@ -1017,6 +1606,27 @@ function AlertRulesTab({ rules, showCreate, onShowCreate, selectedRule, onSelect
           Create Rule
         </button>
       </div>
+
+      {/* The distinction that governs this whole tab. Stated before the table, because a
+          table of rules is visually indistinguishable from a table of armed alarms. */}
+      <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200">
+        <Icon name="information-circle" className="w-4 h-4 text-slate-400 flex-shrink-0 mt-0.5" />
+        <p className="text-[11px] text-slate-500">{RULE_SCOPE_CAVEAT}</p>
+      </div>
+
+      {(error || note) && (
+        <ActionNoticeStrip
+          notice={{
+            tone: error ? 'error' : live ? 'info' : 'caution',
+            title: error
+              ? 'Could not read the alert rule store.'
+              : live
+                ? 'About this rule list.'
+                : 'Rule list is degraded.',
+            detail: error ?? note,
+          }}
+        />
+      )}
 
       {/* Create Rule Wizard */}
       {showCreate && (
@@ -1053,84 +1663,107 @@ function AlertRulesTab({ rules, showCreate, onShowCreate, selectedRule, onSelect
         </div>
       )}
 
-      {/* Rules Table */}
+      {/* Rules Table.
+          The Last Fired and Fire Count columns are gone. Neither field exists on the backend
+          AlertRule — both came from MOCK_ALERT_RULES — and a defaulted "0 fires / -" under a
+          Live badge asserts a rule has never fired when nothing ever evaluated it. So do the
+          Channels and Runbook columns that were in the detail panel. */}
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="text-[11px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
-              <th className="text-left py-2.5 px-4 font-medium">Rule Name</th>
-              <th className="text-left py-2.5 px-4 font-medium">Condition</th>
-              <th className="text-center py-2.5 px-4 font-medium">Severity</th>
-              <th className="text-center py-2.5 px-4 font-medium">Status</th>
-              <th className="text-center py-2.5 px-4 font-medium">Last Fired</th>
-              <th className="text-center py-2.5 px-4 font-medium">Fire Count</th>
-              <th className="text-right py-2.5 px-4 font-medium">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredRules.map(rule => {
-              const sevConfig = SEVERITY_CONFIG[rule.severity];
-              return (
-                <tr
-                  key={rule.id}
-                  className="border-t border-slate-100 hover:bg-slate-50/50 cursor-pointer"
-                  onClick={() => onSelectRule(rule)}
-                >
-                  <td className="py-2.5 px-4">
-                    <div className="font-medium text-slate-900">{rule.name}</div>
-                    <div className="text-[10px] text-slate-400 truncate max-w-[200px]">{rule.description}</div>
-                  </td>
-                  <td className="py-2.5 px-4 text-slate-600">
-                    <code className="text-[11px] bg-slate-100 px-1.5 py-0.5 rounded">
-                      {rule.metric} {rule.operator} {rule.threshold}
-                    </code>
-                    {rule.durationMinutes > 0 && (
-                      <span className="text-[10px] text-slate-400 ml-2">for {rule.durationMinutes}m</span>
-                    )}
-                  </td>
-                  <td className="py-2.5 px-4 text-center">
-                    <span className={`text-[10px] font-medium px-2 py-0.5 rounded uppercase ${sevConfig.bg} ${sevConfig.color}`}>
-                      {rule.severity}
-                    </span>
-                  </td>
-                  <td className="py-2.5 px-4 text-center">
-                    <span className={`text-[10px] font-medium px-2 py-0.5 rounded ${
-                      rule.status === 'enabled' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'
-                    }`}>
-                      {rule.status}
-                    </span>
-                  </td>
-                  <td className="py-2.5 px-4 text-center text-slate-500 text-xs">
-                    {rule.lastFired ? timeSince(rule.lastFired) : '-'}
-                  </td>
-                  <td className="py-2.5 px-4 text-center">
-                    <span className={`font-medium ${rule.fireCount > 10 ? 'text-amber-600' : 'text-slate-600'}`}>
-                      {rule.fireCount}
-                    </span>
-                  </td>
-                  <td className="py-2.5 px-4 text-right">
-                    <button
-                      disabled
-                      title="Demo — not wired"
-                      onClick={(e) => e.stopPropagation()}
-                      className="text-xs text-slate-400 font-medium mr-2 cursor-not-allowed"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      disabled
-                      title="Demo — not wired"
-                      onClick={(e) => e.stopPropagation()}
-                      className="text-xs text-slate-400 font-medium cursor-not-allowed"
-                    >
-                      {rule.status === 'enabled' ? 'Disable' : 'Enable'}
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        {rules.length === 0 ? (
+          <div className="px-6 py-10 text-center">
+            <Icon name="bell-alert" className="w-10 h-10 mx-auto mb-3 text-slate-300" />
+            <div className="text-sm font-medium text-slate-600 max-w-xl mx-auto">
+              No alert rule is recorded in AVA. Rules recorded here describe a threshold; they
+              do not arm a CloudWatch alarm.
+            </div>
+            <p className="text-xs text-slate-400 mt-3 max-w-xl mx-auto">
+              {live
+                ? 'The operations table answered and holds no rules — a measured zero, not a failed lookup. A rule appears here once one is written to it.'
+                : 'The operations table did not answer, so this is not a measured zero: there may be rules AVA cannot currently read. See the note above.'}
+            </p>
+          </div>
+        ) : filteredRules.length === 0 ? (
+          <div className="px-6 py-10 text-center text-sm text-slate-400">
+            No recorded rule is {statusFilter}. {rules.length} rule{rules.length === 1 ? '' : 's'} recorded in total.
+          </div>
+        ) : (
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-[11px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
+                <th className="text-left py-2.5 px-4 font-medium">Rule Name</th>
+                <th className="text-left py-2.5 px-4 font-medium">Metric</th>
+                <th className="text-left py-2.5 px-4 font-medium">Condition</th>
+                <th className="text-center py-2.5 px-4 font-medium">Window</th>
+                <th className="text-center py-2.5 px-4 font-medium">Severity</th>
+                <th className="text-center py-2.5 px-4 font-medium">Status</th>
+                <th className="text-right py-2.5 px-4 font-medium">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRules.map(rule => {
+                const sevConfig = SEVERITY_CONFIG[rule.severity];
+                return (
+                  <tr
+                    key={rule.id}
+                    className="border-t border-slate-100 hover:bg-slate-50/50 cursor-pointer"
+                    onClick={() => onSelectRule(rule)}
+                  >
+                    <td className="py-2.5 px-4">
+                      <div className="font-medium text-slate-900">{rule.name}</div>
+                      {rule.description && (
+                        <div className="text-[10px] text-slate-400 truncate max-w-[200px]">{rule.description}</div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-600">
+                      <div className="text-xs font-medium text-slate-700">{rule.metricName}</div>
+                      <div className="text-[10px] text-slate-400 truncate max-w-[180px]">{rule.metricNamespace}</div>
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-600">
+                      <code className="text-[11px] bg-slate-100 px-1.5 py-0.5 rounded">
+                        {comparisonSymbol(rule.comparison)} {rule.threshold}
+                      </code>
+                    </td>
+                    <td className="py-2.5 px-4 text-center text-xs text-slate-500">
+                      {evaluationWindow(rule)}
+                    </td>
+                    <td className="py-2.5 px-4 text-center">
+                      <span className={`text-[10px] font-medium px-2 py-0.5 rounded uppercase ${sevConfig.bg} ${sevConfig.color}`}>
+                        {rule.severity}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-center">
+                      {/* Slate for enabled, not emerald: "enabled" on a recorded rule means
+                          the row is marked active, not that an alarm is armed and watching. */}
+                      <span className={`text-[10px] font-medium px-2 py-0.5 rounded ${
+                        rule.enabled ? 'bg-slate-200 text-slate-700' : 'bg-slate-100 text-slate-500'
+                      }`}>
+                        {rule.enabled ? 'enabled' : 'disabled'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-right">
+                      <button
+                        disabled
+                        title="No endpoint: the operations API has no PATCH route for a rule"
+                        onClick={(e) => e.stopPropagation()}
+                        className="text-xs text-slate-400 font-medium mr-2 cursor-not-allowed"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        disabled
+                        title="No endpoint: the operations API has no enable/disable route for a rule"
+                        onClick={(e) => e.stopPropagation()}
+                        className="text-xs text-slate-400 font-medium cursor-not-allowed"
+                      >
+                        {rule.enabled ? 'Disable' : 'Enable'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
       </div>
 
       {/* Rule Detail Panel */}
@@ -1275,6 +1908,13 @@ function CreateRuleWizard({ onClose }: CreateRuleWizardProps) {
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-2">Notification Channels</label>
+            {/* Seeded list. PagerDuty is absent on purpose: the backend reports its
+                connector state, and offering an unconfigured connector as a selectable
+                destination would promise delivery nothing can make. */}
+            <p className="text-[10px] text-slate-400 mb-2">
+              Seeded channels. PagerDuty is not offered here — its connector state is read live on the Routing
+              tab, and a destination that is not configured cannot be selected.
+            </p>
             <div className="space-y-2">
               {MOCK_CHANNELS.map(channel => (
                 <label key={channel.id} className="flex items-center gap-3 p-2 rounded-lg hover:bg-slate-50 cursor-pointer">
@@ -1391,92 +2031,265 @@ function RuleDetailPanel({ rule, onClose }: { rule: AlertRule; onClose: () => vo
               {rule.severity}
             </span>
             <span className={`text-[10px] font-medium px-2 py-0.5 rounded ${
-              rule.status === 'enabled' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'
+              rule.enabled ? 'bg-slate-200 text-slate-700' : 'bg-slate-100 text-slate-500'
             }`}>
-              {rule.status}
+              {rule.enabled ? 'enabled' : 'disabled'}
             </span>
           </div>
-          <p className="text-xs text-slate-500 mt-1">{rule.description}</p>
+          {rule.description && <p className="text-xs text-slate-500 mt-1">{rule.description}</p>}
         </div>
         <button onClick={onClose} className="p-1 hover:bg-slate-100 rounded">
           <Icon name="x-mark" className="w-4 h-4 text-slate-400" />
         </button>
       </div>
 
+      {/* Everything below is a field the backend actually stores. The panel used to also show
+          a Statistics block ("Fired N times", last-fired), a Channels list resolved against
+          MOCK_CHANNELS, a Runbook link and a "created by" attribution. None of those exist on
+          the backend AlertRule — they were mock fields — so they are gone rather than
+          defaulted to 0 / empty, which would have read as measurements. */}
       <div className="grid grid-cols-2 gap-4 mb-4">
         <div>
           <div className="text-[10px] text-slate-400 uppercase mb-1">Condition</div>
           <code className="text-sm bg-slate-100 px-2 py-1 rounded">
-            {rule.metric} {rule.operator} {rule.threshold}
+            {rule.metricName} {comparisonSymbol(rule.comparison)} {rule.threshold}
           </code>
-          {rule.durationMinutes > 0 && (
-            <span className="text-xs text-slate-500 ml-2">for {rule.durationMinutes}m</span>
-          )}
+          <div className="text-[10px] text-slate-400 mt-1">
+            Namespace <code className="bg-slate-100 px-1 rounded">{rule.metricNamespace}</code>
+          </div>
         </div>
         <div>
-          <div className="text-[10px] text-slate-400 uppercase mb-1">Statistics</div>
-          <div className="text-sm text-slate-700">
-            Fired <span className="font-medium">{rule.fireCount}</span> times
-            {rule.lastFired && <span className="text-slate-400"> (last: {timeSince(rule.lastFired)})</span>}
+          <div className="text-[10px] text-slate-400 uppercase mb-1">Evaluation window</div>
+          <div className="text-sm text-slate-700">{evaluationWindow(rule)}</div>
+          <div className="text-[10px] text-slate-400 mt-1">
+            {rule.evaluationPeriods} period{rule.evaluationPeriods === 1 ? '' : 's'} of {rule.periodSeconds}s
           </div>
         </div>
       </div>
 
       <div className="grid grid-cols-2 gap-4 mb-4">
         <div>
-          <div className="text-[10px] text-slate-400 uppercase mb-1">Channels</div>
-          <div className="flex flex-wrap gap-1">
-            {rule.channels.map(channelId => {
-              const channel = MOCK_CHANNELS.find(c => c.id === channelId);
-              return channel ? (
-                <span key={channelId} className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-600 flex items-center gap-1">
-                  <Icon name={CHANNEL_ICONS[channel.type]} className="w-3 h-3" />
-                  {channel.name.split(' - ')[1] || channel.name}
+          <div className="text-[10px] text-slate-400 uppercase mb-1">Dimensions</div>
+          {Object.keys(rule.dimensions).length === 0 ? (
+            <div className="text-xs text-slate-400">
+              None — the threshold is written against the metric with no dimension filter.
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-1">
+              {Object.entries(rule.dimensions).map(([key, value]) => (
+                <span key={key} className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-mono">
+                  {key}={value}
                 </span>
-              ) : null;
-            })}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
         <div>
-          <div className="text-[10px] text-slate-400 uppercase mb-1">Created</div>
-          <div className="text-xs text-slate-700">
-            {new Date(rule.createdAt).toLocaleDateString()} by {rule.createdBy.split('@')[0]}
-          </div>
+          <div className="text-[10px] text-slate-400 uppercase mb-1">Recorded</div>
+          <div className="text-xs text-slate-700">{new Date(rule.createdAt).toLocaleString()}</div>
+          {rule.updatedAt !== rule.createdAt && (
+            <div className="text-[10px] text-slate-400 mt-1">
+              Updated {timeSince(rule.updatedAt)}
+            </div>
+          )}
         </div>
       </div>
 
-      {rule.runbookUrl && (
-        <div className="mb-4">
-          <div className="text-[10px] text-slate-400 uppercase mb-1">Runbook</div>
-          <a href={rule.runbookUrl} target="_blank" rel="noopener noreferrer" className="text-xs text-indigo-600 hover:text-indigo-800">
-            {rule.runbookUrl}
-          </a>
-        </div>
-      )}
+      {/* Repeated here, not only in the tab header: the detail panel is the view that most
+          looks like an alarm configuration screen. */}
+      <div className="flex items-start gap-2 px-3 py-2 mb-4 rounded-lg bg-slate-50 border border-slate-200">
+        <Icon name="information-circle" className="w-4 h-4 text-slate-400 flex-shrink-0 mt-0.5" />
+        <p className="text-[11px] text-slate-500">{RULE_SCOPE_CAVEAT}</p>
+      </div>
 
       <div className="flex items-center gap-2 pt-3 border-t border-slate-200">
         <button
           disabled
-          title="Demo — not wired"
+          title="No endpoint: the operations API has no PATCH route for a rule"
           className="px-3 py-1.5 text-xs font-medium bg-slate-100 text-slate-400 rounded-lg cursor-not-allowed"
         >
           Edit Rule
         </button>
         <button
           disabled
-          title="Demo — not wired"
+          title="No endpoint: the operations API has no enable/disable route for a rule"
           className="px-3 py-1.5 text-xs font-medium bg-slate-100 text-slate-400 rounded-lg cursor-not-allowed"
         >
-          {rule.status === 'enabled' ? 'Disable' : 'Enable'}
+          {rule.enabled ? 'Disable' : 'Enable'}
         </button>
         <button
           disabled
-          title="Demo — not wired"
+          title="No endpoint: the operations API has no DELETE route for a rule"
           className="px-3 py-1.5 text-xs font-medium text-slate-400 cursor-not-allowed"
         >
           Delete
         </button>
-        <MockDataBadge />
+        {/* The row itself is live; only these three write actions have nowhere to go. */}
+        <PendingDataBadge api="PATCH / DELETE / enable-disable on /operations/alerts/rules/{id}" />
+      </div>
+    </div>
+  );
+}
+
+// ─── PagerDuty connector card ──────────────────────────────────────────────────
+
+/**
+ * The one channel on this tab whose state is measured.
+ *
+ * Rendered in its own card, ABOVE and visually separate from the seeded channel table, so
+ * a real connector row never sits inside a seeded list where a reader could take the two
+ * for one population. It renders `configured`, `connected` and `auth_state` as three
+ * separate labelled facts, and quotes the backend's own `detail` rather than paraphrasing
+ * it — the backend is the thing that knows which token is missing.
+ */
+function PagerDutyChannelCard({ read }: { read: PagerDutyRead }) {
+  if (read.kind === 'loading') {
+    return (
+      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+        <div className="flex items-center gap-2">
+          <Icon name="arrow-path" className="w-4 h-4 text-slate-400 animate-spin" />
+          <span className="text-sm text-slate-500">Reading the PagerDuty connector state…</span>
+        </div>
+      </div>
+    );
+  }
+
+  // A failed read is NOT "not configured". The backend never answered, so nothing about
+  // PagerDuty was measured and the card says exactly that.
+  if (read.kind === 'failed') {
+    return (
+      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-rose-200 shadow-sm p-4">
+        <div className="flex items-start gap-3">
+          <div className="p-2 rounded-lg bg-rose-50 text-rose-600">
+            <Icon name="x-circle" className="w-5 h-5" />
+          </div>
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-sm font-semibold text-slate-900">PagerDuty</h3>
+              <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">
+                STATE UNREAD
+              </span>
+              <PendingDataBadge api="GET /api/v1/govern/pagerduty/status" />
+            </div>
+            <p className="text-[11px] text-slate-600 mt-1">
+              The connector status read did not complete, so AVA cannot say whether PagerDuty is configured.
+              This is an absence of information, not a measurement — PagerDuty may be configured and working.
+            </p>
+            <p className="text-[11px] text-rose-700 mt-1 font-mono break-all">{read.error}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const s = read.status;
+  const { headline, tone } = pagerDutyHeadline(s);
+  // Optional on the wire because older backend builds omit it; a missing value is 'unknown'.
+  const auth = AUTH_STATE_COPY[s.auth_state ?? 'unknown'];
+
+  const toneClasses = {
+    connected: { border: 'border-emerald-200', chipBg: 'bg-emerald-100', chipText: 'text-emerald-700', iconBg: 'bg-emerald-50', iconText: 'text-emerald-600' },
+    broken: { border: 'border-rose-200', chipBg: 'bg-rose-100', chipText: 'text-rose-700', iconBg: 'bg-rose-50', iconText: 'text-rose-600' },
+    absent: { border: 'border-slate-200/60', chipBg: 'bg-slate-100', chipText: 'text-slate-600', iconBg: 'bg-slate-100', iconText: 'text-slate-400' },
+  }[tone];
+
+  const authChipClasses = {
+    good: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    bad: 'bg-rose-50 text-rose-700 border-rose-200',
+    neutral: 'bg-slate-50 text-slate-600 border-slate-200',
+  }[auth.tone];
+
+  return (
+    <div className={`bg-white/80 backdrop-blur-sm rounded-xl border ${toneClasses.border} shadow-sm p-4`}>
+      <div className="flex items-start gap-3">
+        <div className={`p-2 rounded-lg ${toneClasses.iconBg} ${toneClasses.iconText}`}>
+          <Icon name={CHANNEL_ICONS.pagerduty} className="w-5 h-5" />
+        </div>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* The backend's own label, not a name invented here. */}
+            <h3 className="text-sm font-semibold text-slate-900">{s.label}</h3>
+            <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded uppercase ${toneClasses.chipBg} ${toneClasses.chipText}`}>
+              {headline}
+            </span>
+            {/* Live only when PagerDuty actually issued a token. Otherwise the connector has
+                nothing live to show, and PendingDataBadge is the house pattern for a named
+                integration that is not answering (see OnCallCenter). */}
+            {s.connected
+              ? <LiveDataBadge live={s.connected} source={s.source} detail="PagerDuty accepted the stored credentials and issued a token." />
+              : <PendingDataBadge api="PagerDuty REST API (GET /api/v1/govern/pagerduty/status)" />}
+          </div>
+
+          {/* The backend's own sentence. It names the fix; a substitute written here could
+              only go stale against it. */}
+          <p className="text-[11px] text-slate-600 mt-1.5">{s.detail}</p>
+          {s.auth_detail && (
+            <p className="text-[11px] text-rose-700 mt-1">{s.auth_detail}</p>
+          )}
+
+          {/* configured / connected / auth_state as THREE separate facts. Deliberately not
+              collapsed into one boolean: a stored token PagerDuty has already rejected is
+              configured and not connected at once, and that is the state worth seeing. */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-3">
+            <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+              <div className="text-[10px] text-slate-400 uppercase tracking-wide">Credentials stored</div>
+              <div className="flex items-center gap-1.5 mt-0.5">
+                <Icon
+                  name={s.configured ? 'check-circle' : 'x-circle'}
+                  className={`w-3.5 h-3.5 ${s.configured ? 'text-emerald-500' : 'text-slate-400'}`}
+                />
+                <span className="text-xs font-medium text-slate-700">{s.configured ? 'Yes' : 'No'}</span>
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                Presence of a token, measurable without calling PagerDuty.
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+              <div className="text-[10px] text-slate-400 uppercase tracking-wide">PagerDuty accepted them</div>
+              <div className="flex items-center gap-1.5 mt-0.5">
+                <Icon
+                  name={s.connected ? 'check-circle' : 'x-circle'}
+                  className={`w-3.5 h-3.5 ${s.connected ? 'text-emerald-500' : 'text-slate-400'}`}
+                />
+                <span className="text-xs font-medium text-slate-700">{s.connected ? 'Yes' : 'No'}</span>
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                A separate question from the one on the left, and never inferred from it.
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+              <div className="text-[10px] text-slate-400 uppercase tracking-wide">Last token exchange</div>
+              <div className="mt-0.5">
+                <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${authChipClasses}`}>
+                  {auth.label}
+                </span>
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5">{auth.detail}</div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-4 mt-3 text-[10px] text-slate-400 flex-wrap">
+            <span>
+              Last sync:{' '}
+              {s.last_sync
+                ? <span className="text-slate-600">{new Date(s.last_sync).toLocaleString()}</span>
+                : <span title="No successful sync has been recorded. Not the same as a sync that returned nothing.">never</span>}
+            </span>
+            <span>Reported by <code className="bg-slate-50 px-1 rounded">{s.source}</code></span>
+          </div>
+
+          {/* What a connected PagerDuty would and would not change here. Without it, a
+              reader could take "connected" to mean AVA pages someone. */}
+          <div className="flex items-start gap-2 mt-3 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200">
+            <Icon name="information-circle" className="w-4 h-4 text-slate-400 flex-shrink-0 mt-0.5" />
+            <p className="text-[11px] text-slate-500">
+              This card reports the connector&apos;s state only. Nothing in AVA pages anyone through PagerDuty:
+              the alert rules on the Rules tab do not arm CloudWatch alarms, and no code path here creates a
+              PagerDuty incident. A connected token would let AVA READ the on-call rotation and the incident
+              feed, which is what the On-Call and Incident surfaces need.
+            </p>
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -1487,14 +2300,31 @@ function RuleDetailPanel({ rule, onClose }: { rule: AlertRule; onClose: () => vo
 interface RoutingTabProps {
   channels: NotificationChannel[];
   routingRules: RoutingRule[];
+  pagerDuty: PagerDutyRead;
 }
 
-function RoutingTab({ channels, routingRules }: RoutingTabProps) {
+function RoutingTab({ channels, routingRules, pagerDuty }: RoutingTabProps) {
   return (
     <div className="space-y-6">
-      {/* Routing Diagram */}
+      {/* The one measured thing on this tab, kept apart from everything seeded below it. */}
+      <PagerDutyChannelCard read={pagerDuty} />
+
+      {/* Routing Diagram.
+          Badged Mock, which it never was. The whole diagram — severities fanning into
+          routing rules into channels — is seeded: no routing rule is stored anywhere and no
+          channel is configured, so nothing in it describes a delivery path that exists. An
+          unbadged flow diagram directly under a live connector card is exactly the
+          borrowed-provenance read this tab has to avoid. */}
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
-        <div className="text-sm font-semibold text-slate-900 mb-4">Alert Routing Flow</div>
+        <div className="flex items-center gap-2 mb-4">
+          <div className="text-sm font-semibold text-slate-900">Alert Routing Flow</div>
+          <MockDataBadge integration="Alert routing (no routing or channel endpoint exists)" />
+        </div>
+        <p className="text-[11px] text-slate-500 mb-4">
+          Illustrative. No routing rule below is stored or evaluated, and none of the channels is configured, so
+          no alert has ever been delivered along any of these paths. PagerDuty&apos;s measured state is in the
+          card above and is not represented here.
+        </p>
         <div className="flex items-start gap-8">
           {/* Source: Alerts */}
           <div className="flex-shrink-0">
@@ -1562,21 +2392,30 @@ function RoutingTab({ channels, routingRules }: RoutingTabProps) {
         </div>
       </div>
 
-      {/* Channels Configuration */}
+      {/* Channels Configuration.
+          Every row here is seeded, and the badge says which integration would have to exist
+          for any of it to be real. The PagerDuty row that used to be in this table is gone
+          and is now the live card at the top of this tab; nothing in this table carries its
+          provenance. */}
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <h3 className="text-sm font-semibold text-slate-900">Notification Channels</h3>
-            <MockDataBadge />
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-sm font-semibold text-slate-900">Seeded Notification Channels</h3>
+            <MockDataBadge integration="Slack / SES / SNS channel configuration (no channel endpoint exists)" />
           </div>
           <button
             disabled
-            title="Demo — not wired"
+            title="No endpoint: the operations API has no channel route"
             className="text-xs font-medium text-slate-400 cursor-not-allowed"
           >
             + Add Channel
           </button>
         </div>
+        <p className="px-4 pt-3 text-[11px] text-slate-500">
+          None of these channels is stored or configured anywhere, and nothing delivers to them. PagerDuty is
+          deliberately absent from this table: it is the only channel with a measured state, shown in the card
+          above.
+        </p>
         <table className="w-full text-sm">
           <thead>
             <tr className="text-[11px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
@@ -1630,10 +2469,9 @@ function RoutingTab({ channels, routingRules }: RoutingTabProps) {
 
 interface HistoryTabProps {
   history: AlertHistoryEntry[];
-  noisyRules: AlertRule[];
 }
 
-function HistoryTab({ history, noisyRules }: HistoryTabProps) {
+function HistoryTab({ history }: HistoryTabProps) {
   // Period filter is display-only in demo mode (filtering not wired), so the
   // setter is intentionally omitted — the buttons are disabled below.
   const [dateFilter] = useState<'7d' | '30d' | '90d'>('7d');
@@ -1715,38 +2553,25 @@ function HistoryTab({ history, noisyRules }: HistoryTabProps) {
           </table>
         </div>
 
-        {/* Noisy Rules Analysis */}
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-amber-200 shadow-sm p-4">
-          <div className="flex items-center gap-2 mb-4">
-            <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-500" />
+        {/* Noisy Rules Analysis.
+            This panel used to rank rules by `fireCount > 10` and offer a "Review and tune"
+            action. `fireCount` exists on no backend model — it came from MOCK_ALERT_RULES —
+            so the ranking, and the amber urgency around it, were entirely invented. Saying
+            what is missing is more useful than an empty list captioned "no noisy rules
+            detected", which reads as a clean bill of health. */}
+        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+          <div className="flex items-center gap-2 mb-3">
+            <Icon name="chart-bar" className="w-4 h-4 text-slate-400" />
             <h3 className="text-sm font-semibold text-slate-900">Noisy Rules</h3>
+            <NotMeasuredChip title="No fire count is recorded for any rule, so rules cannot be ranked by how often they fired." />
           </div>
-          <p className="text-xs text-slate-500 mb-4">Rules with high fire counts may need tuning</p>
-          <div className="space-y-3">
-            {noisyRules.map(rule => (
-              <div key={rule.id} className="p-3 rounded-lg bg-amber-50 border border-amber-100">
-                <div className="flex items-center justify-between mb-1">
-                  <span className="text-xs font-medium text-slate-700">{rule.name}</span>
-                  <span className="text-xs font-bold text-amber-700">{rule.fireCount} fires</span>
-                </div>
-                <div className="text-[10px] text-slate-500">
-                  {rule.metric} {rule.operator} {rule.threshold}
-                </div>
-                <button
-                  disabled
-                  title="Demo — not wired"
-                  className="text-[10px] text-slate-400 mt-2 cursor-not-allowed"
-                >
-                  Review and tune
-                </button>
-              </div>
-            ))}
-            {noisyRules.length === 0 && (
-              <div className="text-center py-4 text-sm text-slate-400">
-                No noisy rules detected
-              </div>
-            )}
-          </div>
+          <p className="text-xs text-slate-500">
+            AVA records how a rule is defined, not how often it fired. Ranking rules by noise
+            needs alarm state-transition history, which comes from
+            {' '}<code className="text-[10px] bg-slate-100 px-1 rounded">cloudwatch:DescribeAlarmHistory</code>{' '}
+            or a pager incident feed — neither is read today, so there is no fire count to
+            rank by and none is shown.
+          </p>
         </div>
       </div>
     </div>

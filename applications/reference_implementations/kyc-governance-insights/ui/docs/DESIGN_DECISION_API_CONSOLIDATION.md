@@ -88,7 +88,7 @@ This doc → **review/approve** → then: IaC for `kyc-console-gateway` (CFN tem
 ```js
 function handler(event) {
   var h = event.request.headers;
-  var expected = "Basic ZnNpZ292ZGVtbzpGc2lEZW1vMjAyNg=="; // fsigovdemo:FsiDemo2026
+  var expected = "Basic __BASIC_AUTH_B64__";  // substituted at deploy time
   if (h.authorization && h.authorization.value === expected) { return event.request; }
   return { statusCode: 401, statusDescription: "Unauthorized",
            headers: { "www-authenticate": { value: 'Basic realm="KYC Governance Demo"' } } };
@@ -117,7 +117,7 @@ Phase 3 (controls inline in AgentCore flow) remains.
 ## Problem (the residual gap after Phase 1)
 Phase 1 stopped the browser from holding the key and moved all traffic same-origin through
 `/svc/*`. But the 6 backend `*.execute-api.*` URLs are **still directly reachable**, and each one
-validates the **publicly-known** `x-api-key` (`FsiDemo2026-ProxyAuth`) — which was visible in the
+validates the **publicly-known** `x-api-key` (`<PROXY_API_KEY>`) — which was visible in the
 browser before Phase 1, so it must be treated as compromised. Anyone with that key can call the raw
 backends (or the console gateway) directly, bypassing the CloudFront auth gate. Closing this is the
 whole point of Phase 2.

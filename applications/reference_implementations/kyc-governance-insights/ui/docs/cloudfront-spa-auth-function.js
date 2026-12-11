@@ -11,7 +11,18 @@
 //     --function-config Comment="SPA router + basic-auth gate (prod)",Runtime=cloudfront-js-2.0
 //   aws cloudfront publish-function --name kyc-governance-demo-spa-router --if-match <newETag>
 //
-// Credentials: fsigovdemo / FsiDemo2026  (base64 of "fsigovdemo:FsiDemo2026").
+// Credentials: NOT stored here. __BASIC_AUTH_B64__ below is a placeholder that the
+// deploy step substitutes with base64("<user>:<password>") for the gate account.
+// CloudFront Functions have no environment variables and cannot call Secrets Manager,
+// so the value is necessarily inline in the PUBLISHED function -- but it does not have
+// to be inline in version control, which is what this placeholder avoids. Substitute
+// without putting the value in shell history, e.g.:
+//
+//   asm-exec -- sh -c 'sed "s|__BASIC_AUTH_B64__|$(printf %s "{{resolve:secretsmanager:kyc-demo/cf-basic-auth:SecretString:b64}}")|" \
+//     cloudfront-spa-auth-function.js > /tmp/fn.js && aws cloudfront update-function --function-code fileb:///tmp/fn.js ...'
+//
+// If the placeholder is left unsubstituted the gate fails CLOSED: no Authorization
+// header can match the literal string, so every request gets 401.
 // TEST dist (d3r8o92vlqvocy) intentionally has NO gate — uses a separate function
 // kyc-governance-demo-test-spa-router (routing only).
 
@@ -20,7 +31,7 @@ function handler(event) {
   var headers = request.headers;
 
   // --- Light gate: HTTP Basic Auth ---
-  var expected = "Basic ZnNpZ292ZGVtbzpGc2lEZW1vMjAyNg==";
+  var expected = "Basic __BASIC_AUTH_B64__";
   if (!headers.authorization || headers.authorization.value !== expected) {
     return {
       statusCode: 401,

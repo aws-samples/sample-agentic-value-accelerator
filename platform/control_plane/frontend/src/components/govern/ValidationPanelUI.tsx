@@ -23,10 +23,34 @@ import {
   type ValidationPanelFindingRequest,
 } from '../../api/client';
 import { Icon, type IconName } from './icons';
+import { roleGate, type RoleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+/**
+ * WHY A CONTROL ON THIS PANEL IS DISABLED, ON SCREEN RATHER THAN IN A TOOLTIP.
+ *
+ * File-local rather than a new shared primitive — `rbacGate.ts` and `useCallerRole.ts` are
+ * the primitives and this is rendering. It is a function because this file needs the same
+ * notice in two places at two DIFFERENT levels (the operator acts in the header, the admin
+ * finalize beside its own button).
+ *
+ * A `div`, not a `<p>`: the repo caps rendered paragraphs per file and a notice is not
+ * body copy. Renders NOTHING when the caller may act, so an operator or admin never sees
+ * the one that does not apply to them.
+ */
+function RoleNotice({ gate }: { gate: RoleGate }) {
+  if (!gate.reason) return null;
+  return (
+    <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 flex items-start gap-2">
+      <Icon name="lock-closed" className="w-4 h-4 mt-0.5 flex-shrink-0" />
+      <span>{gate.reason}</span>
+    </div>
+  );
+}
 
 const PERSONA_CONFIG: Record<ValidationPersona, { label: string; icon: IconName; color: string; bgColor: string; description: string }> = {
   security_architect: {
@@ -89,6 +113,13 @@ interface ScoreBarProps {
   /** Records a real score for this criterion. Omit to render read-only. */
   onScore?: (score: number) => void;
   saving?: boolean;
+  /**
+   * May the caller record a score? The criterion-score PUT is OPERATOR server-side.
+   *
+   * Passed down rather than read here: a `useCallerRole()` per criterion would be one
+   * identity request per row for a fact the parent already knows.
+   */
+  gate?: RoleGate;
 }
 
 /**
@@ -100,7 +131,7 @@ interface ScoreBarProps {
  * criterion had been scored. That imputation is gone, so this component is now the
  * only way a score gets set - hence the input.
  */
-function ScoreBar({ label, score, weight, isCritical, onScore, saving }: ScoreBarProps) {
+function ScoreBar({ label, score, weight, isCritical, onScore, saving, gate }: ScoreBarProps) {
   const displayScore = score ?? 0;
   const barColor = displayScore >= 70 ? 'bg-emerald-500' : displayScore >= 50 ? 'bg-amber-500' : 'bg-rose-500';
 
@@ -132,7 +163,7 @@ function ScoreBar({ label, score, weight, isCritical, onScore, saving }: ScoreBa
         {(weight * 100).toFixed(0)}% wt
       </div>
       {onScore && (
-        <ScoreInput current={score} saving={saving} onSubmit={onScore} label={label} />
+        <ScoreInput current={score} saving={saving} onSubmit={onScore} label={label} gate={gate} />
       )}
     </div>
   );
@@ -150,15 +181,21 @@ function ScoreInput({
   saving,
   onSubmit,
   label,
+  gate,
 }: {
   current: number | null;
   saving?: boolean;
   onSubmit: (score: number) => void;
   label: string;
+  gate?: RoleGate;
 }) {
   const [draft, setDraft] = useState<string>('');
+  // An ABSENT gate blocks, the same way `roleGate(null, ...)` does. A default of "allowed"
+  // would make forgetting the prop on a future call site look like permission.
+  const roleBlocked = gate?.allowed !== true;
 
   const commit = () => {
+    if (roleBlocked) return;
     const n = Number(draft);
     if (draft.trim() === '' || Number.isNaN(n) || n < 0 || n > 100) return;
     onSubmit(Math.round(n));
@@ -172,16 +209,18 @@ function ScoreInput({
         min={0}
         max={100}
         value={draft}
-        disabled={saving}
+        disabled={saving || roleBlocked}
         onChange={e => setDraft(e.target.value)}
         onKeyDown={e => { if (e.key === 'Enter') commit(); }}
         placeholder={current !== null ? String(Math.round(current)) : '0-100'}
         aria-label={`Score for ${label}`}
+        title={gate?.reason ?? undefined}
         className="w-16 text-xs px-1.5 py-0.5 border border-slate-300 rounded text-right tabular-nums focus:outline-none focus:ring-1 focus:ring-blue-400 disabled:bg-slate-100"
       />
       <button
         onClick={commit}
-        disabled={saving || draft.trim() === ''}
+        disabled={saving || draft.trim() === '' || roleBlocked}
+        title={gate?.reason ?? undefined}
         className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-white disabled:bg-slate-300 disabled:text-slate-500"
       >
         {saving ? '…' : 'Set'}
@@ -202,17 +241,29 @@ interface PersonaCardProps {
   };
   onSubmit?: (finding: ValidationPanelFindingRequest) => void;
   disabled?: boolean;
+  /**
+   * May the caller submit a finding? The findings POST is OPERATOR server-side.
+   *
+   * SEPARATE from `disabled`, which means "this panel is finalized" and HIDES the control.
+   * A role blocker must leave the button on screen and explain itself instead — a hidden
+   * control teaches nothing, and the point of this gate is that the user learns why before
+   * the click rather than from a 403 after it.
+   */
+  gate?: RoleGate;
 }
 
-function PersonaCard({ persona, finding, onSubmit, disabled }: PersonaCardProps) {
+function PersonaCard({ persona, finding, onSubmit, disabled, gate }: PersonaCardProps) {
   const config = PERSONA_CONFIG[persona];
   const [isEditing, setIsEditing] = useState(false);
   const [verdict, setVerdict] = useState<PersonaVerdict>(finding?.verdict || 'needs_review');
   const [confidence, setConfidence] = useState(finding?.confidence || 0.8);
   const [findingsText, setFindingsText] = useState(finding?.findings.join('\n') || '');
   const [recommendationsText, setRecommendationsText] = useState(finding?.recommendations.join('\n') || '');
+  // An ABSENT gate blocks. See the note on the prop.
+  const roleBlocked = gate?.allowed !== true;
 
   const handleSubmit = () => {
+    if (roleBlocked) return;
     if (onSubmit) {
       onSubmit({
         persona,
@@ -312,7 +363,9 @@ function PersonaCard({ persona, finding, onSubmit, disabled }: PersonaCardProps)
             <div className="flex gap-2">
               <button
                 onClick={handleSubmit}
-                className="flex-1 px-3 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition-colors"
+                disabled={roleBlocked}
+                title={gate?.reason ?? undefined}
+                className="flex-1 px-3 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 disabled:bg-slate-300 disabled:hover:bg-slate-300 transition-colors"
               >
                 Submit Finding
               </button>
@@ -368,11 +421,17 @@ function PersonaCard({ persona, finding, onSubmit, disabled }: PersonaCardProps)
               </div>
             )}
 
-            {/* Edit button */}
+            {/* Edit button. Role-blocked it stays RENDERED and disabled, unlike the
+                finalized case which hides it: a finalized panel has no act left to
+                explain, whereas a role blocker is a fact about the USER and has to say so.
+                The notice carrying the sentence is above the grid, once for all four
+                cards rather than four times. */}
             {!disabled && (
               <button
                 onClick={() => setIsEditing(true)}
-                className="w-full px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600 text-xs font-medium hover:bg-slate-200 transition-colors"
+                disabled={roleBlocked}
+                title={gate?.reason ?? undefined}
+                className="w-full px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600 text-xs font-medium hover:bg-slate-200 disabled:opacity-50 disabled:hover:bg-slate-100 transition-colors"
               >
                 Update Finding
               </button>
@@ -384,7 +443,9 @@ function PersonaCard({ persona, finding, onSubmit, disabled }: PersonaCardProps)
             {!disabled && (
               <button
                 onClick={() => setIsEditing(true)}
-                className="px-4 py-2 rounded-lg bg-blue-50 text-blue-600 text-xs font-semibold hover:bg-blue-100 transition-colors"
+                disabled={roleBlocked}
+                title={gate?.reason ?? undefined}
+                className="px-4 py-2 rounded-lg bg-blue-50 text-blue-600 text-xs font-semibold hover:bg-blue-100 disabled:opacity-50 disabled:hover:bg-blue-50 transition-colors"
               >
                 Submit Finding
               </button>
@@ -411,6 +472,39 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  /**
+   * TWO LEVELS ON ONE SCREEN, MIRRORING THE SERVER, AND GATED PER CONTROL.
+   *
+   * Read out of `backend/src/api/routes/govern_validation.py` — the `_=Depends(...)`
+   * default in each handler signature, not a comment near it:
+   *
+   *   - `POST /panels`                      OPERATOR   create a panel
+   *   - `POST /panels/{id}/findings`        OPERATOR   submit a persona finding
+   *   - `PUT  /panels/{id}/criteria/{name}` OPERATOR   record a criterion score
+   *   - `POST /panels/{id}/finalize`        **ADMIN**  publish the verdict
+   *
+   * GATED PER CONTROL, NOT PER PANEL. One ADMIN gate over the whole surface would tell an
+   * operator they may not do the three things they are entitled to; one OPERATOR gate would
+   * offer them a Finalize the server will refuse. The split is also the right one on the
+   * merits: an operator ASSEMBLES the evidence, an admin PUBLISHES the verdict it implies.
+   *
+   * `GET /panels` and `GET /panels/{id}` are VIEWER, so a read-only user keeps the list,
+   * the scores, every finding and the verdict — they lose only the writes.
+   *
+   * One `useCallerRole()` read serves both gates; the level is what differs, not the
+   * identity. `roleRead ? roleLevel : null` so the first paint is `role-unknown` rather
+   * than a false accusation against an admin whose read has not landed.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const writeGate = roleGate(
+    roleRead ? roleLevel : null,
+    'OPERATOR',
+    'Creating a panel, submitting a finding or scoring a criterion',
+  );
+  const finalizeGate = roleGate(
+    roleRead ? roleLevel : null, 'ADMIN', 'Finalizing a panel verdict',
+  );
 
   // Create panel state
   const [showCreate, setShowCreate] = useState(false);
@@ -441,7 +535,11 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
     return () => { cancelled = true; };
   }, [panelId]);
 
+  // Every one of the four handlers re-checks its own gate as well as the control that
+  // triggers it. One `disabled` attribute per act is one place to lose the guard, and the
+  // level differs per act — so the conjunct is the ACT'S OWN gate, never a shared boolean.
   const handleCreatePanel = async () => {
+    if (!writeGate.allowed) return;
     if (!createTargetId.trim()) return;
     try {
       const panel = await governValidationApi.createPanel({
@@ -461,6 +559,7 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
   };
 
   const handleSubmitFinding = async (finding: ValidationPanelFindingRequest) => {
+    if (!writeGate.allowed) return;
     if (!selectedPanel) return;
     try {
       const updated = await governValidationApi.submitFinding(selectedPanel.panel_id, finding);
@@ -477,6 +576,7 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
   // so without this the panel correctly refuses to validate.
   const [scoringCriterion, setScoringCriterion] = useState<string | null>(null);
   const handleScoreCriterion = async (criterionName: string, score: number) => {
+    if (!writeGate.allowed) return;
     if (!selectedPanel) return;
     setScoringCriterion(criterionName);
     try {
@@ -494,6 +594,8 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
   };
 
   const handleFinalizePanel = async () => {
+    // ADMIN, not `writeGate`: an operator may assemble the panel and may not publish it.
+    if (!finalizeGate.allowed) return;
     if (!selectedPanel) return;
     try {
       const updated = await governValidationApi.finalizePanel(selectedPanel.panel_id);
@@ -564,13 +666,21 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
           )}
           <button
             onClick={() => setShowCreate(true)}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition-colors"
+            disabled={!writeGate.allowed}
+            title={writeGate.reason ?? undefined}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 disabled:bg-slate-300 disabled:hover:bg-slate-300 transition-colors"
           >
             <Icon name="plus" className="w-4 h-4" />
             New Panel
           </button>
         </div>
       </div>
+
+      {/* The OPERATOR sentence, once, at the top — it covers New Panel, the four persona
+          cards and every criterion score, which are scattered down the page. The ADMIN one
+          sits beside Finalize instead, because that control is the only thing it is about
+          and it renders only when the act is available. */}
+      <RoleNotice gate={writeGate} />
 
       {/* Stats Row */}
       <div className="grid grid-cols-4 gap-4">
@@ -706,6 +816,7 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
                       isCritical={criterion.is_critical}
                       saving={scoringCriterion === criterion.name}
                       onScore={selectedPanel.finalized_at ? undefined : (v) => handleScoreCriterion(criterion.name, v)}
+                      gate={writeGate}
                     />
                   ))}
                 </div>
@@ -762,6 +873,7 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
                         finding={finding}
                         onSubmit={handleSubmitFinding}
                         disabled={isFinalized}
+                        gate={writeGate}
                       />
                     );
                   })}
@@ -770,14 +882,22 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
 
               {/* Finalize Button */}
               {!isFinalized && selectedPanel.persona_findings.length > 0 && (
-                <div className="flex justify-end">
-                  <button
-                    onClick={handleFinalizePanel}
-                    className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 transition-colors"
-                  >
-                    <Icon name="check-badge" className="w-5 h-5" />
-                    Finalize Verdict
-                  </button>
+                <div className="space-y-2">
+                  {/* ADMIN, and its own sentence. An operator who has just filled in four
+                      persona cards must be told that PUBLISHING is the admin step, not
+                      that they lack the operator role they obviously have. */}
+                  <RoleNotice gate={finalizeGate} />
+                  <div className="flex justify-end">
+                    <button
+                      onClick={handleFinalizePanel}
+                      disabled={!finalizeGate.allowed}
+                      title={finalizeGate.reason ?? undefined}
+                      className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:bg-slate-300 disabled:hover:bg-slate-300 transition-colors"
+                    >
+                      <Icon name="check-badge" className="w-5 h-5" />
+                      Finalize Verdict
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -855,7 +975,9 @@ export default function ValidationPanelUI({ panelId, onClose }: Props) {
               </button>
               <button
                 onClick={handleCreatePanel}
-                disabled={!createTargetId.trim()}
+                // The role is an EXTRA conjunct — the target-id condition is untouched.
+                disabled={!createTargetId.trim() || !writeGate.allowed}
+                title={writeGate.reason ?? undefined}
                 className="flex-1 px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Create Panel

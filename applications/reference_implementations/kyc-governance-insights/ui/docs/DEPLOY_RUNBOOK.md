@@ -36,7 +36,7 @@ bash deploy.sh            # TEST   (use `bash`, not `./` — perms)
 bash deploy-prod.sh       # PROD   (only after approval — see RACI)
 ```
 
-Prereq: valid AWS creds for account **548509140218** (they expire every few minutes — the
+Prereq: valid AWS creds for account **<DEMO_ACCOUNT_ID>** (they expire every few minutes — the
 human pastes a fresh Isengard export + runs `awssave` before a deploy burst).
 
 ## RACI — who does what

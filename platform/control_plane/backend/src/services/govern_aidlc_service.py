@@ -31,6 +31,7 @@ from core.path_jail import (
     JailViolationEvent,
     HarnessJailConfig,
 )
+from core import aws_clients
 
 from models.govern_aidlc import (
     AidlcAuditAction,
@@ -66,6 +67,19 @@ from models.govern_aidlc import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _aws_code(exc: Exception) -> str:
+    """The AWS error code from a ClientError, or 'unknown'.
+
+    The CODE and not `str(exc)`: a raw botocore message embeds the caller's ARN and
+    12-digit account id, and these notes render straight into the UI. `AccessDenied` tells
+    a reader what to do; the full message would leak an identifier to do it with.
+    """
+    try:
+        return exc.response.get("Error", {}).get("Code", "unknown")  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        return "unknown"
 
 
 # AI-DLC v2 stages (5 phases, 32 stages)
@@ -225,8 +239,27 @@ class GovernAidlcService:
     @property
     def cc_client(self):
         if self._cc_client is None:
-            self._cc_client = boto3.client("codecommit", region_name=self.region)
+            self._cc_client = aws_clients.client("codecommit", self.region)
         return self._cc_client
+
+    def _substrate(self) -> Tuple[bool, int, str]:
+        """Can the AI-DLC substrate be read, and does it hold anything?
+
+        Returns (readable, aidlc_project_count, reason). Findings, metrics and audit
+        entries are all parsed out of `aidlc-docs/` in a CodeCommit repository, so none
+        of them can be measured independently of this one question -- and all three
+        previously answered it by fabricating data instead of asking.
+
+        Deliberately reuses `discover_projects`, which is TTL-cached, so three callers
+        asking the same question cost one scan rather than three.
+        """
+        try:
+            r = self.discover_projects(limit=50)
+        except Exception as e:  # noqa: BLE001
+            return False, 0, f"the project scan raised {type(e).__name__}"
+        if not r.live:
+            return False, 0, (r.note or "CodeCommit could not be read")
+        return True, r.total, (r.note or "")
 
     def _cache_valid(self) -> bool:
         if self._cache_time is None or self._projects_cache is None:
@@ -288,12 +321,41 @@ class GovernAidlcService:
             self._cache_time = datetime.now(timezone.utc)
 
         except ClientError as e:
+            # THE READ FAILED. That is UNKNOWN, not zero, and emphatically not an excuse
+            # to publish fabricated projects -- which is what this did until 2026-11-19.
             logger.warning(f"CodeCommit list_repositories failed: {e}")
-            # Return mock data as fallback
-            return self._get_mock_projects(limit)
+            return AidlcProjectsResponse(
+                projects=[],
+                total=0,
+                live=False,
+                source="codecommit",
+                note=(
+                    "CodeCommit could not be read "
+                    f"({type(e).__name__}: {_aws_code(e)}), so the AI-DLC project "
+                    "population is UNKNOWN rather than zero. No project list is shown "
+                    "because none was measured."
+                ),
+            )
 
         if not projects:
-            return self._get_mock_projects(limit)
+            # A MEASURED ZERO, AND THE DISTINCTION FROM THE BRANCH ABOVE IS THE WHOLE
+            # POINT. `live` was already set True by the successful list_repositories
+            # call: CodeCommit answered, and no repository carries an aidlc-docs/
+            # directory. Substituting mock projects here destroyed a real measurement and
+            # replaced it with invented repositories, phases and team members.
+            return AidlcProjectsResponse(
+                projects=[],
+                total=0,
+                live=True,
+                source="codecommit",
+                note=(
+                    f"{len(repos)} CodeCommit repositor{'y' if len(repos) == 1 else 'ies'} "
+                    "scanned; none contains an aidlc-docs/ directory, so there are no "
+                    "AI-DLC projects to report. This is a measured zero. AI-DLC "
+                    "observability reads aidlc-docs/ and runs/<timestamp>/"
+                    "run-metrics.yaml from a repository."
+                ),
+            )
 
         return AidlcProjectsResponse(
             projects=projects[:limit],
@@ -365,213 +427,106 @@ class GovernAidlcService:
             logger.debug(f"Error parsing project from {repo_name}: {e}")
             return None
 
-    def _get_mock_projects(self, limit: int) -> AidlcProjectsResponse:
-        """Return mock projects when CodeCommit is unavailable."""
-        now = datetime.now(timezone.utc)
-        projects = [
-            AidlcProject(
-                id="proj-001",
-                name="Payment Service Refactor",
-                repository="fsi-platform/payment-service",
-                current_phase=AidlcPhase.CONSTRUCTION,
-                current_stage="code-generation",
-                status=AidlcProjectStatus.ACTIVE,
-                last_activity=now,
-                enabled_extensions=["security-baseline", "property-based-testing"],
-                progress=AidlcProjectProgress(inception=100, construction=65, operations=0),
-                violations=2,
-                pending_approvals=1,
-                team_members=["jsmith", "mlee", "akumar"],
-            ),
-            AidlcProject(
-                id="proj-002",
-                name="KYC Automation Agent",
-                repository="fsi-platform/kyc-agent",
-                current_phase=AidlcPhase.INCEPTION,
-                current_stage="application-design",
-                status=AidlcProjectStatus.ACTIVE,
-                last_activity=now,
-                enabled_extensions=["security-baseline", "resiliency-baseline"],
-                progress=AidlcProjectProgress(inception=70, construction=0, operations=0),
-                violations=0,
-                pending_approvals=2,
-                team_members=["tchen", "rgarcia"],
-            ),
-        ]
-        return AidlcProjectsResponse(
-            projects=projects[:limit],
-            total=len(projects),
-            live=False,
-            source="mock",
-        )
-
     def get_findings(self, project_id: Optional[str] = None, limit: int = 100) -> AidlcFindingsResponse:
-        """Get findings/violations, optionally filtered by project."""
-        # For now, return mock data - would read from DynamoDB or parse from repos
-        now = datetime.now(timezone.utc)
-        findings = [
-            AidlcFinding(
-                id="find-001",
-                project_id="proj-001",
-                rule_id="SECURITY-03",
-                stage="code-generation",
-                severity=AidlcFindingSeverity.HIGH,
-                status=AidlcFindingStatus.OPEN,
-                message="Hardcoded API key detected in config.ts",
-                file="src/config.ts",
-                line=42,
-                detected_at=now,
-            ),
-            AidlcFinding(
-                id="find-002",
-                project_id="proj-001",
-                rule_id="SECURITY-04",
-                stage="code-generation",
-                severity=AidlcFindingSeverity.MEDIUM,
-                status=AidlcFindingStatus.OPEN,
-                message="Missing input validation on payment amount",
-                file="src/handlers/payment.ts",
-                line=78,
-                detected_at=now,
-            ),
-        ]
+        """Findings parsed from aidlc-docs/, or an honest empty with the reason.
 
-        if project_id:
-            findings = [f for f in findings if f.project_id == project_id]
-
-        by_severity = {}
-        by_status = {}
-        for f in findings:
-            by_severity[f.severity.value] = by_severity.get(f.severity.value, 0) + 1
-            by_status[f.status.value] = by_status.get(f.status.value, 0) + 1
-
+        REPLACED A HARDCODED LIST. This returned two invented findings -- a "Hardcoded
+        API key detected in config.ts" at line 42 and a missing-validation finding in
+        payment.ts -- under `live: false, source: "mock"`. Plausible, specific, and about
+        files that do not exist in this account. A fabricated SECURITY-severity finding
+        is worse than an empty list: it is the kind of row someone acts on.
+        """
+        readable, project_count, reason = self._substrate()
+        if not readable:
+            return AidlcFindingsResponse(
+                findings=[], total=0, by_severity={}, by_status={},
+                live=False, source="codecommit",
+                note=f"Findings are UNKNOWN rather than zero: {reason}",
+            )
+        if project_count == 0:
+            return AidlcFindingsResponse(
+                findings=[], total=0, by_severity={}, by_status={},
+                live=True, source="codecommit",
+                note=(
+                    "No AI-DLC project exists, so there is nothing to raise findings "
+                    f"against. This is a measured zero. {reason}"
+                ),
+            )
+        # Projects exist but per-project finding extraction is not implemented. Say so
+        # rather than returning an empty list that reads as "no violations".
         return AidlcFindingsResponse(
-            findings=findings[:limit],
-            total=len(findings),
-            by_severity=by_severity,
-            by_status=by_status,
-            live=False,
-            source="mock",
+            findings=[], total=0, by_severity={}, by_status={},
+            live=False, source="codecommit",
+            note=(
+                f"{project_count} AI-DLC project(s) discovered, but finding extraction "
+                "from aidlc-docs/ is not implemented, so findings are UNMEASURED. An "
+                "empty list here is not a statement that no violations exist."
+            ),
         )
+
 
     def get_metrics(self, project_id: Optional[str] = None) -> AidlcMetricsResponse:
-        """Get evaluator metrics, optionally filtered by project."""
-        now = datetime.now(timezone.utc)
-        metrics = [
-            AidlcEvaluatorMetrics(
-                project_id="proj-001",
-                timestamp=now,
-                code_quality=AidlcCodeQuality(linting_score=92, security_score=78, duplication_pct=3.2),
-                test_results=AidlcTestResults(pass_rate=94, coverage_pct=82, total_tests=156),
-                nfr_compliance=AidlcNfrCompliance(token_consumption=145000, execution_time_ms=2340, cross_model_consistency=89),
-                semantic_score=87,
-                overall_score=85,
-            ),
-            AidlcEvaluatorMetrics(
-                project_id="proj-002",
-                timestamp=now,
-                code_quality=AidlcCodeQuality(linting_score=96, security_score=95, duplication_pct=1.1),
-                test_results=AidlcTestResults(pass_rate=100, coverage_pct=78, total_tests=42),
-                nfr_compliance=AidlcNfrCompliance(token_consumption=52000, execution_time_ms=890, cross_model_consistency=94),
-                semantic_score=92,
-                overall_score=91,
-            ),
-        ]
+        """Evaluator metrics from runs/<timestamp>/run-metrics.yaml, or an honest empty.
 
-        if project_id:
-            metrics = [m for m in metrics if m.project_id == project_id]
-
+        REPLACED A HARDCODED LIST of evaluator scores. Invented pass rates are the worst
+        possible fabrication on this surface: the whole point of AI-DLC observability is
+        to report whether the evaluators actually ran and what they found.
+        """
+        readable, project_count, reason = self._substrate()
+        if not readable:
+            return AidlcMetricsResponse(
+                metrics=[], live=False, source="codecommit",
+                note=f"Evaluator metrics are UNKNOWN rather than zero: {reason}",
+            )
+        if project_count == 0:
+            return AidlcMetricsResponse(
+                metrics=[], live=True, source="codecommit",
+                note=(
+                    "No AI-DLC project exists, so no evaluator has run and there are no "
+                    f"metrics to report. This is a measured zero. {reason}"
+                ),
+            )
         return AidlcMetricsResponse(
-            metrics=metrics,
-            live=False,
-            source="mock",
+            metrics=[], live=False, source="codecommit",
+            note=(
+                f"{project_count} AI-DLC project(s) discovered, but run-metrics.yaml "
+                "parsing is not implemented, so evaluator metrics are UNMEASURED -- not "
+                "a statement that the evaluators scored zero or did not run."
+            ),
         )
+
 
     def get_audit_log(self, project_id: Optional[str] = None, limit: int = 100) -> AidlcAuditResponse:
-        """Get audit log entries, optionally filtered by project."""
-        now = datetime.now(timezone.utc)
-        entries = [
-            AidlcAuditEntry(
-                id="audit-001",
-                project_id="proj-001",
-                timestamp=now,
-                stage="code-generation",
-                action=AidlcAuditAction.FINDING_DETECTED,
-                details="SECURITY-03: Hardcoded API key detected",
-            ),
-            AidlcAuditEntry(
-                id="audit-002",
-                project_id="proj-001",
-                timestamp=now,
-                stage="code-generation",
-                action=AidlcAuditAction.STAGE_STARTED,
-                user="jsmith",
-                details="Starting code generation for payment-handler unit",
-            ),
-        ]
+        """AI-DLC audit entries, or an honest empty with the reason.
 
-        if project_id:
-            entries = [e for e in entries if e.project_id == project_id]
-
+        REPLACED A HARDCODED LIST. A fabricated AUDIT TRAIL is the most dangerous mock in
+        this service: an audit entry asserts that a specific actor did a specific thing
+        at a specific time, and this repo has already had to remove a random number
+        labelled as a SHA-256 hash from an evidence surface.
+        """
+        readable, project_count, reason = self._substrate()
+        if not readable:
+            return AidlcAuditResponse(
+                entries=[], total=0, live=False, source="codecommit",
+                note=f"The AI-DLC audit trail is UNKNOWN rather than empty: {reason}",
+            )
+        if project_count == 0:
+            return AidlcAuditResponse(
+                entries=[], total=0, live=True, source="codecommit",
+                note=(
+                    "No AI-DLC project exists, so no AI-DLC action has been taken and "
+                    f"the audit trail is genuinely empty. This is a measured zero. {reason}"
+                ),
+            )
         return AidlcAuditResponse(
-            entries=entries[:limit],
-            total=len(entries),
-            live=False,
-            source="mock",
+            entries=[], total=0, live=False, source="codecommit",
+            note=(
+                f"{project_count} AI-DLC project(s) discovered, but audit extraction from "
+                "aidlc-docs/ is not implemented, so the trail is UNMEASURED. An empty "
+                "trail here must not be read as 'nothing happened'."
+            ),
         )
 
-    # -------------------------------------------------------------------------
-    # Harness Detection
-    # -------------------------------------------------------------------------
-
-    # Patterns to detect harness type from userAgent
-    HARNESS_PATTERNS = [
-        {"pattern": "claude-cli", "type": AidlcHarnessType.CLAUDE_CODE, "name": "Claude Code"},
-        {"pattern": "claude-code", "type": AidlcHarnessType.CLAUDE_CODE, "name": "Claude Code"},
-        {"pattern": "kiro-ide", "type": AidlcHarnessType.KIRO_IDE, "name": "Kiro IDE"},
-        {"pattern": "kiro-cli", "type": AidlcHarnessType.KIRO_CLI, "name": "Kiro CLI"},
-        {"pattern": "kiro/", "type": AidlcHarnessType.KIRO_IDE, "name": "Kiro IDE"},  # Generic kiro
-        {"pattern": "codex-cli", "type": AidlcHarnessType.CODEX_CLI, "name": "Codex CLI"},
-        {"pattern": "opencode", "type": AidlcHarnessType.OPENCODE, "name": "opencode"},
-        {"pattern": "cursor", "type": AidlcHarnessType.CURSOR, "name": "Cursor"},
-        {"pattern": "copilot", "type": AidlcHarnessType.COPILOT, "name": "GitHub Copilot"},
-        {"pattern": "amazonq", "type": AidlcHarnessType.Q_DESKTOP, "name": "Q Desktop"},
-        {"pattern": "amazon-q", "type": AidlcHarnessType.Q_DESKTOP, "name": "Q Desktop"},
-    ]
-
-    HARNESS_DISPLAY_NAMES = {
-        AidlcHarnessType.CLAUDE_CODE: "Claude Code",
-        AidlcHarnessType.KIRO_IDE: "Kiro IDE",
-        AidlcHarnessType.KIRO_CLI: "Kiro CLI",
-        AidlcHarnessType.CODEX_CLI: "Codex CLI",
-        AidlcHarnessType.OPENCODE: "opencode",
-        AidlcHarnessType.Q_DESKTOP: "Q Desktop",
-        AidlcHarnessType.CURSOR: "Cursor",
-        AidlcHarnessType.COPILOT: "GitHub Copilot",
-        AidlcHarnessType.UNKNOWN: "Unknown",
-    }
-
-    # Config file patterns for detecting harnesses in CodeCommit repos
-    CONFIG_FILE_PATTERNS = [
-        {"path": ".claude/settings.json", "type": AidlcHarnessType.CLAUDE_CODE, "name": "Claude Code"},
-        {"path": "CLAUDE.md", "type": AidlcHarnessType.CLAUDE_CODE, "name": "Claude Code"},
-        {"path": ".kiro/config.json", "type": AidlcHarnessType.KIRO_IDE, "name": "Kiro IDE"},
-        {"path": ".kiro/steering/", "type": AidlcHarnessType.KIRO_IDE, "name": "Kiro IDE"},
-        {"path": ".cursor/rules/", "type": AidlcHarnessType.CURSOR, "name": "Cursor"},
-        {"path": ".aws/amazonq/", "type": AidlcHarnessType.Q_DESKTOP, "name": "Q Desktop"},
-        {"path": ".github/copilot-instructions.md", "type": AidlcHarnessType.COPILOT, "name": "GitHub Copilot"},
-    ]
-
-    # Git commit patterns for detecting harness usage
-    GIT_COMMIT_PATTERNS = [
-        {"pattern": "Co-Authored-By: Claude", "type": AidlcHarnessType.CLAUDE_CODE, "name": "Claude Code"},
-        {"pattern": "Generated by Claude", "type": AidlcHarnessType.CLAUDE_CODE, "name": "Claude Code"},
-        {"pattern": "Generated by Kiro", "type": AidlcHarnessType.KIRO_IDE, "name": "Kiro IDE"},
-        {"pattern": "Kiro-generated", "type": AidlcHarnessType.KIRO_IDE, "name": "Kiro IDE"},
-        {"pattern": "Cursor-generated", "type": AidlcHarnessType.CURSOR, "name": "Cursor"},
-        {"pattern": "Generated by Copilot", "type": AidlcHarnessType.COPILOT, "name": "GitHub Copilot"},
-        {"pattern": "Co-authored-by: GitHub Copilot", "type": AidlcHarnessType.COPILOT, "name": "GitHub Copilot"},
-    ]
 
     def _detect_harness_type(self, user_agent: str) -> tuple[AidlcHarnessType, Optional[str]]:
         """Detect harness type and version from userAgent string."""
@@ -791,8 +746,33 @@ class GovernAidlcService:
                 note="; ".join(notes) or None,
             ), False
 
-        # Return mock data as fallback
-        return self._get_mock_harnesses(), False
+        # NOTHING DETECTED. Everything needed to say so honestly was already computed
+        # above -- `live`, `sources_used` and `notes` -- and this branch threw all three
+        # away in favour of fabricated harness instances with invented users, request
+        # counts and a `detection_confidence` of 0.65. A made-up confidence score is the
+        # worst field in that object: it asserts a measurement about a measurement.
+        #
+        # `live` is carried through rather than forced: it is True when the detection
+        # sources answered and genuinely found no harness (a measured zero) and False
+        # when they could not be read (unknown). Those are different facts and the same
+        # empty list.
+        source_names = ",".join(s.value for s in sources_used)
+        detected_nothing = (
+            "No AI coding harness was detected. "
+            + ("That is a measured zero across the sources below."
+               if live else
+               "No detection source could be read, so this is UNKNOWN rather than zero.")
+        )
+        return AidlcHarnessResponse(
+            harnesses=[],
+            instances=[],
+            total_users=0,
+            total_requests=0,
+            live=live,
+            source=source_names or "none",
+            sources_used=sources_used,
+            note="; ".join([*notes, detected_nothing]),
+        ), False
 
     def _detect_from_cloudtrail(self, days: int) -> Tuple[Dict, Dict, bool, Optional[str]]:
         """Detect harnesses from CloudTrail Bedrock API calls.
@@ -813,7 +793,7 @@ class GovernAidlcService:
         by_user: Dict[tuple, Dict] = {}
 
         try:
-            ct = boto3.client("cloudtrail", region_name=self.region)
+            ct = aws_clients.client("cloudtrail", self.region)
             start = datetime.now(timezone.utc) - timedelta(days=days)
 
             # This asked CloudTrail for MaxResults=500 and took the first page. CloudTrail
@@ -936,7 +916,7 @@ class GovernAidlcService:
         by_user: Dict[tuple, Dict] = {}
 
         try:
-            cc = boto3.client("codecommit", region_name=self.region)
+            cc = aws_clients.client("codecommit", self.region)
             repos = cc.list_repositories().get("repositories", [])
 
             for repo_info in repos[:50]:  # Limit to first 50 repos
@@ -1019,7 +999,7 @@ class GovernAidlcService:
         by_user: Dict[tuple, Dict] = {}
 
         try:
-            cc = boto3.client("codecommit", region_name=self.region)
+            cc = aws_clients.client("codecommit", self.region)
             repos = cc.list_repositories().get("repositories", [])
             cutoff = datetime.now(timezone.utc) - timedelta(days=days)
 
@@ -1110,102 +1090,3 @@ class GovernAidlcService:
         except Exception:
             pass
         return None
-
-    def _get_mock_harnesses(self) -> AidlcHarnessResponse:
-        """Return mock harness data when CloudTrail is unavailable."""
-        now = datetime.now(timezone.utc)
-        return AidlcHarnessResponse(
-            harnesses=[
-                AidlcHarnessStats(
-                    harness_type=AidlcHarnessType.CLAUDE_CODE,
-                    display_name="Claude Code",
-                    user_count=12,
-                    total_requests=2450,
-                    versions_seen=["1.0.0", "1.0.1", "1.0.2"],
-                    last_activity=now,
-                    detection_sources=[DetectionSource.CLOUDTRAIL, DetectionSource.CONFIG_FILE],
-                ),
-                AidlcHarnessStats(
-                    harness_type=AidlcHarnessType.KIRO_IDE,
-                    display_name="Kiro IDE",
-                    user_count=8,
-                    total_requests=1820,
-                    versions_seen=["0.9.0", "0.9.1"],
-                    last_activity=now,
-                    detection_sources=[DetectionSource.CLOUDTRAIL, DetectionSource.CONFIG_FILE],
-                ),
-                AidlcHarnessStats(
-                    harness_type=AidlcHarnessType.CODEX_CLI,
-                    display_name="Codex CLI",
-                    user_count=3,
-                    total_requests=340,
-                    versions_seen=["0.1.0"],
-                    last_activity=now,
-                    detection_sources=[DetectionSource.CLOUDTRAIL],
-                ),
-                AidlcHarnessStats(
-                    harness_type=AidlcHarnessType.CURSOR,
-                    display_name="Cursor",
-                    user_count=5,
-                    total_requests=0,
-                    versions_seen=[],
-                    last_activity=now,
-                    detection_sources=[DetectionSource.CONFIG_FILE],
-                ),
-            ],
-            instances=[
-                AidlcHarnessInstance(
-                    harness_type=AidlcHarnessType.CLAUDE_CODE,
-                    user="jsmith",
-                    version="1.0.2",
-                    last_seen=now,
-                    request_count=450,
-                    models_used=["claude-opus-4", "claude-sonnet-4"],
-                    config_path="fsi-platform/payment-service/.claude/settings.json",
-                    detection_method="cloudtrail",
-                    detection_sources=[DetectionSource.CLOUDTRAIL, DetectionSource.CONFIG_FILE],
-                    detection_confidence=1.0,
-                ),
-                AidlcHarnessInstance(
-                    harness_type=AidlcHarnessType.KIRO_IDE,
-                    user="mlee",
-                    version="0.9.1",
-                    last_seen=now,
-                    request_count=380,
-                    models_used=["claude-sonnet-4", "nova-pro"],
-                    config_path="fsi-platform/kyc-agent/.kiro/config.json",
-                    detection_method="cloudtrail",
-                    detection_sources=[DetectionSource.CLOUDTRAIL, DetectionSource.CONFIG_FILE],
-                    detection_confidence=1.0,
-                ),
-                AidlcHarnessInstance(
-                    harness_type=AidlcHarnessType.CLAUDE_CODE,
-                    user="akumar",
-                    version="1.0.1",
-                    last_seen=now,
-                    request_count=220,
-                    models_used=["claude-sonnet-4"],
-                    last_commit_sha="a1b2c3d",
-                    detection_method="git_commit",
-                    detection_sources=[DetectionSource.GIT_COMMIT],
-                    detection_confidence=0.65,
-                ),
-                AidlcHarnessInstance(
-                    harness_type=AidlcHarnessType.CURSOR,
-                    user="repo:fsi-platform/trading-ui",
-                    version=None,
-                    last_seen=now,
-                    request_count=0,
-                    models_used=[],
-                    config_path="fsi-platform/trading-ui/.cursor/rules/",
-                    detection_method="config_file",
-                    detection_sources=[DetectionSource.CONFIG_FILE],
-                    detection_confidence=0.65,
-                ),
-            ],
-            total_users=23,
-            total_requests=4610,
-            live=False,
-            source="mock",
-            sources_used=[DetectionSource.CLOUDTRAIL, DetectionSource.CONFIG_FILE, DetectionSource.GIT_COMMIT],
-        )

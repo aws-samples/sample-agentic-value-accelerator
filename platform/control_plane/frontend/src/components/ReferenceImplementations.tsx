@@ -186,6 +186,30 @@ const IMPLEMENTATIONS: RefImplConfig[] = [
     ],
     tags: ['agentcore', 'multi-agent', 'governance', 'rbac', 'cedar', 'strands', 'cdk', 'cognito', 'demo', 'capital-markets', 'insurance', 'banking', 'fintech'],
   },
+  {
+    id: 'ai-eval-platform',
+    name: 'AI Agent Evaluation Platform — FSI',
+    domain: 'Evaluation & Governance',
+    description: 'Seven-phase evaluation pipeline for FSI agents on Bedrock AgentCore: model quality (BLEU/ROUGE/judge), prompt variants (Promptfoo), grounded RAG, deployed-agent trajectories, multi-agent coordination, Bedrock Guardrail safety, and Cedar-ENFORCE authorization through an MCP gateway. Ships a React dashboard (private CloudFront, AVA FSI SSO at the edge + API), FastAPI Lambda, 6 AgentCore runtimes, self-hosted Langfuse v3, and seeded datasets + registry records.',
+    status: 'Available',
+    color: 'amber',
+    features: [
+      '7-phase eval pipeline (model → prompt → RAG → agent → multi-agent → safety → authz)',
+      '6 AgentCore runtimes (runner, SUT, Risk MCP, orchestrator + 2 specialists)',
+      'Cedar ENFORCE on MCP gateway (Cognito CUSTOM_JWT)',
+      'Self-hosted Langfuse v3 with trace deep-links',
+      'AVA FSI SSO at CF edge + API Lambda authorizer',
+    ],
+    agents: ['Eval Runner', 'Trade-Ops Agent', 'Orchestrator', 'Equities Specialist', 'Fixed Income Specialist', 'Risk MCP Server'],
+    frameworks: [{ id: 'strands', name: 'Strands Agents SDK' }],
+    deployment_patterns: [{ id: 'cdk', name: 'AWS CDK + agentcore CLI', description: '8 CDK stacks (network, storage, auth, guardrail, Langfuse, api, dashboard, waf) + 6 agentcore deploys + Phase 7 Cedar gateway, orchestrated by scripts/deploy.sh' }],
+    parameters: [
+      { name: 'project_name', type: 'string', description: 'Project name prefix for all resources (lets a second isolated copy coexist)', required: false, default: 'ai-eval-fsi' },
+      { name: 'aws_region', type: 'string', description: 'AWS region to deploy into (CloudFront WAF is always pinned to us-east-1)', required: false, default: 'us-east-1' },
+    ],
+    tags: ['evaluation', 'fsi', 'agentcore', 'strands', 'langfuse', 'cedar', 'mcp', 'bedrock-guardrails', 'cloudfront', 'cdk', 'ava-sso'],
+    hidden: false,
+  },
 ];
 
 export default function ReferenceImplementations() {

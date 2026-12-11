@@ -38,6 +38,7 @@ from models.govern_a2a_trust import (
     TrustPolicyUpdate,
 )
 from services.govern_audit_service import GovernAuditService
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +94,7 @@ class GovernA2ATrustService:
         self.table_name = table_name
         self.region = region
         self.audit = audit_service
-        self._dynamodb = boto3.resource("dynamodb", region_name=region)
+        self._dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self._dynamodb.Table(table_name)
 
     # --- Trust policy CRUD -------------------------------------------------

@@ -7,12 +7,31 @@
  * - Risk trend visualization with mini sparklines
  * - Monitoring configuration table per vendor
  * - Incident log with expandable details
+ *
+ * PROVENANCE — EVERYTHING ON THIS SUB-TAB IS SEEDED
+ * -------------------------------------------------
+ * This component is the whole "Ongoing Monitoring" sub-tab of
+ * `/govern/risk?tab=third-party`. It calls NO endpoint: there is no TPRM,
+ * vendor-risk or monitoring-feed API in this build at all (the only
+ * vendor-shaped route the backend exposes is
+ * `/api/v1/govern/iam/vendor-access/{vendor_id}`, read by a different
+ * component). Every number, alert, incident and assignee below comes from the
+ * four fixtures at the top of this file.
+ *
+ * It used to carry zero provenance badges while captioning itself "Real-time
+ * vendor risk surveillance" — a liveness claim, made on a page that reads
+ * nothing. So each panel and each KPI tile now carries its own `MockDataBadge`
+ * at the point of the number. A disclosure in the parent would not do: the
+ * parent (`ThirdPartyRisk`) renders its badges in branches that do not mount on
+ * this sub-tab, and its grandparent deliberately renders no header badge for
+ * third-party risk at all.
  */
 
 import { useState, useMemo, Fragment } from 'react';
 import { Icon, type IconName } from '../icons';
 import { rowButtonProps } from '../a11y';
 import { getRiskScoreTextColor } from '../riskScoring';
+import { MockDataBadge } from '../DataSourceIndicator';
 
 type AlertSeverity = 'critical' | 'high' | 'medium' | 'low';
 type AlertType = 'credit-downgrade' | 'negative-news' | 'cyber-score-drop' | 'contract-expiring' | 'assessment-overdue';
@@ -34,9 +53,14 @@ interface MonitorAlert {
 interface VendorRiskTrend {
   vendorId: string;
   vendorName: string;
-  currentScore: number;
-  monthsAgo6Score: number;
-  trend: number[]; // 6 data points for 6 months
+  /* Six monthly points, oldest first.
+   *
+   * There are deliberately NO separate `currentScore` / `monthsAgo6Score`
+   * fields. Both are read off this array (last point and first point), so the
+   * headline score, the "vs N (6mo ago)" caption, the delta arrow and the
+   * sparkline cannot drift apart — they are four views of one series rather
+   * than three literals that have to be kept in agreement by hand. */
+  trend: number[];
 }
 
 interface MonitoringConfig {
@@ -72,6 +96,16 @@ function isoAgo(ms: number): string {
   return new Date(Date.now() - ms).toISOString();
 }
 
+// Same idea for a calendar date the alert copy quotes. A hardcoded future date
+// in a fixture goes stale and then reads as a lie in the present tense: this
+// file shipped "Contract expires in 45 days (2026-09-20)", and that date was
+// over a month in the PAST before anyone looked at it. Seed the horizon and
+// render the date from it instead of writing both down independently.
+const CONTRACT_EXPIRY_DAYS = 45;
+function inDaysDate(days: number): string {
+  return new Date(Date.now() + days * DAY_MS).toISOString().slice(0, 10);
+}
+
 // Mock alert data — timestamps seeded relative to now
 const MOCK_ALERTS: MonitorAlert[] = [
   {
@@ -90,7 +124,12 @@ const MOCK_ALERTS: MonitorAlert[] = [
     vendorName: 'Cursor AI',
     severity: 'critical',
     type: 'assessment-overdue',
-    message: 'DDQ assessment is 27 days overdue',
+    // No day count here on purpose. This used to say "27 days overdue" about
+    // Cursor AI's DDQ, while the DDQ panel on the sibling sub-tab puts the same
+    // questionnaire (DDQ-004, due 2026-07-01) at 113 days overdue and counting.
+    // Two independently fabricated counts for one fact is worse than none, and
+    // this component cannot read the DDQ fixture to derive the real figure.
+    message: 'DDQ assessment is past its due date with sections still unanswered',
     timestamp: isoAgo(8 * HOUR_MS),
     acknowledged: false,
   },
@@ -100,7 +139,7 @@ const MOCK_ALERTS: MonitorAlert[] = [
     vendorName: 'Cohere',
     severity: 'medium',
     type: 'contract-expiring',
-    message: 'Contract expires in 45 days (2026-09-20)',
+    message: `Contract expires in ${CONTRACT_EXPIRY_DAYS} days (${inDaysDate(CONTRACT_EXPIRY_DAYS)})`,
     timestamp: isoAgo(2 * DAY_MS),
     acknowledged: true,
   },
@@ -126,14 +165,40 @@ const MOCK_ALERTS: MonitorAlert[] = [
   },
 ];
 
-// Mock risk trend data
+/* Seeded 6-month risk trend — one array per vendor, oldest point first.
+ *
+ * WHY EVERY NUMBER IN HERE MOVED
+ * ------------------------------
+ * This fixture used to carry a `currentScore` field holding 32 / 25 / 48 / 55 /
+ * 38 / 72. Those are the exact six literals `ThirdPartyRisk.tsx` deleted for not
+ * reproducing from the five domain scores under the weighted formula that page
+ * prints in its detail drawer. There the field was dead code and nothing wrong
+ * rendered. Here it was RENDERED — as the bold headline of a panel titled
+ * "6-month risk score progression", with a sparkline beside it.
+ *
+ * So one tab click apart, the same seeded Anthropic scored 28 in the vendor
+ * table and 32 here, Cohere 71 and 72, and the mean of the six scores shown on
+ * this panel was 45 against the "Avg Risk Score 43" tile sitting directly above
+ * the tabs. Six contradictions on one screen, none of them badged.
+ *
+ * Each array is now re-anchored so its LAST point equals the weighted roll-up of
+ * that vendor's domain scores in `ThirdPartyRisk.tsx` —
+ * (Fin x 25%) + (Ops x 20%) + (Comp x 20%) + (Rep x 15%) + (Cyber x 20%) —
+ * giving 28 / 23 / 47 / 54 / 37 / 71, which is what the vendor table shows.
+ * Every array was shifted by a single constant, so the 6-month movement this
+ * panel reports (-3, -3, +6, +5, -2, +7) is unchanged from before.
+ *
+ * These are still illustrative numbers, not measurements, which is what the
+ * panel's `MockDataBadge` says. The point of the re-anchor is that a seeded
+ * number must at least not contradict the other rendering of itself.
+ */
 const MOCK_RISK_TRENDS: VendorRiskTrend[] = [
-  { vendorId: 'anthropic', vendorName: 'Anthropic', currentScore: 32, monthsAgo6Score: 35, trend: [35, 34, 33, 32, 32, 32] },
-  { vendorId: 'aws-bedrock', vendorName: 'AWS Bedrock', currentScore: 25, monthsAgo6Score: 28, trend: [28, 27, 26, 26, 25, 25] },
-  { vendorId: 'openai', vendorName: 'OpenAI', currentScore: 48, monthsAgo6Score: 42, trend: [42, 43, 44, 45, 47, 48] },
-  { vendorId: 'cursor', vendorName: 'Cursor AI', currentScore: 55, monthsAgo6Score: 50, trend: [50, 51, 52, 53, 54, 55] },
-  { vendorId: 'github-copilot', vendorName: 'GitHub Copilot', currentScore: 38, monthsAgo6Score: 40, trend: [40, 39, 39, 38, 38, 38] },
-  { vendorId: 'cohere', vendorName: 'Cohere', currentScore: 72, monthsAgo6Score: 65, trend: [65, 67, 68, 70, 71, 72] },
+  { vendorId: 'anthropic', vendorName: 'Anthropic', trend: [31, 30, 29, 28, 28, 28] },
+  { vendorId: 'aws-bedrock', vendorName: 'AWS Bedrock', trend: [26, 25, 24, 24, 23, 23] },
+  { vendorId: 'openai', vendorName: 'OpenAI', trend: [41, 42, 43, 44, 46, 47] },
+  { vendorId: 'cursor', vendorName: 'Cursor AI', trend: [49, 50, 51, 52, 53, 54] },
+  { vendorId: 'github-copilot', vendorName: 'GitHub Copilot', trend: [39, 38, 38, 37, 37, 37] },
+  { vendorId: 'cohere', vendorName: 'Cohere', trend: [64, 66, 67, 69, 70, 71] },
 ];
 
 // Mock monitoring config data — check timestamps seeded relative to now
@@ -333,9 +398,18 @@ export default function VendorMonitoring() {
       {/* Monitoring Dashboard Header */}
       <div className="bg-white rounded-xl border border-slate-200 p-4">
         <div className="flex items-center justify-between mb-4">
+          {/* "Real-time vendor risk surveillance" used to sit here. Nothing on
+            * this sub-tab is real-time and nothing is surveilled — no endpoint
+            * is called — so the caption now names the fixture and its size. */}
           <div>
-            <h3 className="text-sm font-semibold text-slate-800">Monitoring Dashboard</h3>
-            <p className="text-[10px] text-slate-500 mt-0.5">Real-time vendor risk surveillance</p>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-800">Monitoring Dashboard</h3>
+              <MockDataBadge integration="Connect a TPRM / vendor-risk monitoring feed — this build has no vendor-monitoring endpoint" />
+            </div>
+            <p className="text-[10px] text-slate-500 mt-0.5">
+              Counted from {monitoringConfigs.length} illustrative vendors and {alerts.length} seeded alerts
+              defined in this page — not your estate, and not polled from anywhere.
+            </p>
           </div>
           <div className="flex items-center gap-2">
             <span className="text-xs text-slate-500">Filter:</span>
@@ -357,42 +431,57 @@ export default function VendorMonitoring() {
           </div>
         </div>
 
+        {/* Per-tile badges, not one badge for the row. Each of these four numbers
+          * is counted from a different fixture in this file and a customer reads
+          * each one on its own, so each one discloses on its own. */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-slate-50 rounded-lg p-3">
-            <div className="flex items-center gap-2">
-              <Icon name="signal" className="w-4 h-4 text-indigo-600" />
-              <span className="text-xs text-slate-500">Active Monitors</span>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Icon name="signal" className="w-4 h-4 text-indigo-600" />
+                <span className="text-xs text-slate-500">Active Monitors</span>
+              </div>
+              <MockDataBadge integration="Demo monitoring settings defined in this page — nothing is actually being monitored" />
             </div>
             <div className="text-2xl font-bold text-slate-900 mt-1">{activeMonitors}</div>
-            <div className="text-[10px] text-slate-500">of {monitoringConfigs.length} vendors</div>
+            <div className="text-[10px] text-slate-500">of {monitoringConfigs.length} demo vendors</div>
           </div>
           <div className="bg-slate-50 rounded-lg p-3">
-            <div className="flex items-center gap-2">
-              <Icon name="bell-alert" className="w-4 h-4 text-orange-600" />
-              <span className="text-xs text-slate-500">Alerts (24h)</span>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Icon name="bell-alert" className="w-4 h-4 text-orange-600" />
+                <span className="text-xs text-slate-500">Alerts (24h)</span>
+              </div>
+              <MockDataBadge integration="Demo alerts seeded relative to page load — no alerting feed is connected" />
             </div>
             <div className="text-2xl font-bold text-orange-600 mt-1">{alertsLast24h}</div>
-            <div className="text-[10px] text-slate-500">{alertsLast7d} in last 7 days</div>
+            <div className="text-[10px] text-slate-500">{alertsLast7d} of {alerts.length} seeded alerts in last 7 days</div>
           </div>
           <div className="bg-slate-50 rounded-lg p-3">
-            <div className="flex items-center gap-2">
-              <Icon name="exclamation-triangle" className="w-4 h-4 text-rose-600" />
-              <span className="text-xs text-slate-500">Need Attention</span>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Icon name="exclamation-triangle" className="w-4 h-4 text-rose-600" />
+                <span className="text-xs text-slate-500">Need Attention</span>
+              </div>
+              <MockDataBadge integration="Counted from the demo alert list — no vendor-risk platform is connected" />
             </div>
             <div className={`text-2xl font-bold mt-1 ${vendorsNeedingAttention > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
               {vendorsNeedingAttention}
             </div>
-            <div className="text-[10px] text-slate-500">vendors with critical/high alerts</div>
+            <div className="text-[10px] text-slate-500">demo vendors with critical/high alerts</div>
           </div>
           <div className="bg-slate-50 rounded-lg p-3">
-            <div className="flex items-center gap-2">
-              <Icon name="check-circle" className="w-4 h-4 text-emerald-600" />
-              <span className="text-xs text-slate-500">Acknowledged</span>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Icon name="check-circle" className="w-4 h-4 text-emerald-600" />
+                <span className="text-xs text-slate-500">Acknowledged</span>
+              </div>
+              <MockDataBadge integration="Acknowledgements live in browser state only — they are not written anywhere" />
             </div>
             <div className="text-2xl font-bold text-emerald-600 mt-1">
               {alerts.filter(a => a.acknowledged).length}
             </div>
-            <div className="text-[10px] text-slate-500">of {alerts.length} alerts</div>
+            <div className="text-[10px] text-slate-500">of {alerts.length} demo alerts</div>
           </div>
         </div>
       </div>
@@ -402,8 +491,14 @@ export default function VendorMonitoring() {
         {/* Alert Feed */}
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
-            <h3 className="text-sm font-semibold text-slate-800">Alert Feed</h3>
-            <p className="text-[10px] text-slate-500 mt-0.5">Recent monitoring alerts</p>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-800">Alert Feed</h3>
+              <MockDataBadge integration="Connect a vendor-monitoring / threat-intel feed — no alerts are received in this build" />
+            </div>
+            <p className="text-[10px] text-slate-500 mt-0.5">
+              {alerts.length} illustrative alerts defined in this page, timestamped relative to page
+              load so the 24h/7d windows read plausibly. Nothing here was received.
+            </p>
           </div>
           <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
             {alerts.length === 0 ? (
@@ -468,16 +563,26 @@ export default function VendorMonitoring() {
         {/* Risk Trend Section */}
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
-            <h3 className="text-sm font-semibold text-slate-800">Risk Trends</h3>
-            <p className="text-[10px] text-slate-500 mt-0.5">6-month risk score progression</p>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-800">Risk Trends</h3>
+              <MockDataBadge integration="Illustrative 6-month series — no vendor-risk platform supplies historical scores" />
+            </div>
+            <p className="text-[10px] text-slate-500 mt-0.5">
+              6-month progression over {MOCK_RISK_TRENDS.length} illustrative vendors. The latest point
+              is the same weighted roll-up the Vendor Inventory table shows; no score here was assessed.
+            </p>
           </div>
           <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
             {MOCK_RISK_TRENDS.map(trend => {
-              const delta = trend.currentScore - trend.monthsAgo6Score;
+              // Read off the series rather than trusting a parallel literal —
+              // see the fixture comment for the six contradictions that caused.
+              const currentScore = trend.trend[trend.trend.length - 1];
+              const baselineScore = trend.trend[0];
+              const delta = currentScore - baselineScore;
               const improving = delta < 0;
-              const color = trend.currentScore <= 30 ? 'bg-emerald-400'
-                : trend.currentScore <= 50 ? 'bg-amber-400'
-                : trend.currentScore <= 70 ? 'bg-orange-400'
+              const color = currentScore <= 30 ? 'bg-emerald-400'
+                : currentScore <= 50 ? 'bg-amber-400'
+                : currentScore <= 70 ? 'bg-orange-400'
                 : 'bg-rose-400';
 
               return (
@@ -487,13 +592,13 @@ export default function VendorMonitoring() {
                       <div className="text-xs font-medium text-slate-900">{trend.vendorName}</div>
                       <div className="flex items-center gap-3 mt-1">
                         <MiniSparkline data={trend.trend} color={color} />
-                        <div className="text-[10px] text-slate-400">6 months</div>
+                        <div className="text-[10px] text-slate-400">{trend.trend.length} months</div>
                       </div>
                     </div>
                     <div className="text-right">
                       <div className="flex items-center gap-2">
-                        <span className={`text-sm font-bold ${getRiskScoreTextColor(trend.currentScore)}`}>
-                          {trend.currentScore}
+                        <span className={`text-sm font-bold ${getRiskScoreTextColor(currentScore)}`}>
+                          {currentScore}
                         </span>
                         <div className={`flex items-center gap-0.5 text-[10px] font-medium ${improving ? 'text-emerald-600' : delta > 0 ? 'text-rose-600' : 'text-slate-500'}`}>
                           {improving ? (
@@ -507,7 +612,7 @@ export default function VendorMonitoring() {
                         </div>
                       </div>
                       <div className="text-[10px] text-slate-400 mt-0.5">
-                        vs {trend.monthsAgo6Score} (6mo ago)
+                        vs {baselineScore} ({trend.trend.length}mo ago)
                       </div>
                     </div>
                   </div>
@@ -523,8 +628,14 @@ export default function VendorMonitoring() {
         <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
           <div className="flex items-center justify-between">
             <div>
-              <h3 className="text-sm font-semibold text-slate-800">Monitoring Configuration</h3>
-              <p className="text-[10px] text-slate-500 mt-0.5">Per-vendor monitoring settings</p>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-800">Monitoring Configuration</h3>
+                <MockDataBadge integration="Demo monitoring settings — no scheduler runs these checks and pausing writes nowhere" />
+              </div>
+              <p className="text-[10px] text-slate-500 mt-0.5">
+                {monitoringConfigs.length} illustrative vendors defined in this page. The Last/Next
+                Check columns are offsets from page load, not recorded check times.
+              </p>
             </div>
             <button
               type="button"
@@ -616,14 +727,23 @@ export default function VendorMonitoring() {
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
           <div className="flex items-center justify-between">
+            {/* The "Assigned To" column names people. Invented names in an
+              * incident register read as an attributed audit trail, so the
+              * disclosure has to say so in words, not just show a badge. */}
             <div>
-              <h3 className="text-sm font-semibold text-slate-800">Incident Log</h3>
-              <p className="text-[10px] text-slate-500 mt-0.5">Historical vendor incidents and resolutions</p>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-800">Incident Log</h3>
+                <MockDataBadge integration="Connect an incident / ITSM feed — no vendor incident record is read in this build" />
+              </div>
+              <p className="text-[10px] text-slate-500 mt-0.5">
+                {MOCK_INCIDENTS.length} illustrative incidents defined in this page. The assignee
+                names are placeholders, not people in your organisation.
+              </p>
             </div>
             <div className="flex items-center gap-2 text-xs text-slate-500">
               <span>{MOCK_INCIDENTS.filter(i => i.status !== 'resolved').length} open</span>
               <span>/</span>
-              <span>{MOCK_INCIDENTS.length} total</span>
+              <span>{MOCK_INCIDENTS.length} demo total</span>
             </div>
           </div>
         </div>

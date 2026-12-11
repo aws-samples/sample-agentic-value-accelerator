@@ -18,7 +18,7 @@ COPY app_src/requirements/requirements_strands.txt ./requirements/
 
 RUN pip install --no-cache-dir -r requirements/requirements.txt && \
     pip install --no-cache-dir -r requirements/requirements_agentcore.txt && \
-    pip install --no-cache-dir aws-opentelemetry-distro>=0.10.1
+    pip install --no-cache-dir 'aws-opentelemetry-distro>=0.18.0'
 
 RUN if [ "$FRAMEWORK" = "strands" ]; then \
         pip install --no-cache-dir -r requirements/requirements_strands.txt; \

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AgentCore Test Chat</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="header">
+        <div>
+          <h1>Order Management Agent</h1>
+          <p>AgentCore Security and Observability Demo</p>
+        </div>
+        <div class="auth-section">
+          <div id="user-info" style="display: none; margin-right: 10px;"></div>
+          <!-- Always visible: the real gate is server-side (authorization_policy.py);
+               the admin page itself shows a clear "not an Admin" message rather than
+               hiding the link based on a client-side guess at the signed-in role. -->
+          <a href="admin.html" class="auth-link">Access Admin</a>
+          <button id="signin" onclick="signIn()" style="display: none;">
+            Sign in
+          </button>
+          <button id="signout" onclick="signOut()" style="display: none;">
+            Sign out
+          </button>
+        </div>
+      </header>
+      <div class="status" id="status">Disconnected</div>
+      
+      <!-- Login prompt message (shown when not logged in) -->
+      <div class="login-prompt" id="login-prompt" style="display: none;">
+        <p>Please sign in to continue.</p>
+      </div>
+      
+      <div class="workspace">
+        <div class="chat-col">
+          <section class="chat" id="chat"></section>
+
+          <form class="composer" id="composer">
+            <input
+              id="prompt"
+              name="prompt"
+              type="text"
+              placeholder="Ask something..."
+              autocomplete="off"
+              required
+            />
+            <button type="submit">Send</button>
+          </form>
+        </div>
+
+        <!-- Audit Trail: live server-side proof of who -> tool -> decision -> trace -->
+        <aside class="audit-panel" id="audit-panel">
+          <div class="audit-header">
+            <div>
+              <h2>Audit Trail</h2>
+              <p class="audit-sub">who · tool · decision · trace</p>
+            </div>
+            <button type="button" id="audit-refresh" class="audit-refresh" title="Refresh now">&#x21bb;</button>
+          </div>
+          <div class="audit-status" id="audit-status">loading…</div>
+          <div class="audit-empty" id="audit-empty" style="display:none;">
+            No activity yet. Send a request to see the trail.
+          </div>
+          <div class="audit-list" id="audit-list"></div>
+        </aside>
+      </div>
+
+    </main>
+    <!-- Authentication uses Amazon Cognito Hosted UI (OIDC auth-code + PKCE).
+         No auth SDK is loaded: auth.js implements PKCE with fetch + crypto.subtle. -->
+    <!-- Load markdown parsing libraries -->
+    <script src="https://cdn.jsdelivr.net/npm/marked@11.0.0/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.0.0/dist/purify.min.js"></script>
+    <!-- Load generated configuration before other scripts -->
+    <script src="config.generated.js"></script>
+    <script src="configAccessor.js"></script>
+    <script src="config.js"></script>
+    <script src="authConfig.js"></script>
+    <script src="auth.js"></script>
+    <script src="app.js"></script>
+    <script src="audit.js"></script>
+  </body>
+</html>

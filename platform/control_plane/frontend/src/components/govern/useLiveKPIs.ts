@@ -36,6 +36,7 @@ import {
   type AwsGovernanceResourceTagsResponse,
 } from '../../api/client';
 import { useDataSources } from './DataSourceContext';
+import { COMMAND_CENTER_COST_MONTHS, deriveCostWindowDays } from './useAwsCost';
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -68,9 +69,15 @@ export interface LiveKPIs {
   guardrailsWithMetrics: number;
 
   // Invocation Safety
-  guardrailBlocked: number;
+  //
+  // Both nullable, and they start null rather than 0. They are derived from
+  // `stopReason`, which lives inside the invocation record's output body and is absent
+  // from every record when Bedrock invocation logging has text data delivery off — so
+  // the API itself returns null for them. A 0 default would re-manufacture downstream
+  // exactly the clean-safety-record claim the API stopped making.
+  guardrailBlocked: number | null;
   invocationWindowDays: number;
-  invocationInterventionPct: number;
+  invocationInterventionPct: number | null;
 
   // Cost
   totalCost: number;
@@ -82,18 +89,29 @@ export interface LiveKPIs {
   /**
    * Trailing window the CloudWatch invocation count covers, in days.
    *
-   * Load-bearing: `totalCost` comes from governCostApi.byModel(12) - TWELVE MONTHS -
-   * while `totalInvocations` comes from governModelsApi.runtimeMetrics(7) - SEVEN DAYS.
-   * Dividing one by the other without normalising overstated cost per invocation by
-   * roughly the ratio of the windows. Any consumer combining the two must reduce both
-   * to a daily rate first.
+   * Load-bearing, and still load-bearing after the cost window was standardised:
+   * `totalCost` comes from governCostApi.byModel(COMMAND_CENTER_COST_MONTHS) - THREE
+   * CALENDAR MONTHS, reported exactly as `costWindowDays` - while `totalInvocations`
+   * comes from governModelsApi.runtimeMetrics(7) - SEVEN DAYS. Aligning the cost window
+   * across the page did NOT align it with this one, so dividing one by the other still
+   * overstates cost per invocation by roughly the ratio of the windows. Any consumer
+   * combining the two must reduce both to a daily rate first (AIQualityMonitor's
+   * `costPerInvocationDaily` and metrics/useLiveMetrics' finops.cost-per-task both do)
+   * and must say which two windows it used.
    */
   runtimeWindowDays: number;
-  fleetErrorRatePct: number;
+  //: null when NO error series answered in any region. Not zero: measured in us-east-1,
+  //: InvocationClientErrors / InvocationServerErrors / InvocationThrottles are absent
+  //: from the AWS/Bedrock namespace entirely, so a 0% fleet error rate was never a
+  //: measurement. Every consumer must check this before a `> 2` comparison, because
+  //: `null > 2` is false and silently takes the healthy branch.
+  fleetErrorRatePct: number | null;
   avgLatencyMs: number;
 
   // Shadow AI
-  unrecognizedCallers: number;
+  /** NULL = no classification was performed. The backend publishes null because no
+   *  recognition logic exists on either side; 0 would assert every caller is known. */
+  unrecognizedCallers: number | null;
   totalAiCallers: number;
 }
 
@@ -149,10 +167,10 @@ const DEFAULT_KPIS: LiveKPIs = {
   interventionRatePct: 0,
   guardrailsWithMetrics: 0,
 
-  // Invocation Safety
-  guardrailBlocked: 0,
+  // Invocation Safety — null, not 0. See the interface for why.
+  guardrailBlocked: null,
   invocationWindowDays: 7,
-  invocationInterventionPct: 0,
+  invocationInterventionPct: null,
 
   // Cost
   totalCost: 0,
@@ -166,7 +184,7 @@ const DEFAULT_KPIS: LiveKPIs = {
   avgLatencyMs: 0,
 
   // Shadow AI
-  unrecognizedCallers: 0,
+  unrecognizedCallers: null,
   totalAiCallers: 0,
 };
 
@@ -205,7 +223,10 @@ export function useLiveKPIs(pollIntervalMs = 60_000): LiveKPIsResult {
         governSecurityApi.posture(),
         governGuardrailsApi.telemetry(30),
         governInvocationSafetyApi.telemetry(7),
-        governCostApi.byModel(12),
+        // Was byModel(12), against GovernanceCommandCenter's byModel(3) and
+        // useLiveMetrics' byModel(12) — three windows feeding one page. Standardised on
+        // the page's shared window; see COMMAND_CENTER_COST_MONTHS for why it is 3.
+        governCostApi.byModel(COMMAND_CENTER_COST_MONTHS),
         governModelsApi.runtimeMetrics(7),
         governTrailApi.aiCallers(168),
         governResourceTagsApi.coverage(),
@@ -364,12 +385,14 @@ export function useLiveKPIs(pollIntervalMs = 60_000): LiveKPIsResult {
     // Cost
     if (cost?.live) {
       result.totalCost = cost.total;
-      // Compute window days from period_start/period_end if available
-      if (cost.period_start && cost.period_end) {
-        const start = new Date(cost.period_start);
-        const end = new Date(cost.period_end);
-        result.costWindowDays = Math.ceil((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24));
-      }
+      // Same derivation as every other cost consumer, via the shared helper, so the span
+      // used to label and to normalise this total cannot drift from the span the response
+      // actually covers. When the period is unparseable the DEFAULT_KPIS value stands and
+      // is not a measured window — consumers that turn cost into a rate must gate on
+      // `liveFlags.cost` (they do) and state the window they used (see the source string
+      // in metrics/useLiveMetrics.ts).
+      const derived = deriveCostWindowDays(cost.period_start, cost.period_end);
+      if (derived !== null) result.costWindowDays = derived;
       result.costByModel = cost.by_model.map(m => ({
         model: m.model,
         amount: m.amount,

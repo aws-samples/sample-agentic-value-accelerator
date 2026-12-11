@@ -1,13 +1,20 @@
-"""Tests for the ENVIRONMENT gate on the development auth bypass.
+"""Tests for the two doors on the development auth bypass.
 
 `get_current_user_dev` ignores the credential it is handed and returns an admin
 unconditionally, so `USE_DEV_AUTH` is not a convenience flag - it is the whole
-authentication decision. It defaults to True, which means the failure mode is not
-"someone switched auth off" but "nobody switched it on", and a working bypass is
-indistinguishable from working auth from the outside.
+authentication decision. A working bypass is indistinguishable from working auth
+from the outside, which is why this needs tests rather than review: every path
+returns the answer a reader wants to see.
 
-These tests exist because that class of defect cannot be caught by reading the
-code: every path returns the answer a reader wants to see.
+The bypass requires BOTH an explicit `USE_DEV_AUTH` (or `DEBUG`) AND a dev
+`ENVIRONMENT`. Either alone is insufficient.
+
+**`USE_DEV_AUTH`'s default changed from True to False on 2026-10-28.** The old
+default was the actual defect: the failure mode was not "someone switched auth
+off" but "nobody switched it on". Under it, an anonymous POST to
+`/govern/agent-killswitch/{id}/arm` satisfied `require_role(Role.ADMIN)` and could
+attach a real IAM Deny to a live agent's execution role. Any comment or doc still
+saying the default is True is stale - the gate below is the current statement.
 """
 
 from __future__ import annotations
@@ -56,12 +63,45 @@ def test_bypass_is_refused_outside_development(clean_env, environment):
 def test_nobody_setting_anything_in_production_is_refused(clean_env):
     """The case that actually ships.
 
-    USE_DEV_AUTH's default is True, so a deployment that never mentions the
-    variable had an unauthenticated admin API. Nothing raised, because the bypass
-    worked.
+    Previously this was defended only by the ENVIRONMENT door: USE_DEV_AUTH's
+    default was True, so a deployment that never mentioned the variable relied
+    entirely on someone having set ENVIRONMENT correctly. Now both doors are shut.
     """
     settings = Settings(ENVIRONMENT="production")
     assert settings.USE_DEV_AUTH is False
+
+
+def test_a_deployment_that_configures_NOTHING_fails_closed(clean_env):
+    """THE GATE. No ENVIRONMENT, no USE_DEV_AUTH, no DEBUG - the forgotten deployment.
+
+    This is the case the old default got wrong, and it is the one no reader catches,
+    because `ENVIRONMENT` defaults to "development" and so the ENVIRONMENT door is
+    WIDE OPEN here. The only thing standing between a fresh deployment and an
+    unauthenticated admin API is USE_DEV_AUTH's default.
+
+    Mutate `USE_DEV_AUTH: bool = Field(default=False)` back to `default=True` in
+    core/config.py and this test must go red. If it does not, the gate is decoration:
+    every other case in this file passes under either default.
+    """
+    settings = Settings()
+    assert settings.ENVIRONMENT == "development", (
+        "precondition: the ENVIRONMENT door is open by default, which is exactly why "
+        "the USE_DEV_AUTH default has to carry the weight"
+    )
+    assert settings.USE_DEV_AUTH is False, (
+        "a deployment that configures nothing must NOT bypass authentication"
+    )
+
+
+def test_an_explicit_opt_in_still_works(clean_env):
+    """Positive control.
+
+    Without this, flipping the default to False and then breaking the bypass
+    entirely would still pass the gate above - and local development, demo-check.sh
+    and the dev stamp all depend on the bypass being reachable when asked for.
+    """
+    settings = Settings(USE_DEV_AUTH=True)
+    assert settings.USE_DEV_AUTH is True
 
 
 def test_debug_alone_does_not_bypass_auth_in_production(clean_env):
@@ -115,3 +155,73 @@ def test_auth_module_reads_only_the_resolved_flag():
     code = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
     assert "settings.DEBUG" not in code
     assert "settings.USE_DEV_AUTH" in code
+
+
+# ---------------------------------------------------------------------------
+# The behavioural half. The settings gate above proves the FLAG is closed; these
+# prove the REQUEST PATH acts on it. They are separate on purpose: the flag being
+# False means nothing if _extract_role reaches its dev branch anyway, and the two
+# failures look identical from outside.
+# ---------------------------------------------------------------------------
+
+
+class _FakeRequest:
+    """Minimal stand-in for starlette's Request - rbac only reads `.headers`."""
+
+    def __init__(self, headers: dict | None = None):
+        self.headers = headers or {}
+
+
+def _extract(headers=None):
+    from core import rbac
+
+    return rbac._extract_role(_FakeRequest(headers))
+
+
+def test_an_anonymous_request_is_not_admin_when_the_bypass_is_off(clean_env, monkeypatch):
+    """THE VULNERABILITY, asserted directly.
+
+    `_extract_role` substitutes a default `x-user-email` of "admin@example.com"
+    when the header is absent and returns ADMIN *before* the Authorization header
+    is examined (core/rbac.py:311-322). With the bypass off that branch must not be
+    reached, and an unauthenticated caller must be refused - not silently promoted.
+
+    Mutate `if dev_auth_allowed:` at core/rbac.py:310 to `if True:` and this must go
+    red. The settings tests above cannot catch that mutation at all.
+    """
+    from fastapi import HTTPException
+
+    from core import rbac
+
+    monkeypatch.setattr(rbac, "_is_dev_auth_allowed", lambda: False)
+    with pytest.raises(HTTPException) as exc:
+        _extract()
+    assert exc.value.status_code == 401
+
+
+def test_a_forged_user_email_header_is_not_admin_when_the_bypass_is_off(clean_env, monkeypatch):
+    """x-user-email is caller-supplied and therefore spoofable.
+
+    With the bypass off it must carry no authority whatsoever.
+    """
+    from fastapi import HTTPException
+
+    from core import rbac
+
+    monkeypatch.setattr(rbac, "_is_dev_auth_allowed", lambda: False)
+    with pytest.raises(HTTPException) as exc:
+        _extract({"x-user-email": "admin@example.com"})
+    assert exc.value.status_code == 401
+
+
+def test_the_dev_bypass_still_grants_admin_when_explicitly_enabled(clean_env, monkeypatch):
+    """Positive control for the two tests above.
+
+    Without it, rbac refusing EVERYTHING would pass them both - and local dev,
+    demo-check.sh and the dev stamp all require the bypass to work when asked for.
+    """
+    from core import rbac
+    from core.rbac import Role
+
+    monkeypatch.setattr(rbac, "_is_dev_auth_allowed", lambda: True)
+    assert _extract() is Role.ADMIN

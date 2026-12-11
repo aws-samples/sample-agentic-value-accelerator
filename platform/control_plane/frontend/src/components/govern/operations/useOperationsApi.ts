@@ -32,6 +32,7 @@ import {
   type OpsTrendsResponse,
   type CapacityQuotasResponse,
   type CapacityAlertsResponse,
+  type EucInventoryResponse,
   type IncidentCreateRequest,
   type IncidentUpdateRequest,
   type AddTimelineEventRequest,
@@ -658,6 +659,40 @@ export function useCapacityAlerts(
 }
 
 // ============================================================================
+// Agentic Endpoints (EUC) Hooks
+// ============================================================================
+
+/**
+ * Fetch the workforce agentic-tool inventory (Agentic Endpoints tab).
+ *
+ * Uses the same `useApiHook` factory as every other hook here, so `live` is true ONLY
+ * when the payload says `live: true`. That matters more here than anywhere else in this
+ * file: AVA ships no endpoint collector, so the honest first-run response is
+ * `live:false` + `records: []` + a `note` naming what to connect. A hook that inferred
+ * liveness from "the request succeeded" would put a green Live pill over an empty
+ * inventory and read as "your workforce runs no agentic tooling".
+ *
+ * @param days         Look-back window for `last_seen` (backend clamps 1-365).
+ * @param knownDevices Managed-device total from the customer's MDM. 0 (the default) means
+ *                     no denominator is available, and `coverage.endpoints.pct` comes back
+ *                     null so the UI can say "no denominator" instead of inventing 100%.
+ */
+export function useEucInventory(
+  days = 30,
+  knownDevices = 0,
+  refreshInterval?: number
+): UseApiResult<EucInventoryResponse> {
+  const fetcher = useCallback(
+    () => governOperationsApi.eucInventory(days, knownDevices),
+    [days, knownDevices]
+  );
+  return useApiHook(fetcher, [days, knownDevices], {
+    dataSourceId: 'ops-euc-inventory',
+    refreshInterval,
+  });
+}
+
+// ============================================================================
 // Composite Hooks (fetch multiple related datasets)
 // ============================================================================
 
@@ -734,6 +769,19 @@ export type {
   OpsTrendsResponse,
   CapacityQuotasResponse,
   CapacityAlertsResponse,
+  // Agentic Endpoints (EUC) types
+  EucInventoryResponse,
+  EucAgentRecord,
+  EucAgentCapability,
+  EucEndpoint,
+  EucCoverage,
+  EucCapability,
+  SdlcProvenance,
+  CollectorSource,
+  IdentityConfidence,
+  PermissionState,
+  SanctionState,
+  CoverageRatio,
   // Request types
   IncidentCreateRequest,
   IncidentUpdateRequest,
@@ -781,5 +829,6 @@ export default {
   useOpsTrends,
   useCapacityQuotas,
   useCapacityAlerts,
+  useEucInventory,
   useOpsOverview,
 };

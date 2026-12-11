@@ -9,8 +9,22 @@ bedrock-agentcore>=0.1.0
 # Strands Agents SDK (for Strands-based agents, with OTEL support)
 strands-agents[otel]>=0.1.0
 
-# Observability (recommended for AgentCore)
-aws-opentelemetry-distro>=0.2.0
+# Observability — REQUIRED for AgentCore, not merely recommended.
+#
+# The >=0.18.0 floor is load-bearing, not cosmetic. Per the AgentCore
+# observability docs, ADOT versions below 0.18.0 "ignore the span destination
+# configuration and deliver spans to the shared aws/spans log group". Below
+# 0.18.0 both UNIFIED_TRACES_DESTINATION_ENABLED and
+# OTEL_EXPORTER_OTLP_TRACES_HEADERS are silently ignored — the agent appears
+# instrumented, the deploy succeeds, and spans quietly land somewhere other
+# than where the template asked for them. The previous floor here was >=0.2.0.
+#
+# boto3 is the other dependency the doc requires. It is NOT duplicated here on
+# purpose: requirements.txt already pins `boto3>=1.35.74` (constrained for
+# langchain-aws 0.2.10 compatibility) and both AgentCore Dockerfiles install
+# requirements.txt before this file. Re-declaring it unpinned here would let
+# the resolver pick a boto3 the base pin was written to avoid.
+aws-opentelemetry-distro>=0.18.0
 
 # Pin starlette to 0.x — starlette 1.0.0 has breaking changes that prevent
 # the bedrock-agentcore runtime from starting in AgentCore

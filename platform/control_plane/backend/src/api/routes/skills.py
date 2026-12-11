@@ -26,10 +26,10 @@ import os
 from typing import Any, Dict, List, Optional
 
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends as RBACDepends, Header, HTTPException
+from fastapi import APIRouter, Depends as RBACDepends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from core.rbac import Role, require_role
+from core.rbac import Role, audit_actor, require_role
 from services import agent_registry_client as reg
 from services import approval_policy_engine as policy
 
@@ -102,8 +102,12 @@ def _to_ui(record: Dict[str, Any]) -> Dict[str, Any]:
 # ─── Routes ─────────────────────────────────────────────────────────────
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/curated")
-async def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
+def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
     """Return the hand-curated list of skills.
 
     Backed by data/skills_curated.json — six canonical entries covering
@@ -115,7 +119,7 @@ async def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
     if not os.path.exists(path):
         return {"skills": [], "warning": f"skills_curated.json not found at {path}"}
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception as e:
         logger.error(f"failed to read skills_curated.json: {e}")
@@ -123,7 +127,7 @@ async def list_curated(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/list")
-async def list_skills(_=RBACDepends(require_role(Role.VIEWER))):
+def list_skills(_=RBACDepends(require_role(Role.VIEWER))):
     """Registered Skills — records tagged Kind=skill in the AVA registry."""
     if not reg._registry_id():
         return {
@@ -139,7 +143,7 @@ async def list_skills(_=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.get("/{skill_id}")
-async def get_skill(skill_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_skill(skill_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     try:
         rec = reg.get_record(skill_id)
         return _to_ui(rec)
@@ -151,8 +155,9 @@ async def get_skill(skill_id: str, _=RBACDepends(require_role(Role.VIEWER))):
 
 
 @router.post("", status_code=201)
-async def register_skill(
+def register_skill(
     req: SkillCreate,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=RBACDepends(require_role(Role.VIEWER)),
 ):
@@ -168,7 +173,12 @@ async def register_skill(
             status_code=403,
             detail=f"Approval Policy denies Skill registration for '{req.name.strip()}': {verdict.reason or 'no reason given'}",
         )
-    final_status = "APPROVED" if verdict.mode == policy.MODE_AUTO_APPROVE else "PENDING_APPROVAL"
+    # ONE DERIVATION for both statuses -- see `statuses_for_mode` in
+    # agent_registry_client.py for why. This line and the queue row's status used to be
+    # keyed on DIFFERENT constants with OPPOSITE fallbacks, so an unrecognised mode landed
+    # the record strict and the row permissive: stuck pending, beside a row asserting it
+    # was approved.
+    final_status, _row_status = reg.statuses_for_mode(verdict.mode)
 
     # AWS `agentSkillsDefinition.data` schema (v0.1.0) allows only:
     #   {_meta?, repository?, websiteUrl?, packages?}
@@ -209,11 +219,20 @@ async def register_skill(
         logger.exception("create Skill record unhandled")
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
-    if verdict.mode == policy.MODE_REQUIRE_APPROVAL:
+    # AUDIT-ONLY ROW ON AUTO-APPROVE, added 2026-11-16. This read
+    # `if verdict.mode == policy.MODE_REQUIRE_APPROVAL:`, so an AUTO-APPROVED registration
+    # left NO queue row at all -- invisible in the Approval Queue and absent from the audit
+    # trail. `deployments.py` was the only one of seven that already wrote one, which is
+    # why the helper's `initial_status='approved'` branch existed and was unreachable here.
+    # An audit trail that omits the decisions nobody reviewed is the wrong half to omit.
+    # `enqueue_approval` is best-effort and returns None without a table, so this cannot
+    # fail a registration.
+    if verdict.mode != policy.MODE_DENY:
         reg.enqueue_approval(
+            initial_status=_row_status,
             record=record,
             kind="skill",
-            requested_by=x_user_email or "unknown",
+            requested_by=audit_actor(request, x_user_email),
             justification=f"Register Skill '{req.name.strip()}' ({req.kind})",
             verdict=verdict,
         )
@@ -221,7 +240,7 @@ async def register_skill(
 
 
 @router.delete("/{skill_id}", status_code=204)
-async def delete_skill(skill_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def delete_skill(skill_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
     """Soft-delete (DEPRECATED) — keeps the audit trail."""
     try:
         reg.deprecate(skill_id, reason="Deprecated via AVA Registry → Skills page")

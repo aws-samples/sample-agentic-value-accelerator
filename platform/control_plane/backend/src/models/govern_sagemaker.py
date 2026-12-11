@@ -216,18 +216,35 @@ class SmDriftViolation(BaseModel):
 
 
 class SmDriftFeatureStat(BaseModel):
-    """Per-feature baseline vs current mean, from Model Monitor statistics.json.
+    """One feature's REAL baseline profile, and its drift against the current run
+    IF a current run's statistics exist.
 
-    baseline/current are the numerical_statistics.mean from the baseline and the
-    monitor-run statistics respectively; drift_pct is the relative change
-    (current-baseline)/baseline*100, or None when the baseline mean is zero.
-    Only features present in BOTH baseline and current are reported.
+    ── WHY `current` AND `drift_pct` ARE SO OFTEN NULL, AND WHY THAT IS NOT A BUG ───────
+    This used to report only features present in BOTH the baseline and the monitor-run
+    statistics. Measured 2026-11-16: `monitor-results/` in this account contains ONLY
+    `constraint_violations.json`. There is no `monitor-results/statistics.json` -- the
+    backend's own log says so on every read (`NoSuchKey ... monitor-results/
+    statistics.json`). So the intersection was always EMPTY, `feature_stats` came back
+    `[]` on a `live: true` response, and the 13,568 bytes of real per-feature baseline
+    statistics SageMaker actually computed were read and then discarded.
+
+    The baseline alone is worth publishing: it is a real SageMaker-computed profile over
+    300 records. So a row is now emitted for every feature in the BASELINE, and the
+    drift fields stay null when there is nothing to compare against. `drift_pct: None`
+    means NOT COMPUTED, never "no drift" -- a 0.0 there would assert a measured match
+    between a baseline and a current run that does not exist.
     """
 
     feature: str = Field(..., description="The feature name")
     baseline: Optional[float] = Field(None, description="Baseline numerical_statistics.mean")
-    current: Optional[float] = Field(None, description="Monitor-run numerical_statistics.mean")
-    drift_pct: Optional[float] = Field(None, description="(current-baseline)/baseline*100, or None when baseline==0")
+    current: Optional[float] = Field(None, description="Monitor-run numerical_statistics.mean, null when no monitor-run statistics.json exists")
+    drift_pct: Optional[float] = Field(None, description="(current-baseline)/baseline*100. Null means NOT COMPUTED, never 'no drift'")
+    #: The rest of the real baseline profile, so the row stands on its own when there is
+    #: no current run to diff against. All from `numerical_statistics` in statistics.json.
+    baseline_std_dev: Optional[float] = Field(None, description="Baseline numerical_statistics.std_dev")
+    baseline_min: Optional[float] = Field(None, description="Baseline numerical_statistics.min")
+    baseline_max: Optional[float] = Field(None, description="Baseline numerical_statistics.max")
+    inferred_type: Optional[str] = Field(None, description="SageMaker's inferred_type for the feature")
 
 
 class ModelMonitorResponse(BaseModel):
@@ -253,6 +270,113 @@ class ModelMonitorResponse(BaseModel):
     feature_stats: List[SmDriftFeatureStat] = Field(default_factory=list)
     last_run_status: Optional[str] = Field(None, description="Analyzer ProcessingJobStatus")
     last_run: Optional[str] = Field(None, description="ISO8601 ProcessingEndTime, when available")
+    #: `dataset.item_count` from the baseline statistics.json -- the number of records
+    #: SageMaker actually computed the baseline over. Publishes the DENOMINATOR of every
+    #: mean in `feature_stats`; a per-feature mean with no record count behind it is not
+    #: quotable.
+    baseline_record_count: Optional[int] = Field(None, description="Records the baseline was computed over")
+    #: False when `monitor-results/statistics.json` is absent, which is the state in this
+    #: account. Lets a consumer tell "drift was computed and is zero" from "drift was
+    #: never computed" WITHOUT having to infer it from null drift_pct values.
+    current_statistics_present: bool = Field(
+        False, description="True when a monitor-run statistics.json was readable"
+    )
+    #: WHEN EACH ARTIFACT WAS WRITTEN, added 2026-11-17, and there are TWO because they
+    #: answer different questions and can differ by months.
+    #:
+    #: `last_run` above is the analyzer JOB's `ProcessingEndTime`. That is not the age of
+    #: the evidence: a job can re-run today and re-read a baseline written in June, and
+    #: the job's end time would then look like the vintage of numbers far older. Until
+    #: these fields existed the artifacts had NO age on the wire at all -- the service
+    #: read each object's body and discarded the `LastModified` that `get_object` returns
+    #: in the same response, so this costs no extra AWS call.
+    #:
+    #: Kept SEPARATE rather than reduced to one "age": the baseline statistics are where
+    #: every `feature_stats` mean comes from, the constraint violations are where
+    #: `violations_count` comes from. One number for both would publish one artifact's
+    #: vintage as the other's.
+    #:
+    #: `None` means the object was not readable, NEVER that it is current.
+    baseline_written_at: Optional[str] = Field(
+        None,
+        description=(
+            "ISO8601 S3 LastModified of baseline statistics.json -- the denominator-bearing "
+            "artifact behind every feature mean. None when unreadable, never 'now'."
+        ),
+    )
+    violations_written_at: Optional[str] = Field(
+        None,
+        description=(
+            "ISO8601 S3 LastModified of monitor-results constraint_violations.json -- the "
+            "artifact behind violations_count. None when unreadable, never 'now'."
+        ),
+    )
+    #: ALWAYS SET on a live response. See `DATASET_CAVEAT` in the service: the statistics
+    #: are real SageMaker output over a SYNTHETIC dataset, and those are two different
+    #: claims. Same device as `govern_model_attribution_service.DATASET_CAVEAT`, for the
+    #: same reason and on the same features.
+    dataset_caveat: Optional[str] = Field(None, description="Synthetic-dataset caveat; render it beside the numbers")
     live: bool
     source: str
     note: Optional[str] = None
+
+
+class FeatureAttribution(BaseModel):
+    """One feature's exact Shapley value for one explained instance."""
+
+    feature: str
+    shap_value: float = Field(
+        description=(
+            "The EXACT Shapley value, not a sampled estimate. Signed: positive pushes the "
+            "prediction up relative to the baseline. Meaningless without `baseline_value` "
+            "-- phi is defined relative to a reference point."
+        )
+    )
+    value: float = Field(description="The instance's value for this feature.")
+    baseline_value: float = Field(description="The reference value it was contrasted with.")
+
+
+class FeatureAttributionResponse(BaseModel):
+    """Exact Shapley attributions from real endpoint invocations.
+
+    AWS'S DOCUMENTED REPLACEMENT FOR CLARIFY, which refuses new customers -- see
+    `services/govern_model_attribution_service.py` for the ValidationException and the
+    `clarify-availability-change` citation. Computed exactly rather than by the `shap`
+    library's sampling, because four features is 16 coalitions.
+    """
+
+    instance: List[float] = Field(default_factory=list)
+    attributions: List[FeatureAttribution] = Field(default_factory=list)
+    baseline: List[float] = Field(
+        default_factory=list,
+        description=(
+            "The reference point. A MODELLING CHOICE, not a measurement, and it changes "
+            "every attribution -- returned rather than left implicit."
+        ),
+    )
+    baseline_prediction: Optional[float] = None
+    instance_prediction: Optional[float] = None
+    efficiency_gap: Optional[float] = Field(
+        default=None,
+        description=(
+            "|sum(shap) - (f(x) - f(baseline))|. The Shapley efficiency axiom requires "
+            "this to be zero, and it is zero to within the FLOATING-POINT ACCUMULATION "
+            "FLOOR -- measured 0.0 on CPython 3.12 and 1.11e-16 (one double epsilon) "
+            "through the 3.11 container, same code and inputs. COMPARE IT TO A "
+            "TOLERANCE, NEVER TO 0: an equality check would paint a correct "
+            "computation red. A gap above ~1e-9 means the computation is WRONG rather "
+            "than imprecise, because there is no sampling here to be imprecise about."
+        ),
+    )
+    endpoint_calls: int = 0
+    dataset_caveat: str = Field(
+        description=(
+            "REQUIRED, not optional. The attributions are real and the model's features "
+            "are synthetic, and those are different claims. Carried on the response so it "
+            "cannot be dropped in transit."
+        )
+    )
+    live: bool
+    source: str
+    note: Optional[str] = None
+    method: str

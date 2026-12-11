@@ -9,9 +9,9 @@ from typing import Dict
 import json
 import logging
 
-import boto3
 from botocore.exceptions import ClientError
 
+from core import aws_clients
 from core.database import get_db
 from core.auth import get_current_user
 from schemas.project import ProjectCreate, ProjectResponse
@@ -29,8 +29,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/projects", tags=["projects"])
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("/generate", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
-async def generate_project(
+def generate_project(
     project_data: ProjectCreate,
     db: Session = Depends(get_db),
     current_user: Dict = Depends(get_current_user)
@@ -86,9 +90,9 @@ async def generate_project(
             # Fetch secret key from AWS Secrets Manager
             if langfuse_server.secret_name:
                 try:
-                    sm_client = boto3.client(
+                    sm_client = aws_clients.client(
                         "secretsmanager",
-                        region_name=langfuse_server.region
+                        langfuse_server.region
                     )
                     secret_response = sm_client.get_secret_value(
                         SecretId=langfuse_server.secret_name
@@ -144,15 +148,28 @@ async def generate_project(
 
         # 7. Upload to S3
         s3_service = S3Service()
-        s3_key, presigned_url = s3_service.upload_project(
+        s3_key, presigned_url, presign_lifetime = s3_service.upload_project(
             zip_data,
             project_data.project_name
         )
 
         logger.info(f"Uploaded to S3: {s3_key}")
 
-        # 8. Calculate expiration time
-        expires_at = s3_service.get_expiration_time()
+        # 8. The URL's MEASURED expiry, not a derived one.
+        #
+        # This used to be `s3_service.get_expiration_time()`, i.e. `now + 7 days`, computed
+        # without reference to the credentials that signed the URL. S3 stops honouring a
+        # presigned URL when those credentials expire, so under a scoped role the stored
+        # expiry overstated the truth by about two orders of magnitude - and it was
+        # PERSISTED, so the record kept asserting it long after the link died.
+        #
+        # None when the signing credentials' own expiry is not measurable (the ambient
+        # path). That is deliberate: an unmeasured expiry is excluded, never defaulted, so
+        # a consumer can tell "expires then" from "expiry unknown" instead of reading a
+        # fabricated date as a measurement. `presign_lifetime.note` carries the sentence.
+        expires_at = presign_lifetime.expires_at
+        if presign_lifetime.note:
+            logger.info("Presigned URL for %s: %s", s3_key, presign_lifetime.note)
 
         # 9. Save to database
         project = Project(
@@ -209,7 +226,7 @@ async def generate_project(
 
 
 @router.get("/{project_name}", response_model=ProjectResponse)
-async def get_project(
+def get_project(
     project_name: str,
     db: Session = Depends(get_db),
     current_user: Dict = Depends(get_current_user)

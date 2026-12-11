@@ -38,7 +38,15 @@ class ModelInvocationRollup(BaseModel):
 
     model_id: str = Field(..., description="Short model id (region + provider prefixes stripped)")
     calls: int = 0
-    guardrail_intervened: int = 0
+    guardrail_intervened: Optional[int] = Field(
+        default=None,
+        description=(
+            "Calls whose stopReason was guardrail_intervened. None means UNMEASURED: "
+            "stopReason lives inside `output.outputBodyJson`, so it is absent from every "
+            "record when Bedrock invocation logging has text data delivery switched off. "
+            "0 is a MEASURED zero (the model was called and no guardrail fired)."
+        ),
+    )
 
 
 class DailyPoint(BaseModel):
@@ -46,7 +54,13 @@ class DailyPoint(BaseModel):
 
     date: str = Field(..., description="YYYY-MM-DD (UTC)")
     calls: int = 0
-    guardrail_intervened: int = 0
+    guardrail_intervened: Optional[int] = Field(
+        default=None,
+        description=(
+            "None means UNMEASURED for this day - see ModelInvocationRollup. A day with "
+            "traffic and no interventions is 0, and the two must not render alike."
+        ),
+    )
 
 
 class InvocationRecord(BaseModel):
@@ -67,7 +81,15 @@ class InvocationRecord(BaseModel):
     stop_reason: Optional[str] = None
     input_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
-    guardrail_intervened: bool = Field(False, description="True when stopReason == guardrail_intervened")
+    guardrail_intervened: Optional[bool] = Field(
+        default=None,
+        description=(
+            "True when stopReason == guardrail_intervened. None means UNMEASURED: "
+            "stopReason is carried inside `output.outputBodyJson`, so it is absent from "
+            "every record when invocation logging has text data delivery off. False is a "
+            "MEASURED negative - this call ran and no guardrail stopped it."
+        ),
+    )
     guardrail_action: Optional[str] = Field(default=None, description="Guardrail signal derived from stopReason metadata")
 
 
@@ -97,14 +119,71 @@ class InvocationSafetyResponse(BaseModel):
 
     window_days: int = 7
     total_calls: int = Field(0, description="All logged invocations (incl. embeddings / non-generation calls)")
-    completion_calls: int = Field(0, description="Generation calls that produced a stopReason (the intervention denominator)")
-    guardrail_intervened: int = Field(0, description="Completions whose stopReason was guardrail_intervened")
-    intervention_rate_pct: float = Field(0.0, description="guardrail_intervened / completion_calls * 100")
+    completion_calls: Optional[int] = Field(
+        default=None,
+        description=(
+            "Generation calls that produced a stopReason - the intervention DENOMINATOR. "
+            "None means UNMEASURED, which is what a log group with content delivery off "
+            "produces: every record is still delivered, but none carries a stopReason, so "
+            "completions cannot be separated from embedding/other calls."
+        ),
+    )
+    guardrail_intervened: Optional[int] = Field(
+        default=None,
+        description=(
+            "Completions whose stopReason was guardrail_intervened. None means UNMEASURED. "
+            "This field previously defaulted to 0, so a window in which interventions were "
+            "invisible published the same value as a window in which none occurred - and "
+            "it did so with live=True, because `total_calls` is read from the top-level "
+            "token counts and keeps answering after the content bodies stop being logged."
+        ),
+    )
+    intervention_rate_pct: Optional[float] = Field(
+        default=None,
+        description=(
+            "guardrail_intervened / completion_calls * 100. None when either side is "
+            "UNMEASURED - never 0.0, which asserted a clean safety record out of an "
+            "absent field."
+        ),
+    )
+    content_bodies_logged: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether Bedrock invocation logging delivers prompt/completion bodies "
+            "(`textDataDeliveryEnabled`). False is the measured reason the stopReason-"
+            "derived fields above are None. None means the logging configuration itself "
+            "could not be read."
+        ),
+    )
     stop_reasons: List[StopReasonCount] = Field(default_factory=list)
     by_model: List[ModelInvocationRollup] = Field(default_factory=list)
     trend: List[DailyPoint] = Field(default_factory=list)
-    input_tokens: int = 0
-    output_tokens: int = 0
+    input_tokens: Optional[int] = Field(
+        default=None,
+        description=(
+            "Summed input tokens over the window. None means UNMEASURED: Logs Insights "
+            "omits the `sum()` column entirely when no record in the window carried "
+            "`input.inputTokenCount`. 0 is a MEASURED zero and must render as 0 - a "
+            "window of guardrail-blocked calls genuinely consumes no tokens."
+        ),
+    )
+    output_tokens: Optional[int] = Field(
+        default=None,
+        description=(
+            "Summed output tokens over the window. None means UNMEASURED - most often an "
+            "embedding-only log group, since embeddings emit no `output.outputTokenCount` "
+            "at all. 0 is a MEASURED zero. The two were previously indistinguishable."
+        ),
+    )
+    tokens_measured_regions: Optional[int] = Field(
+        default=None,
+        description=(
+            "Governed regions that reported a token sum, when this response is a "
+            "multi-region merge. Read beside `regions.measured`: fewer here means the "
+            "token totals are a FLOOR over the regions that answered. None for a "
+            "single-region (unmerged) response."
+        ),
+    )
     log_group: Optional[str] = Field(default=None, description="The invocation log group queried")
     logging_enabled: bool = Field(False, description="True when Bedrock model-invocation logging is configured")
     live: bool

@@ -36,8 +36,12 @@ def _svc() -> GovernComputeOptimizerService:
     return _svcs[region]
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/summary", response_model=ComputeOptimizerSummaryResponse)
-async def get_compute_optimizer_summary(_=Depends(require_role(Role.VIEWER))):
+def get_compute_optimizer_summary(_=Depends(require_role(Role.VIEWER))):
     """Live Compute Optimizer right-sizing summary: over/under-provisioned + idle counts,
     per-resource-type breakdown, and estimated monthly/annual savings opportunity.
     Honest-degrades when Compute Optimizer is not enrolled (status != Active) or not permitted."""

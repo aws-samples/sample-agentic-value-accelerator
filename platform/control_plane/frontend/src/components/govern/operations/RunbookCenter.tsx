@@ -1,30 +1,49 @@
 /**
  * RunbookCenter - Operational Runbook Management and Execution System
  *
- * Provides:
- * - KPI dashboard for runbook metrics
- * - Runbook library with grid/list views
- * - Step-by-step runbook detail view with flowchart
- * - Real-time execution tracking with approval gates
- * - Execution history with filtering
- * - Create/Edit runbook builder
+ * Two clearly separated halves, and the separation is the point:
  *
- * Pre-built runbooks cover: Incident Response, Scaling, Recovery,
- * Maintenance, Diagnostics, and Security operations.
+ * 1. MEASURED (Systems Manager, read-only). The KPI row and the Fleet Manager section are
+ *    built from three live SSM reads on already-granted IAM: `list_documents` (the document /
+ *    runbook catalog), `list_commands` (Run Command history) and
+ *    `describe_instance_information` (the managed-instance fleet). Nothing here is derived or
+ *    invented, and every tile that has no measurement renders an em-dash in muted slate
+ *    rather than a 0.
+ *
+ * 2. ILLUSTRATIVE (the authored step-based library, its flowchart, the execution tracker and
+ *    the execution-history view). AVA stores no authored runbooks and cannot execute one:
+ *    there is no SendCommand / StartAutomationExecution route. (That absence used to be
+ *    attributed here to a no-op `useRunbookMutations` hook; the hook was deleted on
+ *    2026-10-26 because it had no callers, and an uncalled hook never informed anyone. The
+ *    absence is enforced where it is visible instead: the per-document Run control is
+ *    disabled with that reason as its title, and four MockDataBadges below state it.)
+ *    These blocks are badged Demo individually, their fabricated success rates
+ *    are rendered in neutral slate rather than success green, and the tracker states in
+ *    writing that advancing a step performs no AWS call.
+ *
+ * THE DISTINCTION THIS PAGE EXISTS TO MAKE: a document in the SSM catalog proves a procedure
+ * EXISTS. Only a row in Run Command history proves it has been EXECUTED. A document with no
+ * command record is NOT a tested procedure, so it reads "Never executed" in muted slate -
+ * never a green zero, and never an alarm either (an unused document is unremarkable).
  */
 
 import { useState, useMemo } from 'react';
 import { Icon, type IconName } from '../icons';
 import StatCard from '../StatCard';
-import { MockDataBadge, LiveDataBadge } from '../DataSourceIndicator';
+import { MockDataBadge, LiveDataBadge, PendingDataBadge } from '../DataSourceIndicator';
+// D8. The owner predicate lives in its own module so it is testable without pulling React
+// and recharts into a vitest run that has no jsdom.
+import { isAwsOwnedSsmDoc } from './ssmDocOwner';
 import {
   useRunbooks,
   useRunbookExecutions,
   useManagedInstances,
-  useCommandHistory,
   type SsmManagedInstance,
   type SsmRunbookDoc,
   type SsmCommandRecord,
+  type UseRunbooksResult,
+  type UseManagedInstancesResult,
+  type UseRunbookExecutionsResult,
 } from './useOpsLiveData';
 
 // ─────────────────────────── Types ───────────────────────────
@@ -90,7 +109,16 @@ interface ExecutionRecord {
   linkedIncident?: string;
 }
 
-// ─────────────────────────── Mock Data ───────────────────────────
+// ──────────────── Illustrative authored library (NOT measured) ────────────────
+//
+// Everything from here to EXECUTION_HISTORY is authored demo content. AVA has no runbook
+// store, so `successRate`, `totalRuns`, `avgDuration` and `lastRun` below are invented
+// numbers and are deliberately NOT colour-coded as outcomes anywhere they are rendered - a
+// fabricated 94% in emerald green reads as a measured reliability record. They stay slate.
+//
+// Do not "wire" these arrays to an endpoint: the measured runbook data is the SSM catalog and
+// Run Command history, rendered by <SsmFleetSection />, and it has an entirely different
+// shape (a document name, not a step list).
 
 const RUNBOOK_STEPS: Record<string, RunbookStep[]> = {
   'high-latency': [
@@ -539,6 +567,143 @@ function formatDateTime(iso: string): string {
   return d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+/** Skeleton for a KPI tile. Bounded: it is only rendered while a read is in flight. */
+function KpiSkeleton() {
+  return (
+    <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 animate-pulse">
+      <div className="h-3 w-16 bg-slate-200 rounded mb-2" />
+      <div className="h-6 w-12 bg-slate-200 rounded" />
+    </div>
+  );
+}
+
+// ──────────── Measured Systems Manager execution record ────────────
+
+/** Trailing window used for every Run Command read on this page. */
+const RUNBOOK_HISTORY_DAYS = 7;
+
+/** Em-dash for a value nothing measured. Never substitute 0 for this. */
+const UNMEASURED = '—';
+
+/**
+ * What Run Command history establishes about ONE Systems Manager document.
+ *
+ * `list_documents` proves a procedure EXISTS; only `list_commands` proves it has been
+ * EXECUTED. Keeping the execution record in its own structure keeps the two claims from
+ * quietly merging: a document missing from this index has no command record in the window,
+ * which is not the same as a document that ran and failed.
+ */
+interface DocExecutionRecord {
+  /** Commands issued against this document inside the window. */
+  count: number;
+  /** Commands that reached the terminal Success status. */
+  successCount: number;
+  /** Commands that reached a terminal non-Success status (Failed, TimedOut, Cancelled, ...). */
+  failureCount: number;
+  /** Newest `requested_at` seen, or null when every row for this document omitted it. */
+  lastRequestedAt: string | null;
+  /** Status of that newest command, so the last attempt is readable at a glance. */
+  lastStatus: string | null;
+}
+
+/**
+ * SSM statuses that carry no countable outcome.
+ *
+ * Two kinds, both excluded from BOTH the success and failure tallies. In-flight statuses have
+ * not resolved yet, so counting one as a failure would move a success rate for a reason that
+ * has not happened. 'unknown' is what the backend substitutes when ListCommands omits Status
+ * (`govern_operations_service.py:3057`) - an absent status is not a failed command, and
+ * treating it as one would manufacture failures out of a gap in the API response.
+ */
+const NO_OUTCOME_COMMAND_STATUSES = new Set([
+  'pending',
+  'inprogress',
+  'cancelling',
+  'delayed',
+  'unknown',
+]);
+
+/** A status that resolved one way or the other, so it belongs in a success rate. */
+function hasCountableOutcome(status: string): boolean {
+  return status.length > 0 && !NO_OUTCOME_COMMAND_STATUSES.has(status);
+}
+
+/**
+ * Index Run Command history by document name.
+ *
+ * Rows with an empty `document_name` are skipped: they cannot be attributed to a document, and
+ * bucketing them under '' would invent an execution record for a document that does not exist.
+ */
+function buildExecutionIndex(commands: SsmCommandRecord[]): Map<string, DocExecutionRecord> {
+  const index = new Map<string, DocExecutionRecord>();
+  for (const cmd of commands) {
+    const name = cmd.document_name;
+    if (!name) continue;
+    const prev = index.get(name) ?? {
+      count: 0,
+      successCount: 0,
+      failureCount: 0,
+      lastRequestedAt: null,
+      lastStatus: null,
+    };
+    const status = (cmd.status || '').toLowerCase();
+    const terminal = hasCountableOutcome(status);
+    // `requested_at` carries a UTC offset (boto3 returns a tz-aware RequestedDateTime), so
+    // Date.parse is safe here - unlike the offset-less timestamps the DynamoDB-backed ops
+    // models emit.
+    const requestedMs = cmd.requested_at ? Date.parse(cmd.requested_at) : NaN;
+    const prevMs = prev.lastRequestedAt ? Date.parse(prev.lastRequestedAt) : NaN;
+    const isNewer = !Number.isNaN(requestedMs) && (Number.isNaN(prevMs) || requestedMs > prevMs);
+    index.set(name, {
+      count: prev.count + 1,
+      successCount: prev.successCount + (terminal && status === 'success' ? 1 : 0),
+      failureCount: prev.failureCount + (terminal && status !== 'success' ? 1 : 0),
+      lastRequestedAt: isNewer ? cmd.requested_at ?? null : prev.lastRequestedAt,
+      lastStatus: isNewer || prev.lastStatus === null ? cmd.status || null : prev.lastStatus,
+    });
+  }
+  return index;
+}
+
+/** Aggregate outcome of every command in the window. `successPct` is null with no denominator. */
+interface CommandWindowStats {
+  total: number;
+  /** Commands with a countable outcome - the success-rate denominator. */
+  terminal: number;
+  success: number;
+  failed: number;
+  /** Commands still running, or whose status ListCommands did not report. */
+  unresolved: number;
+  /** success / terminal, or null when nothing resolved - which is NOT 0%. */
+  successPct: number | null;
+  /** Documents that have at least one command row in the window. */
+  distinctDocuments: number;
+}
+
+function summariseCommands(commands: SsmCommandRecord[]): CommandWindowStats {
+  let terminal = 0;
+  let success = 0;
+  let failed = 0;
+  const docs = new Set<string>();
+  for (const cmd of commands) {
+    if (cmd.document_name) docs.add(cmd.document_name);
+    const status = (cmd.status || '').toLowerCase();
+    if (!hasCountableOutcome(status)) continue;
+    terminal += 1;
+    if (status === 'success') success += 1;
+    else failed += 1;
+  }
+  return {
+    total: commands.length,
+    terminal,
+    success,
+    failed,
+    unresolved: commands.length - terminal,
+    successPct: terminal > 0 ? Math.round((success / terminal) * 100) : null,
+    distinctDocuments: docs.size,
+  };
+}
+
 // ─────────────────────────── Component ───────────────────────────
 
 type ViewMode = 'library' | 'detail' | 'execution' | 'history' | 'editor';
@@ -559,27 +724,120 @@ export default function RunbookCenter() {
   // Simulated execution state
   const [activeExecution, setActiveExecution] = useState<ExecutionRecord | null>(null);
 
-  // The step-based runbook library and its execution tracker below are a
-  // curated, illustrative demo of authored runbooks. The real, read-only
-  // Systems Manager fleet — managed instances, document/runbook catalog, and
-  // Run Command history — is rendered live in <SsmFleetSection /> further down.
-  const { executions: liveExecutions } = useRunbookExecutions();
+  // ── Measured Systems Manager reads ──
+  //
+  // All three are lifted to this component rather than fetched inside <SsmFleetSection />,
+  // because the KPI row needs the catalog and the history TOGETHER to answer "how many
+  // documents have never been executed". Command history is read once, through
+  // useRunbookExecutions (which composes useCommandHistory), so the page issues one
+  // list_commands request rather than the two it used to.
+  //
+  // `useRunbookExecutions().executions` is pinned to `[]` by design: an SSM command carries no
+  // trigger, executor, step count or step log, so projecting one into an ExecutionRecord would
+  // have invented four fields - including asserting a human started a command that Maintenance
+  // Windows or EventBridge may have started. The measured rows are `commands`.
+  const catalog = useRunbooks();
+  const instances = useManagedInstances();
+  const history = useRunbookExecutions(undefined, RUNBOOK_HISTORY_DAYS);
 
   const runbooksData = RUNBOOKS;
-  const executionHistory = liveExecutions.length > 0 ? liveExecutions : EXECUTION_HISTORY;
+  // Illustrative only. Never blended with `history.commands`: an authored runbook has no SSM
+  // counterpart, so a merged list would put invented rows beside measured ones.
+  const illustrativeHistory = EXECUTION_HISTORY;
 
-  // KPI calculations
-  const kpis = useMemo(() => {
-    const totalRunbooks = runbooksData.length;
-    const executions30d = executionHistory.length;
-    const successfulExecs = executionHistory.filter(e => e.status === 'completed').length;
-    const successRate = executions30d > 0 ? Math.round((successfulExecs / executions30d) * 100) : 0;
-    const avgDuration = executions30d > 0 ? Math.round(executionHistory.reduce((sum, e) => sum + e.duration, 0) / executions30d) : 0;
-    const autoTriggered = executionHistory.filter(e => e.trigger === 'auto').length;
-    const manualRuns = executionHistory.filter(e => e.trigger === 'manual').length;
+  const executionIndex = useMemo(() => buildExecutionIndex(history.commands), [history.commands]);
+  const commandStats = useMemo(() => summariseCommands(history.commands), [history.commands]);
 
-    return { totalRunbooks, executions30d, successRate, avgDuration, autoTriggered, manualRuns };
-  }, [runbooksData, executionHistory]);
+  /**
+   * Catalog-vs-history cross reference: EXISTS versus EXECUTED.
+   *
+   * Both halves must be measured before either number is shown. If the catalog read failed,
+   * "never executed" has no population to count over; if the history read failed, every
+   * document would look unexecuted, which would assert something a failed read cannot.
+   */
+  const bothMeasured = catalog.live && history.measured;
+
+  /* D8 - SEPARATING THIS ACCOUNT'S RUNBOOKS FROM THE AWS CATALOG.
+   *
+   * Measured 2026-10-24: the catalog read returns 250 documents and the page led with
+   * "SSM DOCUMENTS 250" / "NEVER EXECUTED (7D) 249". 249 of the 250 are AWS-OWNED - the
+   * `AWS-*` / `AWSSupport-*` / `AmazonCloudWatch-*` library that ships with every account
+   * and that nobody at this org will ever run. So "249 never executed" was arithmetically
+   * correct and operationally meaningless: it is a statement about Amazon's catalog, and
+   * it was sitting where an operator reads "our runbooks are untested".
+   *
+   * The split is structural, not a name guess. `_fetch_ssm_runbooks` paginates
+   * `list_documents` with an explicit `Filters=[{"Key": "Owner", "Values": [owner]}]` for
+   * owner in ("Self", "Amazon") and forwards `owner=mask_account_id(d["Owner"])`. So
+   * `owner === 'Amazon'` is the AWS library and everything else is this account - whose
+   * owner arrives as the masked `************`, which is why it cannot be compared to an
+   * account id and does not need to be.
+   *
+   * The name-prefix test is a FALLBACK for a backend predating the field (`owner` is
+   * Optional). It only fires when `owner` is absent, so it can never override a stated
+   * owner - a document this account happens to have named `AWS-Something` is still
+   * correctly counted as ours when AWS says it is ours.
+   */
+  const ownSsmDocs = useMemo(
+    () => catalog.runbooks.filter(doc => !isAwsOwnedSsmDoc(doc)),
+    [catalog.runbooks],
+  );
+  const awsSsmDocs = useMemo(
+    () => catalog.runbooks.filter(isAwsOwnedSsmDoc),
+    [catalog.runbooks],
+  );
+
+  /* Coverage over THIS ACCOUNT'S documents only, which is the population the tile's claim
+   * is about. `population` drops from 250 to the account's own handful, and a measured zero
+   * survives: `ownSsmDocs.length === 0` yields `{executed: 0, neverExecuted: 0,
+   * population: 0}`, which the tile renders as a measured zero rather than as an absence -
+   * "this account has authored no SSM document" is a fact, and a different fact from "the
+   * catalog read failed" (which is `null`, via `bothMeasured`). */
+  const coverage = useMemo(() => {
+    if (!bothMeasured) return null;
+    let executed = 0;
+    for (const doc of ownSsmDocs) {
+      if (executionIndex.has(doc.name)) executed += 1;
+    }
+    return { executed, neverExecuted: ownSsmDocs.length - executed, population: ownSsmDocs.length };
+  }, [bothMeasured, ownSsmDocs, executionIndex]);
+
+  /* The AWS library's execution coverage, kept SEPARATE and never summed into the tile
+   * above. Reported so the split is three buckets and not two: own + AWS === total, and a
+   * reader can see that the big number did not vanish, it moved. */
+  const awsCoverage = useMemo(() => {
+    if (!bothMeasured) return null;
+    let executed = 0;
+    for (const doc of awsSsmDocs) {
+      if (executionIndex.has(doc.name)) executed += 1;
+    }
+    return { executed, neverExecuted: awsSsmDocs.length - executed, population: awsSsmDocs.length };
+  }, [bothMeasured, awsSsmDocs, executionIndex]);
+
+  /**
+   * Measured cross-reference for the detail view.
+   *
+   * An authored runbook is matched to Systems Manager BY DOCUMENT NAME, which is the only join
+   * key that exists. Usually there is no match, and that is the honest answer: AWS holds no
+   * execution record for a procedure it has never heard of, so the detail view says so instead
+   * of showing eight invented runs as though they were the runbook's track record.
+   */
+  const selectedSsmDoc =
+    selectedRunbook && catalog.live
+      ? catalog.runbooks.find(d => d.name === selectedRunbook.name) ?? null
+      : null;
+  const selectedSsmExec = selectedRunbook ? executionIndex.get(selectedRunbook.name) ?? null : null;
+
+  // Page provenance COUNTS its sources - it never ORs them, so one answering read cannot
+  // badge the other two as live.
+  const ssmSources = [
+    { label: 'document catalog', measured: catalog.live },
+    { label: 'Run Command history', measured: history.measured },
+    { label: 'managed instances', measured: instances.live },
+  ];
+  const ssmMeasuredCount = ssmSources.filter(s => s.measured).length;
+  const ssmLoading = catalog.loading || history.loading || instances.loading;
+  const ssmUnmeasured = ssmSources.filter(s => !s.measured).map(s => s.label);
 
   // Filtered runbooks
   const filteredRunbooks = useMemo(() => {
@@ -597,9 +855,9 @@ export default function RunbookCenter() {
     return results;
   }, [searchQuery, categoryFilter, runbooksData]);
 
-  // Filtered execution history
+  // Filtered execution history (illustrative rows only - see illustrativeHistory)
   const filteredHistory = useMemo(() => {
-    let results = [...executionHistory];
+    let results = [...illustrativeHistory];
     if (historyFilter.runbook !== 'all') {
       results = results.filter(e => e.runbookId === historyFilter.runbook);
     }
@@ -610,7 +868,7 @@ export default function RunbookCenter() {
       results = results.filter(e => e.trigger === historyFilter.trigger);
     }
     return results.sort((a, b) => new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
-  }, [historyFilter, executionHistory]);
+  }, [historyFilter, illustrativeHistory]);
 
   // Start execution simulation
   const startExecution = (runbook: Runbook) => {
@@ -649,9 +907,35 @@ export default function RunbookCenter() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">Runbook Center</h1>
-          <p className="text-slate-500 mt-1">Operational runbook management and execution</p>
-          <div className="mt-2">
-            <MockDataBadge integration="Step-based runbook library is illustrative; live read-only Systems Manager fleet data is shown below" />
+          <p className="text-slate-500 mt-1">
+            Systems Manager documents and Run Command history (measured), plus an illustrative
+            authored library
+          </p>
+          {/* Two badges, deliberately. The page has two provenances and the earlier single
+              Demo badge let the measured SSM half inherit the authored half's reputation. The
+              SSM badge names a COUNT of measured reads so one answering read cannot speak for
+              the others. */}
+          <div className="mt-2 flex items-center gap-2">
+            {ssmLoading ? (
+              <PendingDataBadge api="SSM list_documents · list_commands · describe_instance_information" />
+            ) : ssmMeasuredCount === 0 ? (
+              <MockDataBadge
+                integration={`No Systems Manager read was measured (0 of ${ssmSources.length}). ${
+                  catalog.note || 'Check credentials and ssm:ListDocuments / ListCommands / DescribeInstanceInformation.'
+                }`}
+              />
+            ) : (
+              <LiveDataBadge
+                live={ssmMeasuredCount > 0}
+                source={`Systems Manager ${ssmMeasuredCount}/${ssmSources.length}`}
+                detail={
+                  ssmMeasuredCount === ssmSources.length
+                    ? 'All three Systems Manager reads were measured: document catalog, Run Command history, managed instances.'
+                    : `Measured ${ssmMeasuredCount} of ${ssmSources.length} Systems Manager reads. Not measured: ${ssmUnmeasured.join(', ')}.`
+                }
+              />
+            )}
+            <MockDataBadge integration="The authored step-based library, its execution tracker and the execution-history view are illustrative. AVA stores no authored runbooks and issues no SendCommand / StartAutomationExecution." />
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -688,19 +972,158 @@ export default function RunbookCenter() {
         </div>
       </div>
 
-      {/* KPI Row */}
-      <div className="grid grid-cols-6 gap-4">
-        <StatCard label="Total Runbooks" value={kpis.totalRunbooks} variant="default" icon={<Icon name="document-text" className="w-4 h-4 text-slate-400" strokeWidth={2} />} />
-        <StatCard label="Executions (30d)" value={kpis.executions30d} variant="info" icon={<Icon name="play-circle" className="w-4 h-4 text-blue-400" strokeWidth={2} />} />
-        <StatCard label="Success Rate" value={`${kpis.successRate}%`} variant="success" icon={<Icon name="check-circle" className="w-4 h-4 text-emerald-400" strokeWidth={2} />} />
-        <StatCard label="Avg Duration" value={formatDuration(kpis.avgDuration)} variant="default" icon={<Icon name="clock" className="w-4 h-4 text-slate-400" strokeWidth={2} />} />
-        <StatCard label="Auto-triggered" value={kpis.autoTriggered} variant="default" icon={<Icon name="cpu-chip" className="w-4 h-4 text-slate-400" strokeWidth={2} />} />
-        <StatCard label="Manual Runs" value={kpis.manualRuns} variant="default" icon={<Icon name="user" className="w-4 h-4 text-slate-400" strokeWidth={2} />} />
+      {/* KPI Row — every tile is a measured Systems Manager reading or an em-dash.
+          The previous row averaged the eight invented EXECUTION_HISTORY rows and put the
+          result ("Success Rate 63%") in emerald, i.e. it reported a reliability record for
+          executions that never happened. */}
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-4">
+        {ssmLoading ? (
+          <>
+            <KpiSkeleton />
+            <KpiSkeleton />
+            <KpiSkeleton />
+            <KpiSkeleton />
+            <KpiSkeleton />
+            <KpiSkeleton />
+          </>
+        ) : (
+          <>
+            {/* EXISTS: documents in the catalog. A measured zero stays muted - no document in
+                the region is a fact about the region, not an achievement and not a fault. */}
+            {/* D8. Was `label="SSM Documents"` over `catalog.total` — 250 on this account,
+                249 of them Amazon's. The headline number is now THIS ACCOUNT'S documents,
+                because that is the population every claim on this page is about, and the
+                AWS library is stated beside it rather than folded into it. The split is
+                shipped (own + AWS === total) so the big number is visibly relocated, not
+                quietly dropped. */}
+            <StatCard
+              label="Our SSM Documents"
+              value={catalog.live ? ownSsmDocs.length : UNMEASURED}
+              variant={catalog.live && ownSsmDocs.length > 0 ? 'default' : 'muted'}
+              sub={
+                !catalog.live
+                  ? `Not measured — ${catalog.note || 'SSM list_documents did not answer'}`
+                  : ownSsmDocs.length > 0
+                    ? `+ ${awsSsmDocs.length.toLocaleString()} AWS-owned, listed separately · ${catalog.total.toLocaleString()} total`
+                    : `Measured zero — this account owns no Command or Automation document. ${awsSsmDocs.length.toLocaleString()} AWS-owned documents are listed separately.`
+              }
+              icon={<Icon name="document-text" className="w-4 h-4 text-slate-400" strokeWidth={2} />}
+            />
+            {/* EXECUTED vs EXISTS. Muted on purpose: an unexecuted document is not an
+                incident, but it is also not a tested procedure, so it never goes green. */}
+            {/* D8. Counted over OUR documents only. It read 249 — the AWS library — and
+                presented it as this org's untested procedures. `awsCoverage` is reported in
+                the sub-line so the AWS number is still visible and still never summed in. */}
+            <StatCard
+              label={`Ours Never Executed (${RUNBOOK_HISTORY_DAYS}d)`}
+              value={coverage ? coverage.neverExecuted : UNMEASURED}
+              variant="muted"
+              sub={
+                coverage
+                  ? (coverage.population === 0
+                      ? 'This account owns no SSM document, so there is none to have executed'
+                      : `${coverage.executed} of our ${coverage.population} document${coverage.population === 1 ? '' : 's'} ${coverage.executed === 1 ? 'has' : 'have'} a Run Command record — the rest are untested here`)
+                    + (awsCoverage && awsCoverage.population > 0
+                        ? ` · ${awsCoverage.neverExecuted.toLocaleString()} of ${awsCoverage.population.toLocaleString()} AWS-owned documents also unexecuted, which is expected`
+                        : '')
+                    + (catalog.note ? ' (catalog is truncated, see its badge)' : '')
+                  : 'Not measured — needs both the document catalog and Run Command history'
+              }
+              icon={<Icon name="no-symbol" className="w-4 h-4 text-slate-400" strokeWidth={2} />}
+            />
+            <StatCard
+              label={`Run Commands (${RUNBOOK_HISTORY_DAYS}d)`}
+              value={history.measured ? commandStats.total : UNMEASURED}
+              variant={history.measured && commandStats.total > 0 ? 'default' : 'muted'}
+              sub={
+                !history.measured
+                  ? `Not measured — ${history.note || 'SSM list_commands did not answer'}`
+                  : commandStats.total > 0
+                    ? `${commandStats.distinctDocuments} document${commandStats.distinctDocuments === 1 ? '' : 's'} invoked${commandStats.unresolved > 0 ? ` · ${commandStats.unresolved} unresolved` : ''}`
+                    : 'Measured zero — nothing has run Run Command in this window'
+              }
+              icon={<Icon name="play-circle" className="w-4 h-4 text-slate-400" strokeWidth={2} />}
+            />
+            {/* null is "no denominator", not 0%. Green is reserved for a measured outcome
+                over real terminal commands. */}
+            <StatCard
+              label="Command Success Rate"
+              value={commandStats.successPct === null ? UNMEASURED : `${commandStats.successPct}%`}
+              variant={
+                commandStats.successPct === null
+                  ? 'muted'
+                  : commandStats.successPct >= 95
+                    ? 'success'
+                    : commandStats.successPct >= 80
+                      ? 'warning'
+                      : 'danger'
+              }
+              sub={
+                commandStats.successPct === null
+                  ? history.measured
+                    ? commandStats.total > 0
+                      ? 'No denominator — no command has resolved yet'
+                      : 'No denominator — no command ran in this window'
+                    : 'Not measured — Run Command history did not answer'
+                  : `${commandStats.success} succeeded / ${commandStats.terminal} resolved${commandStats.failed > 0 ? ` · ${commandStats.failed} failed` : ''}${commandStats.unresolved > 0 ? ` · ${commandStats.unresolved} excluded (unresolved)` : ''}`
+              }
+              icon={<Icon name="check-circle" className="w-4 h-4 text-slate-400" strokeWidth={2} />}
+            />
+            <StatCard
+              label="Managed Instances"
+              value={instances.live ? instances.total : UNMEASURED}
+              variant={instances.live && instances.total > 0 ? 'default' : 'muted'}
+              sub={
+                !instances.live
+                  ? `Not measured — ${instances.note || 'SSM describe_instance_information did not answer'}`
+                  : instances.total > 0
+                    ? `${instances.onlineCount} online — a Run Command target set`
+                    : 'Measured zero — no instance reports to Systems Manager, so no document can run'
+              }
+              icon={<Icon name="server-stack" className="w-4 h-4 text-slate-400" strokeWidth={2} />}
+            />
+            {/* Counted, not measured. Muted so it cannot be mistaken for an AWS resource
+                count sitting next to five that are. */}
+            <StatCard
+              label="Authored Library"
+              value={runbooksData.length}
+              variant="muted"
+              sub="Illustrative — AVA stores no authored runbooks"
+              icon={<Icon name="beaker" className="w-4 h-4 text-slate-400" strokeWidth={2} />}
+            />
+          </>
+        )}
       </div>
 
       {/* Main Content */}
       {view === 'library' && (
         <div className="space-y-4">
+          {/* MEASURED FIRST. The Systems Manager fleet used to sit below 10 authored cards,
+              so the illustrative library was what the page appeared to be about. */}
+          <SsmFleetSection
+            catalog={catalog}
+            instances={instances}
+            history={history}
+            executionIndex={executionIndex}
+          />
+
+          {/* Illustrative authored library */}
+          <div className="flex items-start justify-between border-t border-slate-200 pt-6">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-lg bg-amber-50 border border-dashed border-amber-300 flex items-center justify-center">
+                <Icon name="beaker" className="w-4 h-4 text-amber-500" strokeWidth={2} />
+              </div>
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900">Authored Runbook Library</h2>
+                <p className="text-xs text-slate-500">
+                  Illustrative step-based procedures. Not stored in AWS, not executable from
+                  here, and their run counts and success rates are authored figures.
+                </p>
+              </div>
+            </div>
+            <MockDataBadge integration="No runbook store exists. Wire an authoring store, or keep Systems Manager documents as the source of record." />
+          </div>
+
           {/* Search and Filter Bar */}
           <div className="flex items-center gap-4">
             <div className="flex-1 relative">
@@ -742,8 +1165,21 @@ export default function RunbookCenter() {
             </div>
           </div>
 
-          {/* Runbook Grid/List */}
-          {viewStyle === 'grid' ? (
+          {/* Runbook Grid/List — the filtered-to-nothing case gets real copy rather than a
+              blank panel. */}
+          {filteredRunbooks.length === 0 ? (
+            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm px-4 py-10 text-center">
+              <Icon name="magnifying-glass" className="w-7 h-7 mx-auto mb-2 text-slate-300" strokeWidth={1.5} />
+              <div className="text-xs text-slate-500">
+                No authored runbook matches {searchQuery ? `"${searchQuery}"` : 'this filter'}
+                {categoryFilter !== 'all' ? ` in ${categoryConfig[categoryFilter].label}` : ''}.
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">
+                {runbooksData.length} illustrative runbook{runbooksData.length === 1 ? '' : 's'} exist in this library.
+                Measured Systems Manager documents are listed above.
+              </div>
+            </div>
+          ) : viewStyle === 'grid' ? (
             <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredRunbooks.map(runbook => {
                 const cat = categoryConfig[runbook.category];
@@ -767,20 +1203,22 @@ export default function RunbookCenter() {
                         <div className="text-sm font-bold text-slate-700">{runbook.steps.length}</div>
                         <div className="text-[9px] text-slate-400">Steps</div>
                       </div>
+                      {/* Slate, not emerald: this percentage is authored demo content, and a
+                          green 94% reads as a measured reliability record. */}
                       <div className="text-center">
-                        <div className={`text-sm font-bold ${runbook.successRate >= 90 ? 'text-emerald-600' : runbook.successRate >= 70 ? 'text-amber-600' : 'text-rose-600'}`}>
+                        <div className="text-sm font-bold text-slate-500" title="Illustrative figure - not a measured success rate">
                           {runbook.successRate}%
                         </div>
-                        <div className="text-[9px] text-slate-400">Success</div>
+                        <div className="text-[9px] text-slate-400">Success (illus.)</div>
                       </div>
                       <div className="text-center">
-                        <div className="text-sm font-bold text-slate-700">{runbook.totalRuns}</div>
-                        <div className="text-[9px] text-slate-400">Runs</div>
+                        <div className="text-sm font-bold text-slate-500" title="Illustrative figure - not a measured run count">{runbook.totalRuns}</div>
+                        <div className="text-[9px] text-slate-400">Runs (illus.)</div>
                       </div>
                     </div>
                     {runbook.lastRun && (
                       <div className="text-[10px] text-slate-400 mb-3">
-                        Last run: {formatDateTime(runbook.lastRun)}
+                        Last run (illustrative): {formatDateTime(runbook.lastRun)}
                       </div>
                     )}
                     <div className="flex gap-2">
@@ -810,9 +1248,9 @@ export default function RunbookCenter() {
                     <th className="text-left py-3 px-4 font-semibold text-slate-700">Runbook</th>
                     <th className="text-left py-3 px-4 font-semibold text-slate-700">Category</th>
                     <th className="text-center py-3 px-4 font-semibold text-slate-700">Steps</th>
-                    <th className="text-center py-3 px-4 font-semibold text-slate-700">Success Rate</th>
-                    <th className="text-center py-3 px-4 font-semibold text-slate-700">Runs</th>
-                    <th className="text-left py-3 px-4 font-semibold text-slate-700">Last Run</th>
+                    <th className="text-center py-3 px-4 font-semibold text-slate-700" title="Authored figure - not a measured success rate">Success Rate (illus.)</th>
+                    <th className="text-center py-3 px-4 font-semibold text-slate-700" title="Authored figure - not a measured run count">Runs (illus.)</th>
+                    <th className="text-left py-3 px-4 font-semibold text-slate-700">Last Run (illus.)</th>
                     <th className="text-right py-3 px-4 font-semibold text-slate-700">Actions</th>
                   </tr>
                 </thead>
@@ -832,7 +1270,7 @@ export default function RunbookCenter() {
                         </td>
                         <td className="py-3 px-4 text-center text-slate-700">{runbook.steps.length}</td>
                         <td className="py-3 px-4 text-center">
-                          <span className={`font-medium ${runbook.successRate >= 90 ? 'text-emerald-600' : runbook.successRate >= 70 ? 'text-amber-600' : 'text-rose-600'}`}>
+                          <span className="font-medium text-slate-500" title="Illustrative figure - not a measured success rate">
                             {runbook.successRate}%
                           </span>
                         </td>
@@ -864,9 +1302,6 @@ export default function RunbookCenter() {
               </table>
             </div>
           )}
-
-          {/* Read-only Systems Manager Fleet Manager */}
-          <SsmFleetSection />
         </div>
       )}
 
@@ -919,19 +1354,19 @@ export default function RunbookCenter() {
                 <div className="text-xl font-bold text-slate-700">{selectedRunbook.steps.length}</div>
                 <div className="text-[10px] text-slate-500">Total Steps</div>
               </div>
+              {/* Authored figures. Rendered in slate with an explicit "illustrative" label:
+                  nothing measured this runbook, so no outcome colour is earned. */}
               <div>
-                <div className={`text-xl font-bold ${selectedRunbook.successRate >= 90 ? 'text-emerald-600' : selectedRunbook.successRate >= 70 ? 'text-amber-600' : 'text-rose-600'}`}>
-                  {selectedRunbook.successRate}%
-                </div>
-                <div className="text-[10px] text-slate-500">Success Rate</div>
+                <div className="text-xl font-bold text-slate-500">{selectedRunbook.successRate}%</div>
+                <div className="text-[10px] text-slate-400">Success Rate (illustrative)</div>
               </div>
               <div>
-                <div className="text-xl font-bold text-slate-700">{selectedRunbook.totalRuns}</div>
-                <div className="text-[10px] text-slate-500">Total Runs</div>
+                <div className="text-xl font-bold text-slate-500">{selectedRunbook.totalRuns}</div>
+                <div className="text-[10px] text-slate-400">Total Runs (illustrative)</div>
               </div>
               <div>
-                <div className="text-xl font-bold text-slate-700">{formatDuration(selectedRunbook.avgDuration)}</div>
-                <div className="text-[10px] text-slate-500">Avg Duration</div>
+                <div className="text-xl font-bold text-slate-500">{formatDuration(selectedRunbook.avgDuration)}</div>
+                <div className="text-[10px] text-slate-400">Avg Duration (illustrative)</div>
               </div>
             </div>
           </div>
@@ -1040,11 +1475,72 @@ export default function RunbookCenter() {
             </div>
           </div>
 
-          {/* Execution History */}
+          {/* Execution record — MEASURED. This is the block that keeps "this procedure exists"
+              from reading as "this procedure has been tested". */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
-            <div className="text-sm font-semibold text-slate-900 mb-4">Recent Executions</div>
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <Icon name="clock" className="w-4 h-4 text-slate-500" strokeWidth={2} />
+                <span className="text-sm font-semibold text-slate-900">
+                  AWS Execution Record (last {RUNBOOK_HISTORY_DAYS} days)
+                </span>
+              </div>
+              {history.loading ? (
+                <PendingDataBadge api="SSM list_commands" />
+              ) : history.measured ? (
+                <LiveDataBadge live={history.measured} source="SSM list_commands" detail={history.note || undefined} />
+              ) : (
+                <MockDataBadge integration={history.note || 'Connect Systems Manager (list_commands)'} />
+              )}
+            </div>
+            {history.loading ? (
+              <div className="text-xs text-slate-400">Reading Run Command history...</div>
+            ) : !history.measured ? (
+              <div className="text-xs text-slate-500">
+                Not measured — {history.note || 'Run Command history did not answer.'} Treat this
+                runbook's execution record as unknown, not as zero.
+              </div>
+            ) : selectedSsmExec ? (
+              <div className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                <span className="font-medium">{selectedSsmExec.count}</span> Run Command
+                execution{selectedSsmExec.count === 1 ? '' : 's'} against a Systems Manager document
+                named <code className="font-mono text-[11px]">{selectedRunbook.name}</code>
+                {selectedSsmExec.lastRequestedAt
+                  ? ` — most recent ${formatDateTime(selectedSsmExec.lastRequestedAt)}`
+                  : ''}
+                {selectedSsmExec.lastStatus ? ` (${selectedSsmExec.lastStatus})` : ''}.
+                {' '}
+                {selectedSsmExec.successCount} succeeded, {selectedSsmExec.failureCount} failed.
+              </div>
+            ) : (
+              <div className="flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                <Icon name="no-symbol" className="w-4 h-4 flex-shrink-0 mt-0.5 text-slate-400" strokeWidth={2} />
+                <span>
+                  No Run Command execution in the last {RUNBOOK_HISTORY_DAYS} days under the
+                  document name <code className="font-mono text-[11px]">{selectedRunbook.name}</code>.{' '}
+                  {selectedSsmDoc
+                    ? 'A Systems Manager document with this name exists but has not run in this window, so it is untested here.'
+                    : catalog.live
+                      ? 'No Systems Manager document carries this name, so AWS holds no execution record for this authored procedure — it exists on paper only and must not be read as a tested procedure.'
+                      : 'The document catalog was not measured, so whether a matching Systems Manager document exists is unknown.'}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Illustrative execution log for the authored runbook */}
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="flex items-center justify-between mb-4">
+              <div className="text-sm font-semibold text-slate-900">Illustrative Execution Log</div>
+              <MockDataBadge integration="Authored demo rows. AVA stores no execution log; the measured record is the Systems Manager block above." />
+            </div>
             <div className="space-y-2">
-              {EXECUTION_HISTORY.filter(e => e.runbookId === selectedRunbook.id).slice(0, 5).map(exec => (
+              {illustrativeHistory.filter(e => e.runbookId === selectedRunbook.id).length === 0 && (
+                <div className="text-xs text-slate-400 py-3">
+                  This illustrative runbook carries no demo execution rows.
+                </div>
+              )}
+              {illustrativeHistory.filter(e => e.runbookId === selectedRunbook.id).slice(0, 5).map(exec => (
                 <div
                   key={exec.id}
                   onClick={() => viewExecutionDetail(exec)}
@@ -1127,8 +1623,22 @@ export default function RunbookCenter() {
             </div>
           </div>
 
-          {/* History Table */}
+          {/* History Table — authored rows. The measured execution record is Run Command
+              history, in the Systems Manager section of the Library view. */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100">
+              <div>
+                <span className="text-sm font-semibold text-slate-900">Illustrative Execution History</span>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Authored rows for the demo library. For measured executions see Run Command
+                  history under Systems Manager in the Library view
+                  {history.measured
+                    ? ` — ${commandStats.total} command${commandStats.total === 1 ? '' : 's'} in the last ${RUNBOOK_HISTORY_DAYS} days.`
+                    : '.'}
+                </p>
+              </div>
+              <MockDataBadge integration="AVA stores no runbook execution log and cannot execute a runbook (no SendCommand / StartAutomationExecution route)." />
+            </div>
             <table className="w-full text-xs">
               <thead className="bg-slate-50 border-b border-slate-200">
                 <tr>
@@ -1142,6 +1652,13 @@ export default function RunbookCenter() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
+                {filteredHistory.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="py-8 px-4 text-center text-slate-500">
+                      No illustrative execution matches these filters.
+                    </td>
+                  </tr>
+                )}
                 {filteredHistory.map(exec => {
                   const trigger = triggerConfig[exec.trigger];
                   const status = statusConfig[exec.status];
@@ -1219,24 +1736,47 @@ function commandStatusStyle(status: string): { color: string; bg: string } {
   return { color: 'text-slate-600', bg: 'bg-slate-100' };
 }
 
+interface SsmFleetSectionProps {
+  catalog: UseRunbooksResult;
+  instances: UseManagedInstancesResult;
+  history: UseRunbookExecutionsResult;
+  /** Run Command history indexed by document name — the EXECUTED half of the page. */
+  executionIndex: Map<string, DocExecutionRecord>;
+}
+
 /**
  * SsmFleetSection — read-only Systems Manager Fleet Manager.
  *
- * Renders three live blocks (managed instances, document/runbook catalog, and
- * Run Command history), each with a live/mock badge gated on its own response
- * `.live` flag and an honest empty state. The per-document "Run" control is
- * intentionally disabled: this build issues no SendCommand /
+ * Renders three measured blocks (managed instances, document/runbook catalog, and Run Command
+ * history), each with its own badge gated on its own read and its own honest empty state. The
+ * per-document "Run" control is intentionally disabled: this build issues no SendCommand /
  * StartAutomationExecution or any other SSM mutation.
+ *
+ * The reads are passed in rather than fetched here so the catalog and the command history can
+ * be cross-referenced in one place (see `executionIndex`) and so command history is fetched
+ * once for the whole page.
  */
-function SsmFleetSection() {
-  const instances = useManagedInstances();
-  const catalog = useRunbooks();
-  const history = useCommandHistory(7);
+function SsmFleetSection({ catalog, instances, history, executionIndex }: SsmFleetSectionProps) {
+  /* D8. The catalog listing is OUR documents by default; AWS's 249-document library is
+   * opt-in. It is not hidden - the count is stated and one click away - it is just not the
+   * thing an operator reading "Document / Runbook Catalog" is asking about, and when it was
+   * mixed in it WAS the list: 249 of 250 rows, every one of them "Never executed", which is
+   * both true and meaningless for a library AWS ships and nobody here runs.
+   *
+   * Split with the same owner test the KPI tiles use, so the tiles and the table can only
+   * agree. See `isAwsOwnedSsmDoc`. */
+  const [showAwsOwned, setShowAwsOwned] = useState(false);
+  const ownDocs = useMemo(
+    () => catalog.runbooks.filter(doc => !isAwsOwnedSsmDoc(doc)),
+    [catalog.runbooks],
+  );
+  const awsDocs = useMemo(() => catalog.runbooks.filter(isAwsOwnedSsmDoc), [catalog.runbooks]);
+  const shownDocs = showAwsOwned ? [...ownDocs, ...awsDocs] : ownDocs;
 
   return (
     <div className="space-y-4">
       {/* Section header */}
-      <div className="flex items-center justify-between border-t border-slate-200 pt-6">
+      <div className="flex items-start justify-between">
         <div className="flex items-center gap-2">
           <div className="w-8 h-8 rounded-lg bg-slate-200 flex items-center justify-center">
             <Icon name="server-stack" className="w-4 h-4 text-slate-600" strokeWidth={2} />
@@ -1244,7 +1784,8 @@ function SsmFleetSection() {
           <div>
             <h2 className="text-lg font-semibold text-slate-900">Systems Manager Fleet Manager</h2>
             <p className="text-xs text-slate-500">
-              Read-only view of managed instances, the document catalog, and Run Command history.
+              Measured, read-only: the document catalog (procedures that EXIST), Run Command
+              history (procedures that have EXECUTED), and the managed instances they can target.
             </p>
           </div>
         </div>
@@ -1267,16 +1808,24 @@ function SsmFleetSection() {
               <span className="text-[11px] text-slate-500">{instances.onlineCount}/{instances.total} online</span>
             )}
           </div>
-          {instances.live
-            ? <LiveDataBadge source="SSM describe_instance_information" detail={instances.note || undefined} />
-            : <MockDataBadge integration={instances.note || 'Connect Systems Manager (describe_instance_information)'} />}
+          {instances.loading
+            ? <PendingDataBadge api="SSM describe_instance_information" />
+            : instances.live
+              ? <LiveDataBadge live={instances.live} source="SSM describe_instance_information" detail={instances.note || undefined} />
+              : <MockDataBadge integration={instances.note || 'Connect Systems Manager (describe_instance_information)'} />}
         </div>
         {instances.loading ? (
           <div className="px-4 py-6 text-xs text-slate-400">Loading managed instances...</div>
         ) : !instances.live ? (
-          <div className="px-4 py-6 text-xs text-slate-500">{instances.note || 'Systems Manager is unreachable - check credentials and permissions.'}</div>
+          <div className="px-4 py-6 text-xs text-slate-500">
+            {instances.note || 'Systems Manager did not answer describe_instance_information - check credentials and the ssm:DescribeInstanceInformation permission. The fleet size is unknown, not zero.'}
+          </div>
         ) : instances.total === 0 ? (
-          <div className="px-4 py-6 text-xs text-slate-500">No managed instances are reporting to Systems Manager in this region.</div>
+          <div className="px-4 py-6 text-xs text-slate-500">
+            No instance reports to Systems Manager in this region. Systems Manager answered and
+            returned nothing, so Run Command has no target: an instance appears here once it has
+            the SSM Agent running and an instance profile granting ssm:UpdateInstanceInformation.
+          </div>
         ) : (
           <table className="w-full text-xs">
             <thead className="bg-slate-50 border-b border-slate-200">
@@ -1322,19 +1871,53 @@ function SsmFleetSection() {
             <Icon name="document-text" className="w-4 h-4 text-slate-500" strokeWidth={2} />
             <span className="text-sm font-semibold text-slate-900">Document / Runbook Catalog</span>
             {catalog.live && catalog.total > 0 && (
-              <span className="text-[11px] text-slate-500">{catalog.commandCount} Command - {catalog.automationCount} Automation</span>
+              <span className="text-[11px] text-slate-500">
+                {catalog.commandCount} Command - {catalog.automationCount} Automation
+              </span>
+            )}
+            {/* Three buckets, stated: ours + AWS-owned === total. The AWS count is visible
+                whether or not its rows are, so nothing looks like it went missing. */}
+            {catalog.live && catalog.total > 0 && (
+              <span className="text-[11px] text-slate-500">
+                &middot; {ownDocs.length.toLocaleString()} ours, {awsDocs.length.toLocaleString()} AWS-owned
+              </span>
             )}
           </div>
-          {catalog.live
-            ? <LiveDataBadge source="SSM list_documents" detail={catalog.note || undefined} />
-            : <MockDataBadge integration={catalog.note || 'Connect Systems Manager (list_documents)'} />}
+          {catalog.loading
+            ? <PendingDataBadge api="SSM list_documents" />
+            : catalog.live
+              ? <LiveDataBadge live={catalog.live} source="SSM list_documents" detail={catalog.note || undefined} />
+              : <MockDataBadge integration={catalog.note || 'Connect Systems Manager (list_documents)'} />}
         </div>
         {catalog.loading ? (
           <div className="px-4 py-6 text-xs text-slate-400">Loading document catalog...</div>
         ) : !catalog.live ? (
-          <div className="px-4 py-6 text-xs text-slate-500">{catalog.note || 'Systems Manager is unreachable - check credentials and permissions.'}</div>
+          <div className="px-4 py-6 text-xs text-slate-500">
+            {catalog.note || 'Systems Manager did not answer list_documents - check credentials and the ssm:ListDocuments permission. This is an unknown catalog, not an empty one.'}
+          </div>
         ) : catalog.total === 0 ? (
-          <div className="px-4 py-6 text-xs text-slate-500">No Command or Automation documents are available in this region.</div>
+          <div className="px-4 py-6 text-xs text-slate-500">
+            No Command or Automation document exists in this region. Systems Manager answered and
+            returned nothing, so there is no procedure here to run or to audit. Author an SSM
+            document, or share one from another account, and it appears here.
+          </div>
+        ) : shownDocs.length === 0 ? (
+          /* A MEASURED zero for our own documents, which is a different statement from
+             `catalog.total === 0` above (nothing in the region at all) and from a failed
+             read (handled by `!catalog.live`). All three used to collapse into one list. */
+          <div className="px-4 py-6 text-xs text-slate-500">
+            This account owns no Command or Automation document in this region. Systems Manager
+            answered and returned {catalog.total.toLocaleString()} documents, all{" "}
+            {awsDocs.length.toLocaleString()} of which are the AWS-published library rather than
+            procedures authored here.
+            <button
+              type="button"
+              onClick={() => setShowAwsOwned(true)}
+              className="ml-1 text-blue-600 hover:text-blue-700 underline"
+            >
+              Show the AWS-owned documents
+            </button>
+          </div>
         ) : (
           <table className="w-full text-xs">
             <thead className="bg-slate-50 border-b border-slate-200">
@@ -1344,40 +1927,117 @@ function SsmFleetSection() {
                 <th className="text-left py-2.5 px-4 font-semibold text-slate-700">Owner</th>
                 <th className="text-left py-2.5 px-4 font-semibold text-slate-700">Platforms</th>
                 <th className="text-left py-2.5 px-4 font-semibold text-slate-700">Version</th>
+                <th
+                  className="text-left py-2.5 px-4 font-semibold text-slate-700"
+                  title={`Run Command executions in the last ${RUNBOOK_HISTORY_DAYS} days. A document with no execution record has not been tested here.`}
+                >
+                  Executed ({RUNBOOK_HISTORY_DAYS}d)
+                </th>
                 <th className="text-right py-2.5 px-4 font-semibold text-slate-700">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {catalog.runbooks.map((doc: SsmRunbookDoc, i: number) => (
-                <tr key={`${doc.name}-${i}`} className="hover:bg-slate-50/50">
-                  <td className="py-2.5 px-4">
-                    <div className="font-medium text-slate-900">{doc.name}</div>
-                    {doc.target_type && <div className="text-[10px] text-slate-400">{doc.target_type}</div>}
-                  </td>
-                  <td className="py-2.5 px-4">
-                    <span className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${doc.document_type === 'Automation' ? 'bg-violet-100 text-violet-700' : 'bg-blue-100 text-blue-700'}`}>{doc.document_type || '-'}</span>
-                  </td>
-                  <td className="py-2.5 px-4 text-slate-600">{doc.owner || '-'}</td>
-                  <td className="py-2.5 px-4 text-slate-600">{doc.platform_types.length > 0 ? doc.platform_types.join(', ') : '-'}</td>
-                  <td className="py-2.5 px-4 text-slate-600">{doc.default_version || '-'}</td>
-                  <td className="py-2.5 px-4 text-right">
-                    <button
-                      type="button"
-                      disabled
-                      title="Read-only - execution not enabled in this build"
-                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-400 border border-slate-200 rounded cursor-not-allowed"
-                    >
-                      <Icon name="play-circle" className="w-3.5 h-3.5" strokeWidth={2} />
-                      Run
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {shownDocs.map((doc: SsmRunbookDoc, i: number) => {
+                const exec = executionIndex.get(doc.name);
+                const awsOwned = isAwsOwnedSsmDoc(doc);
+                return (
+                  <tr key={`${doc.name}-${i}`} className="hover:bg-slate-50/50">
+                    <td className="py-2.5 px-4">
+                      <div className="flex items-center gap-1.5">
+                        <div className="font-medium text-slate-900">{doc.name}</div>
+                        {/* Per-row, not only per-section, so ownership stays legible once the
+                            two sets are interleaved by the toggle. */}
+                        {awsOwned && (
+                          <span
+                            className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200"
+                            title="Published by AWS, not authored in this account. Its execution record says nothing about this org's procedures."
+                          >
+                            AWS-owned
+                          </span>
+                        )}
+                      </div>
+                      {doc.target_type && <div className="text-[10px] text-slate-400">{doc.target_type}</div>}
+                    </td>
+                    <td className="py-2.5 px-4">
+                      <span className={`text-[9px] px-1.5 py-0.5 rounded font-medium ${doc.document_type === 'Automation' ? 'bg-violet-100 text-violet-700' : 'bg-blue-100 text-blue-700'}`}>{doc.document_type || '-'}</span>
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-600">{doc.owner || '-'}</td>
+                    <td className="py-2.5 px-4 text-slate-600">{doc.platform_types.length > 0 ? doc.platform_types.join(', ') : '-'}</td>
+                    <td className="py-2.5 px-4 text-slate-600">{doc.default_version || '-'}</td>
+                    {/* EXISTS vs EXECUTED, per document. Three distinct outcomes:
+                        unmeasured history -> em-dash (unknown), an execution record -> the
+                        measured count, no record -> "Never executed" in muted slate. Never a
+                        green 0 and never an alarm: an unused document is not a failure, it is
+                        just not evidence of a tested procedure. */}
+                    <td className="py-2.5 px-4">
+                      {!history.measured ? (
+                        <span
+                          className="text-slate-400"
+                          title={history.note || 'Run Command history was not measured, so this document’s execution record is unknown.'}
+                        >
+                          {UNMEASURED} <span className="text-[10px]">not measured</span>
+                        </span>
+                      ) : exec ? (
+                        <div>
+                          <span className="font-medium text-slate-700">
+                            {exec.count} run{exec.count === 1 ? '' : 's'}
+                          </span>
+                          {exec.failureCount > 0 && (
+                            <span className="ml-1 text-[10px] text-rose-600">{exec.failureCount} failed</span>
+                          )}
+                          <div className="text-[10px] text-slate-400">
+                            {exec.lastRequestedAt ? `last ${formatDateTime(exec.lastRequestedAt)}` : 'timestamp not reported'}
+                            {exec.lastStatus ? ` (${exec.lastStatus})` : ''}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-slate-400" title={`No Run Command row for this document in the last ${RUNBOOK_HISTORY_DAYS} days. It exists; it has not been exercised here.`}>
+                          Never executed
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-4 text-right">
+                      <button
+                        type="button"
+                        disabled
+                        title="Read-only - execution not enabled in this build"
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-400 border border-slate-200 rounded cursor-not-allowed"
+                      >
+                        <Icon name="play-circle" className="w-3.5 h-3.5" strokeWidth={2} />
+                        Run
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
-        <div className="px-4 py-2 border-t border-slate-100 text-[10px] text-slate-400">
-          Read-only - execution not enabled in this build. No SendCommand or StartAutomationExecution is issued.
+        <div className="px-4 py-2 border-t border-slate-100 flex items-start justify-between gap-4">
+          <div className="text-[10px] text-slate-400">
+            A document here is a procedure that EXISTS in Systems Manager. &ldquo;Never executed&rdquo;
+            means no Run Command row in the last {RUNBOOK_HISTORY_DAYS} days &mdash; it is not
+            evidence the procedure has been tested, and a longer window may hold executions this one
+            does not. Read-only: no SendCommand or StartAutomationExecution is issued.
+            {catalog.live && awsDocs.length > 0 && !showAwsOwned && (
+              <>
+                {" "}The {awsDocs.length.toLocaleString()} AWS-published documents are excluded from
+                the list above and from the &ldquo;ours never executed&rdquo; count, because an
+                unexercised AWS library document is the expected state and not a gap here.
+              </>
+            )}
+          </div>
+          {catalog.live && awsDocs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowAwsOwned(v => !v)}
+              className="flex-shrink-0 text-[10px] px-2 py-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 transition-colors"
+            >
+              {showAwsOwned
+                ? `Hide ${awsDocs.length.toLocaleString()} AWS-owned`
+                : `Show ${awsDocs.length.toLocaleString()} AWS-owned`}
+            </button>
+          )}
         </div>
       </div>
 
@@ -1386,19 +2046,32 @@ function SsmFleetSection() {
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100">
           <div className="flex items-center gap-2">
             <Icon name="clock" className="w-4 h-4 text-slate-500" strokeWidth={2} />
-            <span className="text-sm font-semibold text-slate-900">Recent Command History</span>
-            <span className="text-[11px] text-slate-500">last 7 days</span>
+            <span className="text-sm font-semibold text-slate-900">Run Command History</span>
+            <span className="text-[11px] text-slate-500">last {RUNBOOK_HISTORY_DAYS} days</span>
           </div>
-          {history.live
-            ? <LiveDataBadge source="SSM list_commands" detail={history.note || undefined} />
-            : <MockDataBadge integration={history.note || 'Connect Systems Manager (list_commands)'} />}
+          {/* `history.live` is pinned false by useRunbookExecutions (its legacy `executions`
+              collection is always empty), so the badge keys off `measured` - the flag that
+              actually says a measurement happened. Using `.live` here would have badged a
+              healthy, measured-empty account as Demo. */}
+          {history.loading
+            ? <PendingDataBadge api="SSM list_commands" />
+            : history.measured
+              ? <LiveDataBadge live={history.measured} source="SSM list_commands" detail={history.note || undefined} />
+              : <MockDataBadge integration={history.note || 'Connect Systems Manager (list_commands)'} />}
         </div>
         {history.loading ? (
           <div className="px-4 py-6 text-xs text-slate-400">Loading command history...</div>
-        ) : !history.live ? (
-          <div className="px-4 py-6 text-xs text-slate-500">{history.note || 'Systems Manager is unreachable - check credentials and permissions.'}</div>
-        ) : history.total === 0 ? (
-          <div className="px-4 py-6 text-xs text-slate-500">No Run Command executions in the last 7 days.</div>
+        ) : !history.measured ? (
+          <div className="px-4 py-6 text-xs text-slate-500">
+            {history.note || 'Systems Manager did not answer list_commands - check credentials and the ssm:ListCommands permission. The execution record is unknown, not empty.'}
+          </div>
+        ) : history.commands.length === 0 ? (
+          <div className="px-4 py-6 text-xs text-slate-500">
+            No Run Command execution in the last {RUNBOOK_HISTORY_DAYS} days. Systems Manager
+            answered and returned nothing, which is the normal state for an account that drives
+            its fleet another way. Until a document runs here, no catalog entry above has an
+            execution record to show.
+          </div>
         ) : (
           <table className="w-full text-xs">
             <thead className="bg-slate-50 border-b border-slate-200">
@@ -1425,7 +2098,11 @@ function SsmFleetSection() {
                     </td>
                     <td className="py-2.5 px-4 text-center text-slate-600">{cmd.targets_count}</td>
                     <td className="py-2.5 px-4 text-center">
-                      <span className={cmd.error_count && cmd.error_count > 0 ? 'text-rose-600 font-medium' : 'text-slate-500'}>{cmd.error_count ?? 0}</span>
+                      {/* `?? UNMEASURED`, this file's own constant: `error_count` is
+                          `number | null` and SSM omits it for commands it never summarised.
+                          A fabricated 0 here reads as "the run had no errors". A measured
+                          0 still prints 0. */}
+                      <span className={cmd.error_count && cmd.error_count > 0 ? 'text-rose-600 font-medium' : 'text-slate-500'}>{cmd.error_count ?? UNMEASURED}</span>
                     </td>
                     <td className="py-2.5 px-4 text-slate-500">{cmd.requested_at ? formatDateTime(cmd.requested_at) : '-'}</td>
                   </tr>

@@ -1,0 +1,71 @@
+# Dependencies
+node_modules/
+cdk.out/
+dist/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# CDK
+cdk.context.json
+
+# Environment
+.env
+.env.local
+
+# Build artifacts — compiled CDK TypeScript output only.
+# (Scoped to cdk/ so the dashboard's source .js/.jsx files stay tracked.)
+cdk/**/*.js
+cdk/**/*.d.ts
+cdk/**/*.js.map
+
+# Dashboard build output
+dashboard/dist/
+
+# Kiro agent/IDE working state + local context notes (not for the public sample)
+.kiro/
+
+# deploy.sh + setup-phase7.sh outputs capture (contain account/ARNs)
+.deploy-outputs.json
+.phase7-outputs.json
+
+# AgentCore CLI local state + logs (deployment-specific, regenerated on deploy)
+agents/**/agentcore/.cli/
+
+# Shared agent-under-test package, staged into each container build context by
+# scripts/deploy.sh. The single source of truth is agents/shared/agent_under_test/;
+# these copies are build artifacts and must not be edited or committed.
+agents/aievaldemorunner-fsi/app/aievaldemorunner_fsi/agent_under_test/
+agents/aievalagent-fsi/app/aievalagent_fsi/agent_under_test/
+# Same for the Langfuse span exporter: staged from agents/shared/langfuse_otel/
+# into each agent build context by scripts/deploy.sh. Build artifacts, not source.
+agents/aievalagent-fsi/app/aievalagent_fsi/langfuse_otel/
+agents/fsi-equities-agent/app/equities/langfuse_otel/
+agents/fsi-fi-agent/app/fi/langfuse_otel/
+agents/fsi-orchestrator/app/orchestrator/langfuse_otel/
+
+# Internal enablement docs — kept locally, deliberately not part of the public
+# sample. They describe this specific deployment's history and are written for
+# walking a customer through the platform, not for someone cloning the repo.
+ARCHITECTURE_COMPONENTS.md
+AGENTCORE.md
+mynotes.md
+
+# Presentation decks. Binaries do not belong in the repo: they bloat clones and
+# cannot be reviewed in a diff. Use `git add -f` if one ever genuinely should be.
+*.pptx

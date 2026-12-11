@@ -5,18 +5,38 @@
  *   - Fleet-wide token metrics (total, per-invocation, cache efficiency)
  *   - Per-model breakdown with input/output/cache split
  *   - Cost per 1k tokens grounded in the real Cost Explorer token-cost split
+ *   - Billed quantities and effective per-unit rates from Cost Explorer USAGE_TYPE detail
  *   - Token efficiency trends and optimization opportunities
  *
- * Token COUNTS come from govern_models CloudWatch runtime metrics. Dollar figures
- * (per-model input/output spend, total spend, blended $/1k, input-vs-output split)
- * come from govern_cost token-costs (Cost Explorer input-vs-output dollar breakdown),
- * shown only when that source is live. Each source is badged independently.
+ * ## Four sources, badged separately, and what each one can honestly say
+ *
+ * 1. `govern_models` runtime-metrics (CloudWatch AWS/Bedrock) — token COUNTS, latency,
+ *    error rate, cache tokens. The token denominator for everything on this page.
+ * 2. `govern_cost` token-costs (Cost Explorer) — DOLLARS by model and token dimension.
+ *    Its `tokens` field is null on every row by design: the backend refuses to infer a
+ *    token count from spend, and says so in its own `note`.
+ * 3. `govern_cost` usage-breakdown (Cost Explorer USAGE_TYPE) — the per-region, per-
+ *    dimension detail BEHIND (2), and the only place Cost Explorer's own billed
+ *    QUANTITY is exposed. See the panel comment for why quantities are shown verbatim
+ *    and never converted to tokens.
+ * 4. `govern_cost` bedrock-usage (CloudWatch) — a second, independent invocation read,
+ *    used only to corroborate (1). Its token counts are deliberately NOT used; see the
+ *    reconciliation strip for the measured reason.
  */
 import { useEffect, useMemo, useState } from 'react';
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import { useGovernModels } from '../useGovernModels';
 import { useTokenCosts } from '../useAwsCost';
-import { governModelsApi, type AwsModelMetricsResponse } from '../../../api/client';
+import {
+  governModelsApi,
+  governCostApi,
+  type AwsModelMetricsResponse,
+  type AwsUsageBreakdown,
+  type AwsUsageDetail,
+  type AwsBedrockUsageResponse,
+} from '../../../api/client';
 import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
+import { bareModelId, modelJoinKey, stripProviderPrefix } from '../modelKey';
 
 /** Lookbacks offered for the prompt-cache panel. Ascending; the last is the default. */
 const CACHE_WINDOWS = [7, 14, 30] as const;
@@ -29,16 +49,34 @@ const compact = (n: number) =>
 
 const usd = (n: number) => n >= 1000 ? `$${Math.round(n).toLocaleString()}` : `$${n.toFixed(2)}`;
 
-const shortModel = (m: string) => {
-  // Clean up model ID to readable name
-  return m
-    .replace(/^[a-z]+\./, '')  // Remove provider prefix like "anthropic."
+/**
+ * A Cost Explorer UsageQuantity, shown as reported.
+ *
+ * Deliberately NOT `compact()`: that rounds anything under 1,000 to an integer, which would
+ * print a billed quantity of 0.81 as "1". These quantities run from fractions to hundreds of
+ * thousands and the small end is where the rounding lies.
+ */
+const qty = (n: number) =>
+  n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` :
+  n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` :
+  n >= 1 ? n.toFixed(1) :
+  n.toFixed(2);
+
+/** Effective rate, at enough precision to tell $0.000500 from $0.00625. */
+const perUnit = (n: number) => `$${n.toFixed(6)}`;
+
+// Display label only (the table's model column), NOT a join key.
+//
+// The ARN/cross-region strip comes from the shared helper for the same reason the join key
+// does: the local `^[a-z]+\.` that used to open this chain ate `global.` as if it were the
+// provider, so 'global.anthropic.claude-opus-4-8' rendered as 'anthropic.claude opus 4 8'.
+const shortModel = (m: string) =>
+  stripProviderPrefix(bareModelId(m))
     .replace(/-v\d+(:\d+)?$/, '')  // Remove version suffix
     .replace(/-\d{8}/, '')  // Remove date stamps
     .replace(/instruct/i, '')
     .replace(/-+/g, ' ')
     .trim();
-};
 
 // Explicit CloudWatch-id -> Cost Explorer display-name overrides.
 //
@@ -46,14 +84,17 @@ const shortModel = (m: string) => {
 // ('Claude Sonnet 4.5'), so these are the canonical names; the old CamelCase forms
 // ('Claude4.5Sonnet') are no longer emitted.
 //
-// This map is now a SAFETY NET, not the primary mechanism. The comment that used to sit
-// here said normKey "can't bridge 'Claude Opus 4.5' to
+// This map is a SAFETY NET, not the primary mechanism. The comment that used to sit here
+// said the local normKey "can't bridge 'Claude Opus 4.5' to
 // 'anthropic.claude-opus-4-5-20251101-v1:0'; this explicit map is what makes the
-// date-stamped ids resolve". That was true of the old normKey — which in fact matched
+// date-stamped ids resolve". That was true of a much older normKey — which in fact matched
 // NOTHING at all, so these eight entries were carrying every per-model resolution in the
-// product. The corrected normKey handles datestamped ids, cross-region and global
-// prefixes, and full ARNs directly. Entries here are only needed where a display name
-// differs from the id beyond formatting; do not rely on it for ordinary models.
+// product. The shared `modelJoinKey` (../modelKey) handles datestamped ids, cross-region
+// and global prefixes, and full ARNs directly. Entries here are only needed where a display
+// name differs from the id beyond formatting; do not rely on it for ordinary models.
+//
+// Keys are RAW CloudWatch model ids and values are RAW Cost Explorer display names — this
+// map is looked up unnormalized on both sides, so it is unaffected by the key shape.
 const MODEL_COST_MAP: Record<string, string> = {
   'anthropic.claude-opus-4-5-20251101-v1:0': 'Claude Opus 4.5',
   'anthropic.claude-sonnet-4-5-20250929-v1:0': 'Claude Sonnet 4.5',
@@ -65,43 +106,89 @@ const MODEL_COST_MAP: Record<string, string> = {
   'amazon.nova-micro-v1:0': 'Nova Micro',
 };
 
-/**
- * Canonical join key shared by CloudWatch model ids and Cost Explorer display names.
- *
- * These are two different key spaces that must meet:
- *   CloudWatch : "anthropic.claude-haiku-4-5-20251001-v1:0", "us.anthropic.claude-opus-5"
- *   Cost Expl. : "Claude Haiku 4.5", "Claude Opus 5"
- *
- * The previous version could NEVER match, and measurement is the only way that shows:
- * it stripped `[.:_-]` but not WHITESPACE, so a CloudWatch id collapsed to "novapro"
- * while the CE name stayed "nova pro". Simulated against the live payloads, normKey
- * resolved 0 of 5 rows and every per-model Spend / $/1k that did resolve came from the
- * 8-entry MODEL_COST_MAP below - 3 of 5 - leaving the rest blank.
- *
- * It also ate version digits: `\d{6,}` matched across a datestamp boundary, so
- * "claude-haiku-4-5-20251001" -> "claudehaiku" (the "45" went with the datestamp),
- * which would have collided Haiku 4.5 with any other Haiku.
- *
- * Fixed here: whitespace is a separator, only an 8-digit datestamp is stripped (bounded,
- * so version digits survive), `global.` joins the cross-region prefixes, and a full
- * Bedrock ARN is reduced to its model id. Now resolves 7 of 10 real identifiers; the
- * three that do not resolve genuinely have no Cost Explorer spend row.
- */
-const normKey = (s: string) =>
-  s.toLowerCase()
-    // Full Bedrock ARN -> model id ("...:foundation-model/amazon.titan-embed-text-v2:0")
-    .replace(/^arn:[^/]*\//, '')
-    // Cross-region / global inference prefix
-    .replace(/^(us|eu|apac|us-gov|global)\./, '')
-    // Provider prefix
-    .replace(/^[a-z0-9]+\./, '')
-    // Trailing API version
-    .replace(/-v\d+(:\d+)?$/, '')
-    // 8-digit datestamp only, and only as a whole segment - never version digits
-    .replace(/[-_]\d{8}(?=[-_]|$)/g, '')
-    // Separators, INCLUDING whitespace (the omission that broke every match)
-    .replace(/[\s.:_-]+/g, '')
-    .trim();
+// ─── Cost Explorer USAGE_TYPE parsing ─────────────────────────────────────────
+//
+// `GET /govern/cost/usage-breakdown` returns Cost Explorer's RAW USAGE_TYPE strings. Unlike
+// token-costs — which normalizes every usage type to a Bedrock catalog display name before
+// it leaves the backend — nothing here is pre-normalized, so the shapes AWS actually emits
+// arrive intact:
+//
+//   USW2-anthropic.claude-opus-5-mantle-cache-read-tokens-global-standard
+//   USE1-anthropic.claude-opus-4-8-mantle-output-tokens-standard
+//   USE1-NovaPro-input-tokens
+//   USE1-Claude4.5Sonnet-input-tokens-cross-region-global
+//   USE1-Guardrail-ContentPolicyUnitsConsumed          <- no token dimension at all
+//
+// This is a USAGE_TYPE parser, not a model-id normalizer: it splits a usage type into
+// (model segment, billed dimension, billing mode) and hands the model segment to the shared
+// `modelJoinKey`. There is deliberately no second normalizer here — see ../modelKey.
+
+type BilledDimension = 'input' | 'output' | 'cache_read' | 'cache_write';
+
+/** The four token dimensions Bedrock bills, as they appear inside a USAGE_TYPE. */
+const DIMENSION_MARKERS: readonly (readonly [string, BilledDimension])[] = [
+  ['-cache-read-tokens', 'cache_read'],
+  ['-cache-write-tokens', 'cache_write'],
+  ['-input-tokens', 'input'],
+  ['-output-tokens', 'output'],
+] as const;
+
+const DIMENSION_LABELS: Record<BilledDimension, string> = {
+  input: 'Fresh input',
+  output: 'Output',
+  cache_read: 'Cache read',
+  cache_write: 'Cache write',
+};
+
+const DIMENSION_ORDER: readonly BilledDimension[] = ['input', 'output', 'cache_read', 'cache_write'];
+
+interface ParsedUsageType {
+  /** The model segment, VERBATIM. null when the usage type carries no token dimension. */
+  modelSegment: string | null;
+  dimension: BilledDimension | null;
+  /** Billing-mode tail: 'standard', 'global-standard', 'cross-region-global', … */
+  mode: string | null;
+}
+
+function parseUsageType(usageType: string, region: string): ParsedUsageType {
+  // The row already carries its region in its own field, and the backend derives that field
+  // from this very prefix (`usage_type.split("-")[0]`), so stripping it is lossless.
+  let rest = usageType;
+  if (region && rest.startsWith(`${region}-`)) rest = rest.slice(region.length + 1);
+
+  for (const [marker, dimension] of DIMENSION_MARKERS) {
+    const i = rest.indexOf(marker);
+    if (i === -1) continue;
+    // `-mantle` is a billing-platform marker inside the model segment, not part of the id.
+    const segment = rest.slice(0, i).replace(/-mantle$/i, '');
+    const mode = rest.slice(i + marker.length).replace(/^-/, '');
+    return { modelSegment: segment || null, dimension, mode: mode || null };
+  }
+  return { modelSegment: null, dimension: null, mode: null };
+}
+
+interface BilledDimensionTotals {
+  cost: number;
+  /** Cost Explorer's own UsageQuantity. Unit NOT asserted — see the panel comment. */
+  quantity: number;
+}
+
+interface BilledModelRow {
+  /** The verbatim Cost Explorer model segment. This is the row's identity. */
+  segment: string;
+  /** Key used ONLY to look the segment up against CloudWatch. Never the grouping key. */
+  joinKey: string;
+  /** A CloudWatch runtime-metrics model resolved to the same join key. */
+  cloudwatchModelId: string | null;
+  regions: string[];
+  modes: string[];
+  dims: Partial<Record<BilledDimension, BilledDimensionTotals>>;
+  cost: number;
+}
+
+/** Effective $ per billed unit. Both operands come from the SAME Cost Explorer row. */
+const unitRate = (d?: BilledDimensionTotals): number | null =>
+  d && d.quantity > 0 ? d.cost / d.quantity : null;
 
 interface ModelRow {
   id: string;
@@ -134,6 +221,34 @@ export default function TokenEconomics() {
   // with the token metrics above). This replaces the previous fuzzy "CE model total ÷
   // token count" derivation for per-model spend and the fleet blended $/1k.
   const { data: tokenCost, live: tokenCostLive } = useTokenCosts(1);
+
+  // Cost Explorer USAGE_TYPE detail (`months=1`, so the SAME MTD window as byModel(1) and
+  // useTokenCosts(1) — verified against the payload's own period_start/period_end), plus a
+  // second CloudWatch invocation read over the same day count as the token metrics above.
+  // Both endpoints existed with no call site anywhere in the frontend.
+  const [usage, setUsage] = useState<AwsUsageBreakdown | null>(null);
+  const [cwUsage, setCwUsage] = useState<AwsBedrockUsageResponse | null>(null);
+  const [usageLoading, setUsageLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    setUsageLoading(true);
+    // allSettled, not all: these are independent sources and one failing must not blank the
+    // other. A rejection leaves its state null, which badges non-live rather than zero.
+    Promise.allSettled([
+      governCostApi.usageBreakdown(1),
+      governCostApi.bedrockUsage(mtdDays),
+    ]).then(([u, b]) => {
+      if (cancelled) return;
+      setUsage(u.status === 'fulfilled' ? u.value : null);
+      setCwUsage(b.status === 'fulfilled' ? b.value : null);
+      setUsageLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [mtdDays]);
+
+  const usageLive = !!usage?.live;
+  const cwUsageLive = !!cwUsage?.live;
 
   // Prompt caching gets its OWN lookback, independent of the MTD window above. See the
   // comment on the Prompt Caching panel for why widening the shared window is not an
@@ -199,7 +314,7 @@ export default function TokenEconomics() {
     // keyed by normalized model name. This is the grounded dollar source.
     const tokenSpendByModel = new Map<string, { input: number; output: number; cache: number; spend: number }>();
     for (const t of (tokenCost?.by_token_type ?? [])) {
-      const k = normKey(t.model);
+      const k = modelJoinKey(t.model);
       const e = tokenSpendByModel.get(k) ?? { input: 0, output: 0, cache: 0, spend: 0 };
       if (t.token_type === 'input') e.input += t.amount;
       else if (t.token_type === 'output') e.output += t.amount;
@@ -216,7 +331,7 @@ export default function TokenEconomics() {
     const costByModel = new Map<string, number>();
     for (const c of (cost?.by_model ?? [])) {
       costByModel.set(c.model, c.amount);
-      costByModel.set(normKey(c.model), c.amount);
+      costByModel.set(modelJoinKey(c.model), c.amount);
     }
 
     return (metrics?.by_model ?? [])
@@ -244,13 +359,13 @@ export default function TokenEconomics() {
 
         // Prefer the REAL Cost Explorer token-cost split (input$ + output$) for this
         // model; fall back to the by-model CE total (explicit map, then normalized).
-        const tokenSplit = tokenSpendByModel.get(normKey(m.model_id));
+        const tokenSplit = tokenSpendByModel.get(modelJoinKey(m.model_id));
         let spend = tokenSplit?.spend;
         if (spend === undefined) {
           const mappedName = MODEL_COST_MAP[m.model_id];
           spend = mappedName ? costByModel.get(mappedName) : undefined;
           if (spend === undefined) {
-            spend = costByModel.get(normKey(m.model_id));
+            spend = costByModel.get(modelJoinKey(m.model_id));
           }
         }
 
@@ -366,6 +481,123 @@ export default function TokenEconomics() {
     };
   }, [rows, tokenCost, tokenCostLive]);
 
+  // ─── Cost Explorer billed usage (quantities + effective per-unit rates) ──────────
+  //
+  // GROUPING KEY: the VERBATIM usage-type model segment, never `modelJoinKey(segment)`.
+  //
+  // That is deliberate and load-bearing. The shared join key is built for model IDs, and
+  // Cost Explorer's CamelCase usage-type forms are not model IDs: `PROVIDER_PREFIX` in
+  // ../modelKey is `/^[a-z0-9]+\./i`, so it reads "claude4." in `Claude4.5Sonnet` as a
+  // provider segment and strips it, leaving "5sonnet". `Claude3.5Sonnet` reduces to
+  // "5sonnet" too — so grouping on the join key here would MERGE two different models into
+  // one row. Grouping on the raw segment cannot do that. The join key is still used, but
+  // only to look a segment up against CloudWatch, where a mangled key can only ever MISS.
+  const billed = useMemo(() => {
+    // Same key space the per-model table above joins in.
+    const cwByKey = new Map<string, string>();
+    for (const m of (metrics?.by_model ?? [])) cwByKey.set(modelJoinKey(m.model_id), m.model_id);
+
+    const byModel = new Map<string, BilledModelRow>();
+    const nonToken: AwsUsageDetail[] = [];
+
+    for (const r of (usage?.by_usage ?? [])) {
+      const p = parseUsageType(r.usage_type, r.region);
+      if (!p.modelSegment || !p.dimension) {
+        // Real Bedrock spend that carries no token dimension at all (Guardrail policy
+        // units, for example). Kept, not discarded: it is exactly the spend the
+        // token-cost split cannot see.
+        nonToken.push(r);
+        continue;
+      }
+      const key = p.modelSegment;
+      const joinKey = modelJoinKey(key);
+      const e = byModel.get(key) ?? {
+        segment: key,
+        joinKey,
+        cloudwatchModelId: cwByKey.get(joinKey) ?? null,
+        regions: [],
+        modes: [],
+        dims: {},
+        cost: 0,
+      };
+      const d = e.dims[p.dimension] ?? { cost: 0, quantity: 0 };
+      d.cost += r.cost;
+      d.quantity += r.usage_quantity;
+      e.dims[p.dimension] = d;
+      e.cost += r.cost;
+      if (!e.regions.includes(r.region)) e.regions.push(r.region);
+      if (p.mode && !e.modes.includes(p.mode)) e.modes.push(p.mode);
+      byModel.set(key, e);
+    }
+
+    const models = [...byModel.values()].sort((a, b) => b.cost - a.cost);
+    const tokenCostTotal = models.reduce((s, m) => s + m.cost, 0);
+    const nonTokenCost = nonToken.reduce((s, r) => s + r.cost, 0);
+
+    return {
+      models,
+      nonToken: [...nonToken].sort((a, b) => b.cost - a.cost),
+      tokenCostTotal,
+      nonTokenCost,
+      /** Segments with no CloudWatch counterpart — named, never folded into another row. */
+      unresolved: models.filter(m => m.cloudwatchModelId === null),
+      matched: models.filter(m => m.cloudwatchModelId !== null).length,
+      /** Any row at all carried a usable (cost, quantity) pair. */
+      hasQuantities: models.some(m =>
+        DIMENSION_ORDER.some(dim => (m.dims[dim]?.quantity ?? 0) > 0)
+      ),
+    };
+  }, [usage, metrics]);
+
+  /** Grouped-bar data: effective $ per billed unit by dimension, per model segment. */
+  const rateChartData = useMemo(
+    () =>
+      billed.models
+        .filter(m => DIMENSION_ORDER.filter(d => (m.dims[d]?.quantity ?? 0) > 0).length >= 2)
+        .map(m => {
+          // The VERBATIM segment, not shortModel(): that helper routes through
+          // stripProviderPrefix, which turns "Claude4.5Sonnet" into "5Sonnet". A label is
+          // not allowed to rename a model either.
+          const point: Record<string, string | number> = { name: m.segment };
+          for (const dim of DIMENSION_ORDER) {
+            const rate = unitRate(m.dims[dim]);
+            // Omitted, not zeroed: a 0 would plot a bar claiming a measured zero rate.
+            if (rate !== null) point[DIMENSION_LABELS[dim]] = Number(rate.toFixed(6));
+          }
+          return point;
+        }),
+    [billed.models]
+  );
+
+  /**
+   * Cross-source invocation reconciliation against `bedrock-usage`.
+   *
+   * Only `invocations` and the two token totals are real on that payload. `latency_avg_ms`,
+   * `throttles` and `errors` are schema defaults the service NEVER assigns (it fetches only
+   * Invocations / InputTokenCount / OutputTokenCount), so they are structural zeros and are
+   * not rendered anywhere — a 0 throttle count would read as "nothing was throttled".
+   */
+  const reconciliation = useMemo(() => {
+    if (!cwUsage || !cwUsageLive || !metricsLive) return null;
+    const sameWindow = cwUsage.window_days === (metrics?.window_days ?? mtdDays);
+    return {
+      sameWindow,
+      windowDays: cwUsage.window_days,
+      invocations: cwUsage.total_invocations,
+      invocationDelta: cwUsage.total_invocations - fleet.invocations,
+      inputDelta: cwUsage.total_input_tokens - fleet.inputTokens,
+      outputDelta: cwUsage.total_output_tokens - fleet.outputTokens,
+      // Models this source counted invocations for but reported no tokens against, while
+      // the primary source has tokens for the same window. The measured symptom of its
+      // raw-ModelId join: it keys token metrics on the exact dimension string its
+      // invocation pass saw, so a cross-region-prefixed id drops its token series.
+      tokenlessWithInvocations: cwUsage.by_model.filter(
+        m => m.invocations > 0 && m.input_tokens === 0 && m.output_tokens === 0
+      ).length,
+      models: cwUsage.by_model.length,
+    };
+  }, [cwUsage, cwUsageLive, metricsLive, metrics, mtdDays, fleet.invocations, fleet.inputTokens, fleet.outputTokens]);
+
   const hasData = rows.length > 0;
   // Measured, not merely non-zero: a measured 0 is still cache telemetry and should
   // read as "0% hit rate" rather than "no prompt caching".
@@ -382,9 +614,13 @@ export default function TokenEconomics() {
             <h2 className="text-lg font-semibold text-slate-900">Token Economics</h2>
             {metricsLive ? <LiveDataBadge source="CloudWatch tokens" /> : <MockDataBadge integration="CloudWatch AWS/Bedrock" />}
             {tokenCostLive ? <LiveDataBadge source="Cost Explorer $" detail="Per-model input vs output dollar split from Cost Explorer" /> : <MockDataBadge integration="Cost Explorer token-cost split" />}
+            {usageLive
+              ? <LiveDataBadge source="Cost Explorer usage" detail="Billed quantity and cost per USAGE_TYPE from ce:GetCostAndUsage (UnblendedCost + UsageQuantity)" />
+              : <MockDataBadge integration="Cost Explorer usage-breakdown (USAGE_TYPE quantities)" />}
           </div>
           <p className="text-sm text-slate-500 mt-1">
             Token counts from live CloudWatch telemetry; dollar figures (spend, blended $/1k, input vs output split) from the Cost Explorer token-cost breakdown (month-to-date, {metrics?.window_days ?? mtdDays}-day window).
+            Billed quantities and effective per-unit rates come from the Cost Explorer USAGE_TYPE detail over the same month-to-date period.
           </p>
         </div>
       </div>
@@ -434,10 +670,23 @@ export default function TokenEconomics() {
           <div className="text-2xl font-bold text-blue-600 tabular-nums">
             {hasSpend ? usd(fleet.totalSpend) : '—'}
           </div>
-          <div className="text-xs text-slate-500 mt-1">Total spend</div>
+          {/* "Total spend" was the wrong name for this number. It is built from the Cost
+              Explorer token-cost split, which sums token dimensions only, so Bedrock spend
+              that carries no token dimension (Guardrail policy units, for example) is
+              absent from it. The usage-detail read below measures that gap, so the card now
+              scopes its own claim and names the remainder when it is measured. */}
+          <div className="text-xs text-slate-500 mt-1">Total token spend</div>
           <div className="text-[10px] text-slate-400 mt-0.5">
             {hasSpend ? `${usd(fleet.inputSpend)} in / ${usd(fleet.outputSpend)} out` : 'This period'}
           </div>
+          {hasSpend && usageLive && billed.nonTokenCost > 0 && (
+            <div
+              className="text-[10px] text-amber-600 mt-0.5"
+              title="Bedrock spend on usage types with no token dimension, measured from the Cost Explorer usage detail. It has no $/token rate, so it is excluded from every per-token figure on this page."
+            >
+              + {usd(billed.nonTokenCost)} non-token
+            </div>
+          )}
         </div>
 
         {/* Measured cache SPEND, not an estimated saving. This replaced a card reading
@@ -595,6 +844,359 @@ export default function TokenEconomics() {
           )}
         </div>
       )}
+
+      {/* ── Billed usage and effective rates (Cost Explorer USAGE_TYPE detail) ─────
+          The one place Cost Explorer's own QUANTITY is exposed. token-costs carries a
+          `tokens` field that is null on every row by design — its note says so: "Token
+          counts are not reported here - they are measured directly from CloudWatch, not
+          inferred from spend." So everything numeric in this panel is either a raw Cost
+          Explorer value or a ratio of two of them from the same read. */}
+      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
+        <div className="flex items-start justify-between flex-wrap gap-2 mb-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-sm font-semibold text-slate-900">Billed Usage &amp; Effective Rates</h3>
+            {usageLoading
+              ? <span className="text-[9px] text-slate-400">Loading…</span>
+              : usageLive
+                ? <LiveDataBadge source={usage?.source ?? 'cost-explorer'} detail="Cost and billed quantity per Cost Explorer USAGE_TYPE, grouped by region" />
+                : <MockDataBadge integration="Cost Explorer usage-breakdown" />}
+          </div>
+          {usageLive && usage && (
+            <span className="text-[10px] text-slate-400 tabular-nums">
+              {usage.period_start} → {usage.period_end}
+            </span>
+          )}
+        </div>
+
+        {/* THE unit caveat. Cost Explorer returns a unit string with UsageQuantity, but this
+            endpoint's `unit` field is null on every row — the backend never populates it —
+            so the frontend has no measured unit to print. Rather than assume one (Bedrock
+            token usage types are conventionally billed per 1,000 tokens, which would make
+            every number here 1000x off if the assumption were wrong), quantities are shown
+            exactly as reported and are never converted to tokens. Every comparison below is
+            a RATIO of two quantities or two rates in the same unit, so it holds whatever the
+            unit turns out to be. */}
+        <div className="mt-2 mb-4 flex items-start gap-2 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200">
+          <span className="text-slate-400 text-xs mt-0.5">○</span>
+          <p className="text-[11px] text-slate-500">
+            <span className="font-semibold text-slate-600">Quantities are shown as Cost Explorer reports them.</span>{' '}
+            The payload&apos;s <code className="text-[10px] bg-white px-1 rounded">unit</code> field is null on every
+            row, so there is no measured unit to print and nothing here is converted into tokens. Rates are
+            cost ÷ quantity from the same row, and every multiple below is a ratio within one unit — both
+            hold without knowing what the unit is.
+          </p>
+        </div>
+
+        {usageLoading ? (
+          <div className="text-[11px] text-slate-400">Loading…</div>
+        ) : !usage ? (
+          <div className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg p-3">
+            <span className="font-semibold text-slate-700">The usage-detail read did not complete.</span>{' '}
+            <code className="text-[10px]">GET /govern/cost/usage-breakdown</code> did not answer, so this is not a
+            measured zero — there may be billed usage AVA cannot currently see.
+          </div>
+        ) : !usageLive ? (
+          <div className="text-[11px] text-slate-500 bg-amber-50 border border-amber-200 rounded-lg p-3">
+            <span className="font-semibold text-amber-800">Cost Explorer usage detail is unavailable.</span>{' '}
+            {usage.note ?? 'The backend reported the source as not live, so nothing below was measured.'}
+          </div>
+        ) : billed.models.length === 0 && billed.nonToken.length === 0 ? (
+          <div className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg p-3">
+            <span className="font-semibold text-slate-700">A measured zero.</span> Cost Explorer answered for{' '}
+            {usage.period_start} → {usage.period_end} and reported no Bedrock usage type above the backend&apos;s
+            one-cent floor.
+          </div>
+        ) : (
+          <>
+            {/* Totals, and the gap the token-cost split cannot see */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div className="bg-white rounded-lg border border-slate-200 p-3">
+                <div className="text-xl font-bold text-slate-900 tabular-nums">{usd(usage.total_cost)}</div>
+                <div className="text-[11px] text-slate-600 mt-0.5">Total Bedrock spend</div>
+                <div className="text-[10px] text-slate-400">{usage.by_usage.length} usage types</div>
+              </div>
+              <div className="bg-white rounded-lg border border-slate-200 p-3">
+                <div className="text-xl font-bold text-blue-600 tabular-nums">{usd(billed.tokenCostTotal)}</div>
+                <div className="text-[11px] text-slate-600 mt-0.5">On token dimensions</div>
+                <div className="text-[10px] text-slate-400">{billed.models.length} model segments</div>
+              </div>
+              <div className="bg-white rounded-lg border border-slate-200 p-3">
+                <div className={`text-xl font-bold tabular-nums ${billed.nonTokenCost > 0 ? 'text-amber-600' : 'text-slate-400'}`}>
+                  {usd(billed.nonTokenCost)}
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5">Non-token Bedrock spend</div>
+                <div className="text-[10px] text-slate-400">
+                  {billed.nonToken.length > 0 ? `${billed.nonToken.length} usage types, no tokens` : 'none billed'}
+                </div>
+              </div>
+              <div className="bg-white rounded-lg border border-slate-200 p-3">
+                <div className="text-xl font-bold text-slate-900 tabular-nums">
+                  {billed.matched} / {billed.models.length}
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5">Joined to CloudWatch</div>
+                <div className="text-[10px] text-slate-400">
+                  {billed.unresolved.length > 0 ? `${billed.unresolved.length} listed below, not merged` : 'all resolved'}
+                </div>
+              </div>
+            </div>
+
+            {/* Why the two Cost Explorer reads disagree on a total, stated rather than
+                silently reconciled. The token-cost split only sums token dimensions, so
+                non-token Bedrock spend is invisible to it — and to the "Total spend" card
+                at the top of this page, which is built from that split. */}
+            {billed.nonTokenCost > 0 && (
+              <div className="mt-3 text-[11px] text-slate-500">
+                <span className="font-semibold text-slate-600">
+                  {usd(billed.nonTokenCost)} of this period&apos;s Bedrock spend carries no token dimension
+                </span>{' '}
+                and is therefore absent from the token-cost split — and from the Total token spend card above,
+                which is built from that split. It is real Bedrock spend; it is simply not token spend, so it has
+                no place in a $/token rate.
+              </div>
+            )}
+
+            {/* Effective rate by dimension. The headline comparison on this panel, and the
+                first measurement in this product behind the claim — asserted in prose
+                elsewhere on this page — that cache WRITE is billed above fresh input. */}
+            {rateChartData.length > 0 && (
+              <div className="mt-5">
+                <h4 className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">
+                  Effective cost per billed unit, by dimension
+                </h4>
+                <div style={{ width: '100%', height: Math.max(140, rateChartData.length * 62) }}>
+                  <ResponsiveContainer>
+                    <BarChart data={rateChartData} layout="vertical" margin={{ top: 4, right: 16, bottom: 4, left: 8 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
+                      <XAxis
+                        type="number"
+                        tick={{ fontSize: 10, fill: '#64748b' }}
+                        tickFormatter={(v: number) => `$${v.toFixed(4)}`}
+                      />
+                      <YAxis
+                        type="category"
+                        dataKey="name"
+                        width={210}
+                        tick={{ fontSize: 10, fill: '#475569' }}
+                      />
+                      <Tooltip
+                        contentStyle={{ fontSize: 11, borderRadius: 8, border: '1px solid #e2e8f0' }}
+                        formatter={(v) => perUnit(Number(v))}
+                      />
+                      <Legend wrapperStyle={{ fontSize: 10 }} />
+                      <Bar dataKey={DIMENSION_LABELS.input} fill="#3b82f6" radius={[0, 3, 3, 0]} />
+                      <Bar dataKey={DIMENSION_LABELS.output} fill="#8b5cf6" radius={[0, 3, 3, 0]} />
+                      <Bar dataKey={DIMENSION_LABELS.cache_read} fill="#10b981" radius={[0, 3, 3, 0]} />
+                      <Bar dataKey={DIMENSION_LABELS.cache_write} fill="#f59e0b" radius={[0, 3, 3, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+                <p className="text-[10px] text-slate-400 mt-1">
+                  A dimension with no billed quantity is omitted, not plotted as zero. Only model segments with at
+                  least two billed dimensions appear, because a single bar compares nothing.
+                </p>
+              </div>
+            )}
+
+            {/* Per-model, per-dimension detail */}
+            <div className="mt-5 overflow-x-auto">
+              <table className="w-full text-[11px]">
+                <thead>
+                  <tr className="text-[10px] text-slate-400 uppercase tracking-wide border-b border-slate-100">
+                    <th scope="col" className="py-1.5 pr-4 text-left font-medium">Cost Explorer model segment</th>
+                    <th scope="col" className="py-1.5 pr-3 text-left font-medium">Dimension</th>
+                    <th scope="col" className="py-1.5 pr-3 text-left font-medium">Regions</th>
+                    <th scope="col" className="py-1.5 pr-3 text-right font-medium">Cost</th>
+                    <th scope="col" className="py-1.5 pr-3 text-right font-medium">Billed qty</th>
+                    <th scope="col" className="py-1.5 text-right font-medium">$ / unit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {billed.models.flatMap((m, mi) =>
+                    DIMENSION_ORDER.filter(dim => m.dims[dim]).map((dim, di) => {
+                      const d = m.dims[dim]!;
+                      const r = unitRate(d);
+                      return (
+                        <tr
+                          key={`${m.segment}:${dim}`}
+                          className={di === 0 && (mi > 0 || di > 0) ? 'border-t border-slate-100' : di > 0 ? 'border-t border-slate-50' : ''}
+                        >
+                          <td className="py-1.5 pr-4">
+                            {di === 0 && (
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {/* VERBATIM. Cost Explorer's CamelCase forms are shown as
+                                    AWS emits them — a prettifier here would rename a model. */}
+                                <code className="text-[10px] text-slate-700">{m.segment}</code>
+                                {m.cloudwatchModelId === null && (
+                                  <span
+                                    className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500"
+                                    title={`No CloudWatch runtime-metrics model reduces to the join key "${m.joinKey}", so this billed model has no token telemetry to pair with.`}
+                                  >
+                                    no CloudWatch match
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-1.5 pr-3 text-slate-600">{DIMENSION_LABELS[dim]}</td>
+                          <td className="py-1.5 pr-3 text-slate-400 text-[10px]">{m.regions.join(', ')}</td>
+                          <td className="py-1.5 pr-3 text-right tabular-nums text-slate-800 font-medium">{usd(d.cost)}</td>
+                          <td className="py-1.5 pr-3 text-right tabular-nums text-slate-600">{qty(d.quantity)}</td>
+                          <td className="py-1.5 text-right tabular-nums text-slate-700">
+                            {r !== null ? perUnit(r) : <span className="text-slate-300" title="Cost Explorer reported a cost with no usage quantity, so no rate exists">—</span>}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Unitless ratios. These are the numbers that survive the unknown unit, and
+                they are the ones an operator actually acts on. */}
+            {billed.hasQuantities && (
+              <div className="mt-5 pt-4 border-t border-slate-100">
+                <h4 className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">
+                  Measured ratios (unit-independent)
+                </h4>
+                <div className="space-y-2">
+                  {billed.models.map(m => {
+                    const inputRate = unitRate(m.dims.input);
+                    const readRate = unitRate(m.dims.cache_read);
+                    const writeRate = unitRate(m.dims.cache_write);
+                    const readQty = m.dims.cache_read?.quantity ?? null;
+                    const writeQty = m.dims.cache_write?.quantity ?? null;
+                    const inputQty = m.dims.input?.quantity ?? null;
+
+                    const readDiscount = inputRate !== null && readRate !== null && readRate > 0
+                      ? inputRate / readRate : null;
+                    const writePremium = inputRate !== null && writeRate !== null && inputRate > 0
+                      ? writeRate / inputRate : null;
+                    const billedHitRate = readQty !== null && inputQty !== null && (readQty + inputQty) > 0
+                      ? (readQty / (readQty + inputQty)) * 100 : null;
+                    const readWrite = readQty !== null && writeQty !== null && writeQty > 0
+                      ? readQty / writeQty : null;
+
+                    const chips = [
+                      readDiscount !== null && {
+                        tone: 'emerald' as const,
+                        label: `cache read ${readDiscount.toFixed(1)}× cheaper than fresh input`,
+                        title: `${perUnit(readRate!)} per cache-read unit against ${perUnit(inputRate!)} per fresh-input unit, same model, same period.`,
+                      },
+                      writePremium !== null && {
+                        tone: 'amber' as const,
+                        label: `cache write ${writePremium.toFixed(2)}× the fresh-input rate`,
+                        title: `${perUnit(writeRate!)} per cache-write unit against ${perUnit(inputRate!)} per fresh-input unit. A measurement of the premium this page asserts in prose elsewhere.`,
+                      },
+                      billedHitRate !== null && {
+                        tone: 'slate' as const,
+                        label: `${billedHitRate.toFixed(1)}% of billed input units served from cache`,
+                        title: 'Cache-read quantity ÷ (cache-read + fresh-input) quantity. The same formula the CloudWatch cache hit rate uses, on Cost Explorer quantities, over the month-to-date period the dollars describe.',
+                      },
+                      readWrite !== null && {
+                        tone: 'slate' as const,
+                        label: `read : write ${readWrite.toFixed(1)}×`,
+                        title: 'Cache-read quantity ÷ cache-write quantity.',
+                      },
+                    ].filter(Boolean) as { tone: 'emerald' | 'amber' | 'slate'; label: string; title: string }[];
+
+                    if (chips.length === 0) return null;
+                    return (
+                      <div key={m.segment} className="flex items-start gap-2 flex-wrap">
+                        <code className="text-[10px] text-slate-600 mt-0.5">{m.segment}</code>
+                        {chips.map(c => (
+                          <span
+                            key={c.label}
+                            title={c.title}
+                            className={`text-[10px] px-1.5 py-0.5 rounded ${
+                              c.tone === 'emerald' ? 'bg-emerald-50 text-emerald-700 border border-emerald-100'
+                                : c.tone === 'amber' ? 'bg-amber-50 text-amber-700 border border-amber-100'
+                                  : 'bg-slate-50 text-slate-600 border border-slate-200'
+                            }`}
+                          >
+                            {c.label}
+                          </span>
+                        ))}
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="text-[10px] text-slate-400 mt-2">
+                  A billed cache hit rate is a separate measurement from the CloudWatch hit rate above: it is
+                  computed from Cost Explorer quantities over the month-to-date billing period, so it exists even
+                  in a window where CloudWatch published no cache datapoint. The two can legitimately differ —
+                  Cost Explorer attributes by billing date, CloudWatch by usage date.
+                </p>
+              </div>
+            )}
+
+            {/* Non-token Bedrock usage — real spend the token split cannot represent. */}
+            {billed.nonToken.length > 0 && (
+              <div className="mt-5 pt-4 border-t border-slate-100">
+                <h4 className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">
+                  Non-token Bedrock usage
+                </h4>
+                <table className="w-full text-[11px]">
+                  <thead>
+                    <tr className="text-[10px] text-slate-400 uppercase tracking-wide border-b border-slate-100">
+                      <th scope="col" className="py-1.5 pr-4 text-left font-medium">Usage type</th>
+                      <th scope="col" className="py-1.5 pr-3 text-left font-medium">Region</th>
+                      <th scope="col" className="py-1.5 pr-3 text-right font-medium">Cost</th>
+                      <th scope="col" className="py-1.5 text-right font-medium">Billed qty</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {billed.nonToken.map((r, i) => (
+                      <tr key={r.usage_type} className={i > 0 ? 'border-t border-slate-50' : ''}>
+                        <td className="py-1.5 pr-4"><code className="text-[10px] text-slate-700">{r.usage_type}</code></td>
+                        <td className="py-1.5 pr-3 text-slate-400 text-[10px]">{r.region}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums text-slate-800">{usd(r.cost)}</td>
+                        <td className="py-1.5 text-right tabular-nums text-slate-600">{qty(r.usage_quantity)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <p className="text-[10px] text-slate-400 mt-2">
+                  These usage types bill against no token dimension, so they have no $/token rate and are excluded
+                  from every per-token figure on this page. They are included in Total Bedrock spend above.
+                </p>
+              </div>
+            )}
+
+            {/* Unresolved segments, named. Never dropped and never folded into a
+                neighbouring model — the whole point of grouping on the raw segment. */}
+            {billed.unresolved.length > 0 && (
+              <div className="mt-5 pt-4 border-t border-slate-100 text-[11px] text-slate-500">
+                <div className="font-semibold text-slate-600 mb-1">
+                  {billed.unresolved.length} billed model segment{billed.unresolved.length === 1 ? '' : 's'} could
+                  not be paired with CloudWatch telemetry
+                </div>
+                <ul className="space-y-1">
+                  {billed.unresolved.map(m => (
+                    <li key={m.segment} className="flex items-baseline gap-2 flex-wrap">
+                      <code className="text-[10px] text-slate-700">{m.segment}</code>
+                      <span className="text-[10px] text-slate-400">
+                        join key <code className="bg-slate-50 px-1 rounded">{m.joinKey || '(empty)'}</code> · {usd(m.cost)} billed
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="text-[10px] text-slate-400 mt-2">
+                  Two different causes, and both are visible in the keys above. A segment like{' '}
+                  <code className="bg-slate-50 px-1 rounded">anthropic.claude-opus-5</code> reduces cleanly and
+                  simply has no CloudWatch counterpart — real spend on a model this account&apos;s AWS/Bedrock
+                  metrics never recorded. A CamelCase segment like{' '}
+                  <code className="bg-slate-50 px-1 rounded">Claude4.5Sonnet</code> reduces to a mangled key
+                  because the shared normalizer reads <code className="bg-slate-50 px-1 rounded">claude4.</code> as
+                  a provider prefix; token-costs avoids this by normalizing server-side, but this endpoint returns
+                  raw usage types. Either way the row keeps its own identity and its spend is never attributed to
+                  another model.
+                </p>
+              </div>
+            )}
+          </>
+        )}
+      </div>
 
       {/* ── Prompt caching ─────────────────────────────────────────────────────────
           Its OWN window, separate from the month-to-date window the cost-aligned
@@ -826,6 +1428,92 @@ export default function TokenEconomics() {
         )}
       </div>
 
+      {/* ── Cross-source reconciliation (second CloudWatch read) ───────────────────
+          `GET /govern/cost/bedrock-usage` is an independent CloudWatch read of the same
+          namespace. It is used for ONE thing: corroborating the invocation count the
+          per-invocation figures on this page divide by. Its token counts are deliberately
+          not adopted, and the strip says why in measured terms rather than asking the
+          reader to trust a choice. Its latency, throttle and error fields are never
+          rendered at all: the service only ever fetches Invocations, InputTokenCount and
+          OutputTokenCount, so those three are schema defaults of 0, and a rendered "0
+          throttles" would be a fabricated clean bill of health. */}
+      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
+        <div className="flex items-center gap-2 mb-2 flex-wrap">
+          <h3 className="text-sm font-semibold text-slate-900">Invocation Corroboration</h3>
+          {usageLoading
+            ? <span className="text-[9px] text-slate-400">Loading…</span>
+            : cwUsageLive
+              ? <LiveDataBadge source={cwUsage?.source ?? 'cloudwatch'} detail="A second, independent CloudWatch AWS/Bedrock read via /govern/cost/bedrock-usage" />
+              : <MockDataBadge integration="CloudWatch bedrock-usage (second read)" />}
+        </div>
+
+        {usageLoading ? (
+          <div className="text-[11px] text-slate-400">Loading…</div>
+        ) : !cwUsage ? (
+          <p className="text-[11px] text-slate-500">
+            The second CloudWatch read did not complete, so the invocation count on this page is
+            uncorroborated. That is not a discrepancy — nothing was compared.
+          </p>
+        ) : !cwUsageLive ? (
+          <p className="text-[11px] text-slate-500">
+            {cwUsage.note ?? 'The second CloudWatch read reported itself not live, so nothing was compared.'}
+          </p>
+        ) : !reconciliation ? (
+          <p className="text-[11px] text-slate-500">
+            The primary CloudWatch token source is not live, so there is nothing to compare the second read
+            against.
+          </p>
+        ) : (
+          <div className="space-y-2 text-[11px]">
+            <div className="flex items-start gap-2">
+              <span className={`mt-0.5 ${reconciliation.invocationDelta === 0 ? 'text-emerald-500' : 'text-amber-500'}`}>●</span>
+              <p className="text-slate-600">
+                {reconciliation.invocationDelta === 0 ? (
+                  <>
+                    <span className="font-semibold text-slate-700">
+                      Two independent CloudWatch reads agree at {reconciliation.invocations.toLocaleString()} invocations
+                    </span>{' '}
+                    over the same {reconciliation.windowDays}-day window. Agreement is itself a measurement: every
+                    per-invocation figure on this page divides by that number.
+                  </>
+                ) : (
+                  <>
+                    <span className="font-semibold text-amber-700">
+                      The two CloudWatch reads disagree by {Math.abs(reconciliation.invocationDelta).toLocaleString()} invocations
+                    </span>{' '}
+                    ({reconciliation.invocations.toLocaleString()} here against {fleet.invocations.toLocaleString()} from the
+                    primary read). Per-invocation figures above use the primary read.
+                    {!reconciliation.sameWindow && ' The two windows also differ, which alone can explain it.'}
+                  </>
+                )}
+              </p>
+            </div>
+
+            {(reconciliation.inputDelta !== 0 || reconciliation.outputDelta !== 0) && (
+              <div className="flex items-start gap-2">
+                <span className="text-slate-400 mt-0.5">●</span>
+                <p className="text-slate-600">
+                  <span className="font-semibold text-slate-700">Its token counts are lower and are not used.</span>{' '}
+                  This read reports {compact(Math.abs(reconciliation.inputDelta))} fewer input and{' '}
+                  {compact(Math.abs(reconciliation.outputDelta))} fewer output tokens than the primary source over the
+                  same window
+                  {reconciliation.tokenlessWithInvocations > 0 && (
+                    <>
+                      , and {reconciliation.tokenlessWithInvocations} of its {reconciliation.models} models carry
+                      invocations with no tokens at all
+                    </>
+                  )}
+                  . It pairs a model&apos;s token metrics to its invocation metrics by exact CloudWatch{' '}
+                  <code className="text-[10px] bg-slate-50 px-1 rounded">ModelId</code> dimension string, so a model
+                  whose token series is published under a differently-prefixed id loses its tokens. Every token
+                  figure on this page comes from the primary runtime-metrics read, which reduces ids before joining.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Optimization Tips */}
       {hasData && (
         <div className="bg-gradient-to-br from-blue-50 to-indigo-50 rounded-xl border border-blue-200/60 p-5">
@@ -918,6 +1606,8 @@ export default function TokenEconomics() {
         Token counts from the CloudWatch AWS/Bedrock namespace. Dollar figures (spend, blended $/1k, and the input vs output split) come from the
         Cost Explorer token-cost breakdown (real per-model input/output dollars), shown only when that source is live.
         Cache hit = cache-read ÷ (cache-read + fresh input). Blended $/1k = real spend ÷ all tokens (input + output + cache read/write), matching the cache dollars folded into spend.
+        Billed quantities and effective per-unit rates come from the Cost Explorer USAGE_TYPE detail and are shown in Cost Explorer&apos;s own units, which the payload does not name — so they are never converted into tokens, and the multiples derived from them are ratios within a single unit.
+        The second CloudWatch read is used only to corroborate the invocation count; its token counts are lower by construction and are not used.
       </p>
     </div>
   );

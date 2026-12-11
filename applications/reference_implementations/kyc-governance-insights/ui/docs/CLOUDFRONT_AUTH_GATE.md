@@ -1,10 +1,10 @@
 # PROD access gate — CloudFront Function (Basic Auth)
 
 The team-facing PROD demo **https://d34f241zukf5gh.cloudfront.net** (dist `E1Q6VO2AHA03JB`,
-account `548509140218`, us-east-1) is gated by a light HTTP Basic-Auth check enforced at the
+account `<DEMO_ACCOUNT_ID>`, us-east-1) is gated by a light HTTP Basic-Auth check enforced at the
 edge by a **CloudFront Function**, not by the app.
 
-- Credentials: `fsigovdemo` / `FsiDemo2026`  (base64 `ZnNpZ292ZGVtbzpGc2lEZW1vMjAyNg==`)
+- Credentials: `<BASIC_AUTH_USER>` / `<BASIC_AUTH_PASSWORD>`  (base64 `<BASE64_OF_USER_COLON_PASSWORD>`)
 - TEST (`d3r8o92vlqvocy`, dist `E1V1IBH8DIKFGR`) is intentionally **left open** (uses a separate
   function `kyc-governance-demo-test-spa-router` with routing only, no auth).
 
@@ -26,7 +26,7 @@ function handler(event) {
   var headers = request.headers;
 
   // --- Light gate: HTTP Basic Auth ---
-  var expected = "Basic ZnNpZ292ZGVtbzpGc2lEZW1vMjAyNg==";
+  var expected = "Basic __BASIC_AUTH_B64__";
   if (!headers.authorization || headers.authorization.value !== expected) {
     return {
       statusCode: 401,
@@ -71,7 +71,7 @@ aws cloudfront publish-function --name "$FN" --if-match "$NEW"
 ```bash
 P=https://d34f241zukf5gh.cloudfront.net
 curl -s -o /dev/null -w '%{http_code}\n' "$P/"                       # expect 401
-curl -s -o /dev/null -w '%{http_code}\n' -u fsigovdemo:FsiDemo2026 "$P/"  # expect 200
+curl -s -o /dev/null -w '%{http_code}\n' -u <BASIC_AUTH_USER>:<BASIC_AUTH_PASSWORD> "$P/"  # expect 200
 curl -s -o /dev/null -w '%{http_code}\n' https://d3r8o92vlqvocy.cloudfront.net/  # TEST: expect 200 (open)
 ```
 

@@ -244,6 +244,138 @@ resource "aws_iam_policy" "ecs_task_evaluation_judge" {
   })
 }
 
+# Capabilities → Knowledge → Context: the backend needs to create graph
+# resources (CreateContextGraph, CreateConnection), read them for the UI
+# (SearchContextGraph, TraverseContextGraph, AgenticRetrieve, ListChangeSets,
+# UpdateChangeSet), create/delete the backing IAM roles the service assumes
+# (iam:* scoped to ava-context-* role names), and tag the resources.
+# Managed policy for the same reason the judge policy is managed — keeps
+# the ecs_task inline aggregate below IAM's 10,240-byte ceiling.
+resource "aws_iam_policy" "ecs_task_knowledge_context" {
+  name = "${var.name_prefix}-knowledge-context"
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # Preview-mode wildcard. Early guesses at action names
+        # ("context:CreateContextGraph", "context:ListChangeSets", ...) were
+        # all wrong — the real IAM actions use the underlying resource names
+        # ("context:CreateAgentContext", "context:CreateCurationProposal",
+        # ...) which are not yet documented publicly. Until AWS publishes the
+        # Context action reference, use wildcards; tighten once names are
+        # verified via a deny-logs trace.
+        Sid      = "ContextService"
+        Effect   = "Allow"
+        Action   = ["context:*"]
+        Resource = "*"
+      },
+      {
+        Sid      = "ContextMcp"
+        Effect   = "Allow"
+        Action   = ["context-mcp:*"]
+        Resource = "*"
+      },
+      {
+        # Provisioner creates two managed roles per Context graph and tears
+        # them down on delete. Scoped by name prefix so this role cannot
+        # reshape unrelated IAM principals.
+        Sid    = "ContextIamProvisioning"
+        Effect = "Allow"
+        Action = [
+          "iam:CreateRole",
+          "iam:DeleteRole",
+          "iam:GetRole",
+          "iam:ListRolePolicies",
+          "iam:PutRolePolicy",
+          "iam:DeleteRolePolicy",
+          "iam:TagRole",
+        ]
+        Resource = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/ava-context-*"
+      },
+      {
+        Sid      = "ContextPassSourceRoles"
+        Effect   = "Allow"
+        Action   = ["iam:PassRole"]
+        Resource = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/ava-context-*"
+        Condition = {
+          StringEquals = {
+            "iam:PassedToService" = [
+              "context.amazonaws.com",
+              "glue.amazonaws.com",
+              "bedrock.amazonaws.com",
+              "bedrock-agentcore.amazonaws.com",
+            ]
+          }
+        }
+      },
+      {
+        # Context provisioner also creates an AgentCore Gateway + target per
+        # graph so AVA-deployed agents can bind Search/Traverse without direct
+        # context:* IAM. Reuses the gateway shape the KB / Data-Lake
+        # provisioners already have; the ListGateways page is required by
+        # the ``already exists`` idempotency branch.
+        Sid    = "ContextAgentCoreGateway"
+        Effect = "Allow"
+        Action = [
+          "bedrock-agentcore:CreateGateway",
+          "bedrock-agentcore:DeleteGateway",
+          "bedrock-agentcore:GetGateway",
+          "bedrock-agentcore:ListGateways",
+          "bedrock-agentcore:CreateGatewayTarget",
+          "bedrock-agentcore:DeleteGatewayTarget",
+          "bedrock-agentcore:GetGatewayTarget",
+          "bedrock-agentcore:ListGatewayTargets",
+        ]
+        Resource = "*"
+      },
+      {
+        # Context's internal validation of CreateConnection probes the catalog
+        # on behalf of the caller (not the data-access role). On strict Lake
+        # Formation accounts, it also walks LF to confirm the caller can
+        # delegate access. Without these reads the service returns a 403
+        # "Not authorized to read the Glue Data Catalog data source."
+        # Debug-derived against the reference account (2026-11-19). The account id was
+        # here until 2026-11-29 and is removed: a 12-digit id in a committed comment is
+        # the standing no-account-ids rule, and the date plus the method are what this
+        # comment is actually for.
+        Sid    = "ContextGlueAndLFReadsForCallerValidation"
+        Effect = "Allow"
+        Action = [
+          "glue:GetCatalog",
+          "glue:GetCatalogs",
+          "glue:GetPartitions",
+          "lakeformation:GetDataAccess",
+          "lakeformation:GetTemporaryGlueTableCredentials",
+          "lakeformation:ListPermissions",
+          "lakeformation:ListResources",
+          "lakeformation:GetResourceLFTags",
+        ]
+        Resource = "*"
+      },
+      {
+        # Account-level Context ingestion opt-in. Required so the Context
+        # provisioner can call Glue's PutCatalogDiscovery(OPTED_IN) during
+        # a Context registration. GetCatalogDiscovery lets the UI show the
+        # current state. Returns AccessDenied until AWS enables the account
+        # for Context ingestion server-side (preview gating).
+        Sid    = "GlueCatalogDiscoveryOptIn"
+        Effect = "Allow"
+        Action = [
+          "glue:PutCatalogDiscovery",
+          "glue:GetCatalogDiscovery",
+        ]
+        Resource = "*"
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_task_knowledge_context" {
+  role       = aws_iam_role.ecs_task.name
+  policy_arn = aws_iam_policy.ecs_task_knowledge_context.arn
+}
+
 resource "aws_iam_role_policy_attachment" "ecs_task_evaluation_judge" {
   role       = aws_iam_role.ecs_task.name
   policy_arn = aws_iam_policy.ecs_task_evaluation_judge.arn
@@ -1105,7 +1237,16 @@ resource "aws_iam_role_policy" "ecs_task_bedrock_agentcore" {
           "bedrock-agentcore:ListAgentRuntimes",
           # _provision_gateway repoints the runtime's GATEWAY_URL env var to the
           # dedicated per-use-case gateway after creating it.
-          "bedrock-agentcore:UpdateAgentRuntime"
+          "bedrock-agentcore:UpdateAgentRuntime",
+          # DeploymentService._tag_runtime_with_use_case writes the
+          # `ava:use-case-id` tag that binds a deployed agent to its registered
+          # use case. Without this grant the write fails and is swallowed as a
+          # warning, so the agent stays indistinguishable from shadow AI.
+          # ListTagsForResource is what the two Govern readers use to read it
+          # back, and the backend records that it was previously DENIED for the
+          # deployed principal.
+          "bedrock-agentcore:TagResource",
+          "bedrock-agentcore:ListTagsForResource"
         ]
         Resource = "*"
       }
@@ -1334,4 +1475,125 @@ resource "aws_iam_role_policy" "ecs_task_knowledge_discovery" {
       },
     ]
   })
+}
+
+# ─────────────────────────── Agent kill switch (HKMA R.4.3) ───────────────────────────
+#
+# The real per-agent kill switch attaches an inline Deny policy named
+# AvaAgentKillSwitchDeny to ONE agent's execution role, which binds mid-session and
+# stops that agent without touching any other. Disarm deletes the same inline policy.
+#
+# WHY THIS IS NOT `Resource = "*"`
+# --------------------------------
+# iam:PutRolePolicy is a privilege-escalation primitive: whoever holds it on a role can
+# attach ANY document to that role, including AdministratorAccess. Granting it on
+# `role/*` would let a compromised backend make every role in the account admin. So it
+# is scoped by name to the three families that are actually agent execution roles, with
+# an explicit Deny protecting this platform's own roles on top — a Deny cannot be
+# overridden by any later Allow, so self-escalation stays blocked even if someone widens
+# the Allow above.
+#
+# The residual risk is honest and inherent to the feature: the backend CAN attach an
+# over-permissive document to an agent execution role. It cannot assume those roles
+# (they trust bedrock-agentcore.amazonaws.com and bedrock.amazonaws.com, not this task
+# role), so this is not a direct path to admin for the backend itself. IAM offers no
+# condition key for the policy document or the inline policy NAME, so the write cannot
+# be constrained to AvaAgentKillSwitchDeny at the IAM layer — that constraint lives in
+# the service, and CloudTrail records every PutRolePolicy with the document.
+#
+# Role families, verified against the dev account rather than assumed:
+#   AmazonBedrockAgentCoreSDKRuntime-*      AgentCore runtimes created by the SDK (12)
+#   AgentCore-*                              CloudFormation application agent roles (6)
+#   AmazonBedrockExecutionRoleForAgents_*    classic Bedrock agents (2)
+# Knowledge-base and CodeBuild roles are deliberately NOT included: they are not agent
+# execution roles and arming them would stop an ingestion job, not an agent.
+resource "aws_iam_policy" "ecs_task_agent_killswitch" {
+  name        = "${var.name_prefix}-agent-killswitch"
+  description = "Attach/remove the AvaAgentKillSwitchDeny inline policy on agent execution roles only. Scoped away from all platform roles."
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "KillSwitchOnAgentExecutionRolesOnly"
+        Effect = "Allow"
+        Action = [
+          "iam:PutRolePolicy",    # arm
+          "iam:DeleteRolePolicy", # disarm
+          "iam:ListRolePolicies", # read armed state
+        ]
+        Resource = [
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/AmazonBedrockAgentCoreSDKRuntime-*",
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/AgentCore-*",
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/AmazonBedrockExecutionRoleForAgents_*",
+        ]
+      },
+      {
+        # Defence in depth. An explicit Deny wins over every Allow, in this policy or
+        # any other, so the backend can never write an inline policy onto its own role
+        # or any other control-plane role even if the Allow above is later widened.
+        Sid    = "NeverTheControlPlanesOwnRoles"
+        Effect = "Deny"
+        Action = [
+          "iam:PutRolePolicy",
+          "iam:DeleteRolePolicy",
+          "iam:AttachRolePolicy",
+          "iam:DetachRolePolicy",
+        ]
+        Resource = [
+          "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.name_prefix}-*",
+        ]
+      },
+      {
+        # The armability probe simulates THIS task role against a representative agent
+        # execution role, so the backend can tell an operator up front whether arming
+        # would succeed instead of discovering it during an incident. Read-only.
+        Sid      = "ProbeOwnArmability"
+        Effect   = "Allow"
+        Action   = ["iam:SimulatePrincipalPolicy"]
+        Resource = aws_iam_role.ecs_task.arn
+      },
+    ]
+  })
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_task_agent_killswitch" {
+  role       = aws_iam_role.ecs_task.name
+  policy_arn = aws_iam_policy.ecs_task_agent_killswitch.arn
+}
+
+# ───────────────── Use-case tagging at deploy (HKMA Principle A.3) ─────────────────
+#
+# The deploy path writes the ava:use-case-id tag onto the runtime it just created, which
+# is what makes an agent appear in the governed inventory instead of counting as shadow
+# A.I. Without this grant the tag write fails and every newly deployed agent is
+# un-inventoried - the backend logs it rather than failing the deploy, so the symptom is
+# a silently growing not_in_inventory count.
+resource "aws_iam_policy" "ecs_task_agent_tagging" {
+  name        = "${var.name_prefix}-agent-tagging"
+  description = "Write the ava:use-case-id governance tag onto agent resources at deploy time."
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "TagAgentResources"
+        Effect = "Allow"
+        Action = [
+          "bedrock-agentcore:TagResource",
+          "bedrock-agentcore:UntagResource",
+          "bedrock-agentcore:ListTagsForResource",
+          "bedrock:TagResource",
+          "bedrock:UntagResource",
+          "bedrock:ListTagsForResource",
+        ]
+        Resource = "*"
+      },
+    ]
+  })
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_task_agent_tagging" {
+  role       = aws_iam_role.ecs_task.name
+  policy_arn = aws_iam_policy.ecs_task_agent_tagging.arn
 }

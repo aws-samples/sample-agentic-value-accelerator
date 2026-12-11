@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 
 import boto3
 import requests
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -184,9 +185,7 @@ class LiteLLMProvisioningService:
     def secrets_client(self):
         """Lazily create Secrets Manager client if not injected."""
         if self._secrets_client is None:
-            self._secrets_client = boto3.client(
-                "secretsmanager", region_name=self._region
-            )
+            self._secrets_client = aws_clients.client("secretsmanager", self._region)
         return self._secrets_client
 
     @property

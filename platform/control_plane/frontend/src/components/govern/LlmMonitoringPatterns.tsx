@@ -10,6 +10,39 @@
  *
  * Embedded within ModelManagement.tsx under Operations > Patterns sub-tab.
  *
+ * ## WHERE EACH SENTENCE LIVES, AND WHY NOT IN BODY COPY
+ *
+ * REDUCED 2026-11-09 from 13 rendered paragraph tags to zero, under the house pattern that
+ * took 97 paragraphs off six sibling model surfaces in `bd0d77ef`. Nothing was deleted and
+ * nothing was summarised away — every sentence is still reachable from the element it
+ * qualifies:
+ *
+ *   - Six one-line subtitles (the page header, the four implementation patterns, the
+ *     dashboard template) are now the `title=` of the heading they described.
+ *   - `QualityDimension.description` hangs off each dimension's NAME instead of printing a
+ *     ninth line under all eight cards in the grid.
+ *   - Key Insight, Bottom Line and the Escalation Policy are collapsed `<details>`. Each
+ *     summary keeps the load-bearing part on screen — the finding sentence, the two services
+ *     to reach for, the three response times — and the body holds the full text verbatim.
+ *     `<details>` rather than a `title=` for the latter two because their content is JSX
+ *     (`<strong>`, `<br />`), which an attribute cannot carry.
+ *   - Pattern C keeps its SAMPLE RATE rendered on a dotted-underline span, because the
+ *     number is what makes the pattern cheap; only the method moved to the hover.
+ *
+ * WHAT STAYS RENDERED, deliberately: the caveat beside the Deploy to CloudWatch control.
+ * That button writes a real dashboard into the governed account, and the comment at that
+ * element says why a hover would not do. It is a `div`, not a paragraph.
+ *
+ * ENROLLED, AND THE ZERO IS NOW DEFENDED. `src/tests/test_model_prose_density.test.ts`
+ * carries `{ file: ['LlmMonitoringPatterns.tsx'], max: 0 }` in `CEILINGS`, reached because
+ * that gate's population became the shell's IMPORT GRAPH rather than a hand-kept
+ * `MODULE_ROOT_FILES`. So adding a single `<p>` here is RED. Anything that must stay on
+ * screen is a `div`.
+ *
+ * This supersedes the note that used to sit here: "as of 2026-11-09 it is NOT in
+ * `src/tests/test_model_prose_density.test.ts` ... this zero is defended by nothing".
+ * True when written, false now, and read the wrong way round it is an invitation.
+ *
  * @see https://docs.aws.amazon.com/bedrock/latest/userguide/model-evaluation.html
  * @see https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html
  */
@@ -18,6 +51,8 @@ import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { Icon, type IconName } from './icons';
 import { LiveDataBadge } from './DataSourceIndicator';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 import {
   governLlmQualityApi,
   type LlmMonitoringStatus,
@@ -60,6 +95,41 @@ interface QualityDimension {
   icon: IconName;
 }
 
+/**
+ * THESE `id`s ARE THE API'S DIMENSION ENUM, not display slugs, and FIVE of the EIGHT were
+ * wrong until 2026-11-16.
+ *
+ * `getCurrentValue` looks a tile up with `metrics.find(m => m.dimension === dimId)`, so an
+ * id that is not in `LlmQualityDimension` on the backend can NEVER match and the tile is
+ * permanently unmeasured. All five were near-misses:
+ *
+ *     harmfulness -> harmful_rate        refusal  -> refusal_rate
+ *     latency     -> latency_p99         tokens   -> tokens_per_response
+ *     citation    -> citation_accuracy
+ *
+ * The fifth was found by the GATE, not by the audit that found the other four -- both
+ * that report and my own brief said "4 of 7" when the enum has EIGHT members. A count
+ * taken by eye undercounted a population a parser gets right.
+ *
+ * Measured against the live route the same day, which returns four dimensions with real
+ * values -- `groundedness` 99.8, `harmful_rate` 5.12, `latency_p99` 372.5,
+ * `tokens_per_response` 185.33 -- this component could match exactly ONE of them.
+ *
+ * WHY IT WAS INVISIBLE. A mismatched id degrades to "not measured", which is the correct
+ * rendering for a dimension nobody publishes. So three live metrics read as honestly
+ * unmeasured and nothing anywhere went red. The tell was not on this surface at all: it
+ * was the route returning values that no tile displayed.
+ *
+ * `relevance` and `coherence` ARE correct ids and still show unmeasured, for a real reason
+ * -- the producer stopped publishing them on 2026-11-15T13:15Z. `refusal_rate` is also
+ * genuinely unmeasured: counting guardrail interventions needs response bodies, and
+ * `textDataDeliveryEnabled` is off for this log group. Those three are honest blanks; the
+ * other four were a typo.
+ *
+ * KEEP THESE IN SYNC WITH `QualityDimension` in `models/govern_llm_quality.py`. A gate
+ * asserts every id here exists in that enum, derived from the backend source rather than
+ * from a copy, so the next near-miss fails instead of rendering as a blank.
+ */
 const QUALITY_DIMENSIONS: QualityDimension[] = [
   {
     id: 'groundedness',
@@ -95,7 +165,7 @@ const QUALITY_DIMENSIONS: QualityDimension[] = [
     icon: 'document-text',
   },
   {
-    id: 'harmfulness',
+    id: 'harmful_rate',
     name: 'Harmful Content Rate',
     metricName: 'llm/harmful_content_rate',
     unit: 'Count',
@@ -106,7 +176,7 @@ const QUALITY_DIMENSIONS: QualityDimension[] = [
     icon: 'shield-exclamation',
   },
   {
-    id: 'refusal',
+    id: 'refusal_rate',
     name: 'Refusal Rate',
     metricName: 'llm/refusal_rate',
     unit: 'Percent',
@@ -117,7 +187,7 @@ const QUALITY_DIMENSIONS: QualityDimension[] = [
     icon: 'x-circle',
   },
   {
-    id: 'latency',
+    id: 'latency_p99',
     name: 'Latency P99',
     metricName: 'llm/latency_p99',
     unit: 'Milliseconds',
@@ -128,7 +198,7 @@ const QUALITY_DIMENSIONS: QualityDimension[] = [
     icon: 'bolt',
   },
   {
-    id: 'tokens',
+    id: 'tokens_per_response',
     name: 'Token Efficiency',
     metricName: 'llm/tokens_per_response',
     unit: 'Count',
@@ -139,7 +209,7 @@ const QUALITY_DIMENSIONS: QualityDimension[] = [
     icon: 'currency-dollar',
   },
   {
-    id: 'citation',
+    id: 'citation_accuracy',
     name: 'Citation Accuracy',
     metricName: 'llm/citation_accuracy',
     unit: 'Percent',
@@ -627,6 +697,23 @@ export default function LlmMonitoringPatterns() {
   const [statusLoading, setStatusLoading] = useState(true);
   const [deploying, setDeploying] = useState(false);
 
+  /**
+   * ADMIN, MIRRORING THE SERVER. `POST /govern/llm-quality/dashboard` is
+   * `require_role(Role.ADMIN)` — read out of `backend/src/api/routes/govern_llm_quality.py`,
+   * where `create_dashboard` and `create_alarms` are both ADMIN while `POST /metrics` is
+   * OPERATOR. Only the dashboard write is reachable from this file, so only ADMIN is gated.
+   *
+   * Everything else on this surface stays open: the five tabs, the dimension cards, the
+   * runbook, the dashboard JSON and its Copy button are reads and local clipboard work, and
+   * `GET /status` + `GET /metrics` are `require_role(Role.VIEWER)`. A read-only user keeps
+   * the entire guide — the one thing they lose is the button that writes to the account.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(
+    roleRead ? roleLevel : null, 'ADMIN', 'Deploying the CloudWatch quality dashboard',
+  );
+  const roleBlocked = !gate.allowed;
+
   // Fetch live data on mount
   useEffect(() => {
     let cancelled = false;
@@ -652,6 +739,9 @@ export default function LlmMonitoringPatterns() {
   };
 
   const handleDeployDashboard = async () => {
+    // Re-checked in the handler as well as on BOTH buttons that call it. Two call sites and
+    // one guard apiece is two places to lose it; this is the one both of them share.
+    if (roleBlocked) return;
     setDeploying(true);
     try {
       await governLlmQualityApi.deployDashboard();
@@ -687,10 +777,12 @@ export default function LlmMonitoringPatterns() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">LLM Monitoring Patterns</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            Practical guidance on monitoring Bedrock outputs using CloudWatch custom metrics
-          </p>
+          <h2
+            className="text-lg font-semibold text-slate-900 cursor-help w-fit"
+            title="Practical guidance on monitoring Bedrock outputs using CloudWatch custom metrics."
+          >
+            LLM Monitoring Patterns
+          </h2>
         </div>
       </div>
 
@@ -747,13 +839,29 @@ export default function LlmMonitoringPatterns() {
           {!statusLoading && !status?.dashboard_deployed && (
             <button
               onClick={handleDeployDashboard}
-              disabled={deploying}
+              disabled={deploying || roleBlocked}
+              title={gate.reason ?? undefined}
               className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-50"
             >
               {deploying ? 'Deploying...' : 'Deploy Dashboard'}
             </button>
           )}
         </div>
+
+        {/* WHY THE DEPLOY BUTTON IS DEAD, ON SCREEN. A `title=` is the reason a user finds
+            AFTER wondering why a control does nothing; this is the sentence that stops them
+            wondering. Rendered only when it applies, so an admin sees nothing here, and only
+            where the control itself is rendered — a lock notice beside no button is an
+            accusation with nothing to explain. `role-unknown` and `role-insufficient` read
+            differently on purpose: collapsing them would tell an admin whose identity read
+            failed that they lack a role they hold. A `div`, never a `<p>`: this file is
+            capped at zero rendered paragraphs by `test_model_prose_density.test.ts`. */}
+        {!statusLoading && !status?.dashboard_deployed && gate.reason && (
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-[11px] text-amber-900">
+            <Icon name="lock-closed" className="w-4 h-4 mt-px shrink-0" />
+            <span>{gate.reason}</span>
+          </div>
+        )}
 
         {/* Backend honest-degrade caveat. The counts above are only totals when the whole
             status was measured: DescribeAlarms caps at 100 records, and a failed
@@ -796,20 +904,23 @@ export default function LlmMonitoringPatterns() {
       {/* Tab content */}
       {activeTab === 'why' && (
         <div role="tabpanel" id="panel-why" aria-label="Why Not Model Monitor" className="space-y-6">
-          {/* Key insight callout */}
-          <div className="bg-gradient-to-r from-amber-50 to-orange-50 rounded-xl border border-amber-200 p-5">
-            <div className="flex items-start gap-3">
-              <Icon name="light-bulb" className="w-6 h-6 text-amber-600 mt-0.5" />
-              <div>
-                <h3 className="text-sm font-semibold text-amber-900">Key Insight</h3>
-                <p className="text-sm text-amber-800 mt-1">
+          {/* Key insight callout. The FINDING is the first sentence, so it rides the summary
+              and survives a shut card; the reason behind it is the body. */}
+          <details className="bg-gradient-to-r from-amber-50 to-orange-50 rounded-xl border border-amber-200 p-5">
+            <summary className="cursor-pointer flex items-start gap-3">
+              <Icon name="light-bulb" className="w-6 h-6 text-amber-600 mt-0.5 shrink-0" />
+              <span>
+                <span className="block text-sm font-semibold text-amber-900">Key Insight</span>
+                <span className="block text-sm text-amber-800 mt-1">
                   You cannot check "feature distribution" when every output is a novel sentence.
-                  Traditional model monitoring assumes structured, tabular predictions — LLMs produce
-                  unstructured, context-dependent, semantically-rich text.
-                </p>
-              </div>
+                </span>
+              </span>
+            </summary>
+            <div className="text-sm text-amber-800 mt-2 ml-9 leading-snug">
+              Traditional model monitoring assumes structured, tabular predictions — LLMs produce
+              unstructured, context-dependent, semantically-rich text.
             </div>
-          </div>
+          </details>
 
           {/* Comparison table */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
@@ -912,20 +1023,26 @@ export default function LlmMonitoringPatterns() {
             </div>
           </div>
 
-          {/* Bottom line */}
-          <div className="bg-blue-50/50 rounded-xl border border-blue-200 p-5">
-            <div className="flex items-start gap-3">
-              <Icon name="information-circle" className="w-5 h-5 text-blue-600 mt-0.5" />
-              <div>
-                <h4 className="text-sm font-semibold text-blue-900">Bottom Line</h4>
-                <p className="text-xs text-blue-700 mt-1">
-                  SageMaker Model Monitor is excellent for tabular ML models (fraud detection, credit scoring, churn prediction).
-                  For LLMs, use <strong>Bedrock Guardrails</strong> for real-time content monitoring and
-                  <strong> CloudWatch custom metrics</strong> for quality dimensions like groundedness and relevance.
-                </p>
-              </div>
+          {/* Bottom line. The recommendation — the two services to reach for — stays on the
+              summary; the full statement, including what Model Monitor IS good for, is the
+              body. A `title=` could not have held it: the two names are `<strong>`. */}
+          <details className="bg-blue-50/50 rounded-xl border border-blue-200 p-5">
+            <summary className="cursor-pointer flex items-start gap-3">
+              <Icon name="information-circle" className="w-5 h-5 text-blue-600 mt-0.5 shrink-0" />
+              <span>
+                <span className="block text-sm font-semibold text-blue-900">Bottom Line</span>
+                <span className="block text-xs text-blue-700 mt-1">
+                  <strong>Bedrock Guardrails</strong> for real-time content,{' '}
+                  <strong>CloudWatch custom metrics</strong> for quality dimensions
+                </span>
+              </span>
+            </summary>
+            <div className="text-xs text-blue-700 mt-2 ml-8 leading-snug">
+              SageMaker Model Monitor is excellent for tabular ML models (fraud detection, credit scoring, churn prediction).
+              For LLMs, use <strong>Bedrock Guardrails</strong> for real-time content monitoring and
+              <strong> CloudWatch custom metrics</strong> for quality dimensions like groundedness and relevance.
             </div>
-          </div>
+          </details>
         </div>
       )}
 
@@ -942,7 +1059,14 @@ export default function LlmMonitoringPatterns() {
                   <div className="w-8 h-8 rounded-lg bg-indigo-100 flex items-center justify-center">
                     <Icon name={dim.icon} className="w-4 h-4 text-indigo-600" />
                   </div>
-                  <div className="text-sm font-semibold text-slate-900">{dim.name}</div>
+                  {/* The description qualifies this one dimension, so it hangs off its name
+                      rather than printing a ninth line under every card in an 8-card grid. */}
+                  <div
+                    className="text-sm font-semibold text-slate-900 cursor-help underline decoration-dotted decoration-slate-300"
+                    title={dim.description}
+                  >
+                    {dim.name}
+                  </div>
                 </div>
                 <div className="space-y-2">
                   <div>
@@ -970,9 +1094,6 @@ export default function LlmMonitoringPatterns() {
                     <div className="text-xs text-slate-600">{dim.source}</div>
                   </div>
                 </div>
-                <p className="text-[10px] text-slate-500 mt-3 pt-3 border-t border-slate-100">
-                  {dim.description}
-                </p>
                 {/* Live value from CloudWatch */}
                 {(() => {
                   const currentValue = getCurrentValue(dim.id);
@@ -1054,8 +1175,12 @@ export default function LlmMonitoringPatterns() {
             <div className="flex items-center gap-3 mb-4">
               <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center text-sm font-bold text-emerald-700">A</div>
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">Guardrail-Based Monitoring (Zero-Code)</h3>
-                <p className="text-xs text-slate-500">Automatic CloudWatch metrics from Bedrock Guardrails</p>
+                <h3
+                  className="text-sm font-semibold text-slate-900 cursor-help w-fit"
+                  title="Automatic CloudWatch metrics from Bedrock Guardrails."
+                >
+                  Guardrail-Based Monitoring (Zero-Code)
+                </h3>
               </div>
               <span className="ml-auto text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-700">
                 Recommended Start
@@ -1094,8 +1219,12 @@ export default function LlmMonitoringPatterns() {
             <div className="flex items-center gap-3 mb-4">
               <div className="w-8 h-8 rounded-lg bg-blue-100 flex items-center justify-center text-sm font-bold text-blue-700">B</div>
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">Custom Metrics via Lambda Post-Processor</h3>
-                <p className="text-xs text-slate-500">Publish custom quality metrics to CloudWatch</p>
+                <h3
+                  className="text-sm font-semibold text-slate-900 cursor-help w-fit"
+                  title="Publish custom quality metrics to CloudWatch."
+                >
+                  Custom Metrics via Lambda Post-Processor
+                </h3>
               </div>
             </div>
             <CodeBlock code={CODE_LAMBDA_PROCESSOR} language="python" title="Lambda function" />
@@ -1132,7 +1261,14 @@ export default function LlmMonitoringPatterns() {
               <div className="w-8 h-8 rounded-lg bg-violet-100 flex items-center justify-center text-sm font-bold text-violet-700">C</div>
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">Sampling-Based Evaluation (Cost-Efficient)</h3>
-                <p className="text-xs text-slate-500">Evaluate 1-5% of responses using LLM-as-judge</p>
+                {/* The SAMPLE RATE is what makes this pattern cheap, so the number stays on
+                    screen and only the method moves to the tooltip. */}
+                <span
+                  className="text-xs text-slate-500 cursor-help underline decoration-dotted decoration-slate-300"
+                  title="Evaluate 1-5% of responses using LLM-as-judge."
+                >
+                  1-5% of responses
+                </span>
               </div>
               <span className="ml-auto text-[10px] font-semibold px-2 py-0.5 rounded bg-violet-100 text-violet-700">
                 Cost Optimized
@@ -1171,8 +1307,12 @@ export default function LlmMonitoringPatterns() {
             <div className="flex items-center gap-3 mb-4">
               <div className="w-8 h-8 rounded-lg bg-orange-100 flex items-center justify-center text-sm font-bold text-orange-700">D</div>
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">Anomaly Detection Alarms</h3>
-                <p className="text-xs text-slate-500">CloudWatch ML-powered anomaly detection for quality metrics</p>
+                <h3
+                  className="text-sm font-semibold text-slate-900 cursor-help w-fit"
+                  title="CloudWatch ML-powered anomaly detection for quality metrics."
+                >
+                  Anomaly Detection Alarms
+                </h3>
               </div>
             </div>
             <CodeBlock code={CODE_ANOMALY_ALARM} language="yaml" title="CloudFormation template" />
@@ -1186,10 +1326,12 @@ export default function LlmMonitoringPatterns() {
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
             <div className="flex items-center justify-between mb-4">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">CloudWatch Dashboard Template</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Pre-built dashboard showing groundedness, interventions, latency, tokens, and anomaly bands
-                </p>
+                <h3
+                  className="text-sm font-semibold text-slate-900 cursor-help w-fit"
+                  title="Pre-built dashboard showing groundedness, interventions, latency, tokens, and anomaly bands."
+                >
+                  CloudWatch Dashboard Template
+                </h3>
               </div>
               <button
                 onClick={copyDashboard}
@@ -1288,11 +1430,19 @@ export default function LlmMonitoringPatterns() {
             <div className="flex items-center justify-between">
               <div>
                 <h4 className="text-sm font-semibold text-slate-900">Deploy to CloudWatch</h4>
-                <p className="text-xs text-slate-500 mt-0.5">
+                {
+                  // BLESSED EXCEPTION — stays RENDERED, not moved into a `title=`. The control
+                  // to its right POSTs /api/v1/govern/llm-quality/dashboard, which writes a real
+                  // CloudWatch dashboard into the governed account. A caveat an operator has to
+                  // hover to find is one they will not read before approving a write, so this is
+                  // a `div` rather than a paragraph — the same call `alarms/EolAlarmPlanPanel`
+                  // makes for each alarm's `limitation` string above its confirm control.
+                }
+                <div className="text-xs text-slate-500 mt-0.5">
                   {status?.dashboard_deployed
                     ? 'Dashboard is deployed and receiving metrics'
                     : 'Create this dashboard in your AWS account with one click'}
-                </p>
+                </div>
               </div>
               <div className="flex items-center gap-3">
                 {status?.dashboard_deployed ? (
@@ -1308,7 +1458,8 @@ export default function LlmMonitoringPatterns() {
                 ) : (
                   <button
                     onClick={handleDeployDashboard}
-                    disabled={deploying}
+                    disabled={deploying || roleBlocked}
+                    title={gate.reason ?? undefined}
                     className="flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700 disabled:opacity-50 transition-colors"
                   >
                     {deploying ? (
@@ -1333,6 +1484,18 @@ export default function LlmMonitoringPatterns() {
                 {status.live && <LiveDataBadge source="CloudWatch" />}
               </div>
             )}
+            {/* The second of the two notices, beside the second of the two deploy controls.
+                Both are needed: the banner's is on the Live Status arm at the top of the
+                page and this one is in the Dashboard tab, which a reader can reach without
+                ever seeing the other. Same condition as the button it explains — when the
+                dashboard already exists neither renders, because the Console link beside it
+                is a read anyone may follow. */}
+            {!status?.dashboard_deployed && gate.reason && (
+              <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-900">
+                <Icon name="lock-closed" className="w-4 h-4 mt-px shrink-0" />
+                <span>{gate.reason}</span>
+              </div>
+            )}
           </div>
 
           {/* Instructions */}
@@ -1340,10 +1503,12 @@ export default function LlmMonitoringPatterns() {
             <div className="flex items-start gap-3">
               <Icon name="information-circle" className="w-5 h-5 text-blue-600 mt-0.5" />
               <div>
-                <h4 className="text-sm font-semibold text-blue-900">Manual Deployment</h4>
-                <p className="text-xs text-blue-600 mb-2">
-                  If you prefer to deploy manually, follow these steps:
-                </p>
+                <h4
+                  className="text-sm font-semibold text-blue-900 mb-2 cursor-help w-fit"
+                  title="If you prefer to deploy manually, follow these steps."
+                >
+                  Manual Deployment
+                </h4>
                 <ol className="text-xs text-blue-700 space-y-1.5 list-decimal list-inside">
                   <li>Copy the dashboard JSON above</li>
                   <li>Open CloudWatch Console - Dashboards - Create Dashboard</li>
@@ -1361,10 +1526,15 @@ export default function LlmMonitoringPatterns() {
       {activeTab === 'runbook' && (
         <div role="tabpanel" id="panel-runbook" aria-label="Alert Runbook" className="space-y-6">
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm mb-6">
-            <h3 className="text-sm font-semibold text-slate-900 mb-2">Alert Response Runbook</h3>
-            <p className="text-xs text-slate-500">
-              What to do when each alarm fires. Bookmark this page for on-call reference.
-            </p>
+            <h3
+              className="text-sm font-semibold text-slate-900 cursor-help w-fit"
+              title="What to do when each alarm fires. Bookmark this page for on-call reference."
+            >
+              Alert Response Runbook
+              {/* The count comes from the array that renders below it, so the heading cannot
+                  claim a coverage the page does not have. */}
+              <span className="font-normal text-slate-400"> · {RUNBOOK_ENTRIES.length} alarms</span>
+            </h3>
           </div>
 
           {RUNBOOK_ENTRIES.map((entry, i) => (
@@ -1445,22 +1615,27 @@ export default function LlmMonitoringPatterns() {
             </div>
           ))}
 
-          {/* Escalation note */}
-          <div className="bg-rose-50/50 rounded-xl border border-rose-200 p-5">
-            <div className="flex items-start gap-3">
-              <Icon name="bell-alert" className="w-5 h-5 text-rose-600 mt-0.5" />
-              <div>
-                <h4 className="text-sm font-semibold text-rose-900">Escalation Policy</h4>
-                <p className="text-xs text-rose-700 mt-1">
-                  <strong>Critical alarms:</strong> Page on-call immediately. Do not wait for multiple occurrences.
-                  <br />
-                  <strong>High alarms:</strong> Acknowledge within 15 minutes. Investigate within 1 hour.
-                  <br />
-                  <strong>Medium alarms:</strong> Investigate within business day. Track in incident ticket.
-                </p>
-              </div>
+          {/* Escalation note. The three response TIMES are the operational commitment, so they
+              stay on the summary and a shut card still states them; the body keeps each tier's
+              full instruction, including the two sentences the times alone do not carry. */}
+          <details className="bg-rose-50/50 rounded-xl border border-rose-200 p-5">
+            <summary className="cursor-pointer flex items-start gap-3">
+              <Icon name="bell-alert" className="w-5 h-5 text-rose-600 mt-0.5 shrink-0" />
+              <span>
+                <span className="block text-sm font-semibold text-rose-900">Escalation Policy</span>
+                <span className="block text-xs text-rose-700 mt-1">
+                  critical: page immediately · high: 15 minutes · medium: business day
+                </span>
+              </span>
+            </summary>
+            <div className="text-xs text-rose-700 mt-2 ml-8 leading-snug">
+              <strong>Critical alarms:</strong> Page on-call immediately. Do not wait for multiple occurrences.
+              <br />
+              <strong>High alarms:</strong> Acknowledge within 15 minutes. Investigate within 1 hour.
+              <br />
+              <strong>Medium alarms:</strong> Investigate within business day. Track in incident ticket.
             </div>
-          </div>
+          </details>
         </div>
       )}
     </div>

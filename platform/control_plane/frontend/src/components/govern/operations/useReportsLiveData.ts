@@ -44,8 +44,82 @@ export interface DataSourceInfo {
   name: string;
   status: DataSourceStatus;
   lastFetched: string | null;
-  recordCount: number;
+  /**
+   * `number | null`. NULL WHEN THE PAYLOAD THAT WOULD HAVE SUPPLIED IT IS NOT LIVE.
+   *
+   * It was `number`, produced as `securityPosture?.sources_total || 0` and two siblings of
+   * the same shape, directly beside a `status` field that DID read the payload's own
+   * `live`. So a row could say `status: 'mock', recordCount: 0` and nothing distinguished
+   * that from `status: 'live', recordCount: 0` — a source that genuinely holds no records.
+   * Nothing renders this field today, which is exactly why it was worth fixing now: the
+   * first consumer to render it would have inherited a measured-looking zero with no way
+   * to know, and the `|| 0` also discarded a real measured 0.
+   */
+  recordCount: number | null;
   error?: string;
+}
+
+/**
+ * Did the compliance POSTURE read actually succeed?
+ *
+ * SEPARATE FROM `useFrameworkCompliance().isLive`, WHICH IS A ROW COUNT. That flag is
+ * `frameworks.some(f => pass + in_progress + fail > 0)` — "does anything carry an
+ * attestation" — and it is the right test for badging the framework TABLE. It is the wrong
+ * test for publishing a figure, because the two states it conflates are the whole problem:
+ * `/govern/compliance/posture` fails open into an empty in-memory attestation store, so a
+ * total outage and a genuinely un-attested estate both produce zeros across every count.
+ * The server tells them apart on the wire (`live` / `source` / `note`, from
+ * `_attestation_read_triple()`), and this hook never read it.
+ *
+ * `live !== false`, not `live === true`: the field is optional on `CompliancePosture`
+ * because the bare shape is reused by non-posture callers, so `undefined` means "no claim
+ * was made" and must not be treated as a denial.
+ *
+ * Exported as a pure predicate so a gate drives the logic rather than scanning JSX.
+ */
+export function compliancePostureWasRead(
+  p: { live?: boolean } | null | undefined,
+): boolean {
+  return p != null && p.live !== false;
+}
+
+/**
+ * Which of the four compliance arms the Reports header strip may render.
+ *
+ * FOUR, AND THE OLD CODE HAD THREE WITH THE WRONG ONE AS ITS FALLBACK. The consumer's
+ * else-arm printed "— compliance (0 of {totalControls} controls assessed)", which READS as
+ * a careful withheld-figure arm: the dash withholds the pass rate. It then publishes the
+ * denominator and a numerator of 0 as a measured statement about the estate — and because
+ * a store-unreachable posture read produces exactly those zeros, that arm was where a
+ * failed read landed.
+ *
+ *   'not-read'          the posture read did not answer. No figure, no denominator.
+ *   'rate'              a pass rate over a non-zero assessed count. Publishable.
+ *   'rate-unmeasured'   controls ARE assessed but the pass rate did not arrive. The
+ *                       denominator is real and is published; the rate is withheld.
+ *   'none-assessed'     the read succeeded and nothing is attested. A MEASURED ZERO, and
+ *                       it must keep rendering — suppressing a real measurement is the
+ *                       opposite error.
+ *
+ * Returned as a discriminant rather than as booleans so the arms are exhaustive and a new
+ * one cannot be added without the consumer handling it. Exported so a gate drives the
+ * branch logic instead of scanning JSX.
+ */
+export type ComplianceStripArm = 'not-read' | 'rate' | 'rate-unmeasured' | 'none-assessed';
+
+export function complianceStripArm(s: {
+  assessedControls: number | null;
+  totalControls: number | null;
+  avgCompliancePct: number | null;
+}): ComplianceStripArm {
+  // BOTH nulls checked, not just one. They come from different expressions over the same
+  // payload, and publishing either half of a withheld percentage reasserts the finding the
+  // other half withheld.
+  if (s.assessedControls === null || s.totalControls === null) return 'not-read';
+  if (s.assessedControls > 0) {
+    return s.avgCompliancePct === null ? 'rate-unmeasured' : 'rate';
+  }
+  return 'none-assessed';
 }
 
 export interface AgentResourceSummary {
@@ -137,16 +211,74 @@ export interface ReportsDataSummary {
   /**
    * Pass rate over ASSESSED controls, not the estate. Meaningless without
    * assessedControls / totalControls, so render all three together.
+   *
+   * `number | null`, and the null is the point: this comes from the compliance POSTURE
+   * read, and `assessedControls` comes from the framework list, so the two can disagree
+   * about whether anything was measured. It used to fall back to `0`, which rendered
+   * "0% of 24 assessed controls pass" — a total-failure verdict — whenever the posture
+   * endpoint was the thing that failed. A real 0% still arrives as 0.
    */
-  avgCompliancePct: number;
-  /** Denominator of avgCompliancePct: controls carrying an attestation. */
-  assessedControls: number;
-  /** Distinct controls across all frameworks. */
-  totalControls: number;
-  /** How many of assessedControls were set by auto-detection rather than a human. */
-  autoDetectedControls: number;
-  totalFindings: number;
-  criticalFindings: number;
+  avgCompliancePct: number | null;
+  /**
+   * Denominator of avgCompliancePct: controls carrying an attestation.
+   *
+   * `number | null` SINCE 2026-11-20, and the null is the whole point. It was `number`,
+   * summed unconditionally over the framework list, so a store-unreachable posture read
+   * produced `0` and the consumer rendered "0 of 826 controls assessed" — a measured
+   * finding that the estate has never been assessed, made when nothing was read. A real
+   * "nothing is attested yet" still arrives as 0, measured. Gate on
+   * `compliancePostureWasRead`, never on the posture object being present.
+   */
+  assessedControls: number | null;
+  /**
+   * Distinct controls across all frameworks. `number | null` for the same reason as
+   * `assessedControls` — it is the OTHER half of that percentage, and publishing the
+   * denominator of a withheld figure reasserts the finding the numerator just withheld.
+   */
+  totalControls: number | null;
+  /**
+   * How many of assessedControls were set by auto-detection rather than a human.
+   * `number | null`: from the same posture read as `avgCompliancePct`, and `?? 0` here
+   * claimed "none of these attestations were automated" on a dead read — which is the
+   * reassuring direction, since auto-detected attestations are the weaker evidence.
+   */
+  autoDetectedControls: number | null;
+  /**
+   * Security Hub findings PLUS risk-register entries.
+   *
+   * `number | null`, and the null is the point. These are TWO INDEPENDENT sources, so
+   * `(securityPosture?.total_findings || 0) + (riskPosture?.total || 0)` silently dropped
+   * whichever one failed and presented the remainder as the total — immediately beside a
+   * badge truthfully reading "5/7 live sources". The badge and the number disagreed, and
+   * the badge was the honest one.
+   *
+   * Null when NEITHER source answered. When one answered this is a FLOOR: render it with
+   * `findingSourcesMeasured`/`findingSourcesTotal` so it cannot be read as a total. A
+   * genuinely empty Security Hub plus an empty risk register still reports 0, measured.
+   */
+  totalFindings: number | null;
+  /** Critical subset of `totalFindings`. Same two sources, same floor semantics. */
+  criticalFindings: number | null;
+  /** How many of the two finding sources (Security Posture, Risk Posture) answered. */
+  findingSourcesMeasured: number;
+  /** How many were attempted. Shipped so the ratio above is self-describing. */
+  findingSourcesTotal: number;
+  /**
+   * Did at least one source contributing to `totalAgents` ANSWER?
+   *
+   * ADDED 2026-11-20 because the consumer's only gate on these inventory counts was
+   * `liveSourceCount > 0` — an OR across all seven sources, so `0 agents` could render on
+   * the strength of the compliance posture read. `totalAgents` is non-nullable (one
+   * consumer renders it as a plain count), so the honest statement has to travel beside it
+   * rather than inside it.
+   *
+   * True means the count is a FLOOR, not a total: it sums the sources that answered out of
+   * discovery, deployments and the fleet summary. False means no contributing source
+   * answered and the `0` is the absence of a read.
+   */
+  agentInventoryMeasured: boolean;
+  /** The same statement for `totalGuardrails`, from the guardrail telemetry read alone. */
+  guardrailInventoryMeasured: boolean;
   dataSources: DataSourceInfo[];
   isFullyLive: boolean;
 }
@@ -158,6 +290,16 @@ export interface UseAgentResourceDataResult {
   guardrails: GuardrailSummary[];
   totalLive: number;
   totalMock: number;
+  /**
+   * Did each read ANSWER, as opposed to report live data? Kept separate from the
+   * `isLive` flags on the rows for the reason the per-source comment in
+   * `useAgentResourceData` gives: a payload with `live: false` still returns rows, so
+   * "answered" and "live" are different facts and a count needs the first one. Both are
+   * false while the fetch is in flight — read `loading` to tell that apart.
+   */
+  agentsAnswered: boolean;
+  guardrailsAnswered: boolean;
+  deploymentsAnswered: boolean;
   dataSources: DataSourceInfo[];
   refresh: () => void;
 }
@@ -169,6 +311,43 @@ export interface UseFrameworkComplianceResult {
   posture: CompliancePosture | null;
   isLive: boolean;
   refresh: () => void;
+}
+
+/** One independent findings source's contribution. */
+export interface FindingSourceContribution {
+  /** The source ANSWERED. A genuinely empty Security Hub is `measured: true, total: 0`. */
+  measured: boolean;
+  total?: number;
+  critical?: number;
+}
+
+/**
+ * Sum findings over the sources that ANSWERED, and report how many did.
+ *
+ * Exported so the contract is pinned by a test rather than by inspection.
+ *
+ * `(securityPosture?.total_findings || 0) + (riskPosture?.total || 0)` silently dropped
+ * whichever source failed and presented the remainder as a total — immediately beside a
+ * badge truthfully reading "5/7 live sources", so the badge and the number disagreed and
+ * the badge was the honest one. `|| 0` was doubly wrong here: it also discarded a genuine
+ * 0, making a Security Hub that answered "no findings" indistinguishable from one that
+ * did not answer.
+ *
+ * `total`/`critical` are `null` — never 0 — when NOTHING answered, and are a FLOOR
+ * whenever `measured < attempted`. `measured + unmeasured == attempted`.
+ */
+export function sumFindingsOverMeasured(
+  sources: FindingSourceContribution[],
+): { total: number | null; critical: number | null; measured: number; attempted: number } {
+  const measured = sources.filter(s => s.measured);
+  const sum = (pick: (s: FindingSourceContribution) => number | undefined) =>
+    measured.length === 0 ? null : measured.reduce((n, s) => n + (pick(s) ?? 0), 0);
+  return {
+    total: sum(s => s.total),
+    critical: sum(s => s.critical),
+    measured: measured.length,
+    attempted: sources.length,
+  };
 }
 
 export interface UseReportsDataSummaryResult {
@@ -209,9 +388,43 @@ function mapDiscoveredAgentToSummary(
   guardrailTelemetry: AwsGuardrailSummary[],
   sourceLive: boolean,
 ): AgentResourceSummary {
-  const linkedGuardrails = guardrailTelemetry.filter(g =>
-    g.name.toLowerCase().includes((agent.name || '').toLowerCase().slice(0, 10))
-  );
+  // THERE IS NO KEY THAT JOINS A BEDROCK GUARDRAIL TO AN AGENT, so this mapper no longer
+  // pretends there is. What stood here was:
+  //
+  //     guardrailTelemetry.filter(g =>
+  //       g.name.toLowerCase().includes((agent.name || '').toLowerCase().slice(0, 10)))
+  //
+  // — a case-insensitive substring match of the agent's first TEN CHARACTERS against the
+  // guardrail's name, feeding four published fields: `guardrailCount`, `guardrailIds`,
+  // `invocations24h` and `interventionRate`. The last two are the serious ones: a false
+  // link does not merely miscount, it attributes ANOTHER agent's guardrail invocations and
+  // intervention rate to this one, per agent, under a live badge.
+  //
+  // MEASURED AGAINST THIS ACCOUNT, 2026-11-12 — and the measurement is why this is a
+  // deletion rather than a tightening:
+  //   * 7 guardrails (`FSI-Best-Practice-Guardrail`, `DDQ-Agent-Financial-Services-
+  //     Guardrail`, `SampleGuardRail`, …) and 38 agents (`agenticdetectiveprobe_*`,
+  //     `regulatory_*`, …). The predicate produces **0 links**. Not "few" — zero. So every
+  //     agent already reported `guardrailCount: 0`, which read as "this agent has no
+  //     guardrail" when the truth was "this join never fires".
+  //   * An exact-name join also produces 0, so the substring was not papering over a
+  //     near-miss; the two namespaces are simply unrelated.
+  //   * The collision substrate is real even so: **two 10-char prefixes are shared by two
+  //     agents each** — `agenticdet` (`agenticdetectiveprobe_telemetryprobe` and
+  //     `…probe311`) and `regulatory` (`regulatory_intelligence` and `regulatory_qa`). Name
+  //     one guardrail `agenticdetective-guard` and both agents claim its interventions.
+  //   * And `''.slice(0, 10)` is `''` while `'anything'.includes('')` is `true` in JS, so a
+  //     single nameless agent would link to ALL 7 guardrails. There are 0 empty names
+  //     today, which makes it a landmine rather than a live fault.
+  //
+  // All four fields now take their already-correct `undefined` arms, which this file's
+  // sibling mapper at `deploymentToSummary` has always used for exactly this reason —
+  // see the note on `guardrailCount?: number`: "a 0 here would state the agent has none".
+  // Restoring a real linkage needs a join key (an agent's guardrail configuration is
+  // readable per-agent via `GetAgent.guardrailConfiguration` for CLASSIC agents only),
+  // which is a backend change, not a predicate tweak.
+  const linkedGuardrails: typeof guardrailTelemetry = [];
+  const measuredGuardrails: typeof guardrailTelemetry = [];
 
   const status = (agent.status || '').toLowerCase();
 
@@ -247,7 +460,11 @@ function mapDiscoveredAgentToSummary(
     // endpoint, not of this mapper.
     isLive: sourceLive,
 
-    guardrailCount: linkedGuardrails.length,
+    // `undefined`, NOT `linkedGuardrails.length`. With the join removed that expression
+    // would be a literal 0, and this field's own declaration says why that is the wrong
+    // value: "a 0 here would state the agent has none". Unmeasured is the honest reading —
+    // AVA cannot currently tell which guardrails apply to a given agent.
+    guardrailCount: undefined,
     // `policyCount: 1` asserted a "default AgentCore policy" that nothing verified. No
     // discovery call reports policy engines per agent, so this is not retrieved.
     policyCount: undefined,
@@ -259,12 +476,28 @@ function mapDiscoveredAgentToSummary(
     // These are GUARDRAIL figures, and only for guardrails linked to this agent. With no
     // linked guardrail there is nothing to report, and the previous 0 read as measured
     // silence (zero traffic, zero interventions) rather than as no source.
-    invocations24h: linkedGuardrails.length > 0
-      ? linkedGuardrails.reduce((acc, g) => acc + (g.invocations || 0), 0)
+    //
+    // Narrowed to the guardrails that actually HAVE metrics. The discriminator is
+    // `has_metrics`, not nullishness: `invocations` and `intervention_rate_pct` are both
+    // required `number` on `AwsGuardrailSummary`, so the previous `|| 0` was a no-op in
+    // both type and value and hid nothing — but the backend reports 0 for a guardrail
+    // CloudWatch published no datapoints for, and `has_metrics: false` is how it says so
+    // (the response even carries a `guardrails_with_metrics` count).
+    //
+    // For `interventionRate` that mattered twice over, because it is a MEAN: an unmeasured
+    // guardrail contributed 0 to the numerator and its full weight to the denominator, so
+    // each one dragged the agent's intervention rate toward zero by exactly the amount
+    // nobody measured. An agent with one intervening guardrail and three unmeasured ones
+    // reported a quarter of its real rate.
+    //
+    // A guardrail that genuinely intervened zero times still has `has_metrics: true` and
+    // still contributes its measured 0.
+    invocations24h: measuredGuardrails.length > 0
+      ? measuredGuardrails.reduce((acc, g) => acc + g.invocations, 0)
       : undefined,
     errorRate: undefined,
-    interventionRate: linkedGuardrails.length > 0
-      ? linkedGuardrails.reduce((acc, g) => acc + (g.intervention_rate_pct || 0), 0) / linkedGuardrails.length
+    interventionRate: measuredGuardrails.length > 0
+      ? measuredGuardrails.reduce((acc, g) => acc + g.intervention_rate_pct, 0) / measuredGuardrails.length
       : undefined,
     latencyP99: undefined,
 
@@ -340,6 +573,14 @@ export function useAgentResourceData(): UseAgentResourceDataResult {
   const [agentsLive, setAgentsLive] = useState(false);
   const [guardrailsLive, setGuardrailsLive] = useState(false);
   const [deploymentsLive, setDeploymentsLive] = useState(false);
+  // ANSWERED is a different question from LIVE and needs its own three flags. A response
+  // with `live: false` still carries rows, so a row COUNT is measured whenever the read
+  // answered at all; only a thrown read makes the count an absence. Collapsing these into
+  // the `*Live` flags above would withhold a real seeded inventory count, and collapsing
+  // them into ONE flag would let a working guardrail read vouch for a dead agent read.
+  const [agentsAnswered, setAgentsAnswered] = useState(false);
+  const [guardrailsAnswered, setGuardrailsAnswered] = useState(false);
+  const [deploymentsAnswered, setDeploymentsAnswered] = useState(false);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -350,10 +591,14 @@ export function useAgentResourceData(): UseAgentResourceDataResult {
       // Fetch discovered agents from AgentCore
       let agentData: AwsDiscoveredAgent[] = [];
       let agentsAreLive = false;
+      // Set to true only on the success path; a throw leaves it false. Declared beside
+      // `agentsAreLive` so the two cannot drift.
+      let agentsDidAnswer = false;
       try {
         const response = await governAgentCoreApi.agents();
         agentData = response.agents || [];
         agentsAreLive = !!response.live;
+        agentsDidAnswer = true;
         sources.push({
           name: 'Bedrock Agents',
           status: response.live ? 'live' : 'mock',
@@ -366,7 +611,10 @@ export function useAgentResourceData(): UseAgentResourceDataResult {
           name: 'Bedrock Agents',
           status: 'error',
           lastFetched: null,
-          recordCount: 0,
+          // `null`, not 0: the read threw, so no record count exists. A 0 on an `error`
+          // row is a count nobody took, and it is identical to the 0 a reachable-but-empty
+          // source legitimately reports.
+          recordCount: null,
           error: e instanceof Error ? e.message : 'Unknown error',
         });
       }
@@ -374,10 +622,12 @@ export function useAgentResourceData(): UseAgentResourceDataResult {
       // Fetch guardrail telemetry
       let guardrailData: AwsGuardrailSummary[] = [];
       let guardrailsAreLive = false;
+      let guardrailsDidAnswer = false;
       try {
         const response = await governGuardrailsApi.telemetry(30);
         guardrailData = response.guardrails || [];
         guardrailsAreLive = !!response.live;
+        guardrailsDidAnswer = true;
         sources.push({
           name: 'Bedrock Guardrails',
           status: response.live ? 'live' : 'mock',
@@ -390,7 +640,7 @@ export function useAgentResourceData(): UseAgentResourceDataResult {
           name: 'Bedrock Guardrails',
           status: 'error',
           lastFetched: null,
-          recordCount: 0,
+          recordCount: null, // see the Bedrock Agents error arm above
           error: e instanceof Error ? e.message : 'Unknown error',
         });
       }
@@ -419,7 +669,7 @@ export function useAgentResourceData(): UseAgentResourceDataResult {
           name: 'AVA Deployments',
           status: 'error',
           lastFetched: null,
-          recordCount: 0,
+          recordCount: null, // see the Bedrock Agents error arm above
           error: e instanceof Error ? e.message : 'Unknown error',
         });
       }
@@ -431,6 +681,12 @@ export function useAgentResourceData(): UseAgentResourceDataResult {
       setAgentsLive(agentsAreLive);
       setGuardrailsLive(guardrailsAreLive);
       setDeploymentsLive(deploymentsAreLive);
+      setAgentsAnswered(agentsDidAnswer);
+      setGuardrailsAnswered(guardrailsDidAnswer);
+      // The deployments read has no `live` flag of its own, so answering IS its liveness
+      // (see the comment on the success path above). The two flags are deliberately not
+      // merged: `deploymentsAreLive` is a claim about the data, this one about the call.
+      setDeploymentsAnswered(deploymentsAreLive);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to fetch data');
     } finally {
@@ -489,6 +745,9 @@ export function useAgentResourceData(): UseAgentResourceDataResult {
     guardrails,
     totalLive,
     totalMock,
+    agentsAnswered,
+    guardrailsAnswered,
+    deploymentsAnswered,
     dataSources,
     refresh: fetchData,
   };
@@ -510,13 +769,24 @@ export function useFrameworkCompliance(): UseFrameworkComplianceResult {
     try {
       const response = await complianceApi.getPosture();
       setPosture(response);
-      // Honesty gate: posture alone (every control not_started) is not live
-      // compliance data. Only mark live when at least one control carries a
-      // real attestation (pass/in-progress/fail).
+      // TWO INDEPENDENT CONDITIONS, AND ONLY THE SECOND WAS CHECKED.
+      //
+      // Honesty gate 1 (new): did the attestation store answer at all? The route fails
+      // open into an empty in-memory dict, so every count below can be 0 because nothing
+      // was read. `compliancePostureWasRead` asks the payload's own `live`.
+      //
+      // Honesty gate 2 (original): posture alone (every control not_started) is not live
+      // compliance data. Only mark live when at least one control carries a real
+      // attestation (pass/in-progress/fail).
+      //
+      // Gate 2 alone happened to hold the badge honest, because a dead read produces no
+      // attestations either — but only by coincidence of the degrade shape, and it is NOT
+      // the test the derived figures in `useReportsDataSummary` need. Those read `posture`
+      // directly and never saw either gate.
       const hasAttestedData = response.frameworks.some(
         f => f.pass_count + f.in_progress_count + f.fail_count > 0
       );
-      setIsLive(hasAttestedData);
+      setIsLive(compliancePostureWasRead(response) && hasAttestedData);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to fetch compliance data');
       setIsLive(false);
@@ -536,22 +806,29 @@ export function useFrameworkCompliance(): UseFrameworkComplianceResult {
     //
     // The posture endpoint iterates every key of the backend's FRAMEWORK_META, and that dict
     // registers alias ids for three frameworks it already holds - measured against the live
-    // endpoint: 'osfi-e-23' + 'osfi-e23' (both "OSFI E-23", 15 controls each),
-    // 'naic-model-bulletin' + 'naic-ai' (both "NAIC AI Systems Evaluation Tool", 16), and
-    // 'colorado-sb-205' + 'colorado-ai-act' (both "Colorado AI Act (SB 26-189)", 6).
-    // Mapping 1:1 made every consumer count those three twice, so the Live-badged cards
-    // reported 17 frameworks / 318 controls against a real distinct estate of 14 / 281.
+    // endpoint 2026-10-22: 'osfi-e-23' + 'osfi-e23' (both "OSFI E-23", 26 controls each),
+    // 'naic-model-bulletin' + 'naic-ai' (both "NAIC", 74), and 'colorado-sb-205' +
+    // 'colorado-ai-act' (both "Colorado AI", 6). Mapping 1:1 made every consumer count those
+    // three twice, so the Live-badged cards reported 18 frameworks / 932 controls against a
+    // real distinct estate of 15 / 826.
     //
     // Name is the dedup key rather than id precisely because the ids are what diverge. The
     // first occurrence wins, and its id is kept as canonical so existing deep links and the
     // attestation endpoints keep resolving.
     //
     // This makes the backend's two `name` strings for an alias pair a load-bearing invariant,
-    // not a cosmetic detail: if `naic-model-bulletin` and `naic-ai` are ever given DIFFERENT
-    // display names, they stop colliding here and the double-count silently returns. The two
-    // names above were corrected in this change set (they previously named the wrong
-    // instruments), and both spellings of each pair were renamed together for that reason -
-    // see the invariant note in backend/src/api/routes/govern_compliance.py.
+    // not a cosmetic detail: if 'naic-model-bulletin' and 'naic-ai' are ever given DIFFERENT
+    // display names, they stop colliding here and the double-count silently returns. That
+    // invariant used to rest on a comment asking future editors to rename both spellings
+    // together. It is now STRUCTURAL: each alias entry in FRAMEWORK_META is a copy of its
+    // canonical entry (built from FRAMEWORK_ALIAS_TO_CANONICAL), so the two cannot be given
+    // different names, and backend/tests/test_govern_compliance_catalog.py asserts it.
+    //
+    // The per-framework counts above are also no longer hand-written on the backend: they
+    // are derived from COMPLIANCE_CENTER_FRAMEWORKS via
+    // backend/src/data/compliance_catalog.json, so `total_controls` here and the checklist
+    // the Compliance Center renders are one number (826). They disagreed until 2026-10-22,
+    // when this side read 826 and the API said 301.
     const seen = new Map<string, FrameworkComplianceSummary>();
     for (const f of posture.frameworks) {
       const key = (f.framework_name || f.framework_id).trim().toLowerCase();
@@ -622,42 +899,68 @@ export function useReportsDataSummary(): UseReportsDataSummaryResult {
         lastFetched: new Date().toISOString(),
         recordCount: complianceData.frameworks.length,
       },
+      // THE THREE `|| 0` COUNTS BELOW ARE `null` ON A NON-LIVE PAYLOAD. Each sat directly
+      // beside a `status` that DID read the payload's own `live`, so the row made two
+      // statements about the same read and only one of them was honest. `|| 0` also
+      // discards a genuine measured 0 (an account with no findings), which is the second
+      // half of the doctrine on this operator.
       {
         name: 'Security Posture',
         status: securityPosture?.live ? 'live' : 'mock',
         lastFetched: securityPosture ? new Date().toISOString() : null,
-        recordCount: securityPosture?.sources_total || 0,
+        recordCount: securityPosture?.live ? securityPosture.sources_total : null,
       },
       {
         name: 'Risk Posture',
         status: riskPosture?.live ? 'live' : 'mock',
         lastFetched: riskPosture ? new Date().toISOString() : null,
-        recordCount: riskPosture?.total || 0,
+        recordCount: riskPosture?.live ? riskPosture.total : null,
       },
       {
         name: 'Fleet Summary',
         status: fleetSummary?.live ? 'live' : 'mock',
         lastFetched: fleetSummary ? new Date().toISOString() : null,
-        recordCount: fleetSummary?.summary.total || 0,
+        recordCount: fleetSummary?.live ? fleetSummary.summary.total : null,
       },
     ];
 
     const liveSourceCount = allDataSources.filter(s => s.status === 'live').length;
     const isFullyLive = liveSourceCount === allDataSources.length;
 
-    const avgCompliancePct = complianceData.posture
+    // ── THE COMPLIANCE FIGURES, ALL FOUR GATED ON ONE PREDICATE ──
+    //
+    // WHAT WAS WRONG. `avgCompliancePct` was gated on `complianceData.posture` being
+    // PRESENT, and `totalControls` / `assessedControls` on nothing at all. The posture
+    // route fails open: with the attestation table unreachable it serves an empty
+    // in-memory store, so `overall_coverage_pct` and every per-framework attestation count
+    // are 0 while `total_controls` keeps coming from the static framework metadata. The
+    // consumer's "nothing measured" arm therefore rendered
+    // "— compliance (0 of 826 controls assessed)" — and that parenthetical is a MEASURED
+    // CLAIM that the estate has never been assessed, published off a failed read, under a
+    // Live badge borrowed from six unrelated sources.
+    //
+    // `null` for all four, so the consumer cannot print a denominator either. The server's
+    // own note on that degrade ends "Do not render any percentage derived from these
+    // counts"; the denominator is the other half of the same percentage.
+    const postureRead = compliancePostureWasRead(complianceData.posture);
+
+    const avgCompliancePct = postureRead && complianceData.posture
       ? Math.round(complianceData.posture.overall_coverage_pct)
-      : 0;
+      : null;
 
     // Derive the denominator from the deduplicated framework list rather than
     // posture.total_controls, so the figure stays correct whether or not the server has
     // already excluded the alias framework ids. "Assessed" matches the server's own
     // definition exactly: pass + in-progress + fail (i.e. everything not not-started).
-    const totalControls = complianceData.frameworks.reduce((n, f) => n + f.totalControls, 0);
-    const assessedControls = complianceData.frameworks.reduce(
-      (n, f) => n + f.passCount + f.inProgressCount + f.failCount,
-      0,
-    );
+    const totalControls = postureRead
+      ? complianceData.frameworks.reduce((n, f) => n + f.totalControls, 0)
+      : null;
+    const assessedControls = postureRead
+      ? complianceData.frameworks.reduce(
+          (n, f) => n + f.passCount + f.inProgressCount + f.failCount,
+          0,
+        )
+      : null;
 
     // The invariant behind the paragraph above, now checked instead of assumed.
     //
@@ -668,8 +971,12 @@ export function useReportsDataSummary(): UseReportsDataSummaryResult {
     // and simply becomes wrong - so the mismatch is surfaced rather than reconciled. The
     // deduplicated local value is kept deliberately: it is correct whether or not the server
     // has excluded the alias framework ids, and this hook is the only consumer that dedups.
+    // `assessedControls !== null` is part of the condition now: on an unread posture the
+    // derived value is deliberately absent, and comparing `undefined !== null` would have
+    // fired this warning on every degrade — a reconciliation alarm about two numbers that
+    // do not exist.
     const serverAssessed = complianceData.posture?.total_assessed;
-    if (serverAssessed !== undefined && serverAssessed !== assessedControls) {
+    if (assessedControls !== null && serverAssessed !== undefined && serverAssessed !== assessedControls) {
       console.warn(
         `[useReportsDataSummary] assessed-control count disagrees with the server: ` +
         `derived ${assessedControls} vs total_assessed ${serverAssessed}. ` +
@@ -679,8 +986,48 @@ export function useReportsDataSummary(): UseReportsDataSummaryResult {
       );
     }
 
+    // ── Findings: summed over the sources that ANSWERED, with the count ──
+    //
+    // Three buckets, not two. Each source is measured (it answered — possibly with a real
+    // zero) or unmeasured (it did not, and contributes NOTHING rather than 0).
+    // `measured + unmeasured == 2`, and the totals are null only when both are unmeasured.
+    //
+    // `|| 0` was the dangerous form here for the extra reason named in the doctrine: on a
+    // nullable numeric it also discards a genuine 0. A Security Hub that answered "no
+    // findings" was treated identically to a Security Hub that did not answer at all.
+    //
+    // `measured` NOW READS EACH PAYLOAD'S OWN `live`, NOT ITS PRESENCE. It was
+    // `!!securityPosture` / `!!riskPosture`, which is request fulfilment — and both
+    // responses carry a real `live` that the data-source rows above read three lines
+    // earlier. `/govern/security/posture` publishes `sources_live` / `sources_total` and
+    // sets `live` from them, so `live: false` means NO security source answered and
+    // `total_findings: 0` is a quantity nobody measured. Under the old test that 0 was
+    // counted as a measured contribution AND `findingSourcesMeasured` reported 2 of 2, so
+    // the consumer printed a flat "0 security & risk findings" with no floor marker — the
+    // one state where the `≥` prefix exists precisely to say the number is incomplete.
+    // The three-bucket shape was already right; it was pointed at the wrong fact.
+    const findings = sumFindingsOverMeasured([
+      { measured: !!securityPosture?.live, total: securityPosture?.total_findings, critical: securityPosture?.critical },
+      { measured: !!riskPosture?.live, total: riskPosture?.total, critical: riskPosture?.critical },
+    ]);
+
     return {
-      totalAgents: agentData.agents.length || fleetSummary?.summary.total || 0,
+      // `??`-style guards, not `||`: `agentData.agents.length || fleetSummary...` treated a
+      // measured-empty agent list as a failed read and walked on to a second source, then
+      // to 0. An account with genuinely no agents now reports 0 from the first source that
+      // answered, and only falls through when the list is actually absent.
+      //
+      // THE FALLBACK NOW READS THE FALLBACK SOURCE'S OWN `live`. It was
+      // `fleetSummary?.summary.total ?? 0`, which took the count out of a payload whose
+      // `live` the row above checks three lines earlier and this expression ignored — a
+      // degraded `/fleet/summary` returns `summary.total: 0`, so the fleet fallback
+      // published the same 0 the `?? 0` tail would have, with no way for the consumer to
+      // tell a read failure from an empty fleet. `?? 0` is kept as the terminal arm
+      // because this field is non-nullable and ~1 consumer renders it as a plain inventory
+      // count; the consumer gates it on the source census instead.
+      totalAgents: agentData.agents.length > 0
+        ? agentData.agents.length
+        : (fleetSummary?.live ? fleetSummary.summary.total : null) ?? 0,
       liveAgents: agentData.totalLive,
       totalGuardrails: agentData.guardrails.length,
       liveGuardrails: agentData.guardrails.filter(g => g.isLive).length,
@@ -688,9 +1035,24 @@ export function useReportsDataSummary(): UseReportsDataSummaryResult {
       avgCompliancePct,
       assessedControls,
       totalControls,
-      autoDetectedControls: complianceData.posture?.auto_detected_count ?? 0,
-      totalFindings: (securityPosture?.total_findings || 0) + (riskPosture?.total || 0),
-      criticalFindings: (securityPosture?.critical || 0) + (riskPosture?.critical || 0),
+      // `postureRead`, not `complianceData.posture` — presence of the object was never
+      // evidence the store answered. This figure is the WEAKER-evidence disclosure (how
+      // many attestations a probe set rather than a human), so a fabricated 0 reads as
+      // "none of these were automated", which is the reassuring direction.
+      autoDetectedControls: postureRead && complianceData.posture
+        ? complianceData.posture.auto_detected_count ?? 0
+        : null,
+      totalFindings: findings.total,
+      criticalFindings: findings.critical,
+      findingSourcesMeasured: findings.measured,
+      findingSourcesTotal: findings.attempted,
+      // Each flag names ONLY the sources that feed its own count. `totalAgents` draws on
+      // discovery, the deployments table and the fleet summary, so any one of the three
+      // answering makes the number a floor rather than an absence; `totalGuardrails` comes
+      // from the telemetry read alone and must not borrow the others' liveness.
+      agentInventoryMeasured:
+        agentData.agentsAnswered || agentData.deploymentsAnswered || !!fleetSummary?.live,
+      guardrailInventoryMeasured: agentData.guardrailsAnswered,
       dataSources: allDataSources,
       isFullyLive,
     };

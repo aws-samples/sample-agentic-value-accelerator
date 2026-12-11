@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from core.security_utils import mask_account_id
+from core.security_utils import mask_account_id, mask_arn_in_text, mask_aws_error
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_governance import (
     AwsKmsInventoryResponse,
     AwsKmsKey,
@@ -49,6 +51,47 @@ _INVENTORY_TTL = 300  # 5 min
 # Bound the per-key describe/rotation fan-out so a large account can't stall a page.
 _MAX_KEYS = 100
 _MAX_POLICIES = 100
+# Wall-clock cap on the per-policy ListTargetsForPolicy fan-out. One paginated walk per
+# policy, so at _MAX_POLICIES this is 100+ sequential calls with no cap of its own.
+_SCP_TARGET_BUDGET_S = 6.0
+
+# ── ORGANIZATIONS PAGE SIZE: 20 IS THE DOCUMENTED MAXIMUM, AND IT IS VERY SMALL ──────
+#
+# Both Organizations operations this file pages cap MaxResults at 20 - read off the
+# botocore service model on 1.43.118, which is generated from the service's own API spec:
+#
+#     organizations:ListPolicies.MaxResults          min=1 max=20
+#     organizations:ListTargetsForPolicy.MaxResults  min=1 max=20
+#
+# Neither paginator passed a page size at all, so Organizations chose, and when a service
+# chooses it does not choose its maximum. That is the same defect the Service Quotas
+# capacity read had (281 requests instead of 59), and it bites harder here because of the
+# SHAPE: `ListTargetsForPolicy` is one paginated walk PER POLICY, so an undersized page
+# multiplies across the whole N+1 rather than costing a fixed overhead once.
+#
+# NO BULK OPERATION EXISTS to collapse the per-policy walk. Checked against the service
+# model: `ListTargetsForPolicy` takes exactly one required `PolicyId`, and the inverse
+# (`ListPoliciesForTarget`) takes exactly one required `TargetId` - so it trades a walk per
+# policy for a walk per account, which is worse on any real organization. One walk per
+# policy is the floor; the page size was the defect.
+#
+# ── AND THE RETRIES WERE ALREADY FIRING HERE, UNLIKE SERVICE QUOTAS ──────────────────
+#
+# Organizations returns `TooManyRequestsException`, the SAME code that legacy retry mode
+# does not recognise for Service Quotas - but Organizations is the one service in
+# botocore's `_retry.json` that carries an explicit override for it:
+#
+#     "organizations": {"__default__": {"policies": {"too_many_requests": {
+#         "applies_when": {"response": {
+#             "service_error_code": "TooManyRequestsException",
+#             "http_status_code": 400}}}}}}
+#
+# Measured on botocore 1.43.118, one case per fresh process, faking that exact response:
+# legacy = 5 HTTP attempts / RetryAttempts=4; standard max_attempts=5 = 6 attempts. So the
+# "retries never fired" finding DOES NOT REPLICATE here, and the fix is the page size, not
+# the retry mode. Recorded because the same code with the same HTTP status behaves
+# differently per service and the only way to know is to measure it.
+_ORG_PAGE_SIZE = 20
 _MAX_RESOURCES = 500
 
 # resourcegroupstaggingapi GetResources returns at most 100 items per page.
@@ -98,21 +141,21 @@ class GovernGovernanceService:
 
     def _kms_client(self):
         if self._kms is None:
-            self._kms = boto3.client("kms", region_name=self.region)
+            self._kms = aws_clients.client("kms", self.region)
         return self._kms
 
     def _org_client(self):
         # Organizations is a global service; endpoints live in us-east-1. Scoping the
         # client to the govern region is harmless (boto3 routes to the global endpoint).
         if self._org is None:
-            self._org = boto3.client("organizations", region_name=self.region)
+            self._org = aws_clients.client("organizations", self.region)
         return self._org
 
     def _rgt_client(self):
         # resourcegroupstaggingapi is regional — scope it to the govern region so the
         # inventory reflects tagged resources in the account's AI estate region.
         if self._rgt is None:
-            self._rgt = boto3.client("resourcegroupstaggingapi", region_name=self.region)
+            self._rgt = aws_clients.client("resourcegroupstaggingapi", self.region)
         return self._rgt
 
     # ─────────────────────────── KMS ───────────────────────────
@@ -175,7 +218,10 @@ class GovernGovernanceService:
                         cd = meta.get("CreationDate")
                         creation_date = cd.isoformat() if cd else None
                     except (ClientError, BotoCoreError) as detail_err:
-                        logger.debug("kms:DescribeKey %s failed: %s", key_id, detail_err)
+                        logger.debug(
+                            "kms:DescribeKey %s failed: %s",
+                            key_id, mask_aws_error(str(detail_err)),
+                        )
 
                     if manager == "CUSTOMER":
                         customer_managed += 1
@@ -186,7 +232,10 @@ class GovernGovernanceService:
                             if rotation_enabled:
                                 with_rotation += 1
                         except (ClientError, BotoCoreError) as rot_err:
-                            logger.debug("kms:GetKeyRotationStatus %s unsupported/failed: %s", key_id, rot_err)
+                            logger.debug(
+                                "kms:GetKeyRotationStatus %s unsupported/failed: %s",
+                                key_id, mask_aws_error(str(rot_err)),
+                            )
                     elif manager == "AWS":
                         aws_managed += 1
 
@@ -217,7 +266,9 @@ class GovernGovernanceService:
             )
         except (ClientError, BotoCoreError) as err:
             code = _err_code(err)
-            logger.warning("KMS inventory unavailable (%s): %s", code, err)
+            logger.warning(
+                "KMS inventory unavailable (%s): %s", code, mask_aws_error(str(err))
+            )
             return AwsKmsInventoryResponse(
                 live=False,
                 source="unavailable-fallback",
@@ -243,8 +294,32 @@ class GovernGovernanceService:
             aws_managed_count = custom_count = 0
 
             p_paginator = client.get_paginator("list_policies")
-            for page in p_paginator.paginate(Filter="SERVICE_CONTROL_POLICY",
-                                              PaginationConfig={"MaxItems": max_policies}):
+            # Held so `resume_token` can be read AFTER the loop. That token is botocore's own
+            # statement that it stopped early because of MaxItems rather than because the
+            # service ran out of pages, which is why it is used in preference to comparing
+            # `len(policies)` against the cap - an org holding exactly `max_policies` SCPs is
+            # NOT truncated, and the length test cannot tell those two apart.
+            page_iter = p_paginator.paginate(
+                Filter="SERVICE_CONTROL_POLICY",
+                # PageSize is the operation's documented maximum (20). Omitting it let
+                # Organizations choose, and a service that chooses does not choose its
+                # maximum - see _ORG_PAGE_SIZE for the measurement this mirrors.
+                PaginationConfig={
+                    "MaxItems": max_policies, "PageSize": _ORG_PAGE_SIZE
+                },
+            )
+            # Wall-clock budget for the per-policy attachment walk below. ListTargetsForPolicy
+            # takes no cap and is one paginated walk PER POLICY, so with the cap at 100 this is
+            # an unbounded N+1 that can dominate the whole request. Past the budget the walk
+            # stops and the remaining policies carry attached_target_count=None - which the
+            # frontend already renders as unknown rather than as 0, because it tests
+            # `typeof p.attached_target_count === 'number'`. Degrading to unknown is therefore
+            # safe; degrading to 0 would assert an unattached policy.
+            target_deadline = time.monotonic() + _SCP_TARGET_BUDGET_S
+            target_counts_complete = True
+            target_failures = 0
+
+            for page in page_iter:
                 for p in page.get("Policies", []):
                     pid = p.get("Id", "")
                     if not pid:
@@ -257,14 +332,32 @@ class GovernGovernanceService:
 
                     # Attachment count is best-effort; guard so one failure never blanks the list.
                     attached = None
-                    try:
-                        count = 0
-                        t_paginator = client.get_paginator("list_targets_for_policy")
-                        for t_page in t_paginator.paginate(PolicyId=pid):
-                            count += len(t_page.get("Targets", []))
-                        attached = count
-                    except (ClientError, BotoCoreError) as tgt_err:
-                        logger.debug("organizations:ListTargetsForPolicy %s failed: %s", pid, tgt_err)
+                    if time.monotonic() >= target_deadline:
+                        target_counts_complete = False
+                    else:
+                        try:
+                            count = 0
+                            t_paginator = client.get_paginator("list_targets_for_policy")
+                            # PageSize again the documented maximum (20). This is the walk
+                            # where it matters most: it runs once PER POLICY, so an
+                            # undersized page is multiplied by the policy count rather
+                            # than paid once.
+                            for t_page in t_paginator.paginate(
+                                PolicyId=pid,
+                                PaginationConfig={"PageSize": _ORG_PAGE_SIZE},
+                            ):
+                                count += len(t_page.get("Targets", []))
+                            attached = count
+                        except (ClientError, BotoCoreError) as tgt_err:
+                            # Was logger.debug, which is off in every deployed configuration -
+                            # so a systematic denial on ListTargetsForPolicy produced a list of
+                            # policies with every attachment count unknown and left no trace
+                            # anywhere. Counted and disclosed in the note instead.
+                            target_failures += 1
+                            logger.info(
+                                "organizations:ListTargetsForPolicy %s failed: %s",
+                                pid, mask_account_id(mask_arn_in_text(str(tgt_err))),
+                            )
 
                     policies.append(AwsScpPolicy(
                         id=pid,
@@ -275,19 +368,75 @@ class GovernGovernanceService:
                         attached_target_count=attached,
                     ))
 
-            # An org whose only SCP is the AWS-managed default is a valid live result.
-            if custom_count == 0:
-                note = "Only the AWS-managed default FullAWSAccess SCP is present — no custom restrictive SCPs are defined."
-            else:
-                note = None
+            truncated = page_iter.resume_token is not None
+
+            # Notes are MERGED, not assigned. This used to be a single if/else on
+            # `custom_count == 0`, so the "no custom SCPs" message was the only thing this
+            # field could ever carry - a truncated walk and a denied attachment walk both had
+            # nowhere to report, and in the one case where the org has no custom SCPs they
+            # would have been overwritten by it.
+            notes: list[str] = []
+            if truncated:
+                notes.append(
+                    f"More than {max_policies} SCPs exist; the walk stopped at the cap, so "
+                    f"every count here is a floor rather than a total."
+                )
+            # An org whose only SCP is the AWS-managed default is a valid live result. Not
+            # asserted when truncated: beyond the cap there may well be custom SCPs, and
+            # "no custom restrictive SCPs are defined" is a finding, not a caveat.
+            if custom_count == 0 and not truncated:
+                notes.append(
+                    "Only the AWS-managed default FullAWSAccess SCP is present — no custom "
+                    "restrictive SCPs are defined."
+                )
+            if not target_counts_complete:
+                notes.append(
+                    f"Attachment counts stopped after {_SCP_TARGET_BUDGET_S}s; the remaining "
+                    f"policies show their target count as unknown, not as zero."
+                )
+            if target_failures:
+                notes.append(
+                    f"Attachment count unavailable for {target_failures} of {len(policies)} "
+                    f"policies (ListTargetsForPolicy was refused); those show as unknown."
+                )
             return AwsScpResponse(
                 policies=policies,
                 total=len(policies),
                 aws_managed_count=aws_managed_count,
                 custom_count=custom_count,
+                truncated=truncated,
+                target_counts_complete=target_counts_complete and target_failures == 0,
+                # `live` STAYS TRUE here, and that is a deliberate decision rather than an
+                # oversight - it was briefly changed to `not truncated and
+                # target_counts_complete and target_failures == 0` during the page-size fix
+                # and reverted for three reasons:
+                #
+                #  1. IT IS THE WRONG PAYLOAD. `live` describes the policy LIST, and the
+                #     list is genuinely measured: the two tests at
+                #     tests/test_govern_scp_truncation.py:117 and :173 assert exactly this,
+                #     the first with the rationale "the two that were read are real". The
+                #     attachment count is a per-row SECONDARY attribute that already has
+                #     three honest states of its own - a measured number, `None` for
+                #     unknown (the frontend tests `typeof p.attached_target_count ===
+                #     'number'`, so None renders as unknown and never as 0), or excluded by
+                #     the budget - plus `truncated`, `target_counts_complete` and the note.
+                #     Nothing is hidden; the disclosure is simply not on this field.
+                #  2. IT BORROWS ONE PAYLOAD'S LIVENESS FOR ANOTHER, which is its own
+                #     documented defect class: a single refused `ListTargetsForPolicy` would
+                #     have made the entire SCP inventory read as not-live when every policy
+                #     in it was read correctly.
+                #  3. IT WOULD RE-CREATE THE DEFECT THIS CHANGE EXISTS TO FIX.
+                #     `should_cache=lambda r: r.live` means one refused attachment walk
+                #     would make this surface permanently uncacheable, re-walking
+                #     Organizations on EVERY request against a rate-limited API. The cure
+                #     would cause the disease.
+                #
+                # Tightening this is a real design question, but it needs the frontend to
+                # badge `truncated` / `target_counts_complete` first; flipping the flag
+                # alone just moves an honest caveat into a dishonest cache miss.
                 live=True,
                 source="organizations:ListPolicies (SERVICE_CONTROL_POLICY) + ListTargetsForPolicy",
-                note=note,
+                note=" ".join(notes) if notes else None,
             )
         except ClientError as err:
             code = _err_code(err)
@@ -298,14 +447,17 @@ class GovernGovernanceService:
                     source="unavailable-fallback",
                     note="Requires AWS Organizations management or delegated-admin access to enumerate Service Control Policies.",
                 )
-            logger.warning("Organizations ListPolicies failed (%s): %s", code, err)
+            logger.warning(
+                "Organizations ListPolicies failed (%s): %s",
+                code, mask_aws_error(str(err)),
+            )
             return AwsScpResponse(
                 live=False,
                 source="unavailable-fallback",
                 note=f"AWS Organizations call failed ({code or 'ClientError'}).",
             )
         except BotoCoreError as err:
-            logger.warning("Organizations unreachable: %s", err)
+            logger.warning("Organizations unreachable: %s", mask_aws_error(str(err)))
             return AwsScpResponse(
                 live=False,
                 source="unavailable-fallback",
@@ -434,7 +586,10 @@ class GovernGovernanceService:
             )
         except (ClientError, BotoCoreError) as err:
             code = _err_code(err)
-            logger.warning("Resource inventory unavailable (%s): %s", code, err)
+            logger.warning(
+                "Resource inventory unavailable (%s): %s",
+                code, mask_aws_error(str(err)),
+            )
             return AwsResourceInventoryResponse(
                 live=False,
                 source="unavailable-fallback",

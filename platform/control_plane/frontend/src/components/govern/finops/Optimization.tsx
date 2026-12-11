@@ -320,9 +320,30 @@ export default function Optimization() {
             <span>{rightsizing?.note ?? 'Connect AWS Cost Explorer with Rightsizing enabled to surface underutilized-instance recommendations.'}</span>
           </div>
         ) : (rightsizing?.recommendations.length ?? 0) === 0 ? (
-          <div className="flex items-start gap-2 text-[12px] text-slate-500 bg-emerald-50 rounded-lg px-4 py-3">
-            <span className="text-emerald-500">*</span>
-            <span>No rightsizing recommendations — your instances are well-sized.</span>
+          /* AN EMPTY RECOMMENDATION LIST IS A MEASURED ZERO, NOT A PROPERTY OF THE FLEET.
+             This arm read "No rightsizing recommendations — your instances are well-sized."
+             in EMERALD, which asserts a fact about every instance in the account out of an
+             absence, and suppressed the server's own `note` while the NOT-LIVE arm six lines
+             up renders it. Two configuration facts bound what this read could ever have
+             returned, both measured in `backend/src/services/govern_cost_service.py` on
+             2026-11-20: the call is made with `RecommendationTarget:
+             SAME_INSTANCE_FAMILY` and `BenefitsConsidered: True` (`:4196-4200`), so a
+             cross-family downsize and any saving already absorbed by an existing commitment
+             are EXCLUDED BY CONFIGURATION, not absent from the estate. The adjacent Savings
+             Plans empty arm already states its own alternative explanation; this one did
+             not. The zero is still published — suppressing a real measurement is the
+             opposite error — it just no longer carries the all-clear or the colour. */
+          <div className="flex items-start gap-2 text-[12px] text-slate-500 bg-slate-50 rounded-lg px-4 py-3">
+            <span className="text-slate-400">*</span>
+            <span>
+              Cost Explorer returned no rightsizing recommendations over the last{' '}
+              {(rightsizing?.lookback_period ?? 'configured').replace(/_/g, ' ').toLowerCase()}.
+              That is a measured zero for this query, not a finding that every instance is
+              well-sized: the call asks only for same-instance-family targets and only for
+              savings that survive existing commitments, so a cross-family downsize is
+              excluded by configuration rather than absent.
+              {rightsizing?.note ? ` Server note: ${rightsizing.note}` : ''}
+            </span>
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -355,7 +376,32 @@ export default function Optimization() {
                       {r.target && <span className="ml-2 text-slate-500">{'->'} {r.target.instance_type}</span>}
                     </td>
                     <td className="py-2 text-right tabular-nums text-slate-500">{usd0(r.current_monthly_cost)}</td>
-                    <td className="py-2 text-right tabular-nums font-semibold text-emerald-600">{usd0(r.target?.estimated_monthly_savings ?? r.current_monthly_cost)}</td>
+                    {/* THE ONE OVERSTATED NUMBER ON THIS SCREEN, and the `??` is where it
+                        lived: `r.target?.estimated_monthly_savings ?? r.current_monthly_cost`
+                        published the instance's ENTIRE CURRENT COST under a column headed
+                        "Savings" whenever Cost Explorer returned no target instance.
+                        Measured against the producer on 2026-11-20
+                        (`backend/src/services/govern_cost_service.py:4231-4243`): `target` is
+                        left None when a recommendation carries neither `TargetInstances` nor
+                        `RightsizingType: Terminate`, and `:4256-4262` only adds to
+                        `total_estimated_savings` inside those two arms — so the substituted
+                        figure was NOT in the "/mo saveable" headline above the table. The
+                        column and the header therefore disagreed, in the flattering
+                        direction, with no visible symptom. A missing target is an unquantified
+                        saving, not a saving equal to the whole bill; the row and the measured
+                        current cost beside it both stay. */}
+                    <td className="py-2 text-right tabular-nums font-semibold text-emerald-600">
+                      {r.target ? (
+                        usd0(r.target.estimated_monthly_savings)
+                      ) : (
+                        <span
+                          className="text-slate-400 font-normal cursor-help"
+                          title="Cost Explorer returned this recommendation with no target instance and no Terminate verdict, so it quantified no saving. This row is excluded from the total above; the instance's current cost is NOT its saving."
+                        >
+                          not quantified
+                        </span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

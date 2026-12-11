@@ -13,14 +13,60 @@ alembic==1.14.0
 # AWS Services
 # >=1.43.0 required for bedrock-agentcore-control policy-engine APIs
 # (list_policy_engines / create_policy_engine / create_gateway_target)
-boto3>=1.43.0
-botocore>=1.43.0
+#
+# >=1.43.118 required for the `continuum` client (AWS Continuum, the exposure-management
+# service AWS Security Agent is now part of). The floor matters because the absence is not
+# an error anyone sees: `boto3.client("continuum")` raises UnknownServiceError on 1.43.108,
+# which services/govern_continuum_service.py reports as UNMEASURED - so on the old floor
+# /govern/continuum/exposure quietly loses 2 of its 8 sources instead of failing.
+# Verified: `botocore/data/continuum/2022-07-26/` is present in the official 1.43.118
+# wheel and absent from 1.43.108, and the client constructs and reads the live account on
+# 1.43.118. `securityagent` (API version 2025-09-06) is already present at 1.43.108, so
+# the Security Agent half of that surface works on either floor.
+boto3>=1.43.118
+botocore>=1.43.118
+
+# AWS Context (gated preview) — Capabilities → Knowledge → Context
+# -----------------------------------------------------------------
+# AWS Context has no public boto3 service model during preview. The Context
+# provisioner and Context routes therefore call the service's REST endpoint
+# (``https://context.<region>.api.aws``) directly with SigV4 signing, using
+# ``botocore.auth.SigV4Auth`` + ``requests`` (both already pinned above).
+# Nothing extra to install; the account just needs to be enrolled in the
+# preview and granted ``context:*``/``context-mcp:*`` IAM permissions on the
+# ECS task role (handled by infrastructure/modules/ecs/main.tf). Once the
+# service ships a public SDK, this surface can swap to ``boto3.client("context")``
+# and the SigV4 helper can be deleted.
 
 # Authentication
 python-jose[cryptography]==3.3.0
 PyJWT[crypto]==2.8.0
 passlib[bcrypt]==1.7.4
 python-dotenv==1.0.0
+
+# The cryptography build is load-bearing and was the only unpinned thing in the image that
+# ships its OWN TLS stack. Declared for the same reason `requests` is declared below: it
+# arrives transitively - five distributions pull it, four behind extras (the two above,
+# dnspython[dnssec], passlib[totp]) and moto unconditionally - so nothing in this file
+# recorded which version the image actually got, and it moved on every rebuild.
+#
+# WHY THAT IS NOT MERELY UNTIDY. Measured 2026-12-04: cryptography 49.0.0 STATICALLY links
+# OpenSSL 4.0.1, while CPython's own _ssl links 3.0.15, so two major OpenSSL versions are
+# co-resident in every backend process - confirmed by enumerating the loaded modules of a
+# process that imports only src/main, and the static linking confirmed by parsing the PE
+# import table rather than inferred. Static linking is what makes that tolerable: two
+# isolated copies cannot alias each other's symbols the way two same-named DLLs would. An
+# unpinned floor meant an image rebuild could silently change which OpenSSL serves token
+# verification, and the failure mode of getting that wrong is tokens quietly ceasing to
+# verify rather than anything that looks like a dependency problem.
+#
+# PINNED AT THE VERSION MEASURED, not raised or lowered. Every declaring distribution uses a
+# `>=` floor (the highest being dnspython's `>=45`), so this satisfies all five. Deliberately
+# NOT downgraded to a 3.x-linked build to align the two OpenSSLs: no evidence implicates the
+# skew in the unexplained access violation - exercising both runtimes together to 128 threads
+# did not fault - and downgrading would move the auth stack's transitive dependency while
+# forfeiting roughly twenty months of OpenSSL fixes. See the direction document, section 11.4.
+cryptography==49.0.0
 
 # Outbound HTTP
 # Declared explicitly because it is a PRODUCTION dependency that was only arriving

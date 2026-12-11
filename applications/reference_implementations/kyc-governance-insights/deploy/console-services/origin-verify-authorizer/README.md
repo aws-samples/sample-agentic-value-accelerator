@@ -41,7 +41,7 @@ BACKENDS='validator:n79e2ivfai' bash phase2-attach.sh   # verify-one first (leas
 bash phase2-verify.sh                          # confirm validator locked, CF still 200
 bash phase2-attach.sh                          # roll out to all five
 bash phase2-verify.sh                                                            # TEST
-CF_DOMAIN=d34f241zukf5gh.cloudfront.net CF_AUTH=fsigovdemo:FsiDemo2026 bash phase2-verify.sh   # PROD
+CF_DOMAIN=d34f241zukf5gh.cloudfront.net CF_AUTH=<BASIC_AUTH_USER>:<BASIC_AUTH_PASSWORD> bash phase2-verify.sh   # PROD
 ```
 
 ## Rollback

@@ -28,8 +28,12 @@ class BootstrapRequest(BaseModel):
     deployment_pattern_id: str
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("")
-async def bootstrap_project(request: BootstrapRequest, _=Depends(require_role(Role.ADMIN))):
+def bootstrap_project(request: BootstrapRequest, _=Depends(require_role(Role.ADMIN))):
     """
     Bootstrap a new project from a template
 

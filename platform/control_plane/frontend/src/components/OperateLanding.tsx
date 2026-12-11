@@ -141,7 +141,7 @@ const APPROVAL_QUEUE: Item = {
 const EVALUATION: Item = {
   id: 'evaluation',
   path: '/operate/evaluation',
-  name: 'Evaluation',
+  name: 'Evaluations',
   tagline: 'Trust earned, not assumed.',
   description:
     'Score every deployed application against LLM-as-judge evaluators across accuracy, safety, compliance, quality, and performance. Hard gates must pass for an agent to act autonomously; soft gates inform the promotion decision.',

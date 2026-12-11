@@ -1,10 +1,10 @@
-"""Multi-Cloud Connector API — Azure and GCP cost/agent endpoints.
+"""Multi-Cloud Connector API — cloud and SaaS cost/agent endpoints.
 
 Provides:
-- Connector status (configured/connected)
-- Cost summaries from Azure/GCP
-- Agent inventories from Azure/GCP
-- Connector configuration endpoints
+- Connector status (configured/connected per provider, plus a counted fleet census)
+- Cost summaries from Azure, GCP, ServiceNow, Salesforce, Copilot Studio and Pega
+- Agent inventories from the same six providers
+- Connector configuration endpoints (admin-only writes)
 """
 
 import asyncio
@@ -12,9 +12,11 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any
+from typing import Optional
 
+from core import aws_clients
 from core.auth import get_current_user, require_admin
+from core.rbac import Role, require_role
 from core.safe_fetch import SafeFetchError, is_allowlistable_refusal
 from services.multicloud_connector_service import (
     get_multicloud_service,
@@ -208,6 +210,47 @@ class ConfigureCopilotStudioRequest(BaseModel):
     monthly_capacity_cost: float = Field(0, description="Monthly capacity cost for cost tracking")
 
 
+class ConfigurePegaRequest(BaseModel):
+    """Request to configure the Pega Infinity connector."""
+    instance_url: str = Field(
+        ...,
+        description="Pega instance URL, scheme and host only (e.g. "
+                    "https://tenant.pega.cloud). Must be http(s) and carry no query string: "
+                    "it is used as a base that fixed DX API paths are appended to. It must "
+                    "not resolve to a private, loopback or link-local address unless that "
+                    "network is listed in SAFE_FETCH_ALLOWED_PRIVATE_CIDRS. Note Pega Cloud "
+                    "is deny-by-default inbound, so this platform's egress addresses must "
+                    "also be allowlisted on the Pega side."
+    )
+    client_id: str = Field(..., description="OAuth 2.0 client registration ID")
+    client_secret: str = Field(..., description="OAuth 2.0 client registration secret")
+    token_path: Optional[str] = Field(
+        None,
+        description="Override the OAuth token path. Defaults to "
+                    "/prweb/PRRestService/oauth2/v1/token. Set this when the instance routes "
+                    "through an application alias or is multitenant, which changes the "
+                    "prefix. Must be an absolute path with no query string or '..'."
+    )
+    dx_api_path: Optional[str] = Field(
+        None,
+        description="Override the Constellation DX API base path. Defaults to "
+                    "/prweb/api/application/v2. Set this for an application alias, a "
+                    "multitenant instance, or Pega Launchpad - Launchpad is a different "
+                    "product from Pega Platform and documents its DX API separately, so its "
+                    "prefix should be confirmed against the tenant rather than assumed. Must "
+                    "be an absolute path with no query string or '..'."
+    )
+    agent_data_view: Optional[str] = Field(
+        None,
+        description="Name of a list data view exposing this application's AI agents (e.g. "
+                    "D_AgentList). Used only when the tenant does not expose the DX API "
+                    "ai-agents endpoint. The data view's rule Status must be API, with "
+                    "structure List, mode read-only, and thread or requestor scope. One URL "
+                    "path segment: letters, digits, '.', '_' and '-'."
+    )
+    monthly_license_cost: float = Field(0, description="Monthly license cost for cost tracking")
+
+
 class AllCostsResponse(BaseModel):
     """Response with costs from all providers."""
     # Cloud Service Providers
@@ -217,6 +260,7 @@ class AllCostsResponse(BaseModel):
     servicenow: MultiCloudCostSummary
     salesforce: MultiCloudCostSummary
     copilot_studio: MultiCloudCostSummary
+    pega: MultiCloudCostSummary
 
 
 class AllAgentsResponse(BaseModel):
@@ -228,6 +272,7 @@ class AllAgentsResponse(BaseModel):
     servicenow: MultiCloudAgentInventory
     salesforce: MultiCloudAgentInventory
     copilot_studio: MultiCloudAgentInventory
+    pega: MultiCloudAgentInventory
 
 
 def _configured_response(
@@ -283,30 +328,56 @@ def _configured_response(
 
 # ─── Endpoints ─────────────────────────────────────────────────────────────────
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/status", response_model=MultiCloudConnectorsResponse)
-async def get_connector_status(_=Depends(get_current_user)):
-    """Get status of all cloud and SaaS connectors."""
+def get_connector_status(_=Depends(get_current_user)):
+    """Get status of all cloud and SaaS connectors.
+
+    The envelope COUNTS its six providers rather than ORing them: `counts` reports how many
+    are configured, connected, rejected, unreachable, incomplete or unmeasured, and `note`
+    states that split in words. `live` is true only when at least one provider actually
+    returned data, so it is a floor on the payload and never a claim about the other five -
+    a client that badges on `live` alone is overstating the surface. See
+    `connector_fleet_provenance` in services/multicloud_connector_service.py.
+    """
     return get_multicloud_service().get_connector_status()
 
 
 @router.post("/test-connection/{provider}", response_model=TestConnectionResult)
-async def test_connection(
+def test_connection(
     provider: str,
     _=Depends(get_current_user),
+    __=Depends(require_role(Role.OPERATOR)),
 ):
     """Test connection for a specific provider.
 
     Validates credentials by attempting to authenticate and access the provider's API.
     Returns detailed connection result including latency and error messages.
+
+    OPERATOR, added 2026-11-12. This was the one write-verb endpoint in this module with no
+    role check at all -- the other 12 of this module's 13 writes use `require_admin`, a
+    Cognito group check rather than `require_role` -- so any authenticated caller,
+    including a read-only one, could make AVA authenticate outbound to six external
+    providers using the organisation's stored credentials.
+
+    It is NOT in this repo's `READ_ONLY_POSTS` exemption despite persisting nothing
+    locally. The rule that exempts a POST is "writes nothing", and the reason behind the
+    rule is "has no effect worth authorising". This one has: repeated failed authentication
+    against a third party is rate-limited and can lock the account out, and the effect lands
+    on a system AVA does not own. OPERATOR rather than ADMIN because it only exercises
+    credentials an admin already configured; it cannot set or delete them.
     """
-    valid_providers = ["azure", "gcp", "servicenow", "salesforce", "copilot_studio"]
+    valid_providers = ["azure", "gcp", "servicenow", "salesforce", "copilot_studio", "pega"]
     if provider not in valid_providers:
         raise HTTPException(status_code=400, detail=f"Invalid provider. Must be one of: {', '.join(valid_providers)}")
     return get_multicloud_service().test_connection(provider)
 
 
 @router.get("/costs", response_model=AllCostsResponse)
-async def get_all_costs(
+def get_all_costs(
     days: int = Query(default=30, ge=1, le=90, description="Number of days to query"),
     _=Depends(get_current_user),
 ):
@@ -316,7 +387,7 @@ async def get_all_costs(
 
 
 @router.get("/costs/azure", response_model=MultiCloudCostSummary)
-async def get_azure_costs(
+def get_azure_costs(
     days: int = Query(default=30, ge=1, le=90),
     _=Depends(get_current_user),
 ):
@@ -325,7 +396,7 @@ async def get_azure_costs(
 
 
 @router.get("/costs/gcp", response_model=MultiCloudCostSummary)
-async def get_gcp_costs(
+def get_gcp_costs(
     days: int = Query(default=30, ge=1, le=90),
     _=Depends(get_current_user),
 ):
@@ -334,7 +405,7 @@ async def get_gcp_costs(
 
 
 @router.get("/costs/servicenow", response_model=MultiCloudCostSummary)
-async def get_servicenow_costs(
+def get_servicenow_costs(
     days: int = Query(default=30, ge=1, le=90),
     _=Depends(get_current_user),
 ):
@@ -343,7 +414,7 @@ async def get_servicenow_costs(
 
 
 @router.get("/costs/salesforce", response_model=MultiCloudCostSummary)
-async def get_salesforce_costs(
+def get_salesforce_costs(
     days: int = Query(default=30, ge=1, le=90),
     _=Depends(get_current_user),
 ):
@@ -352,7 +423,7 @@ async def get_salesforce_costs(
 
 
 @router.get("/costs/copilot-studio", response_model=MultiCloudCostSummary)
-async def get_copilot_studio_costs(
+def get_copilot_studio_costs(
     days: int = Query(default=30, ge=1, le=90),
     _=Depends(get_current_user),
 ):
@@ -360,41 +431,56 @@ async def get_copilot_studio_costs(
     return get_multicloud_service()._copilot_studio.get_cost_summary(days)
 
 
+@router.get("/costs/pega", response_model=MultiCloudCostSummary)
+def get_pega_costs(
+    days: int = Query(default=30, ge=1, le=90),
+    _=Depends(get_current_user),
+):
+    """Get Pega cost summary (license-based)."""
+    return get_multicloud_service()._pega.get_cost_summary(days)
+
+
 @router.get("/agents", response_model=AllAgentsResponse)
-async def get_all_agents(_=Depends(get_current_user)):
+def get_all_agents(_=Depends(get_current_user)):
     """Get agent inventories from all configured cloud and SaaS providers."""
     agents = get_multicloud_service().get_all_agents()
     return AllAgentsResponse(**agents)
 
 
 @router.get("/agents/azure", response_model=MultiCloudAgentInventory)
-async def get_azure_agents(_=Depends(get_current_user)):
+def get_azure_agents(_=Depends(get_current_user)):
     """Get Azure AI Foundry agent inventory."""
     return get_multicloud_service()._azure.get_agents()
 
 
 @router.get("/agents/gcp", response_model=MultiCloudAgentInventory)
-async def get_gcp_agents(_=Depends(get_current_user)):
+def get_gcp_agents(_=Depends(get_current_user)):
     """Get GCP Vertex AI agent inventory."""
     return get_multicloud_service()._gcp.get_agents()
 
 
 @router.get("/agents/servicenow", response_model=MultiCloudAgentInventory)
-async def get_servicenow_agents(_=Depends(get_current_user)):
+def get_servicenow_agents(_=Depends(get_current_user)):
     """Get ServiceNow AI agent inventory."""
     return get_multicloud_service()._servicenow.get_agents()
 
 
 @router.get("/agents/salesforce", response_model=MultiCloudAgentInventory)
-async def get_salesforce_agents(_=Depends(get_current_user)):
+def get_salesforce_agents(_=Depends(get_current_user)):
     """Get Salesforce Agentforce agent inventory."""
     return get_multicloud_service()._salesforce.get_agents()
 
 
 @router.get("/agents/copilot-studio", response_model=MultiCloudAgentInventory)
-async def get_copilot_studio_agents(_=Depends(get_current_user)):
+def get_copilot_studio_agents(_=Depends(get_current_user)):
     """Get Copilot Studio agent inventory."""
     return get_multicloud_service()._copilot_studio.get_agents()
+
+
+@router.get("/agents/pega", response_model=MultiCloudAgentInventory)
+def get_pega_agents(_=Depends(get_current_user)):
+    """Get Pega Infinity AI agent inventory (Constellation DX API)."""
+    return get_multicloud_service()._pega.get_agents()
 
 
 @router.post("/configure/azure", response_model=ConfigureResponse)
@@ -462,11 +548,10 @@ async def configure_gcp(
 
 
 @router.delete("/configure/azure", response_model=ConfigureResponse)
-async def delete_azure_config(_=Depends(require_admin)):
+def delete_azure_config(_=Depends(require_admin)):
     """Delete Azure connector configuration."""
     try:
-        import boto3
-        client = boto3.client("secretsmanager", region_name=_connector_secrets_region())
+        client = aws_clients.client("secretsmanager", _connector_secrets_region())
         client.delete_secret(SecretId="ava/connectors/azure", ForceDeleteWithoutRecovery=True)
         return ConfigureResponse(success=True, message="Azure connector configuration deleted.")
     except Exception as e:
@@ -474,11 +559,10 @@ async def delete_azure_config(_=Depends(require_admin)):
 
 
 @router.delete("/configure/gcp", response_model=ConfigureResponse)
-async def delete_gcp_config(_=Depends(require_admin)):
+def delete_gcp_config(_=Depends(require_admin)):
     """Delete GCP connector configuration."""
     try:
-        import boto3
-        client = boto3.client("secretsmanager", region_name=_connector_secrets_region())
+        client = aws_clients.client("secretsmanager", _connector_secrets_region())
         client.delete_secret(SecretId="ava/connectors/gcp", ForceDeleteWithoutRecovery=True)
         return ConfigureResponse(success=True, message="GCP connector configuration deleted.")
     except Exception as e:
@@ -560,12 +644,42 @@ async def configure_copilot_studio(
     return _configured_response("Copilot Studio", result)
 
 
+@router.post("/configure/pega", response_model=ConfigureResponse)
+async def configure_pega(
+    request: ConfigurePegaRequest,
+    _=Depends(require_admin),
+):
+    """Configure Pega Infinity connector credentials (stored in AWS Secrets Manager)."""
+    try:
+        # Threaded for the same reason as configure_servicenow: validating instance_url
+        # resolves it, socket.getaddrinfo takes no timeout, and the Secrets Manager write
+        # in the same call blocks too.
+        result = await asyncio.to_thread(
+            get_multicloud_service().configure_pega,
+            instance_url=request.instance_url,
+            client_id=request.client_id,
+            client_secret=request.client_secret,
+            token_path=request.token_path,
+            dx_api_path=request.dx_api_path,
+            agent_data_view=request.agent_data_view,
+            monthly_license_cost=request.monthly_license_cost,
+        )
+    except SafeFetchError as exc:
+        raise _reject_url("instance_url", exc) from exc
+    except InvalidConnectorIdentifierError as exc:
+        # token_path, dx_api_path and agent_data_view are all interpolated into a URL; the
+        # message names the field and grammar, never the value.
+        raise _reject_identifier(exc) from exc
+    if not result.saved:
+        raise HTTPException(status_code=500, detail="Failed to save Pega credentials to Secrets Manager.")
+    return _configured_response("Pega", result, "instance_url")
+
+
 @router.delete("/configure/servicenow", response_model=ConfigureResponse)
-async def delete_servicenow_config(_=Depends(require_admin)):
+def delete_servicenow_config(_=Depends(require_admin)):
     """Delete ServiceNow connector configuration."""
     try:
-        import boto3
-        client = boto3.client("secretsmanager", region_name=_connector_secrets_region())
+        client = aws_clients.client("secretsmanager", _connector_secrets_region())
         client.delete_secret(SecretId="ava/connectors/servicenow", ForceDeleteWithoutRecovery=True)
         return ConfigureResponse(success=True, message="ServiceNow connector configuration deleted.")
     except Exception as e:
@@ -573,11 +687,10 @@ async def delete_servicenow_config(_=Depends(require_admin)):
 
 
 @router.delete("/configure/salesforce", response_model=ConfigureResponse)
-async def delete_salesforce_config(_=Depends(require_admin)):
+def delete_salesforce_config(_=Depends(require_admin)):
     """Delete Salesforce connector configuration."""
     try:
-        import boto3
-        client = boto3.client("secretsmanager", region_name=_connector_secrets_region())
+        client = aws_clients.client("secretsmanager", _connector_secrets_region())
         client.delete_secret(SecretId="ava/connectors/salesforce", ForceDeleteWithoutRecovery=True)
         return ConfigureResponse(success=True, message="Salesforce connector configuration deleted.")
     except Exception as e:
@@ -585,12 +698,22 @@ async def delete_salesforce_config(_=Depends(require_admin)):
 
 
 @router.delete("/configure/copilot-studio", response_model=ConfigureResponse)
-async def delete_copilot_studio_config(_=Depends(require_admin)):
+def delete_copilot_studio_config(_=Depends(require_admin)):
     """Delete Copilot Studio connector configuration."""
     try:
-        import boto3
-        client = boto3.client("secretsmanager", region_name=_connector_secrets_region())
+        client = aws_clients.client("secretsmanager", _connector_secrets_region())
         client.delete_secret(SecretId="ava/connectors/copilot-studio", ForceDeleteWithoutRecovery=True)
         return ConfigureResponse(success=True, message="Copilot Studio connector configuration deleted.")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to delete Copilot Studio config: {str(e)}")
+
+
+@router.delete("/configure/pega", response_model=ConfigureResponse)
+def delete_pega_config(_=Depends(require_admin)):
+    """Delete Pega connector configuration."""
+    try:
+        client = aws_clients.client("secretsmanager", _connector_secrets_region())
+        client.delete_secret(SecretId="ava/connectors/pega", ForceDeleteWithoutRecovery=True)
+        return ConfigureResponse(success=True, message="Pega connector configuration deleted.")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to delete Pega config: {str(e)}")

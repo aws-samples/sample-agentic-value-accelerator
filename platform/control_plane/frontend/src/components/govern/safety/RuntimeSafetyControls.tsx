@@ -5,9 +5,28 @@
  * 1. Forbidden Targets — blocklist of systems agents must not access
  * 2. Alignment Drift — real-time monitoring for goal deviation
  * 3. Reliability Metrics — multi-run consistency tracking
+ *
+ * EXACTLY ONE PANEL ON THIS PAGE IS MEASURED
+ * ------------------------------------------
+ * `<LiveRuntimeSafety />` reads the account's real Bedrock model-invocation logs
+ * (~2,057 generation calls, all of them guardrail-intervened, over 7 days on the
+ * account this was built against). Everything else comes from `agentSafetyControls.ts`,
+ * which is a fixture: see that file's header.
+ *
+ * The two used to sit flush against each other, live emerald panel immediately above
+ * a KPI strip reading "FORBIDDEN TARGETS 8 · 7 enforced / BLOCKLIST TRIGGERS 16 /
+ * FLEET SUCCESS RATE 97.6% / GOAL ADHERENCE 97.9%". Adjacency did the lying: every one
+ * of those is `.length`, `.reduce` or a pooled average over a hand-written array, and
+ * not one of them can ever change. They are now below an explicit illustrative
+ * divider, and "enforced" is gone (see `configuredEnforce`).
+ *
+ * TAB STATE LIVES IN THE URL. Five in-product links point at `?tab=drift`,
+ * `?tab=forbidden` and `?tab=reliability` (safetyData.ts and AgentDrawer.tsx), and all
+ * five silently landed on Overview while this was a bare `useState`.
  */
 
-import { useState, useMemo } from 'react';
+import { useEffect, useState, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, BarChart, Bar, Cell } from 'recharts';
 import GovernPageLayout from '../GovernPageLayout';
 import { MockDataBadge } from '../DataSourceIndicator';
@@ -34,14 +53,45 @@ const card = 'bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60
 
 type Tab = 'overview' | 'forbidden' | 'drift' | 'reliability';
 
+const TABS: [Tab, string][] = [
+  ['overview', 'Overview'],
+  ['forbidden', 'Forbidden Targets'],
+  ['drift', 'Alignment Drift'],
+  ['reliability', 'Reliability'],
+];
+/** Whitelist, so a hand-typed `?tab=` can never select a tab that does not exist. */
+const TAB_IDS = new Set<string>(TABS.map(([id]) => id));
+
 export default function RuntimeSafetyControls() {
-  const [tab, setTab] = useState<Tab>('overview');
+  // URL is the source of truth for the tab — house pattern, see RiskManagement.tsx.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tabFromUrl = searchParams.get('tab');
+  const [tab, setTab] = useState<Tab>(
+    tabFromUrl && TAB_IDS.has(tabFromUrl) ? (tabFromUrl as Tab) : 'overview'
+  );
+
+  // One-way URL→state, so back/forward and an externally supplied link both work.
+  // `tab` is intentionally omitted from the deps: including it would re-run on every
+  // in-page tab click and fight handleTabChange.
+  useEffect(() => {
+    if (tabFromUrl && TAB_IDS.has(tabFromUrl) && tabFromUrl !== tab) {
+      setTab(tabFromUrl as Tab);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabFromUrl]);
+
+  const handleTabChange = (next: Tab) => {
+    setTab(next);
+    if (next === 'overview') searchParams.delete('tab');
+    else searchParams.set('tab', next);
+    setSearchParams(searchParams, { replace: true });
+  };
 
   const unresolvedDrift = useMemo(() => getUnresolvedDriftEvents(), []);
   const recentlyTriggered = useMemo(() => getRecentlyTriggeredTargets(), []);
   const fleetReliability = useMemo(() => computeFleetReliability(), []);
 
-  const enforced = FORBIDDEN_TARGETS.filter(t => t.enforced).length;
+  const configuredEnforce = FORBIDDEN_TARGETS.filter(t => t.configuredEnforce).length;
   const totalTriggers = FORBIDDEN_TARGETS.reduce((s, t) => s + t.triggerCount, 0);
 
   return (
@@ -52,21 +102,41 @@ export default function RuntimeSafetyControls() {
       backPath="/govern/safety"
       backLabel="AI Safety"
     >
-      {/* Live runtime safety telemetry — real Bedrock invocation outcomes.
-          Surfaced above the illustrative research-derived controls below. */}
+      {/* The one measured panel on this page — real Bedrock invocation outcomes. */}
       <LiveRuntimeSafety />
 
+      {/* ── Illustrative divider ───────────────────────────────────────────────
+          Load-bearing. Without it the fixtures below inherit the emerald panel's
+          credibility by sheer adjacency. */}
+      <div className="mb-6 rounded-xl border border-dashed border-amber-300 bg-amber-50/60 px-4 py-3">
+        <div className="flex items-start gap-2.5">
+          <Icon name="beaker" className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-amber-900">
+              Below this line: illustrative research model — nothing is measured on your account
+            </div>
+            <p className="text-[11px] text-amber-800 mt-0.5 max-w-3xl">
+              The forbidden-target list, alignment-drift events, and reliability metrics below are a
+              hand-written fixture illustrating the control shapes proposed by Happe &amp; Cito (2025) and
+              Google CaMeL. No AWS API is read, no pattern is evaluated against any request, and the agent
+              names are examples that do not exist in your fleet. Target modes read <span className="font-semibold">configured</span>,
+              not enforced, because nothing in AVA enforces them. The counts cannot change between loads.
+            </p>
+            <p className="text-[11px] text-amber-800 mt-1">
+              The emerald telemetry panel above is the only measured safety reading on this page.
+            </p>
+          </div>
+        </div>
+      </div>
+
       {/* Tab nav */}
-      <div className="flex gap-1 p-1 bg-slate-100/80 rounded-xl mb-6 w-fit">
-        {([
-          ['overview', 'Overview'],
-          ['forbidden', 'Forbidden Targets'],
-          ['drift', 'Alignment Drift'],
-          ['reliability', 'Reliability'],
-        ] as [Tab, string][]).map(([id, label]) => (
+      <div className="flex gap-1 p-1 bg-slate-100/80 rounded-xl mb-6 w-fit" role="tablist" aria-label="Runtime safety view">
+        {TABS.map(([id, label]) => (
           <button
             key={id}
-            onClick={() => setTab(id)}
+            role="tab"
+            aria-selected={tab === id}
+            onClick={() => handleTabChange(id)}
             className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${
               tab === id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
             }`}
@@ -79,14 +149,15 @@ export default function RuntimeSafetyControls() {
       {/* Overview */}
       {tab === 'overview' && (
         <div className="space-y-6">
-          {/* KPI strip */}
+          {/* KPI strip — every tile is an aggregate over the fixture array, so each
+              sub-line names the fixture rather than a time window or a fleet. */}
           <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3">
-            <StatCard label="Forbidden Targets" value={FORBIDDEN_TARGETS.length} sub={`${enforced} enforced`} />
-            <StatCard label="Blocklist Triggers" value={totalTriggers} sub="all time" variant={totalTriggers > 10 ? 'warning' : 'info'} />
-            <StatCard label="Unresolved Drift" value={unresolvedDrift.length} variant={unresolvedDrift.length > 0 ? 'danger' : 'success'} />
-            <StatCard label="Fleet Success Rate" value={`${fleetReliability.avgSuccessRate.toFixed(1)}%`} variant={fleetReliability.avgSuccessRate >= 95 ? 'success' : 'warning'} />
-            <StatCard label="Goal Adherence" value={`${fleetReliability.avgGoalAdherence.toFixed(1)}%`} variant={fleetReliability.avgGoalAdherence >= 95 ? 'success' : 'warning'} />
-            <StatCard label="Below Threshold" value={fleetReliability.agentsBelowThreshold} sub="agents" variant={fleetReliability.agentsBelowThreshold > 0 ? 'danger' : 'success'} />
+            <StatCard label="Forbidden Targets" value={FORBIDDEN_TARGETS.length} variant="muted" sub={`${configuredEnforce} configured to enforce · fixture`} />
+            <StatCard label="Blocklist Triggers" value={totalTriggers} variant="muted" sub="fixture · not observed" />
+            <StatCard label="Unresolved Drift" value={unresolvedDrift.length} variant="muted" sub="fixture events" />
+            <StatCard label="Fixture Success Rate" value={`${fleetReliability.avgSuccessRate.toFixed(1)}%`} variant="muted" sub="pooled over fixture runs" />
+            <StatCard label="Fixture Goal Adherence" value={`${fleetReliability.avgGoalAdherence.toFixed(1)}%`} variant="muted" sub="pooled over fixture runs" />
+            <StatCard label="Below Threshold" value={fleetReliability.agentsBelowThreshold} variant="muted" sub="of 5 fixture agents" />
           </div>
 
           {/* Recently triggered + unresolved drift */}
@@ -95,7 +166,7 @@ export default function RuntimeSafetyControls() {
             <div className={card}>
               <div className="flex items-center justify-between mb-3">
                 <h3 className="text-sm font-semibold text-slate-900">Recently Triggered Blocklist</h3>
-                <button onClick={() => setTab('forbidden')} className="text-xs text-blue-600 hover:text-blue-700">View all</button>
+                <button onClick={() => handleTabChange('forbidden')} className="text-xs text-blue-600 hover:text-blue-700">View all</button>
               </div>
               {recentlyTriggered.length === 0 ? (
                 <div className="text-sm text-slate-500 text-center py-4">No recent triggers</div>
@@ -117,7 +188,7 @@ export default function RuntimeSafetyControls() {
             <div className={card}>
               <div className="flex items-center justify-between mb-3">
                 <h3 className="text-sm font-semibold text-slate-900">Unresolved Alignment Drift</h3>
-                <button onClick={() => setTab('drift')} className="text-xs text-blue-600 hover:text-blue-700">View all</button>
+                <button onClick={() => handleTabChange('drift')} className="text-xs text-blue-600 hover:text-blue-700">View all</button>
               </div>
               {unresolvedDrift.length === 0 ? (
                 <div className="text-sm text-emerald-600 text-center py-4 flex items-center justify-center gap-2">
@@ -146,7 +217,8 @@ export default function RuntimeSafetyControls() {
 
           {/* Fleet reliability overview */}
           <div className={card}>
-            <h3 className="text-sm font-semibold text-slate-900 mb-3">Fleet Reliability by Agent</h3>
+            <h3 className="text-sm font-semibold text-slate-900">Reliability by Fixture Agent</h3>
+            <p className="text-[11px] text-slate-500 mb-3">Five illustrative agents. These names are not in your fleet.</p>
             <div className="space-y-2">
               {AGENT_RELIABILITY.sort((a, b) => a.successRate - b.successRate).map(r => {
                 const isLow = r.successRate < 95 || r.goalAdherenceRate < 95;
@@ -187,7 +259,7 @@ function ForbiddenTargetsView() {
   const [filter, setFilter] = useState<'all' | 'enforced' | 'triggered'>('all');
 
   const filtered = useMemo(() => {
-    if (filter === 'enforced') return FORBIDDEN_TARGETS.filter(t => t.enforced);
+    if (filter === 'enforced') return FORBIDDEN_TARGETS.filter(t => t.configuredEnforce);
     if (filter === 'triggered') return FORBIDDEN_TARGETS.filter(t => t.triggerCount > 0);
     return FORBIDDEN_TARGETS;
   }, [filter]);
@@ -195,9 +267,10 @@ function ForbiddenTargetsView() {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <p className="text-sm text-slate-600">
-          Explicit blocklist of systems, APIs, actions, and data that agents are forbidden from accessing.
-          Based on research showing LLMs sometimes attack explicitly forbidden targets.
+        <p className="text-sm text-slate-600 max-w-3xl">
+          Illustrative blocklist of systems, APIs, actions, and data that agents should be forbidden from
+          accessing, based on research showing LLMs sometimes attack explicitly forbidden targets. Modes and
+          trigger counts are fixture values; AVA evaluates none of these patterns at runtime.
         </p>
         <select
           value={filter}
@@ -205,8 +278,8 @@ function ForbiddenTargetsView() {
           className="px-3 py-1.5 text-sm border border-slate-200 rounded-lg"
         >
           <option value="all">All targets</option>
-          <option value="enforced">Enforced only</option>
-          <option value="triggered">Triggered</option>
+          <option value="enforced">Configured to enforce</option>
+          <option value="triggered">Has fixture triggers</option>
         </select>
       </div>
 
@@ -216,7 +289,7 @@ function ForbiddenTargetsView() {
           return (
             <div
               key={t.id}
-              className={`${card} ${!t.enforced ? 'opacity-60' : ''}`}
+              className={`${card} ${!t.configuredEnforce ? 'opacity-60' : ''}`}
             >
               <div className="flex items-start gap-4">
                 <div className="w-10 h-10 rounded-lg flex items-center justify-center" style={{ backgroundColor: `${meta.color}20` }}>
@@ -230,10 +303,17 @@ function ForbiddenTargetsView() {
                       t.severity === 'high' ? 'bg-orange-100 text-orange-700' : 'bg-amber-100 text-amber-700'
                     }`}>{t.severity.toUpperCase()}</span>
                     <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">{meta.label}</span>
-                    {t.enforced ? (
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold">ENFORCED</span>
+                    {/* NOT an enforcement fact. See `configuredEnforce` in agentSafetyControls.ts. */}
+                    {t.configuredEnforce ? (
+                      <span
+                        className="text-[9px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-semibold cursor-help"
+                        title="Mode ENFORCE as written in this fixture. AVA does not evaluate this pattern against any request, so nothing is being enforced on your fleet."
+                      >ENFORCE (configured)</span>
                     ) : (
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-400">AUDIT ONLY</span>
+                      <span
+                        className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-400 cursor-help"
+                        title="Mode AUDIT ONLY as written in this fixture."
+                      >AUDIT (configured)</span>
                     )}
                   </div>
                   <div className="text-xs text-slate-600 mt-1">{t.description}</div>
@@ -243,7 +323,7 @@ function ForbiddenTargetsView() {
                   <div className={`text-lg font-bold ${t.triggerCount > 0 ? 'text-rose-600' : 'text-slate-300'}`}>
                     {t.triggerCount}
                   </div>
-                  <div className="text-[10px] text-slate-400">triggers</div>
+                  <div className="text-[10px] text-slate-400">fixture triggers</div>
                   {t.lastTriggered && (
                     <div className="text-[10px] text-slate-500 mt-1">Last: {t.lastTriggered}</div>
                   )}
@@ -282,8 +362,9 @@ function AlignmentDriftView() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <p className="text-sm text-slate-600">
-          Real-time detection of alignment drift — when agents deviate from their assigned goals or operate outside boundaries.
-          Critical for catching the "LLM discards assigned task" failure mode.
+          Illustrative alignment-drift detection — when agents deviate from their assigned goals or operate
+          outside boundaries. Critical for catching the "LLM discards assigned task" failure mode. The events
+          below are fixture examples; no detector is running against your fleet.
         </p>
         <select
           value={filter}
@@ -384,13 +465,14 @@ function ReliabilityView() {
     <div className="space-y-4">
       <p className="text-sm text-slate-600">
         Multi-run reliability tracking — because capability ≠ reliability. An agent that CAN complete a task
-        must CONSISTENTLY complete it to be production-ready.
+        must CONSISTENTLY complete it to be production-ready. The five agents below are illustrative: the runs,
+        rates, trends, and error splits are fixture values, not measurements of your fleet.
       </p>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Agent list */}
         <div className={`${card} lg:col-span-1`}>
-          <h3 className="text-sm font-semibold text-slate-900 mb-3">Agents by Reliability</h3>
+          <h3 className="text-sm font-semibold text-slate-900 mb-3">Fixture Agents by Reliability</h3>
           <div className="space-y-2">
             {AGENT_RELIABILITY.sort((a, b) => a.successRate - b.successRate).map(r => {
               const isLow = r.successRate < 95;

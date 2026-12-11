@@ -8,25 +8,499 @@
  * - SR 26-2 attestation workflow
  * - EU AI Act classification
  * - Model cards and review scheduling
+ *
+ * THE FOUR REGULATORY TILES ARE MEASURED NOW; EVERYTHING ELSE HERE IS STILL SEEDED
+ * ---------------------------------------------------------------------------------
+ * Changed 2026-11-12. Each tile reads
+ * `GET /govern/compliance/frameworks/{framework_id}/summary` for its OWN instrument and
+ * publishes that framework's MEASURED bucket: the catalog controls carrying a stored
+ * attestation, over that framework's own control total. Driven against the running
+ * backend on 2026-11-12 (`curl` on all four ids), and these are the answers it gave:
+ *
+ *     tile          framework_id   assessed / total   live   orphaned rows
+ *     SR 26-2       sr26-2              2 / 36        true        0
+ *     OSFI E-23     osfi-e23            0 / 26        true        0
+ *     NIST AI RMF   nist-ai-rmf         3 / 62        true        3
+ *     EU AI Act     eu-ai-act           0 / 65        true        0
+ *
+ * TWO OF THE FOUR ARE MEASURED ZEROS, which is the whole reason the read is a discriminated
+ * union and not a number. A measured 0 is a FINDING — nothing has been attested against
+ * OSFI E-23 — while an unread, failed or non-live payload is UNKNOWN, and the two render as
+ * different strings ('0' against 'Not measured'). The route documents the trap in its own
+ * source: `live: false` means "these counts are NOT ASSESSED, not zero"
+ * (`backend/src/api/routes/govern_compliance.py:288`), so `live` gates the VALUE here and
+ * not merely the badge.
+ *
+ * THE TILE -> `framework_id` MAPPING IS VERIFIED, NOT DECLARED, and that was the hard part
+ * of this change rather than the fetching. Getting it wrong publishes a confident number
+ * against the wrong instrument, which is worse than the seeded figure it replaced. So the
+ * id is resolved against `COMPLIANCE_CENTER_FRAMEWORKS` — the catalog the backend's own
+ * `FRAMEWORK_META` is GENERATED from (`backend/src/core/compliance_catalog.py`), so it is
+ * the same list on both sides of the wire — and the resolved entry's `shortName` must equal
+ * the tile's own label. A tile whose id resolves to nothing, or to an instrument with a
+ * different name, is NOT fetched and stays disclosed. See `catalogFrameworkFor`.
+ *
+ * `GET /govern/sr26/mappings` WAS CONSIDERED FOR THE SR 26-2 TILE AND REJECTED. It is
+ * agent-scoped, not model-scoped or control-scoped: its rows carry an `agent_id` and its
+ * own route docstring calls them "agent-reframed MRM controls"
+ * (`backend/src/api/routes/govern_sr26.py:1`). Counting agents there would answer a
+ * different question from the one the tile asks, and it would answer it against the one
+ * instrument whose footnote 3 excludes agentic models — see the carve-out section below.
+ *
+ * WHAT THE TILES NO LONGER CLAIM. They used to count MODELS: `.attestation.sr26_2.attested`
+ * for SR 26-2, `.attestation.euAiAct.documented` for the EU AI Act, and a mean over
+ * `mrmFrameworks[].compliance` for the other two — all of it the five models in
+ * `mockData.ts`. The replacement is not that quantity measured, it is a CONTROL-level one,
+ * and each tile says so in its own denominator rather than leaving a reader to assume the
+ * number still answers "how many of our models are compliant". AVA holds no per-model
+ * attestation store, so that question is measured NOWHERE on this surface. It is now
+ * stated once, in `POSTURE_IS_NOT_PER_MODEL`, instead of being answered by four tiles with
+ * seeded data.
+ *
+ * SUPERSEDES the section below, which used to open this docblock as "EVERY FIGURE ON THIS
+ * SURFACE IS SEEDED, AND UNTIL 2026-11-10 NONE OF THEM SAID SO". Its diagnosis was right
+ * and is kept because it is why the structure exists; only its reach has changed. The risk
+ * register, the model selector rows, the risk matrix, the per-model framework table, the
+ * model cards and the review schedule are all still seeded, and all still badged.
+ *
+ * EVERY OTHER FIGURE ON THIS SURFACE IS SEEDED, AND UNTIL 2026-11-10 NONE OF THEM SAID SO
+ * ---------------------------------------------------------------------------------------
+ * The file rendered fourteen reads of `MODELS` / `MODEL_DETAILS` from `./mockData` with
+ * ZERO mock badges, while carrying one `LiveDataBadge source="Bedrock"` on the model
+ * selector. A reader seeing a green Live pill had every reason to read the regulatory
+ * attestation counts on the next tab as measured too. For a GRC product that is the worst
+ * available content: a fabricated attestation count read as a compliance position.
+ *
+ * Three structural fixes, so it cannot regress quietly:
+ *
+ *  1. `SEEDED_BLOCKS` is a TOTAL `Record<SeededBlockId, string>`. Every illustrative card
+ *     takes its `integration` string from it, so a new seeded card means a new union
+ *     member, which means the compiler asks what it would take to measure it.
+ *  2. `FrameworkTile.frameworkId`, `.integration` and `.scope` are all REQUIRED. A fifth
+ *     regulatory tile cannot be added without naming the catalog framework it reads, the
+ *     integration its not-live arm needs, AND deciding whether the instrument's own scope
+ *     covers these models. The badge is rendered by the `.map` rather than per tile by
+ *     hand, so it cannot be forgotten for one of them.
+ *  3. No badge sits over a seeded figure. The Bedrock badge covers the catalog COUNT and
+ *     nothing beside it; each tile's badge covers that tile's OWN framework read; and both
+ *     are gated on the respective payload's own `live` flag rather than on a literal.
+ *
+ * THE SR 26-2 TILE WAS WRONG TWICE OVER
+ * -------------------------------------
+ * Beyond being fabricated, the count was taken against an instrument that expressly
+ * EXCLUDES the models being counted. Every fact about that is IMPORTED from
+ * `./sr26Provenance` and restated nowhere in this file: the rendered qualifier is
+ * `SR26_AI_SCOPE_IS_INFERENCE` verbatim, and the tile's tooltip is the footnote itself,
+ * `SR26_GENERATIVE_AND_AGENTIC_AI_EXCLUDED`. That module exists because an earlier false
+ * claim about this letter reached six rendered strings and six code comments, each one
+ * looking researched because the previous one said so. A paraphrase here would restart
+ * exactly that, so there is not one — `test_model_governance_honesty.test.ts` fails if a
+ * literal restatement appears in code here.
+ *
+ * NOT GENERALISED to the other three tiles. OSFI E-23's AI/ML scope genuinely is the
+ * regulator's own, so copying the disclaimer across would invent a second wrong claim for
+ * the sake of symmetry. `scope: null` on a tile is a per-instrument decision, not a
+ * default.
+ *
+ * THE POOLED POSTURE READ IS A ROLLUP OF THE TILES, NOT A SUBSTITUTE FOR THEM
+ * ---------------------------------------------------------------------------
+ * `GET /govern/compliance/posture` answers live (probed 2026-11-10 by the operator who
+ * commissioned the previous change: 826 controls, 51 assessed, 6 pass, `live: true`,
+ * `source: "dynamodb"`; the same probe is recorded independently in `ModelOperations.tsx`).
+ * It pools all FIFTEEN frameworks in the catalog, so the four tiles above are four of its
+ * fifteen contributors and the same quantity at a narrower scope — not a different kind of
+ * number. It keeps its own card because a reader comparing "2 of 36" against a pooled
+ * "51 of 826" needs to be told which denominator is which.
+ *
+ * CORRECTED 2026-11-12. This section used to end "It is CONTROL-level, so it is NOT a
+ * replacement for a per-model-per-framework attestation count. Presenting it as one would
+ * swap a fabricated number for a true number that answers a different question, which is a
+ * new wrong number rather than a fix." That reasoning was sound and it is exactly why the
+ * tiles were NOT pointed at `/posture`. What it could not foresee is that each framework
+ * has its OWN summary endpoint, which is control-level too — so the fix was to change what
+ * the tile CLAIMS to count, in its label and its denominator, rather than to keep a seeded
+ * per-model count because the only live number available was pooled.
+ *
+ * `CompliancePosture` in `api/client.ts` omits the live/source/note triple the wire
+ * carries, so the triple is read STRUCTURALLY here rather than by widening a type shared
+ * with every other consumer — the same device, and for the same reason, as
+ * `GovernanceCommandCenter.tsx:467`. Verified in the route source, not inferred:
+ * `CompliancePostureResponse` at `backend/src/api/routes/govern_compliance.py:269`
+ * subclasses `CompliancePosture` and adds `live: bool`, `source: str`, `note: Optional`.
+ * A container that has not been rebuilt sends no `live` field, `live === true` is then
+ * false, and `ProvenanceBadge` degrades to its Demo arm — the correct reading of "this
+ * read's provenance is unknown".
  */
 
-import { useState, useMemo } from 'react';
-import { MODELS, MODEL_DETAILS } from './mockData';
+import { useState, useMemo, useEffect } from 'react';
+import { MODELS, MODEL_DETAILS, COMPLIANCE_CENTER_FRAMEWORKS } from './mockData';
 import { Icon, type IconName } from './icons';
 import { usePersistedState } from './usePersistedState';
 import ModelMetricsPanel from './metrics/ModelMetricsPanel';
 import { useGovernModels } from './useGovernModels';
-import { LiveDataBadge } from './DataSourceIndicator';
+import { MockDataBadge, ProvenanceBadge } from './DataSourceIndicator';
+import { complianceApi, type CompliancePosture, type FrameworkSummary } from '../../api/client';
+import {
+  SR26_AI_SCOPE_IS_INFERENCE,
+  SR26_ATTACHMENT_URL,
+  SR26_GENERATIVE_AND_AGENTIC_AI_EXCLUDED,
+} from './sr26Provenance';
 
-// Average a framework's compliance across only the models that actually carry
-// that framework — models without it must not be counted as 0 and dilute the
-// mean, and the denominator must be those contributing models (not MODELS.length).
-const avgFrameworkCompliance = (framework: string): number => {
-  const scores = Object.values(MODEL_DETAILS)
-    .map(d => d.mrmFrameworks?.find((f: { framework: string; compliance: number }) => f.framework === framework)?.compliance)
-    .filter((c): c is number => typeof c === 'number');
-  return scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 0;
+/**
+ * `CompliancePosture` plus the honesty triple the wire carries and the shared client type
+ * omits. Every field optional on purpose: a backend older than 2026-11-02 sends none of
+ * them, and the consumer must then land on "not live" rather than on a type lie.
+ */
+type PostureWire = CompliancePosture & {
+  live?: boolean;
+  source?: string;
+  note?: string | null;
 };
+
+/**
+ * `FrameworkSummary` plus the same honesty triple, for the same reason and read the same
+ * structural way.
+ *
+ * Verified in the route source rather than inferred: `FrameworkSummaryResponse` at
+ * `backend/src/api/routes/govern_compliance.py:277` subclasses `FrameworkSummary` and adds
+ * `live: bool`, `source: str`, `note: Optional[str]`, filled by `_attestation_read_triple`
+ * at `:296`. The shared client interface omits all three, and widening a type every other
+ * compliance consumer imports is a larger change than this surface is entitled to make.
+ *
+ * Every field optional on purpose: a container that has not been rebuilt sends none of
+ * them, `live === true` is then false, and the tile lands on NOT MEASURED. That is the
+ * correct reading of "this read's provenance is unknown" and it is the SAFE direction —
+ * the dangerous one would be treating an absent flag as permission to publish the counts.
+ *
+ * `orphaned_attestation_count` IS ON THE WIRE AND IS NOT IN THE SHARED CLIENT TYPE, which
+ * is why it is declared here with the triple rather than beside it.
+ *
+ * MEASURED, not inferred. Driving `GET /api/v1/govern/compliance/frameworks/{id}/summary`
+ * against the running backend on 2026-11-12 returned the field on all four of this
+ * surface's frameworks: `0` for sr26-2, osfi-e23 and eu-ai-act, and `3` for nist-ai-rmf.
+ * The backend declares it at `backend/src/models/govern_compliance.py:141` and populates
+ * it at `backend/src/services/govern_compliance_service.py:1037`.
+ *
+ * DECLARED OPTIONAL ANYWAY, and that is deliberate rather than defensive vagueness. The
+ * backend container here has no source mount, so the running image and the source tree can
+ * disagree about which fields exist — a field present in the model is not a field on the
+ * wire until that image is rebuilt. A required declaration over an absent field does not
+ * fail at the fetch; it fails at the first method call on `undefined`, which on this
+ * surface would be inside a render and would take the whole tab down through the error
+ * boundary. `frameworkFigure` therefore has an explicit `=== undefined` arm, and typing
+ * this required would make that arm look like dead code to the next reader.
+ *
+ * WHAT IT MEANS, because it is an honesty signal and not a decoration: these are stored
+ * attestations whose `control_id` is absent from the generated catalog, so NO surface can
+ * render them, and the backend EXCLUDES them from every count it returns. They were
+ * inflating `pass_count` until 2026-10-23. So the number is published as its own disclosed
+ * sentence saying it is excluded, and it is never folded into a rate — which is easy here,
+ * because this surface publishes no percentage at all.
+ */
+export type FrameworkSummaryWire = FrameworkSummary & {
+  live?: boolean;
+  source?: string;
+  note?: string | null;
+  orphaned_attestation_count?: number;
+};
+
+/**
+ * One framework tile's read, as a discriminated union so that "not read" cannot be spelled
+ * the same way as "read, and the answer is zero".
+ *
+ * ABSENCE FROM THE RECORD IS THE FOURTH STATE: a tile with no entry has not been requested
+ * yet. There is deliberately no `{ state: 'unread' }` member, because two spellings of
+ * unread is how one of them stops being handled.
+ */
+export type FrameworkRead =
+  | { state: 'loading' }
+  | { state: 'failed' }
+  | { state: 'answered'; summary: FrameworkSummaryWire };
+
+/**
+ * Rendered verbatim beside the control-level posture numbers.
+ *
+ * A named constant rather than inline JSX text because it is the single sentence stating
+ * what NEITHER this read nor the four tiles above can answer. The gate asserts both this
+ * declaration and its render, so deleting either one fails.
+ *
+ * CORRECTED 2026-11-12, and the correction is the reason rule 4 of the briefing contract
+ * exists. This string used to read "This counts controls across every framework in the
+ * catalog, not models. It cannot say how many models are attested, which is what the four
+ * tiles above count." Its final clause stopped being true the moment the tiles became
+ * control-level reads of their own frameworks: it then told a reader the tiles answered a
+ * per-model question that NOTHING on this surface answers, which is a worse claim than the
+ * one it was written to prevent. Both halves are stated as facts about the reads now, and
+ * the missing capability is named instead of being attributed to the tiles.
+ */
+const POSTURE_IS_NOT_PER_MODEL =
+  'This pools all fifteen frameworks in the catalog. Each tile above is one framework. ' +
+  'Neither counts models: AVA holds no per-model attestation store, so how many models ' +
+  'are attested is not measured anywhere on this surface.';
+
+/**
+ * Every illustrative card on this surface, with what it would take to make each one real.
+ *
+ * TOTAL over `SeededBlockId` on purpose. A new seeded card does not compile until its id
+ * is added here, and adding the id does not compile until the integration string is
+ * written. That is the only reason this is a typed record and not a loose object: a
+ * hand-kept list of badge strings is the shape CLAUDE.md names as "not a gate", because
+ * deleting an entry passes.
+ *
+ * Each string names a REAL source. "Needs integration" would be hand-waving, and the
+ * reader of an amber pill is entitled to know which read is missing.
+ */
+type SeededBlockId =
+  | 'fleetRiskSummary'
+  | 'modelSelector'
+  | 'riskMatrix'
+  | 'riskRegister'
+  | 'perModelFrameworks'
+  | 'modelCards'
+  | 'reviewSchedule';
+
+const SEEDED_BLOCKS: Record<SeededBlockId, string> = {
+  fleetRiskSummary:
+    'A model risk register. These five severity counts are scored from DEFAULT_RISKS in mockData.ts, shifted by the seeded tier, and persisted to this browser only.',
+  modelSelector:
+    'A model risk register keyed on Bedrock model id. These rows are the five models in mockData.ts and are joined to nothing in the account.',
+  riskMatrix:
+    'Severity and likelihood ratings from a model risk register. The cell counts are the seeded residual ratings, not an assessment anything performed.',
+  riskRegister:
+    'A model risk register with per-risk mitigations. Edits made here persist to this browser via usePersistedState and reach no store.',
+  perModelFrameworks:
+    'A per-control framework mapping plus an approval workflow store. These percentages and controlsMet totals are MODEL_DETAILS.mrmFrameworks in mockData.ts.',
+  modelCards:
+    'A model card document store. Each section here reflects one seeded modelCard.complete flag, which is why all five sections of a card always agree.',
+  reviewSchedule:
+    'A validation and review store. The next-review dates are computed from the seeded tier and every last-validation date is the literal 2026-04-15.',
+};
+
+/**
+ * One regulatory headline tile.
+ *
+ * `frameworkId`, `integration` and `scope` are all REQUIRED, and that is the whole point
+ * of the interface. An optional `integration` is an unbadged tile waiting to happen; an
+ * optional `scope` is the SR 26-2 defect waiting to happen again, because the honest
+ * answer for a new instrument is a DECISION ("the regulator's scope covers these models"
+ * -> null, or "it does not" -> the imported words), never a default. And an optional
+ * `frameworkId` is a tile that publishes a number nobody can trace to an instrument.
+ */
+export interface FrameworkTile {
+  label: string;
+  region: string;
+  /**
+   * The compliance catalog's id for THIS instrument, and the path parameter its summary is
+   * fetched under. Checked against the catalog at render time rather than trusted — see
+   * `catalogFrameworkFor`, and the docblock section on why this field is the hard part.
+   */
+  frameworkId: string;
+  color: string;
+  bg: string;
+  border: string;
+  /** What the NOT-LIVE arm of this tile's badge needs in order to answer. */
+  integration: string;
+  /**
+   * The instrument's OWN words about whether it covers these models, imported from the
+   * provenance module, or null when its scope genuinely is the regulator's.
+   */
+  scope: { qualifier: string; footnote: string; url: string } | null;
+}
+
+/**
+ * The catalog entry a tile reads, or null when the mapping cannot be VERIFIED.
+ *
+ * Two conditions, and the second is the one that matters. The id must exist in
+ * `COMPLIANCE_CENTER_FRAMEWORKS` — the catalog the backend's `FRAMEWORK_META` is generated
+ * from, so membership here really is membership on the wire — AND the entry it resolves to
+ * must be the instrument the tile is labelled with. Without the name check a one-character
+ * typo in an id still resolves, to a real framework, and the tile then publishes a true
+ * measurement of the WRONG instrument under a confident heading. That is the single worst
+ * outcome available to this change and it would look completely healthy.
+ *
+ * `shortName` is compared rather than `name` because `shortName` is the catalog's own
+ * display label ('SR 26-2', 'OSFI E-23') while `name` carries a subtitle
+ * ('SR 26-2 — Model Risk Management'), so the tile label and `shortName` are the same
+ * string by construction and any divergence is a real disagreement.
+ *
+ * A null return is NOT an error arm: it means no measurable source has been established
+ * for that instrument, so the tile is not fetched and renders disclosed. Inventing a
+ * mapping to fill it would be the defect this function exists to prevent.
+ */
+export const catalogFrameworkFor = (tile: FrameworkTile) => {
+  const entry = COMPLIANCE_CENTER_FRAMEWORKS.find(f => f.id === tile.frameworkId);
+  if (entry === undefined) return null;
+  return entry.shortName === tile.label ? entry : null;
+};
+
+/** What one tile publishes, with the four not-measured arms kept distinct. */
+export interface FrameworkFigure {
+  /**
+   * The MEASURED count of catalog controls carrying a stored attestation, or null for NOT
+   * MEASURED. Never coerced: a measured 0 and an unread tile are different facts.
+   */
+  assessed: number | null;
+  /** The denominator, or the reason there is no number to give one to. */
+  sub: string;
+  /** The method, on hover. Carries the endpoint, the id and the verdict split. */
+  method: string;
+  loading: boolean;
+  live: boolean;
+  source: string;
+  detail: string | null;
+}
+
+/**
+ * Derive one tile's figure from that tile's OWN read.
+ *
+ * FIVE ARMS, AND ONLY ONE OF THEM PUBLISHES A NUMBER:
+ *
+ *   no entry        the Frameworks tab has not been opened, or this tile has no verified
+ *                   catalog mapping, so nothing was requested -> null
+ *   loading         requested, no verdict yet. A pending read is not evidence of anything.
+ *   failed          the read did not answer -> UNKNOWN, never 0
+ *   answered, not   the attestation store was unreachable. The route's own note says the
+ *   live            counts are "NOT ASSESSED, not zero", so the zeroes it sent must not
+ *                   reach the screen as a figure -> null
+ *   answered, live  MEASURED. `assessed_count` is published, including when it is 0,
+ *                   because a measured zero is a finding about this account.
+ *
+ * `assessed_count` is OPTIONAL on the wire type, so a backend predating the field sends
+ * nothing and it arrives as `undefined`. That is UNKNOWN and is handled on the same branch
+ * as a non-live payload — `?? 0` there would turn "this field does not exist" into "zero
+ * controls are assessed", which is a measured claim made from an absent one.
+ *
+ * `coverage_pct` is deliberately never rendered. The route computes it as
+ * `pass / assessed` with an `else 0.0` when nothing is assessed
+ * (`govern_compliance_service.py:1018`), so a 0.0 means EITHER "every assessed control
+ * failed" OR "nothing is assessed" — an `or 0` on the server side of the wire. The verdict
+ * split goes into `method` only when there is a verdict to split.
+ *
+ * EXPORTED so the gate can EXERCISE the five arms instead of grepping for them. Every
+ * source assertion this repo has written about honesty behaviour has been satisfiable by
+ * the comment describing the line; a call with `{ live: false, assessed_count: 0 }` that
+ * must come back `assessed: null` cannot be.
+ */
+export function frameworkFigure(tile: FrameworkTile, read: FrameworkRead | undefined): FrameworkFigure {
+  const endpoint = `govern/compliance/frameworks/${tile.frameworkId}/summary`;
+  const base = { assessed: null, loading: false, live: false, source: endpoint, detail: null };
+
+  if (read === undefined) {
+    const mapped = catalogFrameworkFor(tile) !== null;
+    return {
+      ...base,
+      sub: mapped ? 'not read yet' : 'no catalog framework is mapped to this tile',
+      method: mapped
+        ? `Read lazily from ${endpoint} on first entry to this tab.`
+        : `No framework in the compliance catalog answers to id "${tile.frameworkId}" under the name "${tile.label}", so nothing is fetched and no figure is published. Establishing the mapping is the prerequisite, not fetching.`,
+    };
+  }
+  if (read.state === 'loading') {
+    return { ...base, loading: true, sub: 'the read has not answered yet', method: `In flight: ${endpoint}.` };
+  }
+  if (read.state === 'failed') {
+    return {
+      ...base,
+      sub: 'the read did not answer, so this is unknown',
+      method: `${endpoint} did not answer. The assessed count is unknown here, which is not the same as zero.`,
+    };
+  }
+
+  const s = read.summary;
+  const count = s.assessed_count;
+  // The payload's OWN flag, and the only place this surface decides a tile is measured.
+  const live = s.live === true;
+  const source = s.source === undefined ? endpoint : `${endpoint} (${s.source})`;
+  if (live && count !== undefined) {
+    const split = `${s.pass_count} pass, ${s.in_progress_count} in progress, ${s.fail_count} fail`;
+    const orphans =
+      s.orphaned_attestation_count === undefined || s.orphaned_attestation_count === 0
+        ? ''
+        : ` ${s.orphaned_attestation_count} further stored attestation(s) carry a control id absent from the catalog and are EXCLUDED from this count, so no surface can render them.`;
+    return {
+      assessed: count,
+      loading: false,
+      live: true,
+      source,
+      detail: s.note === undefined ? null : s.note,
+      sub: `of ${s.total_controls} ${s.framework_name} controls assessed`,
+      method:
+        `${count} of ${s.total_controls} catalog controls for "${s.framework_id}" carry a stored attestation, read from ${endpoint}.` +
+        (count === 0
+          ? ' Nothing has been attested against this framework: a measured zero, not an unread one.'
+          : ` Of those: ${split}.`) +
+        orphans +
+        ' This counts CONTROLS, not models.',
+    };
+  }
+  return {
+    ...base,
+    source,
+    sub:
+      count === undefined
+        ? 'this backend sent no assessed count'
+        : 'the attestation store could not be read, so this is NOT ASSESSED rather than zero',
+    method:
+      count === undefined
+        ? `${endpoint} answered without an assessed_count field, so the measured bucket is unknown here.`
+        : `${endpoint} answered with live=false. The route documents those counts as NOT ASSESSED rather than zero, so none of them is published as a figure.`,
+  };
+}
+
+export const FRAMEWORK_TILES: readonly FrameworkTile[] = [
+  {
+    label: 'SR 26-2',
+    region: 'US Federal Reserve',
+    frameworkId: 'sr26-2',
+    color: 'text-violet-600',
+    bg: 'bg-violet-50',
+    border: 'border-violet-200',
+    integration:
+      'A reachable attestation store. The summary route returns live=false when the DynamoDB attestation table cannot be read, and its counts are then NOT ASSESSED rather than zero, so no figure is published from them.',
+    scope: {
+      qualifier: SR26_AI_SCOPE_IS_INFERENCE,
+      footnote: SR26_GENERATIVE_AND_AGENTIC_AI_EXCLUDED,
+      url: SR26_ATTACHMENT_URL,
+    },
+  },
+  {
+    label: 'OSFI E-23',
+    region: 'Canada',
+    frameworkId: 'osfi-e23',
+    color: 'text-pink-600',
+    bg: 'bg-pink-50',
+    border: 'border-pink-200',
+    integration:
+      'A reachable attestation store. The summary route returns live=false when the DynamoDB attestation table cannot be read, and its counts are then NOT ASSESSED rather than zero, so no figure is published from them.',
+    // null is a DECISION, not a default: E-23's AI/ML scope is the regulator's own, so
+    // copying SR 26-2's exclusion across would invent a second wrong claim. Re-checked
+    // against the catalog's own description of the guideline on 2026-11-12 when this tile
+    // became measured, because a caveat matters more once the number beside it is real.
+    scope: null,
+  },
+  {
+    label: 'NIST AI RMF',
+    region: 'US',
+    frameworkId: 'nist-ai-rmf',
+    color: 'text-blue-600',
+    bg: 'bg-blue-50',
+    border: 'border-blue-200',
+    integration:
+      'A reachable attestation store. The summary route returns live=false when the DynamoDB attestation table cannot be read, and its counts are then NOT ASSESSED rather than zero, so no figure is published from them.',
+    scope: null,
+  },
+  {
+    label: 'EU AI Act',
+    region: 'European Union',
+    frameworkId: 'eu-ai-act',
+    color: 'text-amber-600',
+    bg: 'bg-amber-50',
+    border: 'border-amber-200',
+    integration:
+      'A reachable attestation store. The summary route returns live=false when the DynamoDB attestation table cannot be read, and its counts are then NOT ASSESSED rather than zero, so no figure is published from them.',
+    scope: null,
+  },
+];
 
 // ─────────────────────────── Risk Categories ───────────────────────────
 
@@ -148,41 +622,97 @@ export default function ModelGovernance() {
   const [assessments, setAssessments] = usePersistedState<ModelRiskAssessment[]>('model_assessments', INITIAL_ASSESSMENTS);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Live Bedrock model catalog
-  const { catalog, catalogLive } = useGovernModels(7, 3);
+  // Live Bedrock model catalog. The ONLY live read on the risk-assessment tab, and it
+  // covers exactly one number: how many models the account's catalog lists.
+  //
+  // The `unifiedModels` useMemo that used to live here was DELETED. It merged the live
+  // catalog onto the five seeded models and was consumed by nothing except the Live badge
+  // that then sat over the seeded rows — so the merge's only effect on screen was to make
+  // seeded rows look measured. `catalog.total` is the catalog's own count and is the
+  // honest thing to badge; the join it was faking belongs to ModelRegistry, which has one.
+  const { catalog, loading: catalogLoading } = useGovernModels(7, 3);
 
-  // Build unified model list: live catalog when available, mock fallback
-  const unifiedModels = useMemo(() => {
-    if (catalog?.live && catalog.models.length > 0) {
-      const mockById = new Map(MODELS.map(m => [m.id, m]));
-      const mockByNameNorm = new Map(MODELS.map(m => [m.name.toLowerCase().replace(/[^a-z0-9]/g, ''), m]));
+  /**
+   * Control-level compliance posture, fetched on FIRST ENTRY to the Frameworks tab and
+   * not on mount.
+   *
+   * The read is a DynamoDB scan joined against the 826-row control catalog, and this
+   * component mounts on a tab that does not render it. `postureError !== null` stops the
+   * retry loop a failed read would otherwise drive through the effect's own dependency.
+   */
+  const [postureData, setPostureData] = useState<PostureWire | null>(null);
+  const [postureLoading, setPostureLoading] = useState(false);
+  const [postureError, setPostureError] = useState<string | null>(null);
 
-      return catalog.models.slice(0, 20).map((liveModel) => {
-        const normName = liveModel.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-        const mockMatch = mockById.get(liveModel.model_id) ?? mockByNameNorm.get(normName);
-        return {
-          id: liveModel.model_id,
-          name: liveModel.name,
-          provider: liveModel.provider,
-          owner: mockMatch?.owner ?? 'Unassigned',
-          // null rather than 'Tier 3', matching ModelRegistry and ModelComparison. Nothing
-          // in this file renders these two today (unifiedModels is consumed only for
-          // showingLiveData and a badge count), but leaving a fabricated tier in the object
-          // is how it ends up rendered by the next person to reach for this list.
-          tier: mockMatch?.tier ?? null,
-          status: mockMatch?.status ?? 'Pending Review' as const,
-          evalScore: mockMatch?.evalScore ?? null,
-          useCases: mockMatch?.useCases ?? 0,
-          monthlyCost: mockMatch?.monthlyCost ?? 0,
-          lastValidated: mockMatch?.lastValidated ?? 'N/A',
-          isLive: true,
-        };
+  useEffect(() => {
+    if (activeTab !== 'attestation' || postureData !== null || postureError !== null) return;
+    let cancelled = false;
+    setPostureLoading(true);
+    complianceApi.getPosture()
+      .then(response => {
+        if (!cancelled) setPostureData(response as PostureWire);
+      })
+      .catch(() => {
+        // NOT a zero. A failed read means the control position is unknown, and the card
+        // below renders this sentence instead of any number.
+        if (!cancelled) setPostureError('The control attestation read did not answer, so the measured position is unknown here.');
+      })
+      .finally(() => {
+        if (!cancelled) setPostureLoading(false);
       });
-    }
-    return MODELS.map(m => ({ ...m, isLive: false }));
-  }, [catalog]);
+    return () => { cancelled = true; };
+  }, [activeTab, postureData, postureError]);
 
-  const showingLiveData = catalogLive && unifiedModels.some(m => m.isLive);
+  /**
+   * One read PER FRAMEWORK, fetched on first entry to the Frameworks tab.
+   *
+   * FOUR INDEPENDENT READS, NOT ONE, and that is deliberate. A single pooled call would
+   * make one unreachable framework take the other three down with it; keyed separately, a
+   * tile that cannot answer says so while its neighbours publish their measurements. This
+   * is the "reads degrade independently so null never means 0" rule applied per tile
+   * rather than per surface.
+   *
+   * A tile with no VERIFIED catalog mapping is never requested — `catalogFrameworkFor`
+   * returning null means no measurable source has been established for that instrument,
+   * and firing a GET at an unmapped id would 404 and present as a failed read rather than
+   * as the design gap it is.
+   *
+   * Keyed on absence from the record, so the effect settles: the first run marks each
+   * pending id `loading`, which removes it from `pending`, which makes the next run return
+   * early. Same shape and same reasoning as the posture read above.
+   */
+  const [frameworkReads, setFrameworkReads] = useState<Record<string, FrameworkRead>>({});
+
+  useEffect(() => {
+    if (activeTab !== 'attestation') return;
+    const pending = FRAMEWORK_TILES.filter(
+      t => catalogFrameworkFor(t) !== null && frameworkReads[t.frameworkId] === undefined,
+    );
+    if (pending.length === 0) return;
+    let cancelled = false;
+    setFrameworkReads(prev => {
+      const next = { ...prev };
+      for (const t of pending) next[t.frameworkId] = { state: 'loading' };
+      return next;
+    });
+    for (const tile of pending) {
+      const id = tile.frameworkId;
+      complianceApi.getFrameworkSummary(id)
+        .then(summary => {
+          if (!cancelled) {
+            setFrameworkReads(prev => ({
+              ...prev,
+              [id]: { state: 'answered', summary: summary as FrameworkSummaryWire },
+            }));
+          }
+        })
+        .catch(() => {
+          // NOT a zero, and not a shared failure either. Only this framework is unknown.
+          if (!cancelled) setFrameworkReads(prev => ({ ...prev, [id]: { state: 'failed' } }));
+        });
+    }
+    return () => { cancelled = true; };
+  }, [activeTab, frameworkReads]);
 
   const flashToast = (msg: string) => {
     setToast(msg);
@@ -273,15 +803,18 @@ export default function ModelGovernance() {
           {/* Fleet Summary */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-sm font-semibold text-slate-900">Fleet Risk Summary</h3>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">Fleet Risk Summary</h3>
+                <MockDataBadge integration={SEEDED_BLOCKS.fleetRiskSummary} />
+              </div>
               <div className="flex items-center gap-2 text-xs">
-                <span className="text-slate-500">{stats.totalRisks} risks identified</span>
+                <span className="text-slate-500">{`${stats.totalRisks} risks across ${assessments.length} models`}</span>
                 <span className="text-slate-300">·</span>
-                <span className="text-emerald-600">{stats.mitigated} with controls</span>
+                <span className="text-emerald-600">{`${stats.mitigated} of ${stats.totalRisks} with controls`}</span>
                 {stats.criticalHigh > 0 && (
                   <>
                     <span className="text-slate-300">·</span>
-                    <span className="text-rose-600 font-semibold">{stats.criticalHigh} Critical/High</span>
+                    <span className="text-rose-600 font-semibold">{`${stats.criticalHigh} of ${stats.totalRisks} Critical or High`}</span>
                   </>
                 )}
               </div>
@@ -291,6 +824,7 @@ export default function ModelGovernance() {
                 <div key={level} className={`p-3 rounded-lg border ${RISK_CLASS_STYLES[level]}`}>
                   <div className="text-2xl font-bold">{stats.byClass[level]}</div>
                   <div className="text-xs font-medium">{level}</div>
+                  <div className="text-[9px] opacity-70">{`of ${stats.totalRisks} residual ratings`}</div>
                 </div>
               ))}
             </div>
@@ -300,9 +834,36 @@ export default function ModelGovernance() {
           <div className="grid grid-cols-3 gap-6">
             {/* Model List */}
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
-              <div className="flex items-center gap-2 mb-3">
+              <div className="flex items-center gap-2 mb-1">
                 <h4 className="text-xs font-semibold text-slate-700 uppercase tracking-wide">Select Model</h4>
-                {showingLiveData && <LiveDataBadge source="Bedrock" detail={`${unifiedModels.length} models from live catalog`} />}
+                <MockDataBadge integration={SEEDED_BLOCKS.modelSelector} />
+              </div>
+              {/* The live catalog count and the seeded row count are stated SEPARATELY,
+                  each under its own badge. One sentence spanning both is how a live
+                  denominator ends up lending its badge to a seeded numerator. */}
+              <div className="flex items-center gap-1.5 mb-1">
+                {/* `total` is DISTINCT models reachable from somewhere in the governed
+                    region set, one row per model id rather than per (model, region) -
+                    read off `FoundationModelCatalog` in `models/govern_models.py:68`, not
+                    assumed. Saying "in this account" would overstate it. */}
+                <span className="text-[10px] text-slate-500">
+                  {catalog?.live === true
+                    ? `${catalog.total} distinct models reachable in the governed Bedrock catalog`
+                    : 'The Bedrock catalog was not read'}
+                </span>
+                <ProvenanceBadge
+                  loading={catalogLoading && catalog === null}
+                  live={catalog?.live === true}
+                  source="Bedrock ListFoundationModels"
+                  integration="GET /govern/models/catalog answering live from this account"
+                  detail={catalog?.note ?? undefined}
+                />
+              </div>
+              <div
+                className="text-[10px] text-slate-400 mb-3"
+                title="Row identifiers here are mockData.ts ids such as haiku-4-5, not Bedrock model ids, so no join to the catalog above is possible without a real risk register."
+              >
+                {`None of the ${assessments.length} rows below is joined to that catalog`}
               </div>
               <div className="space-y-2">
                 {assessments.map(assessment => {
@@ -350,9 +911,12 @@ export default function ModelGovernance() {
             {/* 5×5 Risk Matrix */}
             <div className="col-span-2 bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
               <div className="flex items-center justify-between mb-4">
-                <h4 className="text-sm font-semibold text-slate-900">
-                  Risk Matrix — {selectedAssessment?.modelName || 'Select a model'}
-                </h4>
+                <div className="flex items-center gap-2">
+                  <h4 className="text-sm font-semibold text-slate-900">
+                    Risk Matrix — {selectedAssessment?.modelName || 'Select a model'}
+                  </h4>
+                  <MockDataBadge integration={SEEDED_BLOCKS.riskMatrix} />
+                </div>
                 <div className="text-[10px] text-slate-500">
                   Residual risk after controls
                 </div>
@@ -428,7 +992,10 @@ export default function ModelGovernance() {
           {selectedAssessment && (
             <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
               <div className="flex items-center justify-between mb-4">
-                <h4 className="text-sm font-semibold text-slate-900">Risk Register — {selectedAssessment.modelName}</h4>
+                <div className="flex items-center gap-2">
+                  <h4 className="text-sm font-semibold text-slate-900">Risk Register — {selectedAssessment.modelName}</h4>
+                  <MockDataBadge integration={SEEDED_BLOCKS.riskRegister} />
+                </div>
                 <div className="flex items-center gap-2">
                   <span className="text-[10px] text-slate-500">
                     Assessed: {selectedAssessment.lastAssessment} by {selectedAssessment.assessor}
@@ -566,21 +1133,171 @@ export default function ModelGovernance() {
       {/* ═══════════════════ MRM FRAMEWORKS TAB ═══════════════════ */}
       {activeTab === 'attestation' && (
         <div className="space-y-6">
-          {/* Global Framework Summary */}
+          {/* Global Framework Summary — one MEASURED read per instrument.
+              The badge is rendered INSIDE the map, so it cannot be present on three tiles
+              and forgotten on the fourth, and `FrameworkTile.frameworkId` / `.integration`
+              are required so a fifth tile cannot arrive without a traceable source.
+
+              `frameworkFigure` owns every honesty decision: whether there is a number at
+              all, what its denominator is, and what the badge may claim. The JSX below
+              renders what it returns and decides nothing, which is why a measured zero and
+              an unread tile cannot drift into the same string here. */}
           <div className="grid grid-cols-4 gap-4">
-            {[
-              { label: 'SR 26-2', region: 'US Federal Reserve', value: Object.values(MODEL_DETAILS).filter(d => d.attestation.sr26_2.attested).length, sub: `of ${MODELS.length} attested`, color: 'text-violet-600', bg: 'bg-violet-50', border: 'border-violet-200' },
-              { label: 'OSFI E-23', region: 'Canada', value: avgFrameworkCompliance('OSFI E-23 (Canada)'), sub: '% avg compliance', color: 'text-pink-600', bg: 'bg-pink-50', border: 'border-pink-200' },
-              { label: 'NIST AI RMF', region: 'US', value: avgFrameworkCompliance('NIST AI RMF (US)'), sub: '% avg compliance', color: 'text-blue-600', bg: 'bg-blue-50', border: 'border-blue-200' },
-              { label: 'EU AI Act', region: 'European Union', value: Object.values(MODEL_DETAILS).filter(d => d.attestation.euAiAct.documented).length, sub: `of ${MODELS.length} documented`, color: 'text-amber-600', bg: 'bg-amber-50', border: 'border-amber-200' },
-            ].map(kpi => (
-              <div key={kpi.label} className={`${kpi.bg} backdrop-blur-sm rounded-xl border ${kpi.border} p-4 shadow-sm`}>
-                <div className="text-xs font-semibold text-slate-700">{kpi.label}</div>
-                <div className="text-[9px] text-slate-500 -mt-0.5">{kpi.region}</div>
-                <div className={`text-2xl font-bold mt-1.5 ${kpi.color}`}>{kpi.value}</div>
-                <div className="text-xs text-slate-500">{kpi.sub}</div>
+            {FRAMEWORK_TILES.map(kpi => {
+              const figure = frameworkFigure(kpi, frameworkReads[kpi.frameworkId]);
+              return (
+                <div
+                  key={kpi.label}
+                  className={`${kpi.bg} backdrop-blur-sm rounded-xl border ${kpi.border} p-4 shadow-sm`}
+                  title={kpi.scope ? kpi.scope.footnote : undefined}
+                >
+                  <div className="flex items-start justify-between gap-1">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-700 flex items-center gap-1">
+                        {kpi.label}
+                        {kpi.scope !== null && (
+                          <Icon name="exclamation-triangle" className="w-3 h-3 text-amber-600 flex-shrink-0" />
+                        )}
+                      </div>
+                      <div className="text-[9px] text-slate-500 -mt-0.5">{kpi.region}</div>
+                    </div>
+                    <ProvenanceBadge
+                      loading={figure.loading}
+                      live={figure.live}
+                      source={figure.source}
+                      integration={kpi.integration}
+                      detail={figure.detail}
+                    />
+                  </div>
+                  {/* The method rides on the number it qualifies, not beside it as body
+                      copy: this file's prose ceiling is zero paragraphs and `title=` is
+                      the house device for carrying 40-60 words of method. */}
+                  <div className={`text-2xl font-bold mt-1.5 ${kpi.color}`} title={figure.method}>
+                    {figure.assessed === null ? 'Not measured' : figure.assessed}
+                  </div>
+                  <div className="text-xs text-slate-500">{figure.sub}</div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* THE INSTRUMENT'S OWN WORDS ABOUT ITS OWN SCOPE, IMPORTED VERBATIM.
+              Driven off `scope`, so a tile that declares one gets this card automatically
+              and a tile that declares null gets nothing. The text is never paraphrased
+              here: `sr26Provenance.ts` is the single copy of every one of these facts,
+              because the last time this product restated one it reached six rendered
+              strings and six comments before anyone checked the source. */}
+          {FRAMEWORK_TILES.flatMap(t => (t.scope ? [{ label: t.label, scope: t.scope }] : [])).map(
+            ({ label, scope }) => (
+              <div
+                key={label}
+                className="bg-amber-50/70 backdrop-blur-sm rounded-xl border border-amber-200 p-4 shadow-sm flex items-start gap-3"
+              >
+                <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-amber-900">
+                    {`${label}: what the instrument itself says about its scope`}
+                  </div>
+                  <div className="text-[11px] text-amber-900/80 mt-1" title={scope.footnote}>
+                    {scope.qualifier}
+                  </div>
+                  <a
+                    href={scope.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[10px] font-medium text-amber-700 underline mt-1.5 inline-block"
+                  >
+                    Read the attached guidance
+                  </a>
+                </div>
               </div>
-            ))}
+            ),
+          )}
+
+          {/* THE POOLED COMPLIANCE READ, kept as its own card.
+              Still deliberately NOT folded into the tiles above, but the reason changed on
+              2026-11-12: it is no longer "the tiles are per-model and this is not", since
+              the tiles are control-level reads now too. It is that this one pools all
+              fifteen frameworks while each tile is one, so the two have different
+              denominators and a reader comparing them has to be told which is which. */}
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <h3 className="text-sm font-semibold text-slate-900">Measured compliance position, at control level</h3>
+              <ProvenanceBadge
+                loading={postureLoading && postureData === null}
+                live={postureData?.live === true}
+                source={
+                  postureData?.source
+                    ? `govern/compliance/posture (${postureData.source})`
+                    : 'govern/compliance/posture'
+                }
+                integration="A reachable attestation table. When the store cannot be read the route returns live=false and these counts are NOT ASSESSED rather than zero."
+                detail={postureData?.note ?? undefined}
+              />
+            </div>
+            <div
+              className="text-[11px] text-slate-500 mb-3"
+              title="Each tile above counts the catalog controls of ONE framework that carry a stored attestation. This read counts the same thing pooled across all fifteen, so those four are four of the fifteen contributors to this number rather than a different kind of figure. Neither is a count of models."
+            >
+              {POSTURE_IS_NOT_PER_MODEL}
+            </div>
+
+            {postureError !== null && (
+              <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                {postureError}
+              </div>
+            )}
+
+            {postureData !== null && (
+              <>
+                <div className="grid grid-cols-4 gap-3">
+                  {[
+                    {
+                      label: 'Controls assessed',
+                      value: postureData.total_assessed,
+                      sub: `of ${postureData.total_controls} in the control catalog`,
+                    },
+                    {
+                      label: 'Attested pass',
+                      value: postureData.total_pass,
+                      sub:
+                        postureData.total_assessed === undefined
+                          ? 'denominator not measured'
+                          : `of ${postureData.total_assessed} assessed`,
+                    },
+                    {
+                      label: 'Attested fail',
+                      value: postureData.total_gaps,
+                      sub:
+                        postureData.total_assessed === undefined
+                          ? 'denominator not measured'
+                          : `of ${postureData.total_assessed} assessed`,
+                    },
+                    {
+                      label: 'Auto detected',
+                      value: postureData.auto_detected_count,
+                      sub:
+                        postureData.total_assessed === undefined
+                          ? 'denominator not measured'
+                          : `of ${postureData.total_assessed} assessed`,
+                    },
+                  ].map(tile => (
+                    <div key={tile.label} className="p-3 rounded-lg border border-slate-200 bg-slate-50/60">
+                      <div className="text-xl font-bold text-slate-900">
+                        {tile.value === undefined ? 'Not measured' : tile.value}
+                      </div>
+                      <div className="text-[10px] font-medium text-slate-600">{tile.label}</div>
+                      <div className="text-[9px] text-slate-400">{tile.sub}</div>
+                    </div>
+                  ))}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-2">
+                  {postureData.last_sync
+                    ? `Last store sync ${postureData.last_sync}`
+                    : 'The store reported no last sync time'}
+                </div>
+              </>
+            )}
           </div>
 
           {/* Framework Legend */}
@@ -598,7 +1315,10 @@ export default function ModelGovernance() {
 
           {/* Per-Model Framework Compliance */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
-            <h3 className="text-sm font-semibold text-slate-900 mb-4">Model Framework Compliance & Approval Status</h3>
+            <div className="flex items-center gap-2 mb-4">
+              <h3 className="text-sm font-semibold text-slate-900">Model Framework Compliance & Approval Status</h3>
+              <MockDataBadge integration={SEEDED_BLOCKS.perModelFrameworks} />
+            </div>
             <div className="space-y-4">
               {MODELS.map(model => {
                 const detail = MODEL_DETAILS[model.id];
@@ -689,7 +1409,10 @@ export default function ModelGovernance() {
       {activeTab === 'model-cards' && (
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
           <div className="flex items-center justify-between mb-4">
-            <h3 className="text-sm font-semibold text-slate-900">Model Card Documentation</h3>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-900">Model Card Documentation</h3>
+              <MockDataBadge integration={SEEDED_BLOCKS.modelCards} />
+            </div>
             <button
               onClick={() => flashToast('Model card generation wizard coming soon')}
               className="px-4 py-2 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700"
@@ -710,7 +1433,11 @@ export default function ModelGovernance() {
                 { name: 'Limitations & Risks', complete: detail.attestation.modelCard.complete },
                 { name: 'Ethical Considerations', complete: detail.attestation.modelCard.complete },
               ];
-              const completePct = Math.round((sections.filter(s => s.complete).length / sections.length) * 100);
+              // Both halves kept: the percentage drives the colour, the fraction is what
+              // renders. A bare "100% Complete" hides that all five sections are driven by
+              // ONE seeded boolean, so the figure can only ever be 0 or 100.
+              const completeSections = sections.filter(s => s.complete).length;
+              const completePct = Math.round((completeSections / sections.length) * 100);
 
               return (
                 <div key={model.id} className="p-4 border border-slate-200 rounded-lg hover:shadow-md transition-shadow">
@@ -724,7 +1451,7 @@ export default function ModelGovernance() {
                       completePct >= 60 ? 'bg-amber-100 text-amber-700' :
                       'bg-rose-100 text-rose-700'
                     }`}>
-                      {completePct}% Complete
+                      {`${completeSections} of ${sections.length} sections`}
                     </span>
                   </div>
 
@@ -768,7 +1495,10 @@ export default function ModelGovernance() {
         <div className="space-y-6">
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-5 shadow-sm">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-sm font-semibold text-slate-900">Validation & Review Schedule</h3>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">Validation & Review Schedule</h3>
+                <MockDataBadge integration={SEEDED_BLOCKS.reviewSchedule} />
+              </div>
               <button
                 onClick={() => flashToast('Review scheduling wizard coming soon')}
                 className="px-4 py-2 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700"

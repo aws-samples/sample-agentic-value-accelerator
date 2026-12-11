@@ -21,6 +21,7 @@ from typing import List, Optional, Tuple
 
 from core.ttl_cache import get_or_load
 from core.harness_killswitch import get_killswitch_status, probe_killswitch_table
+from services.govern_agent_killswitch_service import probe_agent_killswitch_armable
 from models.govern_posture_score import (
     DIMENSION_CONFIG,
     DimensionFinding,
@@ -98,7 +99,28 @@ _INCIDENT_WINDOW_DAYS = 30
 class GovernPostureScoreService:
     """Service for calculating and retrieving governance posture scores."""
 
-    # In-memory history store (would be DynamoDB in production)
+    # In-process posture history. NOT durable, and the API now says so: every response
+    # derived from this list carries `persisted: False` plus HISTORY_NOT_PERSISTED_NOTE
+    # (models/govern_posture_score.py), the same disclosure the compliance evidence store
+    # makes for the same reason.
+    #
+    # Class-level, so every lazily-constructed instance in the process shares one list -
+    # which is what makes the per-worker divergence happen: with N uvicorn workers there
+    # are N of these, each holding whatever its own worker happened to calculate, and a
+    # load-balanced request hits one of them arbitrarily. Two consequences that are easy to
+    # state in a payload and impossible to infer from one:
+    #
+    #   * It is empty after a restart, so the "30-day trend" can only ever span this
+    #     process's uptime. The frontend derives its chart label from the observed span for
+    #     that reason, and `trend` is None until two points exist rather than "stable".
+    #   * Only `calculate_posture` appends to it, so a point exists because somebody loaded
+    #     the score - this is a log of this process's requests, not of the estate's history.
+    #
+    # Making it durable is a separate piece of work: a table, a key schema, a region
+    # resolution through core.region_config, a retention decision, and a choice about
+    # whether a recalculation of an unchanged estate deserves a new row at all. Until then
+    # the honest move is disclosure, not a silent upgrade - and NOT widening the window or
+    # back-filling points, which would be a bigger claim resting on the same nothing.
     _history: List[PostureHistoryEntry] = []
     _last_calculation: Optional[datetime] = None
 
@@ -265,11 +287,16 @@ class GovernPostureScoreService:
         any_live = False
         all_live = True
 
-        # Calculate each dimension
+        # Calculate each dimension.
+        #
+        # weighted_contribution is set from `scored`, NOT from `score is not None`. The two
+        # differ for a dimension that produced a score off a non-live source: it is excluded
+        # from the mean below, and publishing a contribution for it would have the payload
+        # contradict its own headline figure.
         for dimension in PostureDimension:
             dim_score = self._calculate_dimension(dimension)
             dim_score.weighted_contribution = (
-                dim_score.score * dim_score.weight if dim_score.score is not None else None
+                dim_score.score * dim_score.weight if dim_score.scored else None
             )
             dimensions.append(dim_score)
             if dim_score.live:
@@ -283,24 +310,38 @@ class GovernPostureScoreService:
         # reference account, audit_completeness (0.20), validation_coverage (0.15) and
         # killswitch_ready (0.15) all reported zero items assessed.
         #
-        # The population of this mean is unchanged (score is not None). What changed is which
-        # dimensions can BE in it: every exception handler in this file used to substitute an
-        # invented score rather than None, so a dimension that failed outright still landed in
-        # the numerator AND the denominator. Measured on the reference account before this
-        # change, on one request: killswitch_ready, incident_response and detection_breadth all
-        # raised; killswitch returned None correctly, but incident_response returned 75.0 (with
-        # a fabricated items_assessed=10 / items_compliant=7) and detection_breadth returned
-        # 33.3. The response was 79.2 (C) at measured_weight_pct=50.0, and
-        #   (0.25*100.0 + 0.15*75.0 + 0.10*33.3) / 0.50 = 79.2
-        # reproduces it exactly - so half of the "measured" half was invention, and the only
-        # dimension with anything behind it was policy_coverage at 0.25.
-        scored = [d for d in dimensions if d.score is not None]
+        # SCORED NOW MEANS `score is not None AND live` (DimensionScore.scored). An earlier
+        # round narrowed the population to "produced a score"; this one narrows it to
+        # "produced a score from data somebody actually read", which is the gate the
+        # frontend's own readiness engine had already settled on
+        # (data/useDataReadiness.ts's `scored`, pooled by dataReadinessEngine.ts's
+        # pooledScore over the filtered list). Measured on the reference account before
+        # this change:
+        #   policy_coverage    100.0  w=0.25  live=False  source=harness-policy,aidlc
+        #   killswitch_ready    75.0  w=0.15  live=True
+        #   audit_completeness  None  w=0.20  live=True   nothing_assessed
+        #   incident_response   66.7  w=0.15  live=True
+        #   validation_coverage None  w=0.15  live=True   nothing_assessed
+        #   detection_breadth  100.0  w=0.10  live=False  source="mock"
+        # and the response was 86.5 (B) at measured_weight_pct=65.0:
+        #   (0.25*100.0 + 0.15*75.0 + 0.15*66.7 + 0.10*100.0) / 0.65 = 86.5
+        # Two of those four dimensions - 35 of the 65 points of weight, including a perfect
+        # 100 whose source was the literal string "mock" - were computed off a seeded
+        # harness inventory. Only live_weight_pct (30.0) said so, and it is a secondary
+        # field. After the gate: (0.15*75.0 + 0.15*66.7) / 0.30 = 70.9 (C) on 30% of the
+        # weight. The score moved 15.6 points DOWN; that is the defect being removed, not a
+        # regression.
+        #
+        # The comment this replaces recorded the previous move for the same reason, and the
+        # arithmetic below is unchanged apart from the population.
+        scored = [d for d in dimensions if d.scored]
         measured_weight = sum(d.weight for d in scored)
-        # Provenance is tracked separately from completeness. measured_weight_pct answers "how
-        # much of the model is in this number"; it counts a score derived from seeded data the
-        # same as one read from an AWS API, which is how a detection_breadth computed off a
-        # mock harness inventory passed as measured. live_weight_pct answers "how much of it
-        # was actually observed", and the gap between the two is the honest caveat.
+        # live_weight_pct is now EQUAL to measured_weight_pct by construction, because the
+        # `scored` gate requires `live`. Kept, and computed independently rather than
+        # aliased, for three reasons: consumers already read it; it states the provenance
+        # claim without depending on how `scored` happens to be defined; and the equality is
+        # the invariant worth asserting - measured > live would mean a non-live dimension has
+        # got back into the mean. Before the gate the GAP between them was the whole defect.
         live_scored_weight = sum(d.weight for d in scored if d.live)
         total_weight = sum(d.weight for d in dimensions)
         overall_score = (
@@ -310,7 +351,9 @@ class GovernPostureScoreService:
         )
         measured_weight_pct = round((measured_weight / total_weight * 100), 1) if total_weight > 0 else 0.0
         live_weight_pct = round((live_scored_weight / total_weight * 100), 1) if total_weight > 0 else 0.0
-        unmeasured = [d.dimension.value for d in dimensions if d.score is None]
+        # Everything excluded from the score, for any of the three reasons, then each reason
+        # separately. The three stay distinguishable because they demand different fixes.
+        unmeasured = [d.dimension.value for d in dimensions if not d.scored]
         failed = [
             d.dimension.value
             for d in dimensions
@@ -321,14 +364,22 @@ class GovernPostureScoreService:
             for d in dimensions
             if d.unscored_reason == UnscoredReason.NOTHING_ASSESSED
         ]
-        seeded_scored = [d.dimension.value for d in scored if not d.live]
+        # Produced a number, excluded anyway because nothing read it from AWS. These used to
+        # be inside `scored` - this list is the population that moved.
+        unverified = [
+            d.dimension.value
+            for d in dimensions
+            if d.score is not None and not d.live
+        ]
 
         grade, grade_label = calculate_grade(overall_score)
 
-        # Determine trend from history
-        trend, trend_delta = self._calculate_trend(overall_score)
+        # Determine trend from history. May be (None, None, n) - see _calculate_trend.
+        # Computed BEFORE _store_history_entry, so trend_basis counts the calculations
+        # recorded before this one, which is the population the comparison was made over.
+        trend, trend_delta, trend_basis = self._calculate_trend(overall_score)
 
-        # Store in history
+        # Store in history. In-process and not durable - see _store_history_entry.
         self._store_history_entry(overall_score, grade, dimensions)
 
         # Build source summary
@@ -347,8 +398,9 @@ class GovernPostureScoreService:
         notes = []
         if measured_weight <= 0:
             notes.append(
-                "NOT A MEASUREMENT: no dimension produced a score, so overall_score=0.0 and "
-                "grade F are placeholders required by the response schema, not findings"
+                "NOT A MEASUREMENT: no dimension produced a score from live data, so "
+                "overall_score=0.0 and grade F are placeholders required by the response "
+                "schema, not findings"
             )
         if failed:
             notes.append(
@@ -360,20 +412,54 @@ class GovernPostureScoreService:
                 f"{len(nothing_assessed)} of {len(dimensions)} dimensions assessed nothing "
                 f"and are excluded from the score: {', '.join(nothing_assessed)}"
             )
-        if measured_weight_pct < 100:
-            notes.append(f"Graded on {measured_weight_pct:.0f}% of the dimension weight")
-        if seeded_scored:
+        # The excluded-because-unverified caveat. This used to read "Only N% of total weight
+        # came from live AWS reads; scored from seeded or fallback data: ..." - a disclosure
+        # beside a score that had already absorbed those dimensions. They are now out of the
+        # score, so the sentence states an exclusion instead of a caveat on an inclusion.
+        if unverified:
             notes.append(
-                f"Only {live_weight_pct:.0f}% of total weight came from live AWS reads; "
-                f"scored from seeded or fallback data: {', '.join(seeded_scored)}"
+                f"{len(unverified)} of {len(dimensions)} dimensions produced a score from "
+                f"seeded or fallback data, NOT from a live AWS read, and are excluded from "
+                f"the score: {', '.join(unverified)}. Their individual scores are still in "
+                f"`dimensions` with scored=false"
+            )
+        if measured_weight_pct < 100:
+            notes.append(
+                f"Graded on {measured_weight_pct:.0f}% of the dimension weight, all of it "
+                f"live ({live_weight_pct:.0f}%)"
+            )
+        # The trend's own caveat, stated in the payload rather than left to the reader.
+        # Always emitted, in one of two forms, because the store's nature is a standing
+        # fact and not an error state: a trend that IS reported still only spans this
+        # process's uptime, which is the claim a future consumer would otherwise
+        # reintroduce.
+        if trend is None:
+            notes.append(
+                f"No posture trend: {trend_basis} previous calculation"
+                f"{'' if trend_basis == 1 else 's'} recorded in this process and a trend "
+                f"needs at least 2, so trend and trend_delta are null rather than 'stable'. "
+                f"The history store is in-process (a class-level list), so it is empty after "
+                f"a restart and is not shared between replicas"
+            )
+        else:
+            notes.append(
+                f"Trend computed from {trend_basis} previously recorded calculations in an "
+                f"IN-PROCESS history store (a class-level list), not a database: it is empty "
+                f"after a restart, is not shared between replicas, and its real span is this "
+                f"process's uptime"
             )
 
         logger.info(
-            "Posture score calculated: %.1f (%s), trend=%s (%+.1f), "
-            "graded on %.0f%% of weight (%.0f%% live), failed=%s, nothing_assessed=%s",
-            overall_score, grade.value, trend.value, trend_delta,
+            "Posture score calculated: %.1f (%s), trend=%s (%s) from %d recorded point(s), "
+            "graded on %.0f%% of weight (%.0f%% live), failed=%s, nothing_assessed=%s, "
+            "unverified=%s",
+            overall_score, grade.value,
+            trend.value if trend else "not-measured",
+            f"{trend_delta:+.1f}" if trend_delta is not None else "n/a",
+            trend_basis,
             measured_weight_pct, live_weight_pct,
             ",".join(failed) or "none", ",".join(nothing_assessed) or "none",
+            ",".join(unverified) or "none",
         )
 
         return PostureScore(
@@ -383,6 +469,7 @@ class GovernPostureScoreService:
             dimensions=dimensions,
             trend=trend,
             trend_delta=trend_delta,
+            trend_basis=trend_basis,
             calculated_at=now,
             live=all_live,
             partial_live=any_live and not all_live,
@@ -391,6 +478,7 @@ class GovernPostureScoreService:
             live_weight_pct=live_weight_pct,
             unmeasured_dimensions=unmeasured,
             failed_dimensions=failed,
+            unverified_dimensions=unverified,
             note="; ".join(notes) if notes else None,
         )
 
@@ -596,14 +684,62 @@ class GovernPostureScoreService:
         try:
             status = get_killswitch_status()
 
-            # Score based on killswitch configuration:
-            # - DynamoDB table exists: +40
-            # - Env var method available: +20
-            # - Sentinel file method available: +20
-            # - Currently not accidentally triggered: +20
+            # REBALANCED. The previous rubric was:
+            #   DynamoDB table exists +40 · env var available +20 ·
+            #   sentinel file available +20 · not currently triggered +20
+            # and the comment below the env-var check recorded the problem: two of those
+            # four checks are code-path facts present in EVERY build, so 40 points could
+            # never be withheld and the real range was 40-100. It also noted that
+            # rebalancing "is a rubric change ... deliberately left for a separate
+            # decision rather than folded in silently". This is that decision.
+            #
+            # Two changes:
+            #   1. The two constant checks no longer SCORE. They remain as findings with
+            #      impact 0.0, because "this build has the mechanism" is worth stating and
+            #      worth nothing as a measurement. The range is now genuinely 0-100.
+            #   2. Half the dimension is now the question it should always have been
+            #      asking: can this deployment actually arm a kill switch that STOPS AN
+            #      AGENT? The harness switch this dimension was built around suppresses a
+            #      read-only discovery endpoint; the agent kill switch
+            #      (services/govern_agent_killswitch_service.py) attaches a Deny to the
+            #      agent's execution role, and whether the backend holds the
+            #      iam:PutRolePolicy grant to do it is a real, environment-dependent fact.
+            #
+            # New rubric, all three scored items measured:
+            #   agent kill switch armable (IAM grant simulated) +50
+            #   harness DynamoDB source reachable               +25
+            #   harness switch not currently triggered           +25
             score = 0.0
             checks_passed = 0
-            total_checks = 4
+            total_checks = 3
+
+            # The capability that matters. None (not False) when the simulation itself
+            # could not run, and an unknown must not score - awarding points for an
+            # unperformed check is the exact defect the DynamoDB probe below was fixed for.
+            armable, armable_detail = probe_agent_killswitch_armable(self.region)
+            if armable is True:
+                score += 50
+                checks_passed += 1
+                findings.append(DimensionFinding(
+                    item="agent_killswitch_armable",
+                    status="ready",
+                    detail=armable_detail,
+                    impact=50.0,
+                ))
+            else:
+                findings.append(DimensionFinding(
+                    item="agent_killswitch_armable",
+                    status="unavailable" if armable is False else "unknown",
+                    detail=armable_detail,
+                    impact=0.0,
+                ))
+                if armable is False:
+                    recommendations.append(DimensionRecommendation(
+                        action="Grant iam:PutRolePolicy on agent execution roles",
+                        impact="+50 points",
+                        effort="low",
+                        priority=1,
+                    ))
 
             # Probe the DynamoDB source for real.
             #
@@ -629,13 +765,13 @@ class GovernPostureScoreService:
             # loudly into one that quietly asserted a false 40 under live=True.
             dynamodb_available, dynamodb_detail = probe_killswitch_table()
             if dynamodb_available:
-                score += 40
+                score += 25
                 checks_passed += 1
                 findings.append(DimensionFinding(
                     item="dynamodb",
                     status="ready",
                     detail=dynamodb_detail,
-                    impact=40.0,
+                    impact=25.0,
                 ))
             else:
                 findings.append(DimensionFinding(
@@ -646,7 +782,7 @@ class GovernPostureScoreService:
                 ))
                 recommendations.append(DimensionRecommendation(
                     action="Configure DynamoDB kill-switch table",
-                    impact="+40 points",
+                    impact="+25 points",
                     effort="medium",
                     priority=2,
                 ))
@@ -660,39 +796,37 @@ class GovernPostureScoreService:
             # state. Rebalancing or dropping them is a rubric change - it would move the
             # dimension's meaning for reasons unrelated to the defects being fixed here - so it
             # is deliberately left for a separate decision rather than folded in silently.
-            score += 20
-            checks_passed += 1
+            # Scores nothing now. See the rubric note above: a code-path mechanism
+            # present in every build is not a measurement of this deployment.
             findings.append(DimensionFinding(
                 item="env_var",
-                status="ready",
+                status="present",
                 detail=(
                     "Environment variable kill-switch (AVA_HARNESS_DISABLED) mechanism is "
-                    "present in this build — requires no provisioning"
+                    "present in this build — requires no provisioning, and scores nothing"
                 ),
-                impact=20.0,
+                impact=0.0,
             ))
 
-            score += 20
-            checks_passed += 1
             findings.append(DimensionFinding(
                 item="sentinel_file",
-                status="ready",
+                status="present",
                 detail=(
                     "Sentinel file kill-switch (.ava-harness-disabled) mechanism is present in "
-                    "this build — requires no provisioning"
+                    "this build — requires no provisioning, and scores nothing"
                 ),
-                impact=20.0,
+                impact=0.0,
             ))
 
             # Check that it's not currently triggered (unless intentionally)
             if not status.disabled:
-                score += 20
+                score += 25
                 checks_passed += 1
                 findings.append(DimensionFinding(
                     item="current_state",
                     status="enabled",
-                    detail="Kill-switch is not currently triggered",
-                    impact=20.0,
+                    detail="Harness kill-switch is not currently triggered",
+                    impact=25.0,
                 ))
             else:
                 findings.append(DimensionFinding(
@@ -715,9 +849,13 @@ class GovernPostureScoreService:
                 live=True,
                 source="harness-killswitch",
                 note=(
-                    "Two of the four checks (env var, sentinel file) are code-path mechanisms "
-                    "present in every build, so 40 points are a fixed floor; only the DynamoDB "
-                    "probe and the current trigger state can vary"
+                    "Scored 0-100 from three measured checks: whether this backend can "
+                    "actually arm the agent kill switch (50, simulated iam:PutRolePolicy), "
+                    "the harness DynamoDB source being reachable (25), and the harness "
+                    "switch not being currently triggered (25). The env-var and "
+                    "sentinel-file mechanisms are reported as findings but score nothing - "
+                    "they are present in every build and are not a measurement of this "
+                    "deployment."
                 ),
             )
 
@@ -1310,10 +1448,41 @@ class GovernPostureScoreService:
             ],
         )
 
-    def _calculate_trend(self, current_score: float) -> Tuple[PostureTrend, float]:
-        """Calculate trend direction from history."""
-        if len(type(self)._history) < 2:
-            return PostureTrend.STABLE, 0.0
+    def _calculate_trend(
+        self, current_score: float
+    ) -> Tuple[Optional[PostureTrend], Optional[float], int]:
+        """Trend direction from history, or (None, None, count) when there is no trend.
+
+        Returns (trend, delta, basis) where `basis` is the number of previously recorded
+        calculations available to compare against.
+
+        WHY None RATHER THAN STABLE
+        ---------------------------
+        This used to return ``(PostureTrend.STABLE, 0.0)`` whenever ``_history`` held fewer
+        than two entries. ``STABLE`` is a measurement claim - it asserts that posture was
+        observed over time and did not move - so on a cold process the card's trend chip
+        read "Stable" with nothing behind it, beside a sparkline that had already been
+        taught to render "Not measured" for the very same empty store. One element of one
+        card contradicting the other is how this survived: the chart was fixed, the chip
+        was not, and the chip is the part a reader quotes.
+
+        It is the normal state, not an edge case. ``_history`` is in-process and is only
+        appended to inside ``calculate_posture``, so it is empty after every restart, and
+        the frontend requests the score and the history concurrently - the first request
+        after a restart is guaranteed to hit this.
+
+        THE THRESHOLD IS UNCHANGED
+        --------------------------
+        Still ``< 2``. A delta against a single stored point is arithmetically available,
+        so this could be loosened to ``< 1``, but what counts as enough history to call a
+        direction is a rubric question, not a correctness one - exactly like the
+        killswitch_ready point weighting documented in this file, it should not travel
+        inside a change whose subject is honesty. What changes here is only that "not
+        enough history" stops being reported as "stable".
+        """
+        recorded = len(type(self)._history)
+        if recorded < 2:
+            return None, None, recorded
 
         # Look at score from ~7 days ago (or oldest available)
         target_time = datetime.now(timezone.utc) - timedelta(days=7)
@@ -1326,15 +1495,18 @@ class GovernPostureScoreService:
             old_entry = type(self)._history[-1]
 
         if old_entry is None:
-            return PostureTrend.STABLE, 0.0
+            # Unreachable while `recorded >= 2` (the fallback above always picks an entry),
+            # but None rather than STABLE here too: an unreachable invented value is still
+            # an invitation to reintroduce a reachable one.
+            return None, None, recorded
 
         delta = current_score - old_entry.overall_score
         if delta > 5:
-            return PostureTrend.IMPROVING, round(delta, 1)
+            return PostureTrend.IMPROVING, round(delta, 1), recorded
         elif delta < -5:
-            return PostureTrend.DEGRADING, round(delta, 1)
+            return PostureTrend.DEGRADING, round(delta, 1), recorded
         else:
-            return PostureTrend.STABLE, round(delta, 1)
+            return PostureTrend.STABLE, round(delta, 1), recorded
 
     def _store_history_entry(
         self,
@@ -1342,12 +1514,29 @@ class GovernPostureScoreService:
         grade: PostureGrade,
         dimensions: List[DimensionScore],
     ) -> None:
-        """Store a history entry in memory."""
+        """Append a point to the IN-PROCESS history store.
+
+        "Store" is the only word available and it overstates what happens: this appends to
+        a class-level list that dies with the process and is not shared with any other
+        replica. Nothing is written anywhere. See the `_history` declaration above for why
+        that is disclosed rather than fixed here, and `get_history` for how it is disclosed.
+        """
+        # Records a per-dimension score only for dimensions that CONTRIBUTED to the
+        # overall score beside it (`d.scored`), None otherwise. A history point has no
+        # per-dimension `live` flag, so a 100.0 plotted for a dimension whose source was
+        # "mock" would read as a measurement over time with nothing to say otherwise - and
+        # the series would stop reconciling with the `overall_score` recorded on the same
+        # point. `get_history`'s own docstring already counts "per-dimension scores emitted
+        # unconditionally, including dimensions that calculate_posture reports as unscored"
+        # among the bugs that died with the mock generator; this is the same rule applied to
+        # the real one. The frontend already narrows these values to `number | null`.
         entry = PostureHistoryEntry(
             timestamp=datetime.now(timezone.utc),
             overall_score=score,
             grade=grade,
-            dimensions={d.dimension.value: d.score for d in dimensions},
+            dimensions={
+                d.dimension.value: (d.score if d.scored else None) for d in dimensions
+            },
         )
         type(self)._history.insert(0, entry)
         # Keep only 90 days of history
@@ -1365,11 +1554,31 @@ class GovernPostureScoreService:
 
         # Collect all dimension recommendations
         for dim in posture.dimensions:
-            # An unscored dimension has no baseline to project from, so "current 50 ->
-            # projected 70" would be arithmetic on an invented starting point. Its
-            # recommendation is still worth surfacing, but with no numeric projection.
-            if dim.score is None:
+            # A dimension that does not contribute to the score has no baseline to project
+            # from, so "current 50 -> projected 70" would be arithmetic on an invented
+            # starting point. Its recommendation is still worth surfacing, but with no
+            # numeric projection.
+            #
+            # `not dim.scored`, which now also catches a dimension that produced a number
+            # off a seeded source. Projecting from that number is the same defect wearing a
+            # non-null value: improving a seeded dimension cannot move overall_score,
+            # because overall_score does not include it. The reasoning says which of the two
+            # cases this is, because the required action differs - assess some items, versus
+            # connect the dimension to real data.
+            if not dim.scored:
+                unverified = dim.score is not None
                 for rec in dim.recommendations:
+                    if unverified:
+                        reasoning = (
+                            f"{dim.label} scored {dim.score} from a source that was not live "
+                            f"({dim.source}), so it is excluded from the posture score and "
+                            f"there is no measured baseline to project from: {rec.impact}"
+                        )
+                    else:
+                        reasoning = (
+                            f"{dim.label} is not scored yet "
+                            f"({dim.note or 'no items assessed'}): {rec.impact}"
+                        )
                     recommendations.append(PostureRecommendation(
                         action=rec.action,
                         dimension=dim.dimension,
@@ -1378,7 +1587,7 @@ class GovernPostureScoreService:
                         overall_impact=round((rec.priority * dim.weight * 10) / 5, 1),
                         effort=rec.effort,
                         priority=rec.priority,
-                        reasoning=f"{dim.label} is not scored yet ({dim.note or 'no items assessed'}): {rec.impact}",
+                        reasoning=reasoning,
                     ))
                 continue
 
@@ -1403,7 +1612,14 @@ class GovernPostureScoreService:
         # Project only from dimensions that have a baseline, renormalised by their weight -
         # matching how overall_score is computed. Including unscored dimensions would project
         # improvement from a number nobody measured.
-        scored_dims = [d for d in posture.dimensions if d.score is not None]
+        #
+        # `d.scored`, deliberately the SAME gate as the overall score rather than a second
+        # copy of "score is not None". current_score and projected_score are published side
+        # by side, so the two populations have to be identical or the delta between them
+        # measures a change of population instead of a change of posture: on the reference
+        # account the old population would have projected 95.8 against a current 70.9, with
+        # 25 of those points coming from dimensions the current score excludes.
+        scored_dims = [d for d in posture.dimensions if d.scored]
         projected_dims = {d.dimension: min(100.0, (d.score or 0.0) + 20) for d in scored_dims}
         scored_weight = sum(d.weight for d in scored_dims)
         projected_score = (
@@ -1425,24 +1641,112 @@ class GovernPostureScoreService:
         )
 
     def get_history(self, days: int = 30) -> PostureHistoryResponse:
-        """Get posture score history for the specified period."""
+        """Get posture score history for the specified period.
+
+        HONESTY CONTRACT
+        ----------------
+        The only entries this returns are points that ``_store_history_entry`` actually
+        recorded, newest first, filtered to the requested window. When nothing has been
+        recorded the series is EMPTY and ``live`` is False. There is no generator behind
+        this method any more, and nothing may be added that invents one.
+
+        WHAT WAS REMOVED AND WHY
+        ------------------------
+        This used to fall through to ``_generate_mock_history(days)``, which produced one
+        point per day from ``random.uniform(-3, 3)`` around a base of 65.0 **plus a built-in
+        ``(days - i) * 0.3`` improving slope** — a random walk guaranteed to trend upward,
+        at roughly +9 points over 30 days. The payload was stamped ``live=False``, which was
+        honest, but the consuming component (``GovernPostureScore.tsx``) gated its only badge
+        on ``scoreData.live`` rather than ``history.live``, so the invented improving trend
+        rendered under a green Live pill. The frontend gate is fixed; the generator is gone
+        as well, because a mock that fabricates good news is a trap even behind a correct
+        flag — the next reader to wire up a second consumer inherits the defect.
+
+        Two further bugs died with it, both of which argue against reintroducing it:
+
+        * ``_history`` is newest-first (``insert(0, entry)``) while the generator built its
+          list oldest-first, so ``entries[0]`` / ``entries[-1]`` — used below for
+          ``current_score`` / ``period_start_score`` — computed the delta BACKWARDS for
+          generated data. A fabricated improving series was therefore also reported with an
+          inverted trend_delta.
+        * The generated per-dimension scores were emitted for all six dimensions
+          unconditionally, including dimensions that ``calculate_posture`` reports as
+          unscored (``score=None``) precisely because nothing was assessed.
+
+        ``live`` is True whenever real entries exist: the series is AVA's own record of
+        calculations it genuinely performed, which is a measurement of this process's
+        history. It is NOT a claim about how much of each recorded score came from live AWS
+        reads — that caveat belongs to the score payload, which carries its own ``live``,
+        ``measured_weight_pct`` and ``live_weight_pct``.
+
+        NOT A DURABLE RECORD, AND THE RESPONSE SAYS SO
+        ----------------------------------------------
+        ``_history`` is in-process and class-level, so it is empty after a restart, it is
+        not shared between replicas, and the real span of a non-empty series is the process
+        uptime rather than ``days``. The frontend labels the chart from the observed span
+        for that reason - and every response from here also carries ``persisted: False``
+        plus ``HISTORY_NOT_PERSISTED_NOTE``, because the label is a rendering decision one
+        consumer made and the declaration has to live in the payload where the next
+        consumer will find it.
+
+        ``live`` and ``persisted`` are different claims and both are needed: ``live=True``
+        says these points are real calculations AVA performed, ``persisted=False`` says the
+        list holding them will not be there tomorrow. A reader given only ``live`` would
+        reasonably read this series as a retrieved history.
+
+        ``trend`` is None below two entries, never ``STABLE``. The one-entry case is the
+        sneaky one: ``current_score`` and ``period_start_score`` both read the same single
+        point, so the delta was 0.0 by construction and "stable" looked computed.
+        """
         cutoff = datetime.now(timezone.utc) - timedelta(days=days)
         entries = [e for e in type(self)._history if e.timestamp >= cutoff]
 
         if not entries:
-            # Generate mock history for demo
-            entries = self._generate_mock_history(days)
+            # Absent, not zero, and not invented. current_score / period_start_score are
+            # non-optional in the response schema, so they stay 0.0 placeholders and
+            # `live=False` is what says so. trend and trend_delta are now nullable, so they
+            # do not need a placeholder at all - and an absent trend is a different fact
+            # from a zero score, which is why one is None and the others are not.
+            return PostureHistoryResponse(
+                entries=[],
+                period_days=days,
+                current_score=0.0,
+                period_start_score=0.0,
+                trend=None,
+                trend_delta=None,
+                live=False,
+                source=(
+                    "history-store (empty: no posture calculation has been recorded in this "
+                    "process within the requested window — current_score and "
+                    "period_start_score are schema placeholders, not measurements, and "
+                    "trend/trend_delta are null rather than a defaulted 'stable')"
+                ),
+            )
 
-        current_score = entries[0].overall_score if entries else 70.0
-        period_start_score = entries[-1].overall_score if entries else 65.0
+        # _history is newest-first, so entries[0] is the most recent point and entries[-1]
+        # the oldest one inside the window.
+        current_score = entries[0].overall_score
+        period_start_score = entries[-1].overall_score
 
-        delta = current_score - period_start_score
-        if delta > 5:
-            trend = PostureTrend.IMPROVING
-        elif delta < -5:
-            trend = PostureTrend.DEGRADING
-        else:
-            trend = PostureTrend.STABLE
+        # A single point is not a trend. With len(entries) == 1 these two scores are the
+        # same entry, so `delta` is 0.0 by construction and reporting STABLE would present
+        # an identity as an observation - the same defaulted claim the empty branch above
+        # used to make, just harder to spot because the arithmetic ran.
+        trend: Optional[PostureTrend] = None
+        trend_delta: Optional[float] = None
+        if len(entries) >= 2:
+            delta = current_score - period_start_score
+            if delta > 5:
+                trend = PostureTrend.IMPROVING
+            elif delta < -5:
+                trend = PostureTrend.DEGRADING
+            else:
+                trend = PostureTrend.STABLE
+            trend_delta = round(delta, 1)
+
+        source = f"history-store ({len(entries)} recorded calculation(s), in-process)"
+        if trend is None:
+            source += " — one point only, so trend and trend_delta are null, not 'stable'"
 
         return PostureHistoryResponse(
             entries=entries,
@@ -1450,35 +1754,7 @@ class GovernPostureScoreService:
             current_score=current_score,
             period_start_score=period_start_score,
             trend=trend,
-            trend_delta=round(delta, 1),
-            live=False,
-            source="history-store",
+            trend_delta=trend_delta,
+            live=True,
+            source=source,
         )
-
-    def _generate_mock_history(self, days: int) -> List[PostureHistoryEntry]:
-        """Generate mock history data for demo purposes."""
-        import random
-        entries = []
-        base_score = 65.0
-        now = datetime.now(timezone.utc)
-
-        for i in range(days, -1, -1):
-            # Gradually improving trend with some noise
-            score = base_score + (days - i) * 0.3 + random.uniform(-3, 3)
-            score = max(40, min(95, score))
-            grade, _ = calculate_grade(score)
-            entries.append(PostureHistoryEntry(
-                timestamp=now - timedelta(days=i),
-                overall_score=round(score, 1),
-                grade=grade,
-                dimensions={
-                    "policy_coverage": round(score + random.uniform(-5, 5), 1),
-                    "killswitch_ready": round(score + random.uniform(-10, 10), 1),
-                    "audit_completeness": round(score + random.uniform(-5, 5), 1),
-                    "incident_response": round(score + random.uniform(-8, 8), 1),
-                    "validation_coverage": round(score + random.uniform(-5, 5), 1),
-                    "detection_breadth": round(score + random.uniform(-3, 3), 1),
-                },
-            ))
-
-        return entries

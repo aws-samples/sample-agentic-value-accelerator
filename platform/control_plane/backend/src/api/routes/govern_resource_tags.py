@@ -18,11 +18,10 @@ tagging API is unreachable, not permitted, or the AI estate is empty.
 """
 
 import logging
-from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from services.govern_resource_tags_service import (
@@ -37,18 +36,21 @@ router = APIRouter(prefix="/govern/governance", tags=["govern-resource-tags"])
 REGION_SCOPE = region_scope.declare("govern_resource_tags", region_scope.SINGLE_REGION, prefix="/govern/governance")
 
 # One service instance per GOVERN_AWS_REGION (preserves its internal TTL cache).
-_svc: Optional[GovernResourceTagsService] = None
 
 
 def get_service() -> GovernResourceTagsService:
-    global _svc
-    if _svc is None:
-        _svc = GovernResourceTagsService(region=settings.GOVERN_AWS_REGION)
-    return _svc
+    def _build() -> GovernResourceTagsService:
+        return GovernResourceTagsService(region=settings.GOVERN_AWS_REGION)
+
+    return aws_clients.process_cached("govern_resource_tags:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/resource-tags", response_model=GovernanceResourceTagsResponse)
-async def get_resource_tags(
+def get_resource_tags(
     max_resources: int = Query(default=1000, ge=1, le=1000),
     max_samples: int = Query(default=25, ge=0, le=100),
     _=Depends(require_role(Role.VIEWER)),

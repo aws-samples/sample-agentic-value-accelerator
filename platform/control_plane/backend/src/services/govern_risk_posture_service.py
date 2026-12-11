@@ -22,6 +22,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from core.ttl_cache import get_or_load
 from core.security_utils import mask_arn, sanitize_finding_title
+from core import aws_clients
 from models.govern_risk_posture import RiskPostureResponse, SecurityFinding, SeverityCount
 
 logger = logging.getLogger(__name__)
@@ -40,7 +41,7 @@ class GovernRiskPostureService:
 
     def _client(self):
         if self._sh is None:
-            self._sh = boto3.client("securityhub", region_name=self.region)
+            self._sh = aws_clients.client("securityhub", self.region)
         return self._sh
 
     def get_posture(self, scan: int = 200) -> RiskPostureResponse:

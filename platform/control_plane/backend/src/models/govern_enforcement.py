@@ -167,6 +167,64 @@ class EnforcementDecision(BaseModel):
     resolved_decision_id: Optional[str] = None
 
 
+class EnforcementDecisionLog(BaseModel):
+    """The enforcement decision history, WITH whether it was actually read.
+
+    ADDED 2026-11-12. `GET /govern/enforcement/decisions` previously returned a bare
+    `List[EnforcementDecision]`, and `list_decisions` caught every exception from the
+    DynamoDB query and returned `[]`. So **a failed read and an empty decision log were
+    byte-identical on the wire** -- on the enforcement AUDIT TRAIL, which is the worst
+    place in this module for that particular ambiguity: "no decisions were refused" and
+    "we could not find out whether any were" are opposite statements to a reviewer.
+
+    MEASURED 2026-11-12 on this account, inside the container, by running the query
+    directly rather than through the route: `table.query(...)` on
+    `fsi-control-plane-govern-enforcement` **SUCCEEDED with `Count = 0`**. So today's empty
+    list is a genuine measured zero and nothing was being hidden. The defect is that the
+    code could not SAY so -- the next failed read would have looked exactly the same, and
+    nobody would have known. A response that happens to be honest is not the same as a
+    response that cannot lie.
+
+    `decisions_measured` is the field to read first, and it follows the module's standing
+    rule: `records: []` with `decisions_measured: true` is a FINDING (nothing has been
+    decided), while `records: []` with `decisions_measured: false` is an UNKNOWN and must
+    never be rendered as zero.
+    """
+
+    records: List[EnforcementDecision] = Field(default_factory=list)
+    total: int = Field(default=0, description="len(records) after any agent_id filter")
+    decisions_measured: bool = Field(
+        default=False,
+        description=(
+            "True only if the decisions query ANSWERED. False means the read failed, so "
+            "`records` and `total` are not evidence of anything."
+        ),
+    )
+    truncated: bool = Field(
+        default=False,
+        description=(
+            "True if the query returned exactly `limit` rows, so the history may be longer "
+            "than this page. A floor can prove a decision happened, never that none did."
+        ),
+    )
+    live: bool = False
+    source: str = ""
+    note: Optional[str] = None
+
+    @staticmethod
+    def unread(reason: str) -> "EnforcementDecisionLog":
+        """The read failed. Kept as a constructor so no caller can forget the triple."""
+        return EnforcementDecisionLog(
+            records=[], total=0, decisions_measured=False, truncated=False,
+            live=False, source="dynamodb(govern-enforcement)",
+            note=(
+                f"The decision store did not answer ({reason}), so this is UNKNOWN and NOT "
+                "zero decisions. Do not render an empty enforcement history from this "
+                "response: no statement about what was or was not decided is supported."
+            ),
+        )
+
+
 def fingerprint(args: Optional[str]) -> Optional[str]:
     if not args:
         return None

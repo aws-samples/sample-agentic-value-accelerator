@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import boto3
-from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -18,6 +17,7 @@ from core.rbac import require_role, Role
 from pydantic import BaseModel
 from typing import Optional
 
+from core import aws_clients
 from core import region_config
 from core.config import settings
 from models.deployment import DeploymentCreate, DeploymentResponse, DeploymentStatus
@@ -27,10 +27,6 @@ from services.pipeline_inputs import AppFactoryPipelineInput
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/app-factory", tags=["app-factory"])
-
-_table = None
-_deploy_svc = None
-_pipeline_svc = None
 
 
 def get_table():
@@ -47,52 +43,56 @@ def get_table():
     Raises:
         HTTPException: 503, naming the setting, when the table is not configured.
     """
-    global _table
-    if _table is None:
-        table_name = settings.APP_FACTORY_TABLE_NAME
-        if not table_name:
-            # info, not error: an unconfigured table is a configuration state, not an
-            # outage, and this path runs on every request until it is set.
-            logger.info(
-                "APP_FACTORY_TABLE_NAME is not configured; App Factory routes return 503."
-            )
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "APP_FACTORY_TABLE_NAME is not configured. Set it to the App Factory "
-                    "DynamoDB table name."
-                ),
-            )
+    table_name = settings.APP_FACTORY_TABLE_NAME
+    if not table_name:
+        # info, not error: an unconfigured table is a configuration state, not an
+        # outage, and this path runs on every request until it is set.
+        logger.info(
+            "APP_FACTORY_TABLE_NAME is not configured; App Factory routes return 503."
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "APP_FACTORY_TABLE_NAME is not configured. Set it to the App Factory "
+                "DynamoDB table name."
+            ),
+        )
+
+    def _build():
         # table_region("APP_FACTORY"), not settings.AWS_REGION directly. The tier is right
         # either way - this is AVA's own control-plane table, not the governed fleet - but
         # reading AWS_REGION raw meant APP_FACTORY_TABLE_REGION and
         # CONTROL_PLANE_TABLE_REGION were silently ignored for this one table while every
         # other control-plane table honoured them, so relocating it left the reader pointing
         # at the old region and returning an empty submission list.
-        dynamodb = boto3.resource("dynamodb", region_name=region_config.table_region("APP_FACTORY"))
-        _table = dynamodb.Table(table_name)
-    return _table
+        dynamodb = aws_clients.resource("dynamodb", region_config.table_region("APP_FACTORY"))
+        return dynamodb.Table(table_name)
+
+    # process_cached, not a module-level global: the handle is built through
+    # core.aws_clients, so under a scoped role it holds assumed credentials STATICALLY and
+    # a process-lifetime memo starts raising ExpiredToken ~50 minutes in. It also keeps the
+    # guard above ahead of the memo, so an unset table name cannot be cached.
+    return aws_clients.process_cached("app_factory:table", _build)
 
 
 def get_deploy_svc():
-    global _deploy_svc
-    if _deploy_svc is None:
+    def _build():
         # table_region("DEPLOYMENTS"): DeploymentService builds its dynamodb resource from
         # this region, and litellm.py already reads the same table through
         # region_config.table_region("DEPLOYMENTS"). Leaving this one on raw AWS_REGION
         # meant a set DEPLOYMENTS_TABLE_REGION split the two apart - App Factory writing
         # deployments to one region while the model-catalog reader looked in another, with
         # no error on either side.
-        _deploy_svc = DeploymentService(
+        return DeploymentService(
             table_name=settings.DEPLOYMENTS_TABLE_NAME,
             region=region_config.table_region("DEPLOYMENTS"),
         )
-    return _deploy_svc
+
+    return aws_clients.process_cached("app_factory:get_deploy_svc", _build)
 
 
 def get_pipeline_svc():
-    global _pipeline_svc
-    if _pipeline_svc is None:
+    def _build():
         # control_region(), NOT table_region(...): PipelineService holds no table. It builds
         # a stepfunctions client plus a logs client, so the region has to be the one
         # STATE_MACHINE_ARN lives in - naming a table key here would imply this follows a
@@ -100,11 +100,12 @@ def get_pipeline_svc():
         # way (AVA's own pipeline), and control_region() states that through the contract
         # instead of re-reading AWS_REGION. A mismatch with the ARN's own region fails loudly
         # at StartExecution, unlike the tier-2 sites in this change.
-        _pipeline_svc = PipelineService(
+        return PipelineService(
             state_machine_arn=settings.STATE_MACHINE_ARN,
             region=region_config.control_region(),
         )
-    return _pipeline_svc
+
+    return aws_clients.process_cached("app_factory:get_pipeline_svc", _build)
 
 
 # Map of questionnaire domain values → single-letter catalog prefix. The
@@ -189,17 +190,6 @@ def _scan_highest_catalog_nn(table, prefix: str) -> int:
 # first success, so the common path is exactly one transaction.
 _CATALOG_CLAIM_ATTEMPTS = 12
 
-# TransactWriteItems is a client-level operation, not a Table-resource one, so items
-# have to be handed over in low-level DynamoDB JSON ({"S": "..."}) rather than the
-# Python natives table.put_item accepts. TypeSerializer is boto3's own translator for
-# exactly this - hand-rolling the {"S"/"N"/"BOOL"} mapping is how a null display_name
-# or a numeric field silently becomes the wrong type.
-_serializer = TypeSerializer()
-
-
-def _to_dynamo(item: dict) -> dict:
-    return {k: _serializer.serialize(v) for k, v in item.items()}
-
 
 def _claim_catalog_id(table, prefix: str, first_nn: int, submission_item: dict) -> str:
     """Store `submission_item` and the catalog ID it was issued, atomically. Returns the ID.
@@ -237,6 +227,11 @@ def _claim_catalog_id(table, prefix: str, first_nn: int, submission_item: dict) 
             so this means a genuine collision, not contention); 503 if
             _CATALOG_CLAIM_ATTEMPTS consecutive IDs were all taken.
     """
+    # Items go in as plain Python values, NOT pre-serialized DynamoDB JSON. The client
+    # hanging off a Table resource (table.meta.client) runs boto3's TypeSerializer on
+    # every request, TransactWriteItems included, so a {"S": ...} handed to it is
+    # serialized a second time into {"M": {"S": ...}} and the transaction is refused
+    # with "Type mismatch for key pk expected: S actual: M".
     client = table.meta.client
     table_name = table.name
     nn = first_nn
@@ -257,14 +252,14 @@ def _claim_catalog_id(table, prefix: str, first_nn: int, submission_item: dict) 
                     {
                         "Put": {
                             "TableName": table_name,
-                            "Item": _to_dynamo(claim),
+                            "Item": claim,
                             "ConditionExpression": "attribute_not_exists(pk)",
                         }
                     },
                     {
                         "Put": {
                             "TableName": table_name,
-                            "Item": _to_dynamo(item),
+                            "Item": item,
                             "ConditionExpression": "attribute_not_exists(pk)",
                         }
                     },
@@ -348,8 +343,12 @@ class AppFactorySubmission(BaseModel):
     existing_systems: Optional[str] = ""
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("/submissions", status_code=201)
-async def create_submission(body: AppFactorySubmission, _=Depends(require_role(Role.OPERATOR))):
+def create_submission(body: AppFactorySubmission, _=Depends(require_role(Role.OPERATOR))):
     submission_id = str(uuid.uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
 
@@ -466,7 +465,7 @@ async def create_submission(body: AppFactorySubmission, _=Depends(require_role(R
 
 
 @router.post("/submissions/{submission_id}/deploy", status_code=201)
-async def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))):
+def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPERATOR))):
     """Trigger code generation + deployment for an App Factory submission.
 
     Creates a deployment record (same as other deployments), packages the
@@ -507,7 +506,7 @@ async def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPER
 
     # Package the App Factory builder + FSI Foundry source into a zip
     try:
-        s3_client = boto3.client("s3", region_name=settings.AWS_REGION)
+        s3_client = aws_clients.client("s3", settings.AWS_REGION)
 
         # Resolve paths
         fsi_root = Path(settings.FOUNDRY_IAC_PATH).parent.parent
@@ -631,7 +630,7 @@ async def deploy_submission(submission_id: str, _=Depends(require_role(Role.OPER
 
 
 @router.get("/submissions")
-async def list_submissions(_=Depends(require_role(Role.VIEWER))):
+def list_submissions(_=Depends(require_role(Role.VIEWER))):
     try:
         response = get_table().scan(
             FilterExpression="sk = :sk",
@@ -654,7 +653,7 @@ async def list_submissions(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/submissions/{submission_id}")
-async def get_submission(submission_id: str, _=Depends(require_role(Role.VIEWER))):
+def get_submission(submission_id: str, _=Depends(require_role(Role.VIEWER))):
     try:
         response = get_table().get_item(
             Key={"pk": f"SUBMISSION#{submission_id}", "sk": "META"}

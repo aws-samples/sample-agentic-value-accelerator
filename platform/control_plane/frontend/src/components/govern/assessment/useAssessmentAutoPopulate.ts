@@ -1,14 +1,44 @@
 /**
- * useAssessmentAutoPopulate - Auto-populates governance assessment based on live AVA data
+ * useAssessmentAutoPopulate — issues the sixteen reads, then hands them to a pure reducer.
  *
- * Pulls data from Plan, Build, Secure, and Operate modules to pre-fill assessment
- * questions with detected capabilities and compliance status.
+ * This hook used to BE the derivation: 500 lines of `if (x.status === 'fulfilled')` with
+ * the signal rules inlined, four bare `} catch {}` blocks swallowing a whole module's
+ * failure, and a dozen `|| 0` / `|| 1` defaults that turned an absent field into a
+ * confident pre-filled answer. All of the decision-making now lives in
+ * ./assessmentSignalDerive, which takes ALREADY-SETTLED reads and is therefore testable
+ * without jsdom or a network — the established pattern here, and the only way to pin
+ * "a rejected read produces NO signal" as a test rather than a code comment.
  *
- * Data Sources:
- * - Plan: Organization Design, Operating Model, Business Cases
- * - Build: Deployments, Models, Agents
- * - Secure: Guardrails, Security Findings, Config Compliance
- * - Operate: Cost, Incidents, Audit Trail
+ * What is left in the hook: issuing the calls, settling them, and React state. Note that
+ * there is no longer a try/catch around the batch at all. `Promise.allSettled` cannot
+ * reject, and every per-read failure is carried in the `SignalRead` union, so the only
+ * way to lose a module's worth of signals is for the derivation itself to throw — which
+ * should surface, not be swallowed into a grey "Not connected" chip.
+ *
+ * Timeouts: the budget is per read and names the endpoint in its rejection, because
+ * "timed out" is the most likely reason a question has no signal and the user is told which
+ * read it was.
+ *
+ * CONCURRENCY — CHANGED. These sixteen reads used to be one `Promise.allSettled` over
+ * sixteen simultaneous requests with a 5s budget each. Measured against the local backend
+ * straight after a container restart, that failed 16/16 on one trial and 13/16 on another,
+ * and the casualties included endpoints that answer in 24ms, 55ms and 82ms when asked
+ * alone. The 5s figure was not the defect: under a 16-way fan-out a per-read budget
+ * measures service time PLUS fifteen siblings' queueing, and several of these handlers are
+ * `async def` around blocking boto3/DynamoDB calls, so each one holds the event loop for
+ * its whole duration.
+ *
+ * So the fix is the fan-out, not the number. `runBoundedBatch` starts at most
+ * MAX_IN_FLIGHT_READS at a time. Measured cold, three trials each, container recreated
+ * before every trial: failures out of 16 went from 16 / 13 / 14 to 2 / 1 / 2. Bounding
+ * alone, with the 5s budget untouched, already took it to 3 — the budget change is the
+ * smaller half of the fix and only defensible once the bound exists. Going LOWER was worse
+ * (limit 2 gave 4 failures and doubled the wall clock), and a per-endpoint budget table was
+ * tried and rejected because across cold runs the slowest read moved between five different
+ * endpoints depending on which caches the backend's pre-warmer had reached. One or two reads
+ * still exceed the budget and are reported as failed reads rather than papered over with a
+ * bigger number; the remaining fix is on the backend. See boundedBatch.ts for the full
+ * measurement set, the alternatives, and the trade-off.
  */
 
 import { useState, useCallback } from 'react';
@@ -29,37 +59,162 @@ import {
   governEvalsApi,
   governInvocationSafetyApi,
 } from '../../../api/client';
-import type { AssessmentResponse, PlanModuleContext, FrameworkId } from './governanceAssessmentFramework';
+import type { AssessmentResponse, FrameworkId } from './governanceAssessmentFramework';
+import {
+  deriveAssessmentSignals,
+  signalReadFromSettled,
+  withSignalTimeout,
+  READ_LABELS,
+  type AssessmentReads,
+  type AssessmentSignalSet,
+  type AutoPopulateSignal,
+} from './assessmentSignalDerive';
+import { runBoundedBatch, settledByKey } from './boundedBatch';
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
-  ]);
-}
+export type {
+  AutoPopulateSignal,
+  AbsentSignal,
+  ModuleStatus,
+  AssessmentSignalSet,
+  SignalRead,
+} from './assessmentSignalDerive';
 
-export interface AutoPopulateSignal {
-  questionId: string;
-  suggestedValue: number | boolean | string[];
-  confidence: 'high' | 'medium' | 'low';
-  source: string;
-  evidence: string;
-  reasoning: string;
-}
+/**
+ * Per-read budget.
+ *
+ * 25s, from measurement, and only defensible BECAUSE of MAX_IN_FLIGHT_READS below. At the
+ * old 16-way fan-out this number was never about the endpoint at all: 5s failed reads that
+ * answer in 24ms when asked alone. Bounded to four in flight, the per-read elapsed times
+ * across three cold trials landed between 210ms and ~21s, so 25s covers the measured range
+ * with a little headroom.
+ *
+ * DO NOT RAISE THIS to make a failing read pass. Raising it without bounding the fan-out is
+ * the move that was measured useless at limit 16, and one or two reads still exceed 25s
+ * here — `trail/ai-callers` and `fleet/summary`, whichever the pool starts last, both of
+ * which answer in under 3.5s measured alone. That is backend contention (several of these
+ * handlers are `async def` around blocking boto3/DynamoDB calls and hold the single event
+ * loop), and reporting it as a failed read is how it stays visible instead of being absorbed
+ * into a comfortable number. See boundedBatch.ts for the trials.
+ *
+ * Exported so a test can drive the timeout path with 1ms.
+ */
+export const READ_TIMEOUT_MS = 25000;
 
-export interface ModuleStatus {
-  module: string;
-  connected: boolean;
-  dataPoints: number;
-  lastUpdated?: string;
-}
+/**
+ * How many of the sixteen reads may be in flight at once.
+ *
+ * The actual fix. Measured cold, container recreated before every trial, failures out of 16:
+ * limit 16 at 5s → 16 / 13 / 14; limit 4 at the SAME 5s → 3. The bound is what makes a
+ * per-read budget mean the endpoint's own service time instead of the whole batch's queue
+ * depth.
+ *
+ * 4 and not 1: serialising all sixteen answered everything but cost 83s of wall clock cold,
+ * against 12.6s at four. 4 and not 2: limit 2 measured WORSE — 4 failures and a 90s wall —
+ * because the batch then runs long enough to collide with the backend's own background cache
+ * pre-warmer, so the later reads lose the warm caches the earlier ones used. 4 and not 8:
+ * the backend runs one uvicorn worker and several of these handlers block its event loop.
+ */
+export const MAX_IN_FLIGHT_READS = 4;
 
-export interface AutoPopulateResult {
-  signals: AutoPopulateSignal[];
-  planContext: PlanModuleContext;
-  moduleStatuses: ModuleStatus[];
-  applicableFrameworks: FrameworkId[];
-  overallReadiness: number;
+/**
+ * Budget for the whole batch.
+ *
+ * Bounds what a user waits for when the backend is pathological, which a per-read budget
+ * cannot: 16 reads at 4-in-flight worst-cases to 4 x 25s = 100s of per-read budgets alone.
+ * Measured cold wall-clock at these settings was 45s, 50s and 52s across three trials, so
+ * 90s is loose enough that it does not fire on a slow-but-working backend — which matters,
+ * because a deadline expiry costs every unstarted read its signal.
+ *
+ * A read the deadline prevents from STARTING is reported as its own failure reason, never
+ * as a timeout and never as an absent-but-successful read.
+ */
+export const BATCH_DEADLINE_MS = 90000;
+
+export type AutoPopulateResult = AssessmentSignalSet;
+
+/**
+ * Issue all sixteen reads through the bounded pool and settle them.
+ *
+ * Still ONE batch, not five: the reads were never dependent on each other and splitting
+ * them only created four places to forget a catch. What changed is that the pool decides
+ * when each one starts. Order is the declaration order of `AssessmentReads`.
+ *
+ * `run` is a THUNK per read, not a promise. A promise would have been constructed — and the
+ * request therefore issued — at array-literal time, which would leave all sixteen in flight
+ * immediately and make the limit decorative. That is the one mistake that would silently
+ * revert this fix while leaving every number in the comments above intact.
+ */
+async function fetchAssessmentReads(
+  timeoutMs: number,
+  limit: number = MAX_IN_FLIGHT_READS,
+  batchDeadlineMs: number = BATCH_DEADLINE_MS,
+): Promise<AssessmentReads> {
+  // The pool runs over a HETEROGENEOUS task list, so its payload type is `unknown` — there
+  // is no single `T` that sixteen different endpoints share. The payload types are recovered
+  // below from `AssessmentReads` itself, which is the single declaration of what each read
+  // returns, so no endpoint type is restated here and a wrong key is a compile error.
+  const task = (key: keyof AssessmentReads, run: () => Promise<unknown>) => ({
+    key,
+    run: () => withSignalTimeout(run(), timeoutMs, READ_LABELS[key]),
+  });
+
+  const report = await runBoundedBatch<keyof AssessmentReads, unknown>(
+    [
+      task('orgDesigns', () => organizationDesignApi.list()),
+      task('opModels', () => operatingModelApi.list()),
+      task('businessCases', () => businessCasesApi.list()),
+      task('deployments', () => deploymentsApi.list()),
+      task('models', () => governModelsApi.catalog()),
+      task('agents', () => governAgentCoreApi.agents()),
+      task('guardrails', () => governGuardrailsApi.telemetry()),
+      task('configCompliance', () => governPostureApi.configCompliance()),
+      task('securityPosture', () => governSecurityApi.posture()),
+      task('invocationSafety', () => governInvocationSafetyApi.telemetry()),
+      task('costSummary', () => governCostApi.summary()),
+      task('budgets', () => governCostApi.budgets()),
+      task('trail', () => governTrailApi.aiCallers()),
+      task('auditEvents', () => governAuditApi.list(undefined, 50)),
+      task('evals', () => governEvalsApi.jobs()),
+      task('fleetSummary', () => governFleetApi.summary()),
+    ],
+    { limit, timeoutMs, batchDeadlineMs },
+  );
+
+  // Back to `PromiseSettledResult`s so `signalReadFromSettled` is untouched: how a failed
+  // read becomes an absent signal is deliberately NOT part of this change.
+  const settled = settledByKey(report);
+
+  /**
+   * One read, with its payload type recovered from `AssessmentReads`.
+   *
+   * The single cast in this module, and it is confined to the boundary where the pool's
+   * heterogeneous task list erases the payload type. It is safe in the direction that
+   * matters: `signalReadFromSettled` does not inspect the payload at all — it only moves
+   * `value` across — so this re-labels a value the pool carried verbatim rather than
+   * asserting anything about its shape. Every actual field access happens in
+   * `deriveAssessmentSignals`, which guards each one.
+   */
+  const read = <K extends keyof AssessmentReads>(key: K): AssessmentReads[K] =>
+    signalReadFromSettled(settled[key]) as AssessmentReads[K];
+
+  return {
+    orgDesigns: read('orgDesigns'),
+    opModels: read('opModels'),
+    businessCases: read('businessCases'),
+    deployments: read('deployments'),
+    models: read('models'),
+    agents: read('agents'),
+    guardrails: read('guardrails'),
+    configCompliance: read('configCompliance'),
+    securityPosture: read('securityPosture'),
+    invocationSafety: read('invocationSafety'),
+    costSummary: read('costSummary'),
+    budgets: read('budgets'),
+    trail: read('trail'),
+    auditEvents: read('auditEvents'),
+    evals: read('evals'),
+    fleetSummary: read('fleetSummary'),
+  };
 }
 
 export function useAssessmentAutoPopulate() {
@@ -67,553 +222,12 @@ export function useAssessmentAutoPopulate() {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AutoPopulateResult | null>(null);
 
-  const fetchAutoPopulateData = useCallback(async (): Promise<AutoPopulateResult> => {
-    const signals: AutoPopulateSignal[] = [];
-    const moduleStatuses: ModuleStatus[] = [];
-    let planContext: PlanModuleContext = {};
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // PLAN MODULE - Organization Design, Operating Model, Business Cases
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    try {
-      const [orgDesigns, opModels, businessCases] = await Promise.allSettled([
-        withTimeout(organizationDesignApi.list(), 5000),
-        withTimeout(operatingModelApi.list(), 5000),
-        withTimeout(businessCasesApi.list(), 5000),
-      ]);
-
-      let planDataPoints = 0;
-
-      // Organization Design
-      if (orgDesigns.status === 'fulfilled' && orgDesigns.value.length > 0) {
-        const latestOrg = orgDesigns.value[0];
-        planContext.organizationDesignId = latestOrg.organization_design_id;
-        planContext.organizationProfile = {
-          companyName: latestOrg.profile.company_name || '',
-          companySize: latestOrg.profile.company_size || 0,
-          industry: latestOrg.profile.industry || '',
-          // OrganizationDesign stores a single geographic-presence string; wrap it as
-          // the region list the assessment framework expects.
-          regions: latestOrg.profile.geographic_presence ? [latestOrg.profile.geographic_presence] : [],
-        };
-        planDataPoints += 1;
-
-        // Check if AI governance org structure is defined
-        if (latestOrg.status === 'Complete') {
-          signals.push({
-            questionId: 'rsk-6',
-            suggestedValue: true,
-            confidence: 'high',
-            source: 'Plan > Organization Design',
-            evidence: `Organization design "${latestOrg.profile.company_name}" completed with AI governance structure`,
-            reasoning: 'Completed organization design indicates board-level AI oversight structure is defined',
-          });
-        }
-      }
-
-      // Operating Model
-      if (opModels.status === 'fulfilled' && opModels.value.length > 0) {
-        const latestOp = opModels.value[0];
-        planContext.operatingModel = {
-          id: latestOp.operating_model_id,
-          pattern: latestOp.pattern || 'Not Set',
-          maturityLevel: latestOp.computed?.maturity_level || 1,
-        };
-        planDataPoints += 1;
-
-        const maturityLevel = latestOp.computed?.maturity_level || 1;
-
-        // Map operating model maturity to governance maturity
-        signals.push({
-          questionId: 'rsk-4',
-          suggestedValue: Math.min(maturityLevel + 1, 5),
-          confidence: maturityLevel >= 3 ? 'high' : 'medium',
-          source: 'Plan > Operating Model',
-          evidence: `Operating model at maturity level ${maturityLevel} with ${latestOp.pattern} pattern`,
-          reasoning: 'Operating model maturity indicates ERM integration level',
-        });
-
-        // If governance dimension is scored high, suggest risk framework exists
-        const governanceAvg = latestOp.computed?.dimensions?.governance?.average;
-        if (governanceAvg !== undefined && governanceAvg >= 3) {
-          signals.push({
-            questionId: 'rsk-1',
-            suggestedValue: Math.round(governanceAvg),
-            confidence: 'high',
-            source: 'Plan > Operating Model',
-            evidence: `Governance dimension scored ${governanceAvg.toFixed(1)}/5`,
-            reasoning: 'High governance score indicates formal AI risk framework',
-          });
-        }
-      }
-
-      // Business Cases
-      if (businessCases.status === 'fulfilled') {
-        const cases = businessCases.value;
-        const approved = cases.filter(c => c.status === 'Approved');
-        const totalInvestment = cases.reduce((sum, c) => sum + (c.computed?.financials.total_costs || 0), 0);
-
-        planContext.useCases = {
-          total: cases.length,
-          byRiskTier: {},
-          inProduction: approved.length,
-        };
-        planContext.businessCases = {
-          total: cases.length,
-          approved: approved.length,
-          totalInvestment,
-        };
-        planDataPoints += cases.length;
-
-        // If business cases exist, ROI tracking is likely
-        if (cases.length > 0) {
-          signals.push({
-            questionId: 'fc-2',
-            suggestedValue: true,
-            confidence: cases.length >= 3 ? 'high' : 'medium',
-            source: 'Plan > Business Cases',
-            evidence: `${cases.length} AI business cases tracked, ${approved.length} approved`,
-            reasoning: 'Active business case tracking indicates budget monitoring',
-          });
-        }
-      }
-
-      moduleStatuses.push({
-        module: 'Plan',
-        connected: planDataPoints > 0,
-        dataPoints: planDataPoints,
-        lastUpdated: new Date().toISOString(),
-      });
-    } catch {
-      moduleStatuses.push({ module: 'Plan', connected: false, dataPoints: 0 });
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // BUILD MODULE - Deployments, Models, Agents
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    try {
-      const [deployments, models, agents] = await Promise.allSettled([
-        withTimeout(deploymentsApi.list(), 5000),
-        withTimeout(governModelsApi.catalog(), 5000),
-        withTimeout(governAgentCoreApi.agents(), 5000),
-      ]);
-
-      let buildDataPoints = 0;
-
-      // Deployments
-      if (deployments.status === 'fulfilled') {
-        const deploys = deployments.value;
-        buildDataPoints += deploys.length;
-
-        if (deploys.length > 0) {
-          signals.push({
-            questionId: 'inv-7',
-            suggestedValue: true,
-            confidence: 'high',
-            source: 'Build > Deployments',
-            evidence: `${deploys.length} deployments tracked in registry`,
-            reasoning: 'Active deployment tracking indicates registration process exists',
-          });
-        }
-      }
-
-      // Models Catalog
-      if (models.status === 'fulfilled' && models.value.live) {
-        const modelCount = models.value.models?.length || 0;
-        buildDataPoints += modelCount;
-
-        if (modelCount > 0) {
-          // Model inventory exists
-          signals.push({
-            questionId: 'inv-1',
-            suggestedValue: 3, // At least "Centralized registry"
-            confidence: 'high',
-            source: 'Build > Model Catalog',
-            evidence: `${modelCount} models in centralized catalog`,
-            reasoning: 'Live model catalog indicates centralized inventory',
-          });
-
-          signals.push({
-            questionId: 'mdl-2',
-            suggestedValue: models.value.live ? 3 : 2,
-            confidence: 'high',
-            source: 'Build > Model Catalog',
-            evidence: 'Live model metrics collection enabled',
-            reasoning: 'Live API indicates automated metrics collection',
-          });
-        }
-      }
-
-      // Agents
-      if (agents.status === 'fulfilled' && agents.value.live) {
-        const agentCount = agents.value.total || 0;
-        buildDataPoints += agentCount;
-
-        if (agentCount > 0) {
-          signals.push({
-            questionId: 'aa-1',
-            suggestedValue: agentCount >= 5 ? 3 : 2,
-            confidence: 'medium',
-            source: 'Build > Agent Registry',
-            evidence: `${agentCount} agents discovered (${agents.value.bedrock_agents} Bedrock, ${agents.value.agentcore_runtimes} AgentCore)`,
-            reasoning: 'Agent discovery indicates some autonomy classification exists',
-          });
-        }
-      }
-
-      moduleStatuses.push({
-        module: 'Build',
-        connected: buildDataPoints > 0,
-        dataPoints: buildDataPoints,
-        lastUpdated: new Date().toISOString(),
-      });
-    } catch {
-      moduleStatuses.push({ module: 'Build', connected: false, dataPoints: 0 });
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // SECURE MODULE - Guardrails, Security, Config Compliance
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    try {
-      const [guardrails, configCompliance, securityPosture, invocationSafety] = await Promise.allSettled([
-        withTimeout(governGuardrailsApi.telemetry(), 5000),
-        withTimeout(governPostureApi.configCompliance(), 5000),
-        withTimeout(governSecurityApi.posture(), 5000),
-        withTimeout(governInvocationSafetyApi.telemetry(), 5000),
-      ]);
-
-      let secureDataPoints = 0;
-
-      // Guardrails
-      if (guardrails.status === 'fulfilled' && guardrails.value.live) {
-        const gr = guardrails.value;
-        secureDataPoints += gr.guardrails?.length || 1;
-
-        if (gr.guardrails && gr.guardrails.length > 0) {
-          signals.push({
-            questionId: 'ss-3',
-            suggestedValue: true,
-            confidence: 'high',
-            source: 'Secure > Guardrails',
-            evidence: `${gr.guardrails.length} guardrails deployed with ${gr.total_interventions || 0} interventions`,
-            reasoning: 'Active guardrails indicate harmful output prevention',
-          });
-
-          signals.push({
-            questionId: 'ss-4',
-            suggestedValue: true,
-            confidence: 'high',
-            source: 'Secure > Guardrails',
-            evidence: 'Guardrail telemetry shows content filtering active',
-            reasoning: 'Content filters include prompt injection protection',
-          });
-        }
-      }
-
-      // Config Compliance
-      if (configCompliance.status === 'fulfilled' && configCompliance.value.live) {
-        const cc = configCompliance.value;
-        secureDataPoints += cc.total_rules || 0;
-
-        const compliancePct = cc.pct_compliant || 0;
-        signals.push({
-          questionId: 'ca-1',
-          suggestedValue: compliancePct >= 90 ? 4 : compliancePct >= 70 ? 3 : 2,
-          confidence: 'high',
-          source: 'Secure > AWS Config',
-          evidence: `${cc.compliant}/${cc.total_rules} rules compliant (${compliancePct}%)`,
-          reasoning: 'AWS Config compliance indicates governance control maturity',
-        });
-      }
-
-      // Security Posture
-      if (securityPosture.status === 'fulfilled' && securityPosture.value.live) {
-        const sp = securityPosture.value;
-        secureDataPoints += sp.total_findings || 0;
-
-        const criticalHigh = (sp.critical || 0) + (sp.high || 0);
-        signals.push({
-          questionId: 'ss-1',
-          suggestedValue: criticalHigh === 0 ? 4 : criticalHigh < 10 ? 3 : 2,
-          confidence: 'high',
-          source: 'Secure > Security Hub',
-          evidence: `${sp.total_findings} findings (${sp.critical} critical, ${sp.high} high)`,
-          reasoning: 'Security Hub findings indicate security control maturity',
-        });
-      }
-
-      // Invocation Safety
-      if (invocationSafety.status === 'fulfilled' && invocationSafety.value.live) {
-        const is = invocationSafety.value;
-        secureDataPoints += is.total_calls || 0;
-
-        if (is.logging_enabled) {
-          signals.push({
-            questionId: 'ca-2',
-            suggestedValue: true,
-            confidence: 'high',
-            source: 'Secure > Invocation Logs',
-            evidence: `${is.total_calls} invocations logged over ${is.window_days} days`,
-            reasoning: 'Invocation logging provides decision audit trails',
-          });
-        }
-      }
-
-      moduleStatuses.push({
-        module: 'Secure',
-        connected: secureDataPoints > 0,
-        dataPoints: secureDataPoints,
-        lastUpdated: new Date().toISOString(),
-      });
-    } catch {
-      moduleStatuses.push({ module: 'Secure', connected: false, dataPoints: 0 });
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // OPERATE MODULE - Cost, Trail, Audit, Fleet
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    try {
-      const [costSummary, budgets, trail, auditEvents, evals] = await Promise.allSettled([
-        withTimeout(governCostApi.summary(), 5000),
-        withTimeout(governCostApi.budgets(), 5000),
-        withTimeout(governTrailApi.aiCallers(), 5000),
-        withTimeout(governAuditApi.list(undefined, 50), 5000),
-        withTimeout(governEvalsApi.jobs(), 5000),
-      ]);
-
-      let operateDataPoints = 0;
-
-      // Cost Summary
-      if (costSummary.status === 'fulfilled' && costSummary.value.live) {
-        const cs = costSummary.value;
-        operateDataPoints += 1;
-
-        signals.push({
-          questionId: 'fc-1',
-          suggestedValue: cs.by_service ? 4 : 3,
-          confidence: 'high',
-          source: 'Operate > Cost Explorer',
-          evidence: `$${(cs.total || 0).toLocaleString()} tracked across ${Object.keys(cs.by_service || {}).length} services`,
-          reasoning: 'Cost Explorer integration indicates cost visibility',
-        });
-      }
-
-      // Budgets
-      if (budgets.status === 'fulfilled' && budgets.value.live) {
-        const b = budgets.value;
-        operateDataPoints += b.budgets?.length || 0;
-
-        if (b.budgets && b.budgets.length > 0) {
-          signals.push({
-            questionId: 'fc-2',
-            suggestedValue: true,
-            confidence: 'high',
-            source: 'Operate > AWS Budgets',
-            evidence: `${b.budgets.length} AI budgets configured`,
-            reasoning: 'AWS Budgets indicate budget monitoring in place',
-          });
-        }
-      }
-
-      // CloudTrail AI Callers (Shadow AI detection)
-      if (trail.status === 'fulfilled' && trail.value.live) {
-        const t = trail.value;
-        operateDataPoints += t.total_callers || 0;
-
-        const unrecognizedPct = t.total_callers > 0
-          ? Math.round((t.unrecognized / t.total_callers) * 100)
-          : 0;
-
-        signals.push({
-          questionId: 'sha-1',
-          suggestedValue: t.live ? (unrecognizedPct < 20 ? 4 : 3) : 2,
-          confidence: 'high',
-          source: 'Operate > CloudTrail',
-          evidence: `${t.total_callers} AI callers detected, ${t.unrecognized} unrecognized (${unrecognizedPct}%)`,
-          reasoning: 'CloudTrail AI caller analysis enables Shadow AI detection',
-        });
-      }
-
-      // Audit Events
-      if (auditEvents.status === 'fulfilled' && auditEvents.value.length > 0) {
-        operateDataPoints += auditEvents.value.length;
-
-        signals.push({
-          questionId: 'ca-2',
-          suggestedValue: true,
-          confidence: 'high',
-          source: 'Operate > Audit Log',
-          evidence: `${auditEvents.value.length} governance events logged`,
-          reasoning: 'Active audit logging indicates decision trail maintenance',
-        });
-      }
-
-      // Evaluations
-      if (evals.status === 'fulfilled' && evals.value.live) {
-        const e = evals.value;
-        operateDataPoints += e.jobs?.length || 0;
-
-        if (e.jobs && e.jobs.length > 0) {
-          signals.push({
-            questionId: 'fb-1',
-            suggestedValue: 3,
-            confidence: 'medium',
-            source: 'Operate > Evaluations',
-            evidence: `${e.jobs.length} model evaluation jobs`,
-            reasoning: 'Model evaluations indicate bias assessment capability',
-          });
-
-          signals.push({
-            questionId: 'mdl-1',
-            suggestedValue: 3,
-            confidence: 'medium',
-            source: 'Operate > Evaluations',
-            evidence: 'Model evaluation framework in place',
-            reasoning: 'Evaluations indicate model validation process',
-          });
-        }
-      }
-
-      moduleStatuses.push({
-        module: 'Operate',
-        connected: operateDataPoints > 0,
-        dataPoints: operateDataPoints,
-        lastUpdated: new Date().toISOString(),
-      });
-    } catch {
-      moduleStatuses.push({ module: 'Operate', connected: false, dataPoints: 0 });
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // GOVERN MODULE - Controls, Fleet, Policies
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    try {
-      const [fleetSummary] = await Promise.allSettled([
-        withTimeout(governFleetApi.summary(), 5000),
-      ]);
-
-      let governDataPoints = 0;
-
-      // Fleet Summary - use summary endpoint which has agent counts
-      if (fleetSummary.status === 'fulfilled') {
-        const summary = fleetSummary.value.summary;
-        const totalAgents = summary?.total || 0;
-        governDataPoints += totalAgents;
-
-        if (totalAgents > 0) {
-          signals.push({
-            questionId: 'inv-1',
-            suggestedValue: 4,
-            confidence: 'high',
-            source: 'Govern > Fleet',
-            evidence: `${totalAgents} agents in fleet registry`,
-            reasoning: 'Fleet registry indicates automated discovery and classification',
-          });
-
-          // Check compliance rate as proxy for governance maturity
-          const pctCompliant = summary?.pct_compliant || 0;
-          signals.push({
-            questionId: 'ca-1',
-            suggestedValue: pctCompliant >= 80 ? 4 : pctCompliant >= 60 ? 3 : 2,
-            confidence: 'high',
-            source: 'Govern > Fleet',
-            evidence: `${pctCompliant}% of agents compliant (${summary?.governance?.compliant || 0}/${totalAgents})`,
-            reasoning: 'Fleet compliance rate indicates governance control maturity',
-          });
-
-          // Check if there are agents needing attention (proxy for autonomy governance)
-          const needsAttention = summary?.needs_attention || 0;
-          if (needsAttention === 0) {
-            signals.push({
-              questionId: 'aa-1',
-              suggestedValue: 4,
-              confidence: 'medium',
-              source: 'Govern > Fleet',
-              evidence: `All ${totalAgents} agents are in good standing`,
-              reasoning: 'No agents needing attention indicates autonomy governance in place',
-            });
-          }
-        }
-      }
-
-      moduleStatuses.push({
-        module: 'Govern',
-        connected: governDataPoints > 0,
-        dataPoints: governDataPoints,
-        lastUpdated: new Date().toISOString(),
-      });
-    } catch {
-      moduleStatuses.push({ module: 'Govern', connected: false, dataPoints: 0 });
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // Calculate applicable frameworks based on organization profile
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    const applicableFrameworks: FrameworkId[] = ['NIST_AI_RMF', 'ISO_42001'];
-    const regions = planContext.organizationProfile?.regions || [];
-    const industry = planContext.organizationProfile?.industry || '';
-
-    if (regions.some(r => ['EU', 'EEA', 'UK', 'Germany', 'France', 'Italy', 'Spain'].includes(r))) {
-      applicableFrameworks.push('EU_AI_ACT');
-    }
-    if (regions.includes('US') || regions.includes('North America')) {
-      if (['Banking', 'Financial Services', 'Insurance'].includes(industry)) {
-        applicableFrameworks.push('SR_26_2', 'SR_11_7', 'CRI_FS_AI_RMF');
-      }
-      if (industry === 'Insurance') {
-        applicableFrameworks.push('NAIC_AI_BULLETIN');
-      }
-    }
-    if (regions.includes('Canada')) {
-      if (['Banking', 'Insurance', 'Financial Services'].includes(industry)) {
-        applicableFrameworks.push('OSFI_E23');
-      }
-    }
-    if (regions.includes('Singapore') || regions.includes('APAC')) {
-      applicableFrameworks.push('SG_AI_FRAMEWORK');
-      if (['Banking', 'Financial Services', 'Insurance'].includes(industry)) {
-        applicableFrameworks.push('MAS_FEAT');
-      }
-    }
-    if (regions.includes('Australia')) {
-      if (['Banking', 'Insurance', 'Financial Services'].includes(industry)) {
-        applicableFrameworks.push('APRA_CPG235');
-      }
-    }
-
-    // Calculate overall readiness
-    const connectedModules = moduleStatuses.filter(m => m.connected).length;
-    const totalDataPoints = moduleStatuses.reduce((sum, m) => sum + m.dataPoints, 0);
-    const highConfidenceSignals = signals.filter(s => s.confidence === 'high').length;
-    const overallReadiness = Math.min(
-      100,
-      Math.round(
-        (connectedModules / moduleStatuses.length) * 40 +
-        Math.min(totalDataPoints / 50, 1) * 30 +
-        Math.min(highConfidenceSignals / 20, 1) * 30
-      )
-    );
-
-    return {
-      signals,
-      planContext,
-      moduleStatuses,
-      applicableFrameworks: [...new Set(applicableFrameworks)] as FrameworkId[],
-      overallReadiness,
-    };
-  }, []);
-
   const runAutoPopulate = useCallback(async () => {
     setIsLoading(true);
     setError(null);
     try {
-      const data = await fetchAutoPopulateData();
+      const reads = await fetchAssessmentReads(READ_TIMEOUT_MS);
+      const data = deriveAssessmentSignals(reads, new Date().toISOString());
       setResult(data);
       return data;
     } catch (err) {
@@ -623,40 +237,54 @@ export function useAssessmentAutoPopulate() {
     } finally {
       setIsLoading(false);
     }
-  }, [fetchAutoPopulateData]);
+  }, []);
 
+  /**
+   * Write the measured signals into the response map.
+   *
+   * Three properties this has to hold, each of which the old version got wrong or lacked:
+   *
+   *  1. It only ever writes `AutoPopulateSignal`s. `AbsentSignal`s are a separate type
+   *     and there is no code path that turns one into a response, which is the type-level
+   *     guarantee that an unmeasured input cannot become a pre-filled answer.
+   *  2. An existing response always wins. Unchanged, but it now matters more: a human
+   *     answer must never be overwritten by a later "Refresh from AVA".
+   *  3. The response records `origin: 'auto'` and the signal's `basis`, so the score can
+   *     report how many of its inputs a person actually stood behind, and the wizard can
+   *     show what the number was counted from rather than just a sparkle chip.
+   *
+   * Duplicate signals for one question are no longer possible by construction — the
+   * derivation emits at most one per question id — but the highest-confidence-first sort
+   * is kept so a future second rule cannot silently depend on push order.
+   */
   const applySignalsToResponses = useCallback(
     (
       signals: AutoPopulateSignal[],
-      existingResponses: Record<string, AssessmentResponse>
+      existingResponses: Record<string, AssessmentResponse>,
     ): Record<string, AssessmentResponse> => {
       const updated = { ...existingResponses };
-
-      // Multiple signals can target the same questionId (e.g. fc-2, ca-2, inv-1).
-      // Apply the highest-confidence signal first so it wins, matching the intent
-      // below; the !updated guard still protects an existing user response.
-      const confidenceRank: Record<string, number> = { high: 3, medium: 2, low: 1 };
-      const orderedSignals = [...signals].sort(
-        (a, b) => (confidenceRank[b.confidence] ?? 0) - (confidenceRank[a.confidence] ?? 0),
+      const rank: Record<string, number> = { high: 3, medium: 2, low: 1 };
+      const ordered = [...signals].sort(
+        (a, b) => (rank[b.confidence] ?? 0) - (rank[a.confidence] ?? 0),
       );
 
-      for (const signal of orderedSignals) {
-        // Only apply if no existing response (highest-confidence signal wins for dupes)
-        if (!updated[signal.questionId]) {
-          updated[signal.questionId] = {
-            questionId: signal.questionId,
-            value: signal.suggestedValue,
-            notes: `[Auto-populated from ${signal.source}] ${signal.reasoning}`,
-            evidence: [signal.evidence],
-            assessedAt: new Date().toISOString(),
-            assessedBy: 'ava-auto-populate',
-          };
-        }
+      for (const signal of ordered) {
+        if (updated[signal.questionId]) continue;
+        updated[signal.questionId] = {
+          questionId: signal.questionId,
+          value: signal.suggestedValue,
+          notes: `[Auto-populated from ${signal.source}] ${signal.reasoning}`,
+          evidence: [signal.evidence],
+          assessedAt: new Date().toISOString(),
+          assessedBy: 'ava-auto-populate',
+          origin: 'auto',
+          signalBasis: signal.basis,
+        };
       }
 
       return updated;
     },
-    []
+    [],
   );
 
   return {
@@ -666,6 +294,22 @@ export function useAssessmentAutoPopulate() {
     runAutoPopulate,
     applySignalsToResponses,
   };
+}
+
+/**
+ * Frameworks the read evidence suggests, narrowed to the wizard's union.
+ *
+ * `suggestFrameworks` returns plain strings so the derivation stays decoupled from the
+ * framework module; this is the one place that asserts they are `FrameworkId`s, and it
+ * filters rather than casts, so a typo in the derivation drops the suggestion instead of
+ * putting an unknown id into the user's selection.
+ */
+export function narrowSuggestedFrameworks(
+  suggested: string[],
+  known: readonly FrameworkId[],
+): FrameworkId[] {
+  const allowed = new Set<string>(known);
+  return suggested.filter((s): s is FrameworkId => allowed.has(s));
 }
 
 export default useAssessmentAutoPopulate;

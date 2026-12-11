@@ -137,9 +137,23 @@ def _merge_vulns(results: List[Tuple[str, object]], max_findings: int) -> Vulner
 
     Concatenates findings (worst-severity first, capped at max_findings), sums the
     severity/type/coverage counts, and is live if Inspector2 was live in ANY region.
+
+    `covered_resources` is the one summed field that can arrive UNMEASURED. A region whose
+    `inspector2:ListCoverage` walk failed now sends `None` instead of 0, so this sum SKIPS
+    it rather than adding a zero that would be indistinguishable from "that region has
+    nothing under scan". Two consequences are carried out of here deliberately:
+
+      * the sum is None when NO region measured it, rather than 0;
+      * `coverage_reads_measured` / `coverage_reads_attempted` travel alongside, so a
+        partial sum is legible as a floor instead of looking like a fleet total.
+
+    A measured 0 from a region still contributes 0 and still counts as measured — the
+    skip is keyed on `is None`, never on falsiness.
     """
     findings: List[VulnerabilityFinding] = []
-    total = crit = high = med = low = covered = 0
+    total = crit = high = med = low = 0
+    covered: int | None = None
+    cov_measured = cov_attempted = 0
     sev_counts: Dict[str, int] = {}
     type_counts: Dict[str, int] = {}
     live = False
@@ -154,7 +168,11 @@ def _merge_vulns(results: List[Tuple[str, object]], max_findings: int) -> Vulner
         high += d.get("high", 0)
         med += d.get("medium", 0)
         low += d.get("low", 0)
-        covered += d.get("covered_resources", 0)
+        region_covered = d.get("covered_resources")
+        if region_covered is not None:
+            covered = region_covered if covered is None else covered + region_covered
+        cov_measured += d.get("coverage_reads_measured", 0)
+        cov_attempted += d.get("coverage_reads_attempted", 0)
         for sc in d.get("by_severity", []) or []:
             sev = sc.get("severity")
             if sev is not None:
@@ -171,6 +189,21 @@ def _merge_vulns(results: List[Tuple[str, object]], max_findings: int) -> Vulner
     by_severity = [SeverityCount(severity=s, count=sev_counts[s]) for s in ordered]
 
     n_live = live_region_count(results)
+
+    # The excluded contributors, said out loud next to the number they are missing from.
+    # `merge_note` already carries each region's own sentence (which names the AWS code);
+    # this clause is about the AGGREGATE, which is the thing a reader mistakes for a total.
+    note = merge_note(results)
+    if cov_attempted > cov_measured:
+        unmeasured = cov_attempted - cov_measured
+        clause = (
+            f"covered resources is unknown in {unmeasured} of {cov_attempted} coverage "
+            f"read(s), so it is "
+            + ("not measured at all" if covered is None
+               else f"a floor over the {cov_measured} that answered, not a fleet total")
+        )
+        note = f"{note} {clause}" if note else clause
+
     return VulnerabilitiesResponse(
         findings=findings,
         total=total,
@@ -181,9 +214,11 @@ def _merge_vulns(results: List[Tuple[str, object]], max_findings: int) -> Vulner
         low=low,
         by_type=type_counts,
         covered_resources=covered,
+        coverage_reads_measured=cov_measured,
+        coverage_reads_attempted=cov_attempted,
         live=live,
         source=f"inspector2 ({n_live} region(s))",
-        note=merge_note(results),
+        note=note,
         regions=provenance(results),
     )
 

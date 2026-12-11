@@ -56,7 +56,7 @@ def _load_registry() -> dict:
             "Foundry registry (offerings.json) is not available in this deployment — "
             "set FOUNDRY_REGISTRY_PATH or create the suite manually in the suite builder"
         )
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         return json.load(fh)
 
 

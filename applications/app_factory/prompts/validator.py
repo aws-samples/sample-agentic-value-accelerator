@@ -75,8 +75,10 @@ Run these validation checks and report results:
    d) For every agent, check the JSON output schema shown in the system
       prompt. If it has more than 15 top-level fields OR any array-of-objects
       with more than 10 fields per object, report:
-        "WARN: agent <name> schema is large; max_tokens=16384 may still be
-         insufficient. Consider splitting or reducing."
+        "WARN: agent <name> schema is large. On always-on-thinking models
+         thinking counts toward max_tokens even when its text is not
+         returned, so a large schema plus reasoning can exceed the ceiling.
+         Consider splitting or reducing."
    e) System prompts must end with JSON-only instruction.
 
 6. DOCUMENT FILE INTEGRITY (HARD BLOCKER):

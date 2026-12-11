@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fsi-risk-mcp-server"
+version = "0.1.0"
+description = "Risk MCP tool server for the FSI agent evaluation sample (Phase 7 authorization target)"
+requires-python = ">=3.11"
+# Pinned to the exact versions validated with the eval runner's frozen set so a
+# fresh deploy is reproducible. Langfuse is optional at runtime (see main.py).
+dependencies = [
+    "bedrock-agentcore==1.20.0",
+    "mcp==1.29.0",
+    "boto3==1.43.64",
+    "langfuse==2.60.10",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]

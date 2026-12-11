@@ -9,11 +9,10 @@ Provides endpoints to retrieve the overall governance health metric:
 """
 
 import logging
-from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from models.govern_posture_score import (
@@ -31,19 +30,21 @@ router = APIRouter(prefix="/govern/posture-score", tags=["govern-posture-score"]
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_posture_score", region_scope.SINGLE_REGION, prefix="/govern/posture-score")
 
-_svc: Optional[GovernPostureScoreService] = None
-
 
 def get_service() -> GovernPostureScoreService:
     """Lazy-load the posture score service."""
-    global _svc
-    if _svc is None:
-        _svc = GovernPostureScoreService(region=settings.GOVERN_AWS_REGION)
-    return _svc
+    def _build() -> GovernPostureScoreService:
+        return GovernPostureScoreService(region=settings.GOVERN_AWS_REGION)
+
+    return aws_clients.process_cached("govern_posture_score:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/score", response_model=PostureScore)
-async def get_posture_score(_=Depends(require_role(Role.VIEWER))):
+def get_posture_score(_=Depends(require_role(Role.VIEWER))):
     """Get the current governance posture score.
 
     Returns the overall score (0-100), letter grade (A/B/C/D/F), dimensional
@@ -73,7 +74,7 @@ async def get_posture_score(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/dimensions", response_model=list[DimensionScore])
-async def get_all_dimensions(_=Depends(require_role(Role.VIEWER))):
+def get_all_dimensions(_=Depends(require_role(Role.VIEWER))):
     """Get detailed breakdown of all governance dimensions.
 
     Returns all six dimensions with their individual scores, findings,
@@ -84,7 +85,7 @@ async def get_all_dimensions(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/dimensions/{dimension}", response_model=DimensionScore)
-async def get_dimension_detail(
+def get_dimension_detail(
     dimension: str,
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -111,7 +112,7 @@ async def get_dimension_detail(
 
 
 @router.get("/recommendations", response_model=PostureRecommendationsResponse)
-async def get_recommendations(_=Depends(require_role(Role.VIEWER))):
+def get_recommendations(_=Depends(require_role(Role.VIEWER))):
     """Get prioritized recommendations to improve the posture score.
 
     Returns up to 10 prioritized actions with estimated impact on
@@ -121,7 +122,7 @@ async def get_recommendations(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/history", response_model=PostureHistoryResponse)
-async def get_history(
+def get_history(
     days: int = Query(default=30, ge=1, le=90, description="Number of days of history"),
     _=Depends(require_role(Role.VIEWER)),
 ):

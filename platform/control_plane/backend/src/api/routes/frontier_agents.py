@@ -17,14 +17,17 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import boto3
-from fastapi import APIRouter, HTTPException, Depends as RBACDepends
+from fastapi import APIRouter, HTTPException, Request, Depends as RBACDepends
 from pydantic import BaseModel, Field
 
+from core import aws_clients
 from core import safe_fetch
 from core.config import settings
-from core.rbac import Role, require_role
+from core.rbac import Role, authenticated_principal, require_role
+from models.govern_control_audit import ControlAuditReceipt
+from services.govern_control_audit_service import GovernControlAuditService
 from core.safe_fetch import SafeFetchError, is_allowlistable_refusal
+from core.security_utils import mask_arn, mask_aws_error
 from models.deployment import DeploymentCreate, DeploymentResponse, DeploymentStatus
 from services.deployment_service import DeploymentService
 from services.pipeline_service import PipelineService
@@ -32,33 +35,31 @@ from services.pipeline_service import PipelineService
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/frontier-agents", tags=["frontier-agents"])
 
-_deploy_svc: Optional[DeploymentService] = None
-_pipeline_svc: Optional[PipelineService] = None
 _registry_cache: Optional[Dict[str, Any]] = None
 
 
 def _get_deploy_svc() -> DeploymentService:
-    global _deploy_svc
-    if _deploy_svc is None:
-        _deploy_svc = DeploymentService(
+    def _build() -> DeploymentService:
+        return DeploymentService(
             table_name=settings.DEPLOYMENTS_TABLE_NAME,
             region=settings.AWS_REGION,
         )
-    return _deploy_svc
+
+    return aws_clients.process_cached("frontier_agents:get_deploy_svc", _build)
 
 
 def _get_pipeline_svc() -> PipelineService:
-    global _pipeline_svc
-    if _pipeline_svc is None:
+    def _build() -> PipelineService:
         # Frontier Agents run on their own dedicated Step Functions pipeline
         # (Terraform-only, no Docker/Langfuse/Foundry coupling). Fall back to
         # the shared state machine if the dedicated one isn't provisioned yet.
         arn = settings.FRONTIER_AGENTS_STATE_MACHINE_ARN or settings.STATE_MACHINE_ARN
-        _pipeline_svc = PipelineService(
+        return PipelineService(
             state_machine_arn=arn,
             region=settings.AWS_REGION,
         )
-    return _pipeline_svc
+
+    return aws_clients.process_cached("frontier_agents:get_pipeline_svc", _build)
 
 
 def _load_registry() -> Dict[str, Any]:
@@ -77,7 +78,7 @@ def _load_registry() -> Dict[str, Any]:
                     "Check FRONTIER_AGENTS_REGISTRY_PATH and the backend logs."
                 ),
             )
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             _registry_cache = json.load(f)
     return _registry_cache
 
@@ -177,26 +178,43 @@ class FrontierAgentFederateResponse(BaseModel):
     signin_url: str          # Open this first; drops the federation cookie.
     operator_app_url: str    # Open this second; works in the same browser session.
     expires_in_seconds: int
+    audit: Optional[ControlAuditReceipt] = Field(
+        None,
+        description=(
+            "The durable receipt for this credential issuance. Null ONLY if the audit "
+            "write failed, in which case the credential WAS still issued and this means "
+            "UNATTESTED, not un-issued — do not retry on a null here, it would mint a "
+            "second credential. This endpoint changes no AWS state, which is why an "
+            "earlier audit classified it as writing nothing; it nevertheless grants a "
+            "human console access as the federation role, so it is recorded as a control "
+            "action. The receipt deliberately contains neither the SigninToken nor the "
+            "signin URL: those are the credential."
+        ),
+    )
 
 
 # --- Routes ------------------------------------------------------------------
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/catalog", response_model=List[FrontierAgentCatalogEntry])
-async def list_frontier_agents(_=RBACDepends(require_role(Role.VIEWER))):
+def list_frontier_agents(_=RBACDepends(require_role(Role.VIEWER))):
     """Return the list of managed Frontier Agents available for deployment."""
     registry = _load_registry()
     return [FrontierAgentCatalogEntry(**a) for a in registry.get("agents", [])]
 
 
 @router.get("/catalog/{agent_id}", response_model=FrontierAgentCatalogEntry)
-async def get_frontier_agent(agent_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_frontier_agent(agent_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     """Return a single Frontier Agent's catalog entry."""
     return FrontierAgentCatalogEntry(**_find_agent(agent_id))
 
 
 @router.post("/deploy", status_code=201, response_model=DeploymentResponse)
-async def deploy_frontier_agent(
+def deploy_frontier_agent(
     req: FrontierAgentDeployRequest,
     _=RBACDepends(require_role(Role.OPERATOR)),
 ):
@@ -247,7 +265,7 @@ async def deploy_frontier_agent(
     parameters = dict(req.parameters)
     if req.agent_id == "aws-security":
         try:
-            cc_client = boto3.client("cloudcontrol", region_name=req.aws_region)
+            cc_client = aws_clients.client("cloudcontrol", req.aws_region)
             resp = cc_client.list_resources(TypeName="AWS::SecurityAgent::Application")
             descriptions = resp.get("ResourceDescriptions", [])
             if descriptions:
@@ -295,7 +313,7 @@ async def deploy_frontier_agent(
 
     # Zip the IaC folder and upload to the deployment bucket.
     try:
-        s3_client = boto3.client("s3", region_name=settings.AWS_REGION)
+        s3_client = aws_clients.client("s3", settings.AWS_REGION)
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(iac_dir):
@@ -392,8 +410,9 @@ def _refusal_detail(prefix: str, reason: str) -> str:
 
 
 @router.post("/federate", response_model=FrontierAgentFederateResponse)
-async def federate_operator_app(
+def federate_operator_app(
     req: FrontierAgentFederateRequest,
+    request: Request,
     _=RBACDepends(require_role(Role.ADMIN)),
 ):
     """Returns a pre-signed AWS console URL that auto-signs the user into the
@@ -424,7 +443,12 @@ async def federate_operator_app(
 
     # Step 1: assume the federation role.
     try:
-        sts_client = boto3.client("sts")
+        # Region-agnostic: AssumeRole answers from the credentials, not the endpoint. Routed
+        # deliberately - under a configured scoped role this federation becomes a chain from
+        # that role rather than from ambient credentials, which is the intended
+        # least-privilege path. If the federation role does not trust it, AssumeRole fails
+        # loudly with AccessDenied rather than quietly federating as a wider identity.
+        sts_client = aws_clients.client("sts", None)
         # AWS hard caps role-chaining (role-A -> role-B) at 3600s regardless
         # of the target role's MaxSessionDuration. ECS task role -> federation
         # role is a chain, so we can never exceed 1 hour here.
@@ -439,12 +463,36 @@ async def federate_operator_app(
         # is not authorized to perform: sts:AssumeRole on resource: <federation role>",
         # so returning it hands an ADMIN caller (and anything that logs a 500 body,
         # including the browser network tab) the account id and both role names.
-        logger.error("AssumeRole on %s failed: %r", federation_role_arn, e)
+        #
+        # A LOG IS NOT EXEMPT FROM THAT. This line used to be
+        # `logger.error("AssumeRole on %s failed: %r", federation_role_arn, e)`, which
+        # wrote the full federation-role ARN and - via %r on the botocore exception - the
+        # account id and BOTH role names into the log, i.e. exactly the text the comment
+        # above explains must not be published. `mask_aws_error` applies ARN masking
+        # before account-id masking, which is the only order that works.
+        #
+        # WHO tried is named explicitly, because masking the botocore message removes the
+        # only other place it appeared, and attribution is the whole value of this line.
+        # Once AVA_GOVERN_ROLE_ARN is set this is a role CHAIN - the scoped role assumes
+        # the federation role - so "the task role is not allowed" and "the federation
+        # role does not trust the scoped role" are different operator actions that
+        # otherwise present identically.
+        assumed_by = aws_clients.status().get("role") or "the process's ambient credentials"
+        logger.error(
+            "AssumeRole on %s, attempted by %s, failed: %s",
+            mask_arn(federation_role_arn), assumed_by, mask_aws_error(repr(e)),
+        )
         raise HTTPException(
             status_code=500,
             detail=(
-                "Could not assume the federation role. Check that the task role may call "
-                "sts:AssumeRole on FRONTIER_AGENTS_FEDERATION_ROLE_ARN; see the backend logs."
+                "Could not assume the federation role. Two things have to hold: the "
+                "backend's identity must be allowed to call sts:AssumeRole on "
+                "FRONTIER_AGENTS_FEDERATION_ROLE_ARN, and that role's TRUST POLICY must "
+                "name the backend's identity as a principal. When AVA_GOVERN_ROLE_ARN is "
+                "set, the identity is that scoped role rather than the task role, so a "
+                "trust policy that names only the task role fails here and nowhere "
+                "earlier. See the backend logs, which name the principal that was "
+                "refused, and infrastructure/iam/ava-govern-role.yaml."
             ),
         )
 
@@ -532,8 +580,47 @@ async def federate_operator_app(
     # federation cookie, so return it.
     second_tab_url = "" if req.agent_id == "aws-security" else req.operator_app_url
 
+    # THE DURABLE RECORD THAT THIS CREDENTIAL WAS ISSUED.
+    #
+    # Until 2026-11-13 a SUCCESSFUL federation logged nothing at all — the failure arms
+    # above log, but the success path did not, and the one `logger.warning` in this module
+    # is on the deploy path. So "who obtained AWS console access to the operator app, and
+    # when" was unanswerable. An audit of this surface had classified this endpoint as a
+    # POST that "writes nothing" and grouped it with `/fleet/attempt`; that is true of AWS
+    # STATE and false of CONSEQUENCE. Nothing durable changes, and a human walks away with
+    # console access as the federation role for an hour.
+    #
+    # Recorded AFTER the token exists, so the receipt cannot attest a grant that failed to
+    # materialise — the same ordering the control-audit module argues for.
+    #
+    # NOTHING SECRET CROSSES INTO THE RECORD. `signin_token` and `signin_url` ARE the
+    # credential and are deliberately not passed: the recorder takes the role ARN, the
+    # duration and the requester. Enough to answer the audit question, not enough to
+    # replay the grant.
+    audit = None
+    try:
+        audit = GovernControlAuditService().record_federation_credential(
+            endpoint="POST /frontier-agents/federate",
+            agent_id=req.agent_id,
+            federation_role_arn=federation_role_arn,
+            duration_seconds=3600,
+            principal=authenticated_principal(request),
+            reason=None,  # this request model carries no reason field
+        )
+    except Exception:
+        # The credential HAS been issued; the browser is about to use it. Re-raising would
+        # return a 500 for a grant that succeeded, and the caller would retry and mint a
+        # second one. `audit: null` means UNATTESTED, not not-issued — the same contract as
+        # the inventory gate's receipt.
+        logger.exception(
+            "Control-action audit FAILED for a federation credential that WAS issued "
+            "(agent=%s). The grant stands; this response carries audit: null, which means "
+            "unattested, not un-issued.", req.agent_id,
+        )
+
     return FrontierAgentFederateResponse(
         signin_url=signin_url,
         operator_app_url=second_tab_url,
         expires_in_seconds=3600,
+        audit=audit,
     )

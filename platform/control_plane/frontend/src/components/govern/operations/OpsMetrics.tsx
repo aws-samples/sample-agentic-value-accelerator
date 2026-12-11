@@ -1,17 +1,34 @@
 /**
- * OpsMetrics - Comprehensive DORA-style metrics dashboard for AI platform operations
+ * OpsMetrics - DORA-style metrics dashboard for AI platform operations.
  *
- * Tracks the full spectrum of operational health:
- * - DORA Metrics: MTTR, MTTD, Change Failure Rate, Deployment Frequency
- * - Availability: Fleet & per-agent uptime, SLA achievement, downtime analysis
- * - Incidents: Volume, severity distribution, resolution times, repeat rate
- * - Alerts: Volume, noise ratio, acknowledgement times, false positives
- * - Changes: Volume, success rate, rollbacks, lead time
- * - On-Call: Pages per shift, response times, escalations, coverage
- * - SLA: Compliance rate, breaches, error budget burn
- * - Trends: Configurable time ranges with period-over-period comparison
+ * THREE live sources, counted and never ORed into one pill:
+ *   /operations/metrics/summary   -> every headline KPI on DORA / Availability /
+ *                                    Incidents / Alerts / Changes / SLA
+ *   /operations/metrics/trends    -> the Trends tab series
+ *   /operations/oncall/current    -> the On-Call tab roster + `shifts_defined`
+ *
+ * READ THIS BEFORE ADDING A TILE. Almost every field this dashboard wants is
+ * unmeasured in this platform, and the summary reports that honestly by sending
+ * null - `mttr_minutes`, `mttd_minutes`, `cfr_pct`, `fleet_health_pct` and
+ * `sla_compliance_pct` are all Optional, and currently all null. Two failure modes
+ * follow, and both have already shipped once:
+ *
+ *   1. `null <= 30` is `true` in JS, so a missing metric graded as a green
+ *      "Excellent". Every threshold helper here takes `number | null` and returns
+ *      'unmeasured' for null. Never widen one back to `(m: number)`.
+ *   2. A measured ZERO is the normal answer, not a broken page. The operations store
+ *      legitimately holds no incidents, no changes, no SLAs and no shifts. So each
+ *      tab has an explicit live branch that renders a NoDataPanel naming what would
+ *      populate it, rather than the illustrative content that used to sit there -
+ *      six agents with 1-4 incidents each directly contradicted a measured incident
+ *      count of 0, and a Demo badge does not repair a contradiction.
+ *
+ * The illustrative branches are reached only when a source is NOT live, and the
+ * page badge marks that. Unmeasured renders an em dash in slate: never a success
+ * colour, never an alarm colour, never a 0.
  */
 
+import { seededRandom } from '../seededRandom';
 import { useState } from 'react';
 import {
   LineChart, Line, BarChart, Bar, AreaChart, Area, XAxis, YAxis, CartesianGrid,
@@ -19,9 +36,10 @@ import {
 } from 'recharts';
 import type { Formatter, ValueType, NameType } from 'recharts/types/component/DefaultTooltipContent';
 import { Icon } from '../icons';
+import type { IconName } from '../icons';
 import { MockDataBadge, LiveDataBadge } from '../DataSourceIndicator';
-import { useOpsMetrics, useOpsTrends } from './useOperationsApi';
-import type { OperationsMetricsSummary, MetricsTrend } from '../../../api/client';
+import { useOpsMetrics, useOpsTrends, useOnCall } from './useOperationsApi';
+import type { OperationsMetricsSummary, MetricsTrend, OnCallResponse } from '../../../api/client';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -95,9 +113,12 @@ interface SLAMetric {
 
 // ─── Mock Data Generators ────────────────────────────────────────────────────
 
+// All generators below are seeded-deterministic ILLUSTRATIVE data (stable across
+// renders/reloads). They are not measured and must not be relabelled as such.
 const generateSparkline = (base: number, variance: number, length: number, improving: boolean): number[] => {
+  const rand = seededRandom(`spark:${base}:${variance}:${length}:${improving}`);
   return Array.from({ length }, (_, i) => {
-    const noise = (Math.random() - 0.5) * variance;
+    const noise = (rand() - 0.5) * variance;
     const trend = improving ? -(i * variance / length / 3) : (i * variance / length / 3);
     return Math.max(0, base + noise + trend);
   });
@@ -105,10 +126,11 @@ const generateSparkline = (base: number, variance: number, length: number, impro
 
 const generateDailyTrend = (days: number, baseValue: number, variance: number, improving: boolean = true) => {
   const today = new Date('2026-08-11');
+  const rand = seededRandom(`daily:${days}:${baseValue}:${variance}:${improving}`);
   return Array.from({ length: days }, (_, i) => {
     const date = new Date(today);
     date.setDate(date.getDate() - (days - 1 - i));
-    const noise = (Math.random() - 0.5) * variance;
+    const noise = (rand() - 0.5) * variance;
     const trend = improving ? -(i * variance / days / 2) : (i * variance / days / 2);
     return {
       date: date.toISOString().split('T')[0],
@@ -121,12 +143,15 @@ const generateWeeklyTrend = (weeks: number, metrics: Record<string, { base: numb
   const today = new Date('2026-08-11');
   const currentWeek = Math.floor((today.getTime() - new Date(today.getFullYear(), 0, 1).getTime()) / (7 * 24 * 60 * 60 * 1000));
 
+  const rands: Record<string, () => number> = {};
+  Object.keys(metrics).forEach(key => { rands[key] = seededRandom(`weekly:${key}:${weeks}`); });
+
   return Array.from({ length: weeks }, (_, i) => {
     const weekNum = currentWeek - weeks + 1 + i;
     const result: Record<string, string | number> = { week: `W${weekNum}` };
 
     Object.entries(metrics).forEach(([key, config]) => {
-      const noise = (Math.random() - 0.5) * config.variance;
+      const noise = (rands[key]() - 0.5) * config.variance;
       const trend = config.improving ? -(i * config.variance / weeks / 2) : (i * config.variance / weeks / 2);
       result[key] = Math.max(0, Math.round((config.base + noise + trend) * 100) / 100);
     });
@@ -148,11 +173,11 @@ const DORA_METRICS: DORAMetric[] = [
     status: 'warning',
     sparkline: generateSparkline(45, 15, 14, true),
   },
-  // Positional placeholder only. DORATab replaces the MTTD entry with an
-  // explicitly-unmeasured card in both the live and the illustrative branch, so
-  // these numbers are never rendered; they are kept so the DF card stays at
-  // DORA_METRICS[3]. Do not "restore" a fabricated MTTD value here: detection
-  // latency has no source in this platform.
+  // Placeholder only. DORATab replaces the MTTD entry with an explicitly-unmeasured
+  // card in both the live and the illustrative branch, so these numbers are never
+  // rendered; the entry is kept so the illustrative branch still lays out four cards.
+  // Do not "restore" a fabricated MTTD value here: detection latency has no source
+  // in this platform.
   {
     name: 'Mean Time To Detection',
     shortName: 'MTTD',
@@ -222,12 +247,14 @@ const ALERT_TREND = generateWeeklyTrend(8, {
   avgAckMinutes: { base: 4, variance: 2, improving: true },
 });
 
+// Seeded-deterministic ILLUSTRATIVE data; not measured, do not relabel as live.
+const changeRand = seededRandom('change-metrics');
 const CHANGE_METRICS: ChangeMetric[] = Array.from({ length: 14 }, (_, i) => {
   const date = new Date('2026-08-11');
   date.setDate(date.getDate() - (13 - i));
-  const total = Math.floor(4 + Math.random() * 6);
-  const failed = Math.random() < 0.15 ? Math.floor(1 + Math.random() * 2) : 0;
-  const rolledBack = failed > 0 && Math.random() < 0.7 ? Math.min(failed, Math.floor(1 + Math.random())) : 0;
+  const total = Math.floor(4 + changeRand() * 6);
+  const failed = changeRand() < 0.15 ? Math.floor(1 + changeRand() * 2) : 0;
+  const rolledBack = failed > 0 && changeRand() < 0.7 ? Math.min(failed, Math.floor(1 + changeRand())) : 0;
   return {
     date: date.toISOString().split('T')[0],
     total,
@@ -338,11 +365,85 @@ function TrendIndicator({ value, inverse = false }: { value: number; inverse?: b
   );
 }
 
+/**
+ * The single muted panel used everywhere a block has no measurement behind it.
+ *
+ * Two distinct situations both land here, and both are slate - never emerald
+ * (an absence of data is not a pass) and never rose (it is not an outage either):
+ *
+ *   1. MEASURED ZERO - the source answered and holds no rows. `detail` names the
+ *      window that was actually searched, so "0 incidents" reads as "we looked and
+ *      found none", not as "this page is broken".
+ *   2. NO SOURCE - nothing in this platform produces the quantity. `message` names
+ *      what would have to be connected, so the block reads as a wiring gap.
+ *
+ * It replaces the illustrative chart/table that used to render in these slots
+ * whenever the live summary is present: a fabricated 6-agent table sitting under a
+ * measured zero contradicts the measurement, which is worse than showing nothing.
+ */
+function NoDataPanel({
+  title,
+  message,
+  detail,
+  icon = 'minus-circle',
+}: {
+  title: string;
+  message: string;
+  detail?: string;
+  icon?: IconName;
+}) {
+  return (
+    <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-6">
+      <div className="flex items-start gap-3">
+        <Icon name={icon} className="w-5 h-5 text-slate-400 mt-0.5 shrink-0" />
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-slate-700">{title}</div>
+          <p className="text-xs text-slate-500 mt-1 leading-relaxed">{message}</p>
+          {detail && <p className="text-[11px] text-slate-400 mt-1.5">{detail}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * A count the backend actually measured.
+ *
+ * Deliberately slate at every value including zero. A measured 0 is a real,
+ * correct answer here (the operations store holds no incidents and no changes),
+ * and both of the obvious colourings lie about it: emerald reads as "great, no
+ * incidents!" when nothing may ever have been recorded, and rose reads as an
+ * outage. The caption carries the window instead.
+ */
+function MeasuredCountTile({ label, value, caption, live }: { label: string; value: number; caption: string; live: boolean }) {
+  return (
+    <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+      <div className="flex items-center justify-between">
+        <div className="text-[11px] font-medium text-slate-500 uppercase">{label}</div>
+        {/* `live` is REQUIRED on this prop type, deliberately. This badge previously had no
+            `live=` at all, and LiveDataBadge degrades only on an explicit `live={false}` —
+            so it was green unconditionally and its honesty was a property of the two call
+            sites happening to sit inside `if (summary)` branches. A tile named
+            "MeasuredCountTile" that cannot report an unmeasured count is the same defect
+            class as a typecheck that checks zero files. */}
+        <LiveDataBadge live={live} source="operations store" />
+      </div>
+      <div className="text-3xl font-semibold text-slate-900 mt-1">{value}</div>
+      <div className="text-xs text-slate-500 mt-1">{caption}</div>
+    </div>
+  );
+}
+
 // ─── Tab Content Components ──────────────────────────────────────────────────
 
 // DORA status thresholds (lower is better for MTTR/MTTD/CFR). Used to classify
 // the live summary values into the shared MetricStatus buckets.
-const mttrStatus = (m: number): MetricStatus => (m <= 30 ? 'excellent' : m <= 60 ? 'good' : m <= 120 ? 'warning' : 'critical');
+// Accepts null and returns 'unmeasured' for it, same reasoning as mttdStatus below:
+// the backend sends mttr_minutes as null when no incident was resolved in the window,
+// and `m <= 30` on a null coerces to true in JS, which graded "nothing was resolved"
+// as a green "Excellent".
+const mttrStatus = (m: number | null): MetricStatus =>
+  m === null ? 'unmeasured' : m <= 30 ? 'excellent' : m <= 60 ? 'good' : m <= 120 ? 'warning' : 'critical';
 /**
  * MTTD status. Accepts null and returns 'unmeasured' for it, so an absent value can
  * never be graded: the previous `(m: number) => m <= 15 ? 'excellent' : ...` turned
@@ -350,7 +451,11 @@ const mttrStatus = (m: number): MetricStatus => (m <= 30 ? 'excellent' : m <= 60
  */
 const mttdStatus = (m: number | null): MetricStatus =>
   m === null ? 'unmeasured' : m <= 15 ? 'excellent' : m <= 30 ? 'good' : m <= 60 ? 'warning' : 'critical';
-const cfrStatus = (p: number): MetricStatus => (p <= 5 ? 'excellent' : p <= 10 ? 'good' : p <= 15 ? 'warning' : 'critical');
+// Null when no change was recorded in the window, so the rate has no denominator.
+// 0% is the most flattering value this metric can take, and it was exactly what an
+// untracked-changes window used to produce.
+const cfrStatus = (p: number | null): MetricStatus =>
+  p === null ? 'unmeasured' : p <= 5 ? 'excellent' : p <= 10 ? 'good' : p <= 15 ? 'warning' : 'critical';
 
 /**
  * Detection latency has no source in this platform. Nothing writes an incident's
@@ -360,6 +465,21 @@ const cfrStatus = (p: number): MetricStatus => (p <= 5 ? 'excellent' : p <= 10 ?
  * useIncidents.ts: render "-" rather than a number that measures nothing.
  */
 const MTTD_UNMEASURED_NOTE = 'Not measured - no detection-latency source';
+
+/** No incident was resolved in the window, so there is no resolution time to average. */
+const MTTR_UNMEASURED_NOTE = 'Not measured - no incident resolved in the window';
+
+/** No change was recorded in the window, so the failure rate has no denominator. */
+const CFR_UNMEASURED_NOTE = 'Not measured - no change recorded in the window';
+
+/**
+ * Deployment frequency has no source. Nothing deploys through AVA, and the metrics
+ * summary carries no deployment count at all - so the previous live-branch card, which
+ * reused the illustrative 4.2/day and painted it emerald "Excellent", was asserting the
+ * single most flattering DORA figure on the page from thin air. It is now unmeasured in
+ * the live branch and the classification sentence below names it as excluded.
+ */
+const DF_UNMEASURED_NOTE = 'Not measured - no deployment feed';
 
 function DORATab({ summary }: { summary: OperationsMetricsSummary | null }) {
   type Card = Omit<DORAMetric, 'current'> & {
@@ -371,10 +491,15 @@ function DORATab({ summary }: { summary: OperationsMetricsSummary | null }) {
   };
 
   // The backend sends mttd_minutes as null when detection latency is not measured.
-  // client.ts still declares it `number`, so normalise defensively instead of
-  // trusting the declared type (the shared type needs widening to `number | null`).
   const measuredMttd: number | null =
     summary && typeof summary.mttd_minutes === 'number' ? summary.mttd_minutes : null;
+
+  // Same treatment for MTTR and CFR, which are now Optional on the backend too:
+  // null means "no resolved incident" / "no change recorded", not a value of zero.
+  const measuredMttr: number | null =
+    summary && typeof summary.mttr_minutes === 'number' ? summary.mttr_minutes : null;
+  const measuredCfr: number | null =
+    summary && typeof summary.cfr_pct === 'number' ? summary.cfr_pct : null;
 
   // MTTD is unmeasured in both branches, so it is built once. It is only badged
   // "live" when a real value actually arrives.
@@ -392,14 +517,47 @@ function DORATab({ summary }: { summary: OperationsMetricsSummary | null }) {
   };
 
   // When the live summary is present, MTTR/CFR come straight from it (no fabricated
-  // sparkline/trend). Deployment Frequency has no live source, so it stays
-  // illustrative and is badged. Without a summary the rest of the tab is mock.
+  // sparkline/trend) and Deployment Frequency renders as unmeasured - nothing in the
+  // summary counts deployments. Without a summary the rest of the tab is mock.
   const cards: Card[] = summary
     ? [
-        { name: 'Mean Time To Recovery', shortName: 'MTTR', current: Math.round(summary.mttr_minutes), target: 30, unit: 'min', trend: 0, status: mttrStatus(summary.mttr_minutes), sparkline: [], live: true },
+        {
+          name: 'Mean Time To Recovery',
+          shortName: 'MTTR',
+          current: measuredMttr === null ? null : Math.round(measuredMttr),
+          target: 30,
+          unit: 'min',
+          trend: 0,
+          status: mttrStatus(measuredMttr),
+          sparkline: [],
+          live: measuredMttr !== null,
+          footnote: measuredMttr === null ? MTTR_UNMEASURED_NOTE : undefined,
+        },
         mttdCard,
-        { name: 'Change Failure Rate', shortName: 'CFR', current: Math.round(summary.cfr_pct * 10) / 10, target: 5, unit: '%', trend: 0, status: cfrStatus(summary.cfr_pct), sparkline: [], live: true },
-        { ...DORA_METRICS[3], live: false },
+        {
+          name: 'Change Failure Rate',
+          shortName: 'CFR',
+          current: measuredCfr === null ? null : Math.round(measuredCfr * 10) / 10,
+          target: 5,
+          unit: '%',
+          trend: 0,
+          status: cfrStatus(measuredCfr),
+          sparkline: [],
+          live: measuredCfr !== null,
+          footnote: measuredCfr === null ? CFR_UNMEASURED_NOTE : undefined,
+        },
+        {
+          name: 'Deployment Frequency',
+          shortName: 'DF',
+          current: null,
+          target: 3,
+          unit: '/day',
+          trend: 0,
+          status: 'unmeasured',
+          sparkline: [],
+          live: false,
+          footnote: DF_UNMEASURED_NOTE,
+        },
       ]
     : DORA_METRICS.map(m => (m.shortName === 'MTTD' ? mttdCard : { ...m, live: false }));
 
@@ -415,9 +573,11 @@ function DORATab({ summary }: { summary: OperationsMetricsSummary | null }) {
             <div className="flex items-center justify-between mb-2">
               <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">{metric.name}</div>
               <div className="flex items-center gap-1">
-                {/* An unmeasured metric is not demo data - it carries the
-                    "Not Measured" pill and its own footnote instead. */}
-                {summary && !metric.live && metric.current !== null && <MockDataBadge integration="No live deployment-frequency source" />}
+                {/* An unmeasured metric is not demo data, so it carries no Demo badge -
+                    the "Not Measured" pill plus its own footnote says it. On the live
+                    path every card is now either measured or explicitly unmeasured, so
+                    there is no card left that needs a Demo pill here. */}
+                {metric.live && <LiveDataBadge live={metric.live} source="operations store" />}
                 <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${statusColors[metric.status].bg} ${statusColors[metric.status].text}`}>
                   {statusLabels[metric.status]}
                 </span>
@@ -459,12 +619,18 @@ function DORATab({ summary }: { summary: OperationsMetricsSummary | null }) {
             { level: 'High', df: '1/day-1/week', ltc: '1 day-1 week', cfr: '16-30%', mttr: '<1 day' },
             { level: 'Medium', df: '1/week-1/month', ltc: '1 week-1 month', cfr: '16-30%', mttr: '<1 week' },
             { level: 'Low', df: '<1/month', ltc: '>6 months', cfr: '16-30%', mttr: '>6 months' },
-          ].map((tier, idx) => (
+          ].map((tier, idx) => {
+            // The emerald highlight on "Elite" reads as "this is you". On the live path
+            // no DORA metric is measured, so no tier can be claimed and every tier stays
+            // neutral. Only the illustrative branch, whose narrative does assert a
+            // High-to-Elite placing, highlights one.
+            const claimed = idx === 0 && !summary;
+            return (
             <div
               key={tier.level}
-              className={`p-3 rounded-lg border ${idx === 0 ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-50 border-slate-200'}`}
+              className={`p-3 rounded-lg border ${claimed ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-50 border-slate-200'}`}
             >
-              <div className={`text-sm font-semibold mb-2 ${idx === 0 ? 'text-emerald-700' : 'text-slate-700'}`}>
+              <div className={`text-sm font-semibold mb-2 ${claimed ? 'text-emerald-700' : 'text-slate-700'}`}>
                 {tier.level} Performer
               </div>
               <div className="space-y-1 text-[10px]">
@@ -486,18 +652,40 @@ function DORATab({ summary }: { summary: OperationsMetricsSummary | null }) {
                 </div>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
         <div className="mt-4 p-3 bg-blue-50 rounded-lg border border-blue-100">
           <div className="text-xs text-blue-800">
             <span className="font-semibold">Current Classification: </span>
             {/* Only cite figures that are actually measured. MTTD was previously
                 narrated as a live number while the backend was sending an
-                unmeasured 0. */}
+                unmeasured 0; MTTR and CFR are now Optional for the same reason, so
+                the sentence is assembled from whatever actually has a value and
+                names the rest as excluded. */}
             {summary ? (
-              measuredMttd !== null
-                ? `Based on live MTTR (${Math.round(summary.mttr_minutes)}m), MTTD (${Math.round(measuredMttd)}m), and CFR (${Math.round(summary.cfr_pct * 10) / 10}%) measured over the last ${summary.measurement_period_days} days.`
-                : `Based on live MTTR (${Math.round(summary.mttr_minutes)}m) and CFR (${Math.round(summary.cfr_pct * 10) / 10}%) measured over the last ${summary.measurement_period_days} days. MTTD is excluded: nothing in this platform measures detection latency.`
+              (() => {
+                const cited: string[] = [];
+                if (measuredMttr !== null) cited.push(`MTTR (${Math.round(measuredMttr)}m)`);
+                if (measuredMttd !== null) cited.push(`MTTD (${Math.round(measuredMttd)}m)`);
+                if (measuredCfr !== null) cited.push(`CFR (${Math.round(measuredCfr * 10) / 10}%)`);
+
+                const excluded: string[] = [];
+                if (measuredMttr === null) excluded.push('MTTR (no incident was resolved in the window, so there is no resolution time to average)');
+                if (measuredMttd === null) excluded.push('MTTD (nothing in this platform measures detection latency)');
+                if (measuredCfr === null) excluded.push('CFR (no change was recorded in the window, so the rate has no denominator)');
+                // DF is always excluded on the live path: the summary carries no
+                // deployment count, so there is never a measured value to cite.
+                excluded.push('DF (no deployment feed - nothing counts deployments)');
+
+                // The "cannot be classified" wording is the honest empty state, and it
+                // has to say the read SUCCEEDED or it reads as a broken page. The two
+                // counts below are genuinely measured, including when they are zero.
+                const head = cited.length > 0
+                  ? `Based on live ${cited.join(', ')} measured over the last ${summary.measurement_period_days} days.`
+                  : `No DORA metric has a measured value over the last ${summary.measurement_period_days} days, so this fleet cannot be classified. The operations store was read successfully and holds ${summary.incident_count_30d} incident(s) and ${summary.change_count_30d} change(s) in that window - the metrics above are absent because there is nothing to average, not because the read failed.`;
+                return excluded.length > 0 ? `${head} Excluded: ${excluded.join('; ')}.` : head;
+              })()
             ) : (
               <>Based on MTTR (38m), CFR (8.2%), and DF (4.2/day), this fleet is performing at the <span className="font-semibold">High to Elite</span> level across most metrics. Focus area: reduce Change Failure Rate to below 5%. MTTD is excluded: nothing in this platform measures detection latency.</>
             )}
@@ -515,12 +703,12 @@ function AvailabilityTab({ summary }: { summary: OperationsMetricsSummary | null
   const mockSlaAchievement = (AGENT_AVAILABILITY.filter(a => a.slaAchieved).length / AGENT_AVAILABILITY.length * 100).toFixed(0);
   // Headline cards come from the live summary when present; per-agent detail,
   // downtime breakdown and availability history stay illustrative (badged).
-  // Live path: the backend's `availability_pct` is a snapshot share of agents reporting
+  // Live path: the backend's `fleet_health_pct` is a snapshot share of agents reporting
   // healthy, and it is null when nothing was measured (no agents discovered, or every
   // agent's health is UNKNOWN). It is NOT uptime over a window, so it gets a different
   // label and caption from the illustrative fallback below, which genuinely is computed
   // from uptime/downtime minutes.
-  const fleetHealth = summary ? formatOptionalPct(summary.availability_pct, 2) : null;
+  const fleetHealth = summary ? formatOptionalPct(summary.fleet_health_pct, 2) : null;
   // null when the backend has no SLAs to measure -> render "-", never 0%.
   const slaAchievementRate = summary
     ? formatOptionalPct(summary.sla_compliance_pct)
@@ -530,18 +718,37 @@ function AvailabilityTab({ summary }: { summary: OperationsMetricsSummary | null
     <div className="space-y-6">
       {/* Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        {/* Three separate claims used to be wrong on this one tile: it called a
+        {/* Four separate claims used to be wrong on this one tile: it called a
             point-in-time healthy-agent ratio "Fleet Availability", captioned it with a
-            measurement window the number does not cover, and painted it emerald
-            unconditionally - so an all-UNKNOWN fleet rendered a green 0.00%. */}
+            measurement window the number does not cover, painted it emerald
+            unconditionally - so an all-UNKNOWN fleet rendered a green 0.00% - and then,
+            once null was handled, still painted ANY non-null value emerald, so a
+            genuinely measured 20%-healthy fleet would have read as success. The colour
+            now follows the value; null stays slate. */}
         <div className={`bg-white/80 backdrop-blur-sm rounded-xl border shadow-sm p-4 ${
-          summary && !fleetHealth ? 'border-slate-200/60' : 'border-emerald-200'
+          !summary ? 'border-emerald-200'
+            : summary.fleet_health_pct === null ? 'border-slate-200/60'
+            : summary.fleet_health_pct >= 99 ? 'border-emerald-200'
+            : summary.fleet_health_pct >= 90 ? 'border-amber-200' : 'border-rose-200'
         }`}>
-          <div className="text-[11px] font-medium text-slate-500 uppercase">
-            {summary ? 'Fleet Health' : 'Fleet Availability'}
+          <div className="flex items-center justify-between">
+            <div className="text-[11px] font-medium text-slate-500 uppercase">
+              {summary ? 'Fleet Health' : 'Fleet Availability'}
+            </div>
+            {/* Badge only when there is a measurement. `live={false}` would degrade to a
+                "Demo" pill, and an em dash is not demo data - it is an absence. Same
+                treatment as the unmeasured DORA cards above. */}
+            {summary && summary.fleet_health_pct !== null && (
+              <LiveDataBadge live={summary.fleet_health_pct !== null} source="agent health probe" />
+            )}
           </div>
           <div
-            className={`text-3xl font-semibold mt-1 ${fleetHealth || !summary ? 'text-emerald-600' : 'text-slate-400'}`}
+            className={`text-3xl font-semibold mt-1 ${
+              !summary ? 'text-emerald-600'
+                : summary.fleet_health_pct === null ? 'text-slate-400'
+                : summary.fleet_health_pct >= 99 ? 'text-emerald-600'
+                : summary.fleet_health_pct >= 90 ? 'text-amber-600' : 'text-rose-600'
+            }`}
             title={
               summary
                 ? fleetHealth
@@ -558,13 +765,21 @@ function AvailabilityTab({ summary }: { summary: OperationsMetricsSummary | null
               : '30-day rolling average'}
           </div>
         </div>
+        {/* Downtime has no source at all: nothing samples agent health over time, so
+            there are no down-minutes to sum. It used to render the illustrative
+            298m in ALARM ROSE next to live tiles - an outage figure invented whole.
+            Unmeasured is slate and an em dash, per the same rule as MTTD above. */}
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
-          <div className="flex items-center justify-between">
-            <div className="text-[11px] font-medium text-slate-500 uppercase">Total Downtime</div>
-            {summary && <MockDataBadge integration="Per-agent downtime source" />}
+          <div className="text-[11px] font-medium text-slate-500 uppercase">Total Downtime</div>
+          <div
+            className={`text-3xl font-semibold mt-1 ${summary ? 'text-slate-400' : 'text-rose-600'}`}
+            title={summary ? 'Not measured. Agent health is only ever read as a snapshot, so no down-minutes are accumulated for any agent.' : undefined}
+          >
+            {summary ? '—' : `${totalDowntime}m`}
           </div>
-          <div className="text-3xl font-semibold text-rose-600 mt-1">{totalDowntime}m</div>
-          <div className="text-xs text-slate-500 mt-1">Across all agents</div>
+          <div className="text-xs text-slate-500 mt-1">
+            {summary ? 'not measured - no downtime accumulation' : 'Across all agents'}
+          </div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
           <div className="text-[11px] font-medium text-slate-500 uppercase">SLA Compliance</div>
@@ -578,19 +793,60 @@ function AvailabilityTab({ summary }: { summary: OperationsMetricsSummary | null
           </div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
-          <div className="text-[11px] font-medium text-slate-500 uppercase">Total Incidents</div>
+          <div className="flex items-center justify-between">
+            <div className="text-[11px] font-medium text-slate-500 uppercase">Total Incidents</div>
+            {summary && <LiveDataBadge live={summary !== null} source="operations store" />}
+          </div>
+          {/* Stays slate at zero. A measured 0 is a correct answer, but emerald would
+              read as "no incidents, great" when it also covers "no incident has ever
+              been recorded here". */}
           <div className="text-3xl font-semibold text-slate-900 mt-1">{summary ? summary.incident_count_30d : AGENT_AVAILABILITY.reduce((s, a) => s + a.incidentCount, 0)}</div>
-          <div className="text-xs text-slate-500 mt-1">{summary ? `Last ${summary.measurement_period_days} days` : 'Impacting availability'}</div>
+          <div className="text-xs text-slate-500 mt-1">
+            {summary
+              ? (summary.incident_count_30d === 0
+                  ? `none recorded in the last ${summary.measurement_period_days} days`
+                  : `Last ${summary.measurement_period_days} days`)
+              : 'Impacting availability'}
+          </div>
         </div>
       </div>
 
+      {/* Below the headline tiles, EVERY block is per-agent or per-interval, and the
+          platform measures neither: agent health is a snapshot and no history is kept.
+          Badging the illustrative versions "Demo" was not enough, because their content
+          contradicted the live tiles above them - six agents each carrying 1-4 incidents
+          sat directly under a measured incident count that can be zero. On the live path
+          they are replaced with panels that name the missing source. */}
+      {summary ? (
+        <>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <NoDataPanel
+              icon="chart-line"
+              title="No availability history"
+              message="Nothing in this platform samples agent health over time, so there is no per-interval series to plot. A CloudWatch availability metric per agent, sampled on a schedule, would populate this chart."
+              detail="Fleet Health above is a single snapshot taken when this page loaded."
+            />
+            <NoDataPanel
+              icon="chart-pie"
+              title="No downtime categorization"
+              message="Downtime is never accumulated and never attributed, so it cannot be split into planned maintenance, unplanned outages and degradation. A maintenance-window feed plus per-agent down-minutes would populate this breakdown."
+            />
+          </div>
+          <NoDataPanel
+            icon="table-cells"
+            title="No per-agent availability breakdown"
+            message={`Per-agent uptime, down-minutes and SLA attainment have no source: health is read as a snapshot per agent with no history, and ${summary.sla_compliance_pct === null ? 'no SLA targets are defined to attain' : 'SLA targets are only evaluated fleet-wide'}. Per-agent CloudWatch availability metrics and per-agent SLA targets would populate this table.`}
+            detail={`The operations store recorded ${summary.incident_count_30d} incident(s) in the last ${summary.measurement_period_days} days, so there is also nothing to attribute to an agent.`}
+          />
+        </>
+      ) : (
+        <>
       {/* Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Availability Trend */}
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-sm font-semibold text-slate-900">Availability Trend (30 days)</h3>
-            {summary && <MockDataBadge integration="Per-interval availability history" />}
           </div>
           <div className="h-56">
             <ResponsiveContainer width="100%" height="100%">
@@ -609,7 +865,6 @@ function AvailabilityTab({ summary }: { summary: OperationsMetricsSummary | null
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-sm font-semibold text-slate-900">Downtime Analysis</h3>
-            {summary && <MockDataBadge integration="Downtime categorization source" />}
           </div>
           <div className="flex items-center gap-6">
             <div className="w-40 h-40">
@@ -656,7 +911,6 @@ function AvailabilityTab({ summary }: { summary: OperationsMetricsSummary | null
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
           <h3 className="text-sm font-semibold text-slate-900">Per-Agent Availability</h3>
-          {summary && <MockDataBadge integration="Per-agent availability breakdown" />}
         </div>
         <table className="w-full text-sm">
           <thead>
@@ -693,15 +947,76 @@ function AvailabilityTab({ summary }: { summary: OperationsMetricsSummary | null
           </tbody>
         </table>
       </div>
+        </>
+      )}
     </div>
   );
 }
 
-function IncidentsTab() {
+function IncidentsTab({ summary }: { summary: OperationsMetricsSummary | null }) {
   const totalIncidents = INCIDENT_SEVERITY.reduce((s, i) => s + i.count, 0);
   const avgResolution = Math.round(INCIDENT_SEVERITY.reduce((s, i) => s + i.avgResolutionMinutes * i.count, 0) / totalIncidents);
   const postmortemRate = 85; // Mock
   const repeatRate = 8; // Mock %
+
+  // Live path. `incident_count_30d` is a real count off the operations store and can
+  // legitimately be 0 - the store currently holds no incident rows at all. A measured
+  // zero makes every illustrative block on this tab actively wrong rather than merely
+  // decorative: a 38-incident severity split, a 62-minute average resolution and an
+  // 85% postmortem rate would all contradict the count sitting next to them. So the
+  // live branch claims only what the summary measures and names the rest.
+  if (summary) {
+    const measuredMttr = typeof summary.mttr_minutes === 'number' ? summary.mttr_minutes : null;
+    return (
+      <div className="space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <MeasuredCountTile
+            label="Total Incidents"
+            live={summary !== null}
+            value={summary.incident_count_30d}
+            caption={
+              summary.incident_count_30d === 0
+                ? `none recorded in the last ${summary.measurement_period_days} days`
+                : `last ${summary.measurement_period_days} days`
+            }
+          />
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="flex items-center justify-between">
+              <div className="text-[11px] font-medium text-slate-500 uppercase">Avg Resolution</div>
+              {measuredMttr !== null && <LiveDataBadge live={measuredMttr !== null} source="operations store" />}
+            </div>
+            <div className={`text-3xl font-semibold mt-1 ${measuredMttr === null ? 'text-slate-400' : 'text-blue-600'}`}>
+              {measuredMttr === null ? '—' : `${Math.round(measuredMttr)}m`}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              {measuredMttr === null ? MTTR_UNMEASURED_NOTE : 'mean time to resolve, resolved incidents only'}
+            </div>
+          </div>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="text-[11px] font-medium text-slate-500 uppercase">Repeat Rate</div>
+            <div className="text-3xl font-semibold text-slate-400 mt-1">—</div>
+            <div className="text-xs text-slate-500 mt-1">not measured - incidents carry no root-cause key</div>
+          </div>
+        </div>
+
+        {summary.incident_count_30d === 0 ? (
+          <NoDataPanel
+            icon="inbox-stack"
+            title={`No incident has been recorded in the last ${summary.measurement_period_days} days`}
+            message="The operations store was read successfully and holds no incident rows for this window, so there is no severity split, no resolution-time distribution and no weekly trend to draw. Declaring an incident (Operations -> Incidents) or bridging CloudWatch alarms into incident records would populate this tab."
+            detail="This is a measured zero, not a failed read."
+          />
+        ) : (
+          <NoDataPanel
+            icon="chart-bar"
+            title="No severity or resolution breakdown in this summary"
+            message="The metrics summary reports a total and a mean resolution time only. Severity counts, per-severity resolution times, repeat rate and postmortem completion are not part of it - the per-incident list endpoint carries severity, and nothing records postmortems or root-cause links at all."
+            detail={`${summary.incident_count_30d} incident(s) were counted in the last ${summary.measurement_period_days} days. Operations -> Incidents lists them individually.`}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -802,11 +1117,70 @@ function IncidentsTab() {
   );
 }
 
-function AlertsTab() {
+function AlertsTab({ summary }: { summary: OperationsMetricsSummary | null }) {
   const totalAlerts = ALERT_METRICS.reduce((s, a) => s + a.alertCount, 0);
   const totalIncidents = ALERT_METRICS.reduce((s, a) => s + a.incidentCount, 0);
   const overallNoiseRatio = ((1 - totalIncidents / totalAlerts) * 100).toFixed(1);
   const avgAck = (ALERT_METRICS.reduce((s, a) => s + a.avgAckMinutes * a.alertCount, 0) / totalAlerts).toFixed(1);
+
+  // Live path. One caveat that the field name actively hides: `alert_count_24h` is NOT
+  // a 24-hour count. The backend fills it from get_active_alerts(), which is
+  // describe_alarms(StateValue="ALARM") - the number of CloudWatch alarms in ALARM
+  // state at this instant (govern_operations_service.py:2647, :1185). Labelling it
+  // "Total Alerts - last 30 days" would assert a volume over a window from a snapshot,
+  // so the tile says what the number is instead.
+  //
+  // Everything else on this tab (per-rule volume, false-positive rate, ack latency,
+  // alert-to-incident ratio) needs alarm HISTORY and an acknowledgement clock. AVA
+  // stores acks but never times them, and no alarm state-transition history is read,
+  // so none of it can be computed.
+  if (summary) {
+    return (
+      <div className="space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="flex items-center justify-between">
+              <div className="text-[11px] font-medium text-slate-500 uppercase">Alarms In ALARM State</div>
+              <LiveDataBadge live={summary !== null} source="CloudWatch describe_alarms" />
+            </div>
+            <div
+              className="text-3xl font-semibold text-slate-900 mt-1"
+              title="A point-in-time count of CloudWatch alarms currently in ALARM state. The backend field is named alert_count_24h, but nothing reads alarm history, so it is a snapshot and not a 24-hour volume."
+            >
+              {summary.alert_count_24h}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">right now - a snapshot, not a 24h volume</div>
+          </div>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="text-[11px] font-medium text-slate-500 uppercase">Avg Time To Ack</div>
+            <div className="text-3xl font-semibold text-slate-400 mt-1">—</div>
+            <div className="text-xs text-slate-500 mt-1">not measured - acks are stored without a clock</div>
+          </div>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="text-[11px] font-medium text-slate-500 uppercase">Alert-To-Incident Ratio</div>
+            <div className="text-3xl font-semibold text-slate-400 mt-1">—</div>
+            <div className="text-xs text-slate-500 mt-1">not measured - alarms are not linked to incidents</div>
+          </div>
+        </div>
+
+        {summary.alert_count_24h === 0 ? (
+          <NoDataPanel
+            icon="bell"
+            title="No CloudWatch alarm is in ALARM state"
+            message="The alarm list was read successfully and every alarm is OK or INSUFFICIENT_DATA right now. Alarm volume over time, per-rule noise and false-positive rates need alarm state-transition history, which nothing in this platform reads."
+            detail="This is a measured zero, not a failed read."
+          />
+        ) : (
+          <NoDataPanel
+            icon="chart-bar"
+            title="No alert history, noise or acknowledgement analytics"
+            message="Per-rule volume, false-positive rate and time-to-acknowledge all need alarm state-transition history plus a timestamped acknowledgement, and neither is recorded. Reading CloudWatch alarm history and stamping acks with a time would populate this tab."
+            detail={`${summary.alert_count_24h} alarm(s) are in ALARM state right now. Operations -> Alerts lists them individually.`}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -901,7 +1275,7 @@ function AlertsTab() {
   );
 }
 
-function ChangesTab() {
+function ChangesTab({ summary }: { summary: OperationsMetricsSummary | null }) {
   const totals = CHANGE_METRICS.reduce((acc, c) => ({
     total: acc.total + c.total,
     successful: acc.successful + c.successful,
@@ -912,6 +1286,69 @@ function ChangesTab() {
   const successRate = ((totals.successful / totals.total) * 100).toFixed(1);
   const rollbackRate = ((totals.rolledBack / totals.total) * 100).toFixed(1);
   const avgLeadTime = 4.2; // Mock hours
+
+  // Live path. `change_count_30d` is measured and `cfr_pct` is the only derived rate the
+  // backend will compute - it is null precisely when the count is 0, because the rate
+  // then has no denominator. Success rate is deliberately NOT shown as "100% minus CFR":
+  // CFR counts rolled-back changes only, so pending and rejected changes would silently
+  // be scored as successes. Lead time has no source at all - changes carry no commit
+  // timestamp to measure from.
+  if (summary) {
+    const measuredCfr = typeof summary.cfr_pct === 'number' ? summary.cfr_pct : null;
+    return (
+      <div className="space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <MeasuredCountTile
+            label="Total Changes"
+            live={summary !== null}
+            value={summary.change_count_30d}
+            caption={
+              summary.change_count_30d === 0
+                ? `none recorded in the last ${summary.measurement_period_days} days`
+                : `last ${summary.measurement_period_days} days`
+            }
+          />
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="flex items-center justify-between">
+              <div className="text-[11px] font-medium text-slate-500 uppercase">Change Failure Rate</div>
+              {measuredCfr !== null && <LiveDataBadge live={measuredCfr !== null} source="operations store" />}
+            </div>
+            <div className={`text-3xl font-semibold mt-1 ${
+              measuredCfr === null ? 'text-slate-400'
+                : measuredCfr <= 5 ? 'text-emerald-600'
+                : measuredCfr <= 15 ? 'text-amber-600' : 'text-rose-600'
+            }`}>
+              {measuredCfr === null ? '—' : `${Math.round(measuredCfr * 10) / 10}%`}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              {measuredCfr === null ? CFR_UNMEASURED_NOTE : 'share of changes rolled back'}
+            </div>
+          </div>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="text-[11px] font-medium text-slate-500 uppercase">Lead Time</div>
+            <div className="text-3xl font-semibold text-slate-400 mt-1">—</div>
+            <div className="text-xs text-slate-500 mt-1">not measured - changes carry no commit timestamp</div>
+          </div>
+        </div>
+
+        {summary.change_count_30d === 0 ? (
+          <NoDataPanel
+            icon="inbox-stack"
+            title={`No change has been recorded in the last ${summary.measurement_period_days} days`}
+            message="The operations store was read successfully and holds no change rows for this window. With no changes there is no daily volume, no success rate, no rollback count and no change-to-incident correlation to draw. Raising a change request (Operations -> Changes) or feeding a deployment pipeline into the change feed would populate this tab."
+            detail="This is a measured zero, not a failed read."
+          />
+        ) : (
+          <NoDataPanel
+            icon="chart-bar"
+            title="No daily volume or change-type breakdown in this summary"
+            message="The metrics summary reports a total and a failure rate only. Daily volume, per-type distribution and change-to-incident correlation are not part of it, and nothing links a change to the incident that followed it."
+            detail={`${summary.change_count_30d} change(s) were counted in the last ${summary.measurement_period_days} days. Operations -> Changes lists them individually.`}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -1031,7 +1468,108 @@ function ChangesTab() {
   );
 }
 
-function OnCallTab() {
+/**
+ * On-call tab.
+ *
+ * The live source here is `/operations/oncall/current`, which is NOT a metrics source:
+ * it reports who is on call now plus `shifts_defined`, the number of shift rows in the
+ * store. Nothing counts pages, times a response, or flags an after-hours page, so every
+ * KPI this tab used to show is unmeasurable, not merely unwired.
+ *
+ * `shifts_defined` is the field that decides the colour, and it is the whole reason this
+ * tab reads a second endpoint rather than guessing from `primary == null`:
+ *   0     -> no rotation was ever configured. NEUTRAL. Not a coverage gap.
+ *   > 0   -> rotations exist and none covers this hour. A REAL gap: amber is correct.
+ *   null  -> the source cannot count shifts. Unknown, so neutral. Never treated as 0.
+ */
+function OnCallTab({ onCall, live }: { onCall: OnCallResponse | null; live: boolean }) {
+  if (live && onCall) {
+    const shiftsDefined = typeof onCall.shifts_defined === 'number' ? onCall.shifts_defined : null;
+    const covered = Boolean(onCall.primary);
+    // Amber ONLY for the real gap: rotations are defined and none covers right now.
+    const realGap = !covered && shiftsDefined !== null && shiftsDefined > 0;
+
+    return (
+      <div className="space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="flex items-center justify-between">
+              <div className="text-[11px] font-medium text-slate-500 uppercase">On Call Now</div>
+              <LiveDataBadge live={live} source={onCall.source} detail={onCall.note ?? undefined} />
+            </div>
+            <div className={`text-2xl font-semibold mt-1 ${covered ? 'text-slate-900' : realGap ? 'text-amber-600' : 'text-slate-400'}`}>
+              {onCall.primary ? onCall.primary.name : realGap ? 'Nobody' : '—'}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              {covered
+                ? (onCall.schedule_name ? `primary - ${onCall.schedule_name}` : 'primary')
+                : realGap
+                  ? 'no shift covers this hour'
+                  : 'no rotation configured'}
+            </div>
+          </div>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="text-[11px] font-medium text-slate-500 uppercase">Shifts Defined</div>
+            <div className="text-3xl font-semibold text-slate-900 mt-1">{shiftsDefined ?? '—'}</div>
+            <div className="text-xs text-slate-500 mt-1">
+              {shiftsDefined === null
+                ? 'the source cannot report a shift count'
+                : shiftsDefined === 0
+                  ? 'no rotation has ever been configured'
+                  : 'shift rows in the rotation store'}
+            </div>
+          </div>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="text-[11px] font-medium text-slate-500 uppercase">Pages Per Shift</div>
+            <div className="text-3xl font-semibold text-slate-400 mt-1">—</div>
+            <div className="text-xs text-slate-500 mt-1">not measured - nothing counts pages</div>
+          </div>
+        </div>
+
+        {shiftsDefined === 0 ? (
+          <NoDataPanel
+            icon="users"
+            title="No on-call rotation is configured"
+            message="The rotation store was read successfully and holds no shifts, so there is no roster to report against and no shift to attribute a page to. Defining a rotation (Operations -> On-Call) or connecting a PagerDuty / Opsgenie schedule would populate this tab."
+            detail="This is a measured zero, not a failed read. It is not a coverage gap either - nobody is expected to be on call."
+          />
+        ) : realGap ? (
+          <div className="bg-amber-50 border border-amber-200 rounded-xl p-4">
+            <div className="flex items-start gap-3">
+              <Icon name="exclamation-triangle" className="w-5 h-5 text-amber-500 mt-0.5" />
+              <div>
+                <div className="text-sm font-semibold text-amber-800">Coverage gap right now</div>
+                <div className="text-xs text-amber-700 mt-1">
+                  {shiftsDefined} shift(s) are defined and none of them covers the current hour, so a page raised now would reach nobody.
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : !covered ? (
+          /* shiftsDefined is null and nobody is on call. This is the one case that must
+             NOT be coloured: without a shift count there is no way to tell an
+             unconfigured rotation from a real coverage gap, so it is stated as unknown. */
+          <NoDataPanel
+            icon="information-circle"
+            title="Coverage cannot be determined"
+            message="Nobody is on call right now, but the source did not report how many shifts are defined - so this is either a rotation that was never configured or a real gap in an existing one, and there is no way to tell which from here."
+            detail="Not coloured as an alarm for that reason."
+          />
+        ) : null}
+
+        <NoDataPanel
+          icon="chart-bar"
+          title="No on-call load or response metrics"
+          message="Pages per shift, time to respond, escalation rate and after-hours share all need a paging record per shift. Nothing in this platform pages anyone or records a response, so none of these can be computed from the rotation alone. A PagerDuty / Opsgenie incident-and-notification feed would populate them."
+        />
+      </div>
+    );
+  }
+
+  return <OnCallIllustrative />;
+}
+
+function OnCallIllustrative() {
   const totals = ONCALL_SHIFTS.reduce((acc, s) => ({
     pages: acc.pages + s.pagesReceived,
     escalations: acc.escalations + s.escalations,
@@ -1162,42 +1700,92 @@ function SLATab({ summary }: { summary: OperationsMetricsSummary | null }) {
   const avgBurnRate = (SLA_METRICS.reduce((s, m) => s + m.errorBudgetBurnRate, 0) / SLA_METRICS.length).toFixed(1);
   const budgetExhausted = SLA_METRICS.filter(s => s.errorBudgetRemaining === 0).length;
 
+  // Live path. The summary carries exactly one SLA number - fleet compliance - and it is
+  // null when no SLA target is defined, which is the current state. Breaches, error
+  // budget and burn rate are all DERIVED FROM A TARGET, so with no target they are not
+  // "unwired", they are undefined: there was nothing to breach. Rendering the
+  // illustrative 7 breaches in alarm rose beside a "no SLAs defined" tile stated an
+  // outright contradiction, which a Demo badge does not repair.
+  if (summary) {
+    const compliance = summary.sla_compliance_pct;
+    const noTargets = compliance === null;
+    return (
+      <div className="space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          <div className={`bg-white/80 backdrop-blur-sm rounded-xl border shadow-sm p-4 ${
+            noTargets ? 'border-slate-200/60' : compliance >= 99 ? 'border-emerald-200' : 'border-amber-200'
+          }`}>
+            <div className="flex items-center justify-between">
+              <div className="text-[11px] font-medium text-slate-500 uppercase">SLA Compliance</div>
+              {!noTargets && <LiveDataBadge live={!noTargets} source="operations store" />}
+            </div>
+            <div className={`text-3xl font-semibold mt-1 ${
+              noTargets ? 'text-slate-400' : compliance >= 99 ? 'text-emerald-600' : 'text-amber-600'
+            }`}>
+              {overallCompliance ?? '—'}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              {noTargets ? 'no SLAs defined - nothing to measure' : 'fleet SLA compliance'}
+            </div>
+          </div>
+          {/* All three are functions of an SLA target. With no target they have no
+              value at all, so they are slate em dashes and not a rose 7 / amber 1.3x. */}
+          {[
+            { label: 'Total Breaches', why: noTargets ? 'no SLA target to breach' : 'not measured - breaches are not counted per target' },
+            { label: 'Avg Burn Rate', why: noTargets ? 'no error budget without a target' : 'not measured - no error-budget accounting' },
+            { label: 'Budget Exhausted', why: noTargets ? 'no error budget without a target' : 'not measured - no error-budget accounting' },
+          ].map(tile => (
+            <div key={tile.label} className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+              <div className="text-[11px] font-medium text-slate-500 uppercase">{tile.label}</div>
+              <div className="text-3xl font-semibold text-slate-400 mt-1">—</div>
+              <div className="text-xs text-slate-500 mt-1">{tile.why}</div>
+            </div>
+          ))}
+        </div>
+
+        {noTargets ? (
+          <NoDataPanel
+            icon="scale"
+            title="No SLA target is defined"
+            message="The SLA store was read successfully and holds no targets, so there is no compliance percentage, no breach count, no error budget and no per-agent attainment to report. Defining an SLA target per agent (Operations -> SLA) would populate this tab."
+            detail="This is a measured zero, not a failed read. It is also why SLA Compliance reads as no data rather than 0% or 100%."
+          />
+        ) : (
+          <NoDataPanel
+            icon="chart-line"
+            title="No SLA history or per-agent attainment"
+            message="The summary reports one fleet-wide compliance figure. Compliance over time, breach counts and error-budget burn per agent need a sampled attainment history per target, and nothing records one."
+          />
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* Summary Cards */}
+      {/* Illustrative branch only - reached when the metrics summary is not live, in
+          which case the page-level badge above already reads Demo for the whole tab. */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        <div className={`bg-white/80 backdrop-blur-sm rounded-xl border shadow-sm p-4 ${overallCompliance ? 'border-emerald-200' : 'border-slate-200/60'}`}>
+        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-emerald-200 shadow-sm p-4">
           <div className="text-[11px] font-medium text-slate-500 uppercase">SLA Compliance</div>
-          <div className={`text-3xl font-semibold mt-1 ${overallCompliance ? 'text-emerald-600' : 'text-slate-400'}`}>
-            {overallCompliance ?? '—'}
-          </div>
+          <div className="text-3xl font-semibold mt-1 text-emerald-600">{overallCompliance ?? '—'}</div>
           <div className="text-xs text-slate-500 mt-1">
-            {summary
-              ? (overallCompliance ? 'fleet SLA compliance' : 'no SLAs defined - nothing to measure')
-              : `${SLA_METRICS.filter(s => s.actual >= s.target).length}/${SLA_METRICS.length} agents`}
+            {`${SLA_METRICS.filter(s => s.actual >= s.target).length}/${SLA_METRICS.length} agents`}
           </div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-rose-200 shadow-sm p-4">
-          <div className="flex items-center justify-between">
-            <div className="text-[11px] font-medium text-slate-500 uppercase">Total Breaches</div>
-            {summary && <MockDataBadge integration="Per-agent breach source" />}
-          </div>
+          <div className="text-[11px] font-medium text-slate-500 uppercase">Total Breaches</div>
           <div className="text-3xl font-semibold text-rose-600 mt-1">{totalBreaches}</div>
           <div className="text-xs text-slate-500 mt-1">Last 30 days</div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-amber-200 shadow-sm p-4">
-          <div className="flex items-center justify-between">
-            <div className="text-[11px] font-medium text-slate-500 uppercase">Avg Burn Rate</div>
-            {summary && <MockDataBadge integration="Error budget source" />}
-          </div>
+          <div className="text-[11px] font-medium text-slate-500 uppercase">Avg Burn Rate</div>
           <div className="text-3xl font-semibold text-amber-600 mt-1">{avgBurnRate}x</div>
           <div className="text-xs text-slate-500 mt-1">Error budget consumption</div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
-          <div className="flex items-center justify-between">
-            <div className="text-[11px] font-medium text-slate-500 uppercase">Budget Exhausted</div>
-            {summary && <MockDataBadge integration="Error budget source" />}
-          </div>
+          <div className="text-[11px] font-medium text-slate-500 uppercase">Budget Exhausted</div>
           <div className="text-3xl font-semibold text-slate-900 mt-1">{budgetExhausted}</div>
           <div className="text-xs text-slate-500 mt-1">Agents at risk</div>
         </div>
@@ -1207,7 +1795,6 @@ function SLATab({ summary }: { summary: OperationsMetricsSummary | null }) {
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-semibold text-slate-900">SLA Compliance Trend</h3>
-          {summary && <MockDataBadge integration="SLA compliance history" />}
         </div>
         <div className="h-56">
           <ResponsiveContainer width="100%" height="100%">
@@ -1229,7 +1816,6 @@ function SLATab({ summary }: { summary: OperationsMetricsSummary | null }) {
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
           <h3 className="text-sm font-semibold text-slate-900">Per-Agent SLA Performance</h3>
-          {summary && <MockDataBadge integration="Per-agent SLA breakdown" />}
         </div>
         <table className="w-full text-sm">
           <thead>
@@ -1296,13 +1882,59 @@ function SLATab({ summary }: { summary: OperationsMetricsSummary | null }) {
 }
 
 function TrendsTab({ timeRange, trends, isTrendsLive }: { timeRange: TimeRange; trends: MetricsTrend[] | null; isTrendsLive: boolean }) {
-  // Live metric-trend series when the trends API reports live data — one chart per
-  // returned series, driven entirely by the backend points (no fabricated data).
-  if (isTrendsLive && trends && trends.length > 0) {
+  // `trends.length > 0` was the wrong gate. /operations/metrics/trends ALWAYS returns two
+  // series - incident_count and mttr - built by bucketing the incident list
+  // (govern_operations_service.py:2714, :2736). With no incidents both series come back
+  // with `points: []`, so the old check passed and rendered two Recharts panels containing
+  // nothing but an axis-less grid: a blank chart that reads as a rendering bug rather than
+  // as "the window is empty". Gate on POINTS, not on series, and say so in words.
+  const plottable = isTrendsLive && trends ? trends.filter(s => s.points.length > 0) : [];
+  const emptySeriesNames = isTrendsLive && trends
+    ? trends.filter(s => s.points.length === 0).map(s => s.metric_name.replace(/_/g, ' '))
+    : [];
+
+  if (isTrendsLive && trends && plottable.length === 0) {
     return (
       <div className="space-y-6">
+        {/* The measured-empty state. Every series answered and every one is empty. */}
+        <NoDataPanel
+          icon="chart-line"
+          title={`No datapoint in the last ${timeRange === '7d' ? 7 : timeRange === '90d' || timeRange === '1y' ? 90 : 30} days`}
+          message={
+            trends.length === 0
+              ? 'The trends API answered and returned no series at all. Every series it can build is bucketed from the incident feed, so recording an incident is what populates this tab; there is no separate trend store to connect.'
+              : `The trends API answered and returned ${trends.length} series - ${trends.map(s => s.metric_name.replace(/_/g, ' ')).join(' and ')} - each with zero points. They are bucketed from the incident feed, so recording an incident is what populates them; there is no separate trend store to connect.`
+          }
+          detail="This is a measured-empty window, not a failed read. Nothing is plotted because a chart of zero points would be a blank grid."
+        />
+        {timeRange === '1y' && (
+          <NoDataPanel
+            icon="information-circle"
+            title="1y is served as 90 days"
+            message="The trends endpoint clamps its window to 7-90 days, so the 1y button reads the same 90-day window as 90d. No year of history exists to request."
+          />
+        )}
+      </div>
+    );
+  }
+
+  // Live metric-trend series when the trends API reports live data — one chart per
+  // series that actually has points, driven entirely by the backend (no fabricated data).
+  if (isTrendsLive && plottable.length > 0) {
+    return (
+      <div className="space-y-6">
+        {emptySeriesNames.length > 0 && (
+          <div className="text-xs text-slate-500">
+            Not plotted: {emptySeriesNames.join(', ')} - the series returned zero points in this window.
+          </div>
+        )}
+        {timeRange === '1y' && (
+          <div className="text-xs text-slate-500">
+            Showing 90 days: the trends endpoint clamps its window to 7-90 days, so 1y has no wider history to read.
+          </div>
+        )}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {trends.map(series => {
+          {plottable.map(series => {
             const data = series.points.map(p => ({
               t: p.label || new Date(p.timestamp).toISOString().slice(5, 10),
               value: p.value,
@@ -1432,22 +2064,31 @@ export default function OpsMetrics() {
   const [timeRange, setTimeRange] = useState<TimeRange>('30d');
   const [activeTab, setActiveTab] = useState<TabId>('dora');
 
-  // Live data hooks — real operations metrics summary + historical trends APIs.
+  // Live data hooks. Three independent sources, deliberately NOT collapsed into one
+  // boolean: the metrics summary, the historical trend series, and the on-call rotation.
+  // The trends endpoint clamps its window to 7-90 days, so '1y' reads the 90-day window
+  // and TrendsTab says so rather than silently relabelling it.
   const trendsPeriod = timeRange === '1y' ? '90d' : timeRange;
-  const { data: metricsData, loading: metricsLoading, live: isMetricsLive } = useOpsMetrics();
-  const { data: trendsData, loading: trendsLoading, live: isTrendsLive } = useOpsTrends(trendsPeriod);
+  const { data: metricsData, loading: metricsLoading, live: isMetricsLive, error: metricsError } = useOpsMetrics();
+  const { data: trendsData, loading: trendsLoading, live: isTrendsLive, error: trendsError } = useOpsTrends(trendsPeriod);
+  const { data: onCallData, loading: onCallLoading, live: isOnCallLive, error: onCallError } = useOnCall();
 
-  // The metrics summary is the primary live source that drives the headline
-  // DORA / availability / SLA cards. Sub-metrics the backend does not provide stay
-  // mock and are badged per-block so nothing fabricated sits under a Live pill.
+  // The metrics summary drives every headline KPI. It is only consulted when the payload
+  // said live: with no summary each tab falls back to its illustrative branch, which the
+  // page badge below marks Demo.
   const summary = isMetricsLive ? (metricsData?.summary ?? null) : null;
-  const isLive = isMetricsLive;
-  const isLoading = metricsLoading || trendsLoading;
+  const isLoading = metricsLoading || trendsLoading || onCallLoading;
 
-  // Tabs whose detailed breakdowns have no live source stay illustrative; when the
-  // summary is live we badge them so mock detail never sits under a green Live pill.
-  const mockTabNote = (label: string) =>
-    isLive ? <MockDataBadge integration={`${label} not provided by the live metrics API`} /> : null;
+  // The page badge COUNTS its sources rather than ORing them. ORing would have let one
+  // live source paint a green pill over two dead ones; ANDing would have hidden a live
+  // summary behind an unconfigured rotation. Each row states its own state, and the
+  // header pill states how many of the three actually answered live.
+  const sources = [
+    { label: 'metrics summary', live: isMetricsLive, error: metricsError, note: metricsData?.note ?? null, source: metricsData?.source ?? null },
+    { label: 'metric trends', live: isTrendsLive, error: trendsError, note: trendsData?.note ?? null, source: trendsData?.source ?? null },
+    { label: 'on-call rotation', live: isOnCallLive, error: onCallError, note: onCallData?.note ?? null, source: onCallData?.source ?? null },
+  ];
+  const liveCount = sources.filter(s => s.live).length;
 
   const tabs: { id: TabId; label: string }[] = [
     { id: 'dora', label: 'DORA Metrics' },
@@ -1464,10 +2105,10 @@ export default function OpsMetrics() {
     switch (activeTab) {
       case 'dora': return <DORATab summary={summary} />;
       case 'availability': return <AvailabilityTab summary={summary} />;
-      case 'incidents': return <div className="space-y-4">{mockTabNote('Incident breakdown')}<IncidentsTab /></div>;
-      case 'alerts': return <div className="space-y-4">{mockTabNote('Alert analytics')}<AlertsTab /></div>;
-      case 'changes': return <div className="space-y-4">{mockTabNote('Change analytics')}<ChangesTab /></div>;
-      case 'oncall': return <div className="space-y-4">{mockTabNote('On-call analytics')}<OnCallTab /></div>;
+      case 'incidents': return <IncidentsTab summary={summary} />;
+      case 'alerts': return <AlertsTab summary={summary} />;
+      case 'changes': return <ChangesTab summary={summary} />;
+      case 'oncall': return <OnCallTab onCall={onCallData} live={isOnCallLive} />;
       case 'sla': return <SLATab summary={summary} />;
       case 'trends': return <TrendsTab timeRange={timeRange} trends={trendsData?.trends ?? null} isTrendsLive={isTrendsLive} />;
       default: return <DORATab summary={summary} />;
@@ -1477,38 +2118,65 @@ export default function OpsMetrics() {
   return (
     <div className="space-y-6">
       {/* Data Source Badge and Time Range Controls */}
-      <div className="flex items-center justify-between">
-        <div>
-          {isLive ? <LiveDataBadge source="Operations metrics API" /> : <MockDataBadge integration="CloudWatch, PagerDuty, ServiceNow integration" />}
+      <div className="flex items-start justify-between gap-4">
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-2 flex-wrap">
+            {liveCount > 0 && (
+              <LiveDataBadge
+                live={liveCount > 0}
+                source={`${liveCount} of ${sources.length} sources`}
+                detail={sources.filter(s => s.live).map(s => `${s.label} (${s.source ?? 'live'})`).join(' · ')}
+              />
+            )}
+            {liveCount < sources.length && (
+              <MockDataBadge
+                integration={sources.filter(s => !s.live).map(s => s.label).join(', ')}
+              />
+            )}
+          </div>
+          {/* Per-source provenance. Spelled out because the counted pill above cannot say
+              WHICH source is missing, and "Demo" on its own has been read as "the whole
+              page is fake" when in fact one of three reads was degraded. */}
+          <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[10px] text-slate-400">
+            {sources.map(s => (
+              <span key={s.label}>
+                {s.label}:{' '}
+                <span className={s.live ? 'text-emerald-600' : s.error ? 'text-rose-500' : 'text-slate-500'}>
+                  {s.live ? `live${s.source ? ` (${s.source})` : ''}` : s.error ? 'read failed' : 'not live'}
+                </span>
+                {s.note ? ` - ${s.note}` : ''}
+              </span>
+            ))}
+          </div>
         </div>
-        <div className="flex gap-2">
-          {(['7d', '30d', '90d', '1y'] as const).map(range => (
-            <button
-              key={range}
-              onClick={() => setTimeRange(range)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
-                timeRange === range
-                  ? 'bg-slate-900 text-white'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:border-slate-300'
-              }`}
-            >
-              {range}
-            </button>
-          ))}
+        <div className="shrink-0 text-right">
+          <div className="flex gap-2">
+            {(['7d', '30d', '90d', '1y'] as const).map(range => (
+              <button
+                key={range}
+                onClick={() => setTimeRange(range)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
+                  timeRange === range
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-white text-slate-600 border border-slate-200 hover:border-slate-300'
+                }`}
+              >
+                {range}
+              </button>
+            ))}
+          </div>
+          {/* The range only reaches the trends endpoint. Every KPI on the other tabs comes
+              from /metrics/summary, which has a fixed server-side window and ignores this
+              control - so the buttons used to look as though they re-scoped the whole page. */}
+          <div className="text-[10px] text-slate-400 mt-1">
+            Trends tab only{summary ? ` · KPIs are fixed at ${summary.measurement_period_days} days` : ''}
+          </div>
         </div>
       </div>
 
-      {/* Loading State */}
-      {isLoading && (
-        <div className="flex items-center justify-center py-8">
-          <Icon name="spinner" className="w-6 h-6 text-indigo-600 animate-spin" />
-          <span className="ml-2 text-sm text-slate-600">Loading metrics data...</span>
-        </div>
-      )}
-
-      {!isLoading && (
-      <>
-      {/* Tab Navigation */}
+      {/* Tab Navigation. Rendered whether or not the reads have landed: gating it on
+          `isLoading` blanked the whole page on every refetch, and on a failed read left
+          nothing but a stale spinner frame. */}
       <div className="flex flex-wrap gap-2 mb-6">
         {tabs.map(tab => (
           <button
@@ -1525,9 +2193,35 @@ export default function OpsMetrics() {
         ))}
       </div>
 
-      {/* Tab Content */}
-      {renderTabContent()}
-      </>
+      {isLoading ? (
+        <div className="flex items-center justify-center py-8">
+          <Icon name="spinner" className="w-6 h-6 text-indigo-600 animate-spin" />
+          <span className="ml-2 text-sm text-slate-600">Loading metrics data...</span>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {/* A failed read is stated, not silently downgraded to "Demo". Without this,
+              an unreachable backend and a genuinely unmeasured fleet looked identical. */}
+          {sources.some(s => s.error) && (
+            <div className="bg-rose-50 border border-rose-200 rounded-xl p-4">
+              <div className="flex items-start gap-3">
+                <Icon name="exclamation-triangle" className="w-5 h-5 text-rose-500 mt-0.5 shrink-0" />
+                <div>
+                  <div className="text-sm font-semibold text-rose-800">A data source could not be read</div>
+                  <ul className="text-xs text-rose-700 mt-1 space-y-0.5">
+                    {sources.filter(s => s.error).map(s => (
+                      <li key={s.label}>{s.label}: {s.error}</li>
+                    ))}
+                  </ul>
+                  <div className="text-[11px] text-rose-600 mt-1.5">
+                    Anything below that depends on a failed source falls back to illustrative content, badged Demo.
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+          {renderTabContent()}
+        </div>
       )}
     </div>
   );

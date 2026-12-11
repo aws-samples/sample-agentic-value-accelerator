@@ -164,6 +164,32 @@ export function buildUseCaseReport(uc: UseCase): ReportDefinition {
         { label: 'Business Owner', value: uc.business_owner || '—' },
         { label: 'Technical Owner', value: uc.technical_owner || '—' },
         { label: 'Target Go-Live', value: uc.target_go_live || '—' },
+        // The four governance declarations the approval gates read. Rendered as
+        // 'Not declared' rather than as the '—' every field above uses, and the
+        // difference is not cosmetic: '—' reads as "empty", which for a declaration is
+        // indistinguishable from "assessed, and the answer is nothing". This report is
+        // read by an approver, so the two states have to be legible as two states.
+        //
+        // `['none-apply']` therefore prints as the term itself, NOT as 'Not declared'.
+        { label: 'Selected Model', value: uc.selected_model_id || 'Not declared' },
+        {
+          label: 'Deployment Regions',
+          value: uc.deployment_regions?.length
+            ? uc.deployment_regions.join(', ')
+            : 'Not declared',
+        },
+        {
+          label: 'Data Classifications',
+          value: uc.data_classifications?.length
+            ? uc.data_classifications.join(', ')
+            : 'Not declared',
+        },
+        {
+          label: 'Regulatory Frameworks',
+          value: uc.regulatory_frameworks?.length
+            ? uc.regulatory_frameworks.join(', ')
+            : 'Not declared',
+        },
       ],
     },
     blocks,

@@ -30,6 +30,9 @@ import boto3
 import requests
 from botocore.exceptions import ClientError
 
+from core.use_case_scope import normalize_foundry_slug
+from core import aws_clients
+
 logger = logging.getLogger(__name__)
 
 # Supported aggregation time periods
@@ -37,6 +40,14 @@ AGGREGATION_PERIODS = ("hourly", "daily", "weekly", "monthly")
 
 # Decimal precision for cost calculations (6 decimal places)
 COST_PRECISION = Decimal("0.000001")
+
+#: Written into `use_case` when a LiteLLM virtual key carried no `use_case` metadata.
+#: It is a PLACEHOLDER, not a Foundry slug, and it is exported rather than inlined
+#: because the read side has to recognise it: it happens to be a well-formed slug, so
+#: a use case registered with `foundry_slug="unknown"` would otherwise collect every
+#: unattributable dollar in the account. Readers must treat it as "no slug", never
+#: resolve it.
+UNATTRIBUTED_USE_CASE = "unknown"
 
 
 @dataclass
@@ -418,7 +429,7 @@ class SpendAggregator:
         """
         # Extract metadata from the virtual key
         metadata = entry.get("metadata") or {}
-        use_case = metadata.get("use_case", "unknown")
+        use_case = metadata.get("use_case", UNATTRIBUTED_USE_CASE)
         team = metadata.get("team", "unknown")
 
         # Parse timestamp
@@ -540,6 +551,7 @@ class FinOpsDataStoreWriter:
         region: str = "us-east-1",
         dynamodb_resource: Optional[Any] = None,
         cloudwatch_client: Optional[Any] = None,
+        scope_resolver: Optional[Any] = None,
     ):
         """Initialize the FinOps data store writer.
 
@@ -548,21 +560,25 @@ class FinOpsDataStoreWriter:
             region: AWS region for DynamoDB.
             dynamodb_resource: Optional boto3 DynamoDB resource (for testing).
             cloudwatch_client: Optional boto3 CloudWatch client (for testing).
+            scope_resolver: Optional UseCaseScopeResolver. Defaults to the process
+                singleton, resolved lazily on first write so a deployment with no
+                prioritization table still writes spend.
         """
         self._table_name = table_name
         self._region = region
+        self._scope_resolver = scope_resolver
 
         if dynamodb_resource is not None:
             self._dynamodb = dynamodb_resource
         else:
-            self._dynamodb = boto3.resource("dynamodb", region_name=region)
+            self._dynamodb = aws_clients.resource("dynamodb", region)
 
         self._table = self._dynamodb.Table(table_name)
 
         if cloudwatch_client is not None:
             self._cloudwatch = cloudwatch_client
         else:
-            self._cloudwatch = boto3.client("cloudwatch", region_name=region)
+            self._cloudwatch = aws_clients.client("cloudwatch", region)
 
         # Track last sync timestamp for incremental pulls
         self._last_sync_timestamp: Optional[datetime] = None
@@ -603,11 +619,16 @@ class FinOpsDataStoreWriter:
         records_written = 0
         failed_records: List[AggregatedSpendRecord] = []
 
+        # Resolve every distinct Foundry slug in this run to its registered use case
+        # ONCE, before any write, and pass the map down. Resolving per item would issue
+        # one mapping read per row; resolving here is one read for the whole run.
+        scope_by_slug = self._resolve_scope(aggregated.records)
+
         # Process records in batches
         batches = self._batch_records(aggregated.records)
 
         for batch in batches:
-            written, failures = self._write_batch_with_retry(batch)
+            written, failures = self._write_batch_with_retry(batch, scope_by_slug)
             records_written += written
             failed_records.extend(failures)
 
@@ -656,8 +677,67 @@ class FinOpsDataStoreWriter:
             batches.append(records[i : i + DYNAMODB_BATCH_SIZE])
         return batches
 
+    def _resolve_scope(
+        self, records: List[AggregatedSpendRecord]
+    ) -> Dict[str, str]:
+        """Map each distinct Foundry slug in this run to its registered `uc-` anchor.
+
+        Returns ONLY the slugs that resolved to exactly one registered use case. Every
+        other outcome is deliberately absent from the dict, because absence is what the
+        writer turns into an OMITTED attribute:
+
+          - no registered use case claims the slug  -> absent (measured absence)
+          - two or more claim it                    -> absent (refusing to guess)
+          - the mapping could not be read           -> absent (attribution unknown)
+          - the slug is the `unknown` placeholder    -> absent (there is no slug)
+
+        Writing a sentinel for any of those would fabricate a join, and writing `None`
+        or `""` would make DynamoDB reject the whole PutItem once a GSI is keyed on the
+        attribute - turning an unrelated spend sync into a hard failure.
+
+        A resolver failure never blocks a spend write. Spend dollars are the record of
+        record here; attribution is an enrichment, and a run that writes the dollars
+        with no scope is recoverable (the next run re-puts the same idempotent items),
+        whereas a run that writes nothing loses the window.
+        """
+        slugs = {
+            r.use_case for r in records
+            if (r.use_case or "").strip().lower() != UNATTRIBUTED_USE_CASE
+        }
+        if not slugs:
+            return {}
+        try:
+            if self._scope_resolver is None:
+                from services.use_case_scope_resolver import get_scope_resolver
+                self._scope_resolver = get_scope_resolver()
+            resolutions = self._scope_resolver.resolve_slugs(slugs)
+        except Exception as e:
+            # Broad on purpose: this is enrichment on a scheduled sync, and no resolver
+            # fault (import, credentials, region) may cost us the spend window.
+            logger.warning(
+                "Use-case scope resolution unavailable for this spend run; writing %d "
+                "record(s) with no scope attribution: %s",
+                len(records), e,
+            )
+            return {}
+
+        mapped = {
+            slug: res.use_case_id
+            for slug, res in resolutions.items()
+            if res.use_case_id
+        }
+        unresolved = sorted(slug for slug in resolutions if slug and slug not in mapped)
+        if unresolved:
+            logger.info(
+                "Spend scope: %d of %d slug(s) attributed to a registered use case; "
+                "unattributed slug(s): %s",
+                len(mapped), len(resolutions), ", ".join(unresolved),
+            )
+        return mapped
+
     def _write_batch_with_retry(
-        self, batch: List[AggregatedSpendRecord]
+        self, batch: List[AggregatedSpendRecord],
+        scope_by_slug: Optional[Dict[str, str]] = None,
     ) -> tuple:
         """Write a batch of records with retry and exponential backoff.
 
@@ -666,6 +746,9 @@ class FinOpsDataStoreWriter:
 
         Args:
             batch: A batch of records to write.
+            scope_by_slug: Foundry slug -> registered `uc-` id, for the slugs that
+                resolved to exactly one use case. Slugs absent from it get no scope
+                attribute at all.
 
         Returns:
             Tuple of (records_written_count, list_of_failed_records).
@@ -688,7 +771,7 @@ class FinOpsDataStoreWriter:
                 return (len(batch) - len(remaining_records), remaining_records)
 
             try:
-                failed_in_batch = self._write_batch(remaining_records)
+                failed_in_batch = self._write_batch(remaining_records, scope_by_slug)
                 if not failed_in_batch:
                     # All succeeded
                     return (len(batch), [])
@@ -742,19 +825,21 @@ class FinOpsDataStoreWriter:
         return (len(batch), [])
 
     def _write_batch(
-        self, records: List[AggregatedSpendRecord]
+        self, records: List[AggregatedSpendRecord],
+        scope_by_slug: Optional[Dict[str, str]] = None,
     ) -> List[AggregatedSpendRecord]:
         """Write a batch of records to DynamoDB using batch_write_item.
 
         Args:
             records: Records to write (max 25).
+            scope_by_slug: Foundry slug -> registered `uc-` id, for resolved slugs only.
 
         Returns:
             List of records that failed to write (unprocessed items).
         """
         request_items = []
         for record in records:
-            item = self._to_dynamo_item(record)
+            item = self._to_dynamo_item(record, scope_by_slug)
             request_items.append({"PutRequest": {"Item": item}})
 
         response = self._table.meta.client.batch_write_item(
@@ -785,7 +870,10 @@ class FinOpsDataStoreWriter:
 
         return failed_records
 
-    def _to_dynamo_item(self, record: AggregatedSpendRecord) -> Dict[str, Any]:
+    def _to_dynamo_item(
+        self, record: AggregatedSpendRecord,
+        scope_by_slug: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         """Map an AggregatedSpendRecord to the AVA FinOps DynamoDB schema.
 
         Uses the deduplication key pattern:
@@ -796,13 +884,22 @@ class FinOpsDataStoreWriter:
         identical item — achieving idempotent writes via natural DynamoDB
         put_item behavior.
 
+        `use_case_id` holds the Foundry SLUG (concept C) and keeps that meaning - the
+        keys, `litellm.py`'s `use_case_id = :use_case` filter and `govern_cost_service`
+        all depend on it. `scope_use_case_id` is the separate registered-use-case anchor
+        (`uc-<10hex>`), and it is ADDED ONLY when the slug resolved to exactly one use
+        case. It is never written as `None` or `""`: the moment a GSI is keyed on it, a
+        null or empty value makes DynamoDB reject the entire PutItem, so omission is the
+        only shape that is correct both before and after the index exists.
+
         Args:
             record: The aggregated spend record to map.
+            scope_by_slug: Foundry slug -> registered `uc-` id, for resolved slugs only.
 
         Returns:
             A DynamoDB item dict conforming to the FinOps schema.
         """
-        return {
+        item: Dict[str, Any] = {
             "pk": f"SPEND#{record.use_case}#{record.date}",
             "sk": f"MODEL#{record.model}",
             "use_case_id": record.use_case,
@@ -817,6 +914,13 @@ class FinOpsDataStoreWriter:
             "avg_latency_ms": Decimal(str(record.avg_latency_ms)),
             "last_updated": record.last_updated,
         }
+        # Normalized, because `scope_by_slug` is keyed by the normalized slug the
+        # resolver returns, while `record.use_case` is whatever LiteLLM's metadata held.
+        slug = normalize_foundry_slug(record.use_case)
+        anchor = (scope_by_slug or {}).get(slug or "")
+        if anchor:
+            item["scope_use_case_id"] = anchor
+        return item
 
     def _emit_sync_metrics(self, records_written: int, records_failed: int) -> None:
         """Emit CloudWatch metrics for the sync cycle.

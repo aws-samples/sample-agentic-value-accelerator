@@ -26,6 +26,7 @@ import boto3
 
 from core import safe_fetch
 from core.safe_fetch import SafeFetchError
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +37,8 @@ class LLMGatewayProvisioningService:
     def __init__(self, region: str, deployments_table_name: str):
         self.region = region
         self.deployments_table_name = deployments_table_name
-        self._sm = boto3.client("secretsmanager", region_name=region)
-        self._ddb = boto3.resource("dynamodb", region_name=region).Table(deployments_table_name)
+        self._sm = aws_clients.client("secretsmanager", region)
+        self._ddb = aws_clients.resource("dynamodb", region).Table(deployments_table_name)
         self._cached_gateway: Optional[Dict[str, str]] = None
 
     # ------------------------------------------------------------------

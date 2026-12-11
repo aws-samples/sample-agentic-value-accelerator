@@ -8,7 +8,7 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from core.rbac import require_role, Role
+from core.rbac import audit_actor, require_role, Role
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -20,11 +20,11 @@ from models.service_approval import (
     ServiceApprovalRunCreate,
 )
 from services.service_approval_service import ServiceApprovalService
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/service-approval", tags=["service-approval"])
 
-_svc: Optional[ServiceApprovalService] = None
 _SAR_SLUGS_PATH = Path(__file__).resolve().parents[2] / "data" / "sar-slugs.json"
 
 
@@ -46,24 +46,36 @@ def _load_aws_services() -> List[AwsService]:
 
 
 def get_service() -> ServiceApprovalService:
-    global _svc
-    if _svc is None:
-        _svc = ServiceApprovalService(
+    def _build() -> ServiceApprovalService:
+        return ServiceApprovalService(
             table_name=getattr(settings, "SERVICE_APPROVAL_TABLE_NAME", ""),
             bucket_name=getattr(settings, "SERVICE_APPROVAL_BUCKET", ""),
             region=settings.AWS_REGION,
             agent_runtime_arn=getattr(settings, "SERVICE_APPROVAL_AGENT_RUNTIME_ARN", ""),
             local_artifacts_root=getattr(settings, "SERVICE_APPROVAL_LOCAL_ROOT", None),
         )
-    return _svc
+
+    return aws_clients.process_cached("service_approval:get_service", _build)
 
 
 def _user_email(request: Request) -> Optional[str]:
-    return request.headers.get("x-user-email")
+    """The actor for an audit field: verified token email first, header second.
+
+    The `x-user-email` header is only honoured for authorization under the dev-auth
+    bypass, so on its own it let any caller who reached the endpoint name themselves
+    anything. `audit_actor` prefers the `email` claim of a VERIFIED bearer token and
+    falls through to the header unchanged, which keeps the dev path byte-identical.
+    The empty default is mapped back to None so the return stays Optional[str].
+    """
+    return audit_actor(request, request.headers.get("x-user-email"), default="") or None
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/aws-services", response_model=List[AwsService])
-async def list_aws_services(_=Depends(require_role(Role.VIEWER))):
+def list_aws_services(_=Depends(require_role(Role.VIEWER))):
     """Canonical AWS service catalog from the plugin's sar-slugs.json."""
     return _load_aws_services()
 
@@ -71,19 +83,19 @@ async def list_aws_services(_=Depends(require_role(Role.VIEWER))):
 # -- runs --------------------------------------------------------------------
 
 @router.post("/runs", response_model=ServiceApprovalRun, status_code=201)
-async def create_run(req: ServiceApprovalRunCreate, request: Request, _=Depends(require_role(Role.OPERATOR))):
+def create_run(req: ServiceApprovalRunCreate, request: Request, _=Depends(require_role(Role.OPERATOR))):
     svc = get_service()
     return svc.create_run(req, created_by=_user_email(request))
 
 
 @router.get("/runs", response_model=List[ServiceApprovalRun])
-async def list_runs(_=Depends(require_role(Role.VIEWER))):
+def list_runs(_=Depends(require_role(Role.VIEWER))):
     svc = get_service()
     return svc.list_runs()
 
 
 @router.get("/runs/{slug}", response_model=ServiceApprovalRun)
-async def get_run(slug: str, _=Depends(require_role(Role.VIEWER))):
+def get_run(slug: str, _=Depends(require_role(Role.VIEWER))):
     svc = get_service()
     run = svc.get_run(slug)
     if not run:
@@ -92,7 +104,7 @@ async def get_run(slug: str, _=Depends(require_role(Role.VIEWER))):
 
 
 @router.post("/runs/{slug}/cancel", response_model=ServiceApprovalRun)
-async def cancel_run(slug: str, _=Depends(require_role(Role.OPERATOR))):
+def cancel_run(slug: str, _=Depends(require_role(Role.OPERATOR))):
     svc = get_service()
     run = svc.cancel_run(slug)
     if not run:
@@ -101,7 +113,7 @@ async def cancel_run(slug: str, _=Depends(require_role(Role.OPERATOR))):
 
 
 @router.delete("/runs/{slug}", status_code=204)
-async def delete_run(slug: str, _=Depends(require_role(Role.OPERATOR))):
+def delete_run(slug: str, _=Depends(require_role(Role.OPERATOR))):
     """Permanently delete a run — stops any in-flight execution, removes S3
     artifacts, and drops the DynamoDB record."""
     svc = get_service()
@@ -113,7 +125,7 @@ async def delete_run(slug: str, _=Depends(require_role(Role.OPERATOR))):
 # -- files -------------------------------------------------------------------
 
 @router.get("/runs/{slug}/files", response_model=FileTree)
-async def list_files(slug: str, phase: str = Query(..., description="Phase directory, e.g. 05-generate"), _=Depends(require_role(Role.VIEWER))):
+def list_files(slug: str, phase: str = Query(..., description="Phase directory, e.g. 05-generate"), _=Depends(require_role(Role.VIEWER))):
     svc = get_service()
     if not svc.get_run(slug):
         raise HTTPException(status_code=404, detail="Run not found")
@@ -121,7 +133,7 @@ async def list_files(slug: str, phase: str = Query(..., description="Phase direc
 
 
 @router.get("/runs/{slug}/file")
-async def get_file(slug: str, path: str = Query(...), download: int = Query(default=0), _=Depends(require_role(Role.VIEWER))):
+def get_file(slug: str, path: str = Query(...), download: int = Query(default=0), _=Depends(require_role(Role.VIEWER))):
     svc = get_service()
     if download:
         result = svc.get_file_bytes(slug, path)
@@ -141,7 +153,7 @@ async def get_file(slug: str, path: str = Query(...), download: int = Query(defa
 
 
 @router.get("/runs/{slug}/download")
-async def download_zip(slug: str, phase: Optional[str] = Query(default=None), _=Depends(require_role(Role.VIEWER))):
+def download_zip(slug: str, phase: Optional[str] = Query(default=None), _=Depends(require_role(Role.VIEWER))):
     svc = get_service()
     if not svc.get_run(slug):
         raise HTTPException(status_code=404, detail="Run not found")

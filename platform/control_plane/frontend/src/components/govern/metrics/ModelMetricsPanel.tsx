@@ -18,13 +18,17 @@ export default function ModelMetricsPanel() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-2">
+      {/* The ownership statement — who owns these metrics, what the executive scorecard
+          reads off them, and how they differ from Data Governance's data-quality metrics —
+          is now the tooltip on the heading and the `shared scorecard feed` chip it
+          qualifies, rather than a paragraph restating the chip. */}
+      <div
+        className="flex items-center gap-2 cursor-help"
+        title="Model Management owns these model-governance metrics; the executive scorecard reads production model accuracy. Distinct from Data Governance's data-quality metrics — model accuracy/drift/bias/versioning land with their true owner."
+      >
         <h3 className="text-sm font-semibold text-slate-900">Model Governance Metrics</h3>
         <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-blue-100 text-blue-700">shared scorecard feed</span>
       </div>
-      <p className="text-[11px] text-slate-500 max-w-3xl">
-        Model Management owns these model-governance metrics; the executive scorecard reads production model accuracy. Distinct from Data Governance's data-quality metrics — model accuracy/drift/bias/versioning land with their true owner.
-      </p>
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <StatCard label="Model Accuracy (prod avg)" value={formatMetricValue(accuracy.actual, '%')} variant={ragToStatCardVariant(accuracy.rag)} sub={`target ${Math.round((accuracy.expected ?? 0) * 100)}%`} />

@@ -18,13 +18,16 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from core.security_utils import mask_account_id
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_guardrails import (
     GuardrailSummary,
     GuardrailTelemetryResponse,
@@ -46,6 +49,37 @@ from models.guardrail import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Why `total_blocked` is null, in the words the surface will show.
+#:
+#: Published as a NOTE rather than left to the renderer to explain, because three
+#: separate consumers read this field and each one invented its own story about the 0 it
+#: used to see: TrustStack3Layer said "0 were outright refusals - the rest are masking"
+#: (an inference from an absent metric), and ConfigGuardrailsSideBySide labelled
+#: INTERVENTIONS as "blocked" and derived "allowed" by subtraction, publishing a 98.3%
+#: refusal rate (9,500 of 9,660) on an estate where no refusal was ever measured.
+BLOCKED_UNMEASURED_NOTE = (
+    "Refusals are NOT MEASURED, not zero: AWS does not publish an InvocationsBlocked "
+    "metric in AWS/Bedrock/Guardrails, so the split between refusals and other guardrail "
+    "actions cannot be read from CloudWatch. Interventions are measured and are the "
+    "figure to use; they count every guardrail action, including PII masking that lets "
+    "the request through."
+)
+
+
+def _telemetry_note(total_invocations: int, total_blocked: Optional[int]) -> Optional[str]:
+    """The honest-degrade note for a guardrail telemetry response.
+
+    Two independent conditions, and both can hold at once - the previous version reported
+    only the first and returned None whenever traffic existed, which is why a null
+    `total_blocked` shipped with no explanation at all.
+    """
+    parts: list[str] = []
+    if total_invocations <= 0:
+        parts.append("Guardrails configured but no invocations recorded in the window yet.")
+    if total_blocked is None:
+        parts.append(BLOCKED_UNMEASURED_NOTE)
+    return " ".join(parts) if parts else None
 
 _TELEMETRY_TTL = 120  # 2 min
 _LIST_TTL = 120  # 2 min — live guardrail config list
@@ -88,6 +122,23 @@ def _safe_filter_strength(value: str | None) -> FilterStrength:
         return FilterStrength.MEDIUM
 
 
+
+@dataclass(frozen=True)
+class GuardrailListing:
+    """One region's guardrail list, WITH the outcome of the read.
+
+    `read_ok=False` means `ListGuardrails` did not answer, so `templates` being empty is
+    the absence of a measurement rather than an empty estate. `dropped` counts guardrails
+    that exist in the list but whose per-guardrail `GetGuardrail` failed — each one makes
+    `len(templates)` a floor, and each used to vanish with only a log line behind it.
+    """
+
+    templates: list[GuardrailTemplate]
+    read_ok: bool
+    dropped: int
+    read_error_code: Optional[str]
+
+
 class GovernGuardrailsService:
     def __init__(self, region: str = "us-east-1"):
         self.region = region
@@ -96,12 +147,12 @@ class GovernGuardrailsService:
 
     def _bedrock_client(self):
         if self._bedrock is None:
-            self._bedrock = boto3.client("bedrock", region_name=self.region)
+            self._bedrock = aws_clients.client("bedrock", self.region)
         return self._bedrock
 
     def _cw_client(self):
         if self._cw is None:
-            self._cw = boto3.client("cloudwatch", region_name=self.region)
+            self._cw = aws_clients.client("cloudwatch", self.region)
         return self._cw
 
     def get_telemetry(self, days: int = 30) -> GuardrailTelemetryResponse:
@@ -137,11 +188,15 @@ class GovernGuardrailsService:
             per_guardrail = self._per_guardrail_metrics(guardrails, arn_by_id, start, end, period)
             for g in guardrails:
                 m = per_guardrail.get(g.guardrail_id) or {}
-                inv = m.get("Invocations", 0)
-                intv = m.get("InvocationsIntervened", 0)
+                # Invocations / InvocationsIntervened ARE emitted by AWS, so an absent
+                # value for them genuinely means "this guardrail saw no traffic" and 0 is
+                # the right reading. `blocked` is different in kind - see below - and
+                # must not be coerced.
+                inv = m.get("Invocations") or 0
+                intv = m.get("InvocationsIntervened") or 0
                 g.invocations = inv
                 g.interventions = intv
-                g.blocked = m.get("InvocationsBlocked", 0)
+                g.blocked = m.get("InvocationsBlocked")  # None when unmeasured
                 g.has_metrics = (inv > 0 or intv > 0)
                 g.intervention_rate_pct = round((intv / inv * 100), 2) if inv > 0 else 0.0
 
@@ -150,7 +205,10 @@ class GovernGuardrailsService:
 
             total_inv = sum(g.invocations for g in guardrails)
             total_intv = sum(g.interventions for g in guardrails)
-            total_blocked = sum(g.blocked for g in guardrails)
+            # None unless AT LEAST ONE guardrail reported a real InvocationsBlocked value.
+            # Summing `g.blocked or 0` would rebuild the fabricated zero this fix removes.
+            blocked_vals = [g.blocked for g in guardrails if g.blocked is not None]
+            total_blocked = sum(blocked_vals) if blocked_vals else None
             with_metrics = sum(1 for g in guardrails if g.has_metrics)
             guardrails.sort(key=lambda g: (g.interventions, g.invocations), reverse=True)
 
@@ -166,7 +224,7 @@ class GovernGuardrailsService:
                 window_days=days,
                 live=True,
                 source="bedrock-guardrails+cloudwatch",
-                note=None if total_inv > 0 else "Guardrails configured but no invocations recorded in the window yet.",
+                note=_telemetry_note(total_inv, total_blocked),
             )
         except (ClientError, BotoCoreError, KeyError, ValueError) as e:
             logger.warning("Guardrail telemetry unavailable, returning fallback: %s", e)
@@ -214,9 +272,23 @@ class GovernGuardrailsService:
     #: is any guardrail action, which includes masking PII and letting the request
     #: through, while blocked counts only refusals. Reporting interventions as blocks
     #: overstates refusals by however much PII masking is in use.
+    #:
+    #: `InvocationsBlocked` IS NOT PUBLISHED BY AWS, measured 2026-11-01 in us-east-1:
+    #: `list_metrics(Namespace="AWS/Bedrock/Guardrails")` returns 128 metrics across
+    #: exactly four names - InvocationsIntervened (39), TextUnitCount (39),
+    #: Invocations (25), InvocationLatency (25). No InvocationsBlocked series exists.
+    #:
+    #: The query is KEPT rather than deleted, deliberately, for two reasons: AWS may
+    #: start emitting it (in which case this begins reporting a real number with no code
+    #: change), and `get_metric_data` charges per metric queried whether or not a series
+    #: exists, so dropping it saves a trivial amount while losing the forward
+    #: compatibility. What was WRONG was never the query - it was coercing its empty
+    #: result to 0 and publishing that as a refusal count under live=true.
     _PER_GUARDRAIL_METRICS = ("Invocations", "InvocationsIntervened", "InvocationsBlocked")
 
-    def _per_guardrail_metrics(self, guardrails, arn_by_id, start, end, period) -> dict[str, dict[str, int]]:
+    def _per_guardrail_metrics(
+        self, guardrails, arn_by_id, start, end, period
+    ) -> dict[str, dict[str, Optional[int]]]:
         """Sum of Invocations / InvocationsIntervened / InvocationsBlocked per guardrail id."""
         cw = self._cw_client()
         queries = []
@@ -243,7 +315,20 @@ class GovernGuardrailsService:
                     "ReturnData": True,
                 })
 
-        results: dict[str, float] = {}
+        # TRI-STATE, and this is the whole point of the dict being Optional-valued.
+        #
+        # This used to read `sum(vals) if vals else 0.0`, which collapsed "CloudWatch
+        # returned no datapoints for this series" into a MEASURED ZERO. For
+        # `InvocationsBlocked` that was not an edge case, it was every single run:
+        # measured 2026-11-01 in us-east-1, `AWS/Bedrock/Guardrails` publishes 128
+        # metrics across exactly FOUR names - InvocationsIntervened (39), TextUnitCount
+        # (39), Invocations (25), InvocationLatency (25). There is no InvocationsBlocked
+        # series at all, so `total_blocked` was 0 forever and shipped under live=true.
+        #
+        # An empty `Values` now yields None and stays None through the aggregation, so a
+        # metric AWS does not emit reports as UNMEASURED rather than as a refusal count
+        # of zero. See `_PER_GUARDRAIL_METRICS` for why the query is still issued.
+        results: dict[str, Optional[float]] = {}
         for k in range(0, len(queries), 450):
             chunk = queries[k:k + 450]
             if not chunk:
@@ -251,13 +336,18 @@ class GovernGuardrailsService:
             resp = cw.get_metric_data(MetricDataQueries=chunk, StartTime=start, EndTime=end)
             for r in resp.get("MetricDataResults", []):
                 vals = r.get("Values", [])
-                results[r["Id"]] = sum(vals) if vals else 0.0
+                results[r["Id"]] = sum(vals) if vals else None
 
-        agg: dict[str, dict[str, float]] = {}
+        agg: dict[str, dict[str, Optional[float]]] = {}
         for qid, (gid, metric) in qid_map.items():
-            agg.setdefault(gid, {})[metric] = results.get(qid, 0.0)
+            # `.get(qid)` with NO default: a query id absent from the response is also
+            # unmeasured, not zero.
+            agg.setdefault(gid, {})[metric] = results.get(qid)
         return {
-            gid: {m: int(v.get(m, 0)) for m in self._PER_GUARDRAIL_METRICS}
+            gid: {
+                m: (None if v.get(m) is None else int(v[m]))
+                for m in self._PER_GUARDRAIL_METRICS
+            }
             for gid, v in agg.items()
         }
 
@@ -309,18 +399,38 @@ class GovernGuardrailsService:
     def get_guardrails_list(self) -> list[GuardrailTemplate]:
         """Live Bedrock guardrails in this region as GuardrailTemplate records (2 min TTL).
 
-        Same shape the Secure module serves so the Prompt Governance panel renders
-        content filters / PII / denied topics / grounding with no transform. Never
-        raises: any AWS error yields []. Cached only when the list is non-empty so a
-        transient failure doesn't pin an empty list for the whole TTL.
+        Kept for callers that only want the rows. Prefer `get_guardrails_listing()`,
+        which also reports whether the read SUCCEEDED and how many rows it had to drop —
+        facts a bare list cannot carry and which this method therefore discards.
+        """
+        return self.get_guardrails_listing().templates
+
+    def get_guardrails_listing(self) -> GuardrailListing:
+        """Guardrails in this region, WITH the outcome of the read (2 min TTL).
+
+        WHY THE OUTCOME IS A RETURN VALUE AND NOT A LOG LINE.
+        ----------------------------------------------------
+        `_fetch_guardrails_list` caught `ClientError` and returned `[]`, and the route
+        served that as a bare JSON array. The Prompt Governance panel then printed
+        "read successfully and is empty" for an AccessDenied, a throttle, and an
+        unreachable region alike — the exact fail-open shape this module's sibling
+        routes exist to avoid (`/telemetry` publishes live/source/note for the same
+        estate). Worse, a per-row `GetGuardrail` failure dropped that guardrail with NO
+        counter anywhere, so an undercount was indistinguishable from a smaller fleet.
+
+        Cached only when the LIST read succeeded. Previously the predicate was
+        `bool(r)` — non-empty — which is subtly different and wrong in one direction:
+        a successful read of an estate with genuinely zero guardrails was never cached
+        and re-ran every 120s, while this predicate caches the measured zero and still
+        refuses to pin a failure.
         """
         result, _cached_at = get_or_load(
-            f"guardrails:list:{self.region}", _LIST_TTL,
-            self._fetch_guardrails_list, should_cache=lambda r: bool(r),
+            f"guardrails:listing:{self.region}", _LIST_TTL,
+            self._fetch_guardrails_listing, should_cache=lambda r: r.read_ok,
         )
         return result
 
-    def _fetch_guardrails_list(self) -> list[GuardrailTemplate]:
+    def _fetch_guardrails_listing(self) -> GuardrailListing:
         try:
             client = self._bedrock_client()
             summaries: list[dict] = []
@@ -335,10 +445,16 @@ class GovernGuardrailsService:
                 if not token:
                     break
         except (ClientError, BotoCoreError) as e:
-            logger.warning("bedrock:ListGuardrails unavailable, returning []: %s", e)
-            return []
+            code = ""
+            if isinstance(e, ClientError):
+                code = (e.response.get("Error", {}) or {}).get("Code", "") or ""
+            logger.warning("bedrock:ListGuardrails unavailable: %s", e)
+            return GuardrailListing(
+                templates=[], read_ok=False, dropped=0, read_error_code=code or "ReadFailed",
+            )
 
         templates: list[GuardrailTemplate] = []
+        dropped: list[str] = []
         for summary in summaries:
             gid = summary.get("id", "")
             if not gid:
@@ -346,8 +462,19 @@ class GovernGuardrailsService:
             try:
                 templates.append(self._guardrail_to_template(client, summary))
             except (ClientError, BotoCoreError, ValueError, KeyError) as e:
+                # COUNTED, not just logged. Each of these is a guardrail that EXISTS and
+                # is missing from the response, which makes the count a floor.
+                dropped.append(gid)
                 logger.warning("Skipping guardrail %s (get_guardrail failed): %s", gid, e)
-        return templates
+        if dropped:
+            logger.warning(
+                "%s: %d of %d guardrails dropped because GetGuardrail failed (%s); the "
+                "returned count is a FLOOR",
+                self.region, len(dropped), len(summaries), ", ".join(sorted(dropped)),
+            )
+        return GuardrailListing(
+            templates=templates, read_ok=True, dropped=len(dropped), read_error_code=None,
+        )
 
     def _guardrail_to_template(self, client, summary: dict) -> GuardrailTemplate:
         """Map one Bedrock guardrail (+ its DRAFT config) to a GuardrailTemplate.

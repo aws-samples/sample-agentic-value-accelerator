@@ -517,7 +517,22 @@ def test_a_hung_fetch_cannot_pile_up_even_with_a_backoff_shorter_than_it(monkeyp
     queued requests made 8 fetches and returned 2s apart.
     """
     delay = 0.4
-    monkeypatch.setattr(rbac, "_JWKS_FETCH_BACKOFF_FLOOR", 0.01)
+    # The floor was 0.01s and made this test FLAKY: measured 2026-10-28, it failed 1 run
+    # in 6 here and ~1 in 20 elsewhere, with this file and core/rbac.py byte-unchanged.
+    # The cause is in the docstring above - "the bound is drain time, not zero". Eight
+    # waiters have to read the deadline within the backoff window, and on a loaded host
+    # thread scheduling can push that drain past 0.01s, which legitimately reopens the
+    # window and produces a second fetch. The test was asserting a race it concedes it
+    # can lose.
+    #
+    # 0.1s removes the race WITHOUT weakening the property. What is under test is that a
+    # backoff MUCH SHORTER THAN THE ATTEMPT still refuses the whole queue, and the
+    # assertion below pins that at < delay * 0.5 = 0.2s. At 0.1s the backoff is still
+    # less than a third of the 0.4s hang, so the regression this test was written for -
+    # a deadline anchored at the START of the attempt, which produced 8 fetches - fails
+    # exactly as before. Do not tighten this back toward the hang: a gate that reds 5% of
+    # the time gets ignored, which is worse than no gate.
+    monkeypatch.setattr(rbac, "_JWKS_FETCH_BACKOFF_FLOOR", 0.1)
     monkeypatch.setattr(rbac, "_JWKS_FETCH_BACKOFF_FACTOR", 0.01)
     assert rbac._fetch_backoff(delay) < delay * 0.5, "the backoff is not shorter than the hang"
 
@@ -596,7 +611,7 @@ def test_rotation_is_picked_up_once_the_window_reopens(monkeypatch):
 # 7: generic 401, no target echoed
 # ---------------------------------------------------------------------------
 
-_LEAK_POOL_ID = "us-east-1_XYZ"
+_LEAK_POOL_ID = "us-east-1_LEAKCANARY"
 _LEAKY_FETCH_MESSAGE = (
     f"Fail to fetch data from the url, err: "
     f"https://cognito-idp.us-east-1.amazonaws.com/{_LEAK_POOL_ID}/.well-known/jwks.json"

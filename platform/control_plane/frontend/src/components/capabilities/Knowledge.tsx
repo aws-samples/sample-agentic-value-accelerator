@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { knowledgeApi } from '../../api/client';
 import type { KnowledgeRegistration } from '../../types';
 import RegisterKnowledgeModal from './RegisterKnowledgeModal';
@@ -51,6 +51,18 @@ const TYPE_THEMES: Record<string, TypeTheme> = {
     chipText: 'text-blue-600',
     filterText: 'text-blue-700',
   },
+  context: {
+    id: 'context',
+    label: 'Context',
+    pill: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    accentFrom: 'from-emerald-500',
+    accentTo: 'to-teal-600',
+    hoverBorder: 'hover:border-emerald-200',
+    hoverTitle: 'group-hover:text-emerald-700',
+    chipBg: 'bg-emerald-50',
+    chipText: 'text-emerald-700',
+    filterText: 'text-emerald-700',
+  },
 };
 
 const DEFAULT_THEME: TypeTheme = {
@@ -71,6 +83,7 @@ function getTheme(type: string): TypeTheme {
 }
 
 export default function Knowledge() {
+  const navigate = useNavigate();
   const [registrations, setRegistrations] = useState<KnowledgeRegistration[]>([]);
   const [loading, setLoading] = useState(true);
   const [showDrawer, setShowDrawer] = useState(false);
@@ -386,6 +399,24 @@ export default function Knowledge() {
                             )}
                           </>
                         )}
+                        {reg.type === 'context' && (
+                          <>
+                            <p>
+                              <span className="font-medium text-slate-600">Ontology: </span>
+                              {(reg.config.ontology as string) || 'Data'}
+                            </p>
+                            <p>
+                              <span className="font-medium text-slate-600">Sources: </span>
+                              {Array.isArray(reg.config.sources) ? (reg.config.sources as any[]).length : 0} attached
+                            </p>
+                            {reg.runtime_id && (
+                              <p>
+                                <span className="font-medium text-slate-600">Graph: </span>
+                                <code className="text-[11px]">{String(reg.runtime_id).slice(0, 14)}…</code>
+                              </p>
+                            )}
+                          </>
+                        )}
                       </div>
 
                       {/* Tools chips */}
@@ -441,6 +472,14 @@ export default function Knowledge() {
 
                       {/* Footer actions */}
                       <div className="pt-4 border-t border-slate-100 flex justify-end gap-2 mt-auto">
+                        {reg.type === 'context' && reg.status === 'ACTIVE' && (
+                          <button
+                            onClick={() => navigate(`/capabilities/knowledge/context/${reg.registration_id}`)}
+                            className="px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100"
+                          >
+                            Open
+                          </button>
+                        )}
                         {reg.status === 'FAILED' && (
                           <button
                             onClick={() => handleRetry(reg.registration_id)}

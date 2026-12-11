@@ -3,11 +3,25 @@
 
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { CheckCircle2, ChevronDown, FileDown, XCircle } from 'lucide-react';
+import { CheckCircle2, ChevronDown, CircleDashed, FileDown, XCircle } from 'lucide-react';
 import type { EvalCase, EvalRun, OptimizationRec } from './types';
 import { EVALUATORS } from './demoData';
 import { apiUrl, evaluationApi, openReport } from './api';
-import { DemoBadge, VerdictBadge } from './ScoreCard';
+import { DemoBadge, EvidenceChip, VerdictBadge, reasoningPrefix } from './ScoreCard';
+import {
+  NOT_MEASURED,
+  SCORE_TONE_CLASS,
+  caseState,
+  caseTriple,
+  evaluatorCountText,
+  hardGateHeadline,
+  hardGateTriple,
+  hasScore,
+  overallScoreText,
+  runEvaluatorTriple,
+  scoreTextExact,
+  unmeasuredNote,
+} from './scoreBasis';
 
 const EVALUATOR_INFO: Record<string, string> = Object.fromEntries(
   EVALUATORS.map((e) => [e.id, e.description]),
@@ -112,8 +126,11 @@ export default function RunDetail() {
           {new Date(run.startedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
           {run.status === 'completed' && (
             <>
-              &nbsp;|&nbsp; {run.evaluatorsPassed}/{run.evaluatorsTotal} passing &nbsp;|&nbsp; Hard gates:{' '}
-              {run.hardGatesPassed}/{run.hardGatesTotal} &nbsp;|&nbsp; Overall: {run.overallScore.toFixed(1)}%
+              &nbsp;|&nbsp; {evaluatorCountText(run.evaluatorsPassed, run.evaluatorsTotal, runEvaluatorTriple(run))}
+              &nbsp;|&nbsp; Hard gates:{' '}
+              {hardGateHeadline(run.hardGatesPassed, run.hardGatesTotal, hardGateTriple(run))}
+              {unmeasuredNote(hardGateTriple(run)) && ` (${unmeasuredNote(hardGateTriple(run))})`}
+              &nbsp;|&nbsp; Overall: {overallScoreText(run.overallScore)}
             </>
           )}
         </p>
@@ -169,6 +186,10 @@ function OptimizationPanel({ run }: { run: EvalRun }) {
   const [recs, setRecs] = useState<OptimizationRec[] | undefined>(run.recommendations);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // `null` means the RECORD does not carry the evaluator counts (a run stored before the
+  // fields existed) — see `tripleFrom` in scoreBasis: a caller must not render that as
+  // "0 unmeasured". It gets its own arm below.
+  const triple = runEvaluatorTriple(run);
 
   const generate = async () => {
     setBusy(true);
@@ -225,7 +246,17 @@ function OptimizationPanel({ run }: { run: EvalRun }) {
       </div>
       {error && <p className="text-sm text-red-600 mt-3">{error}</p>}
       {recs && recs.length === 0 && (
-        <p className="text-sm text-slate-500 mt-3">No failing verdicts to optimize against — nothing to recommend.</p>
+        <p className="text-sm text-slate-500 mt-3">
+          No failing verdicts to optimize against
+          {/* "Nothing to recommend" over a run where three judges died is an all-clear
+              drawn from an absence. The count is the disclosure — and so is its absence:
+              `?? 0` sent a run that does not state its counts onto the reassuring arm. */}
+          {triple === null
+            ? ', and this run does not record how many evaluators produced a verdict. Re-run before reading this as "nothing to fix".'
+            : triple.unmeasured > 0
+              ? `, but ${triple.unmeasured} of ${triple.total} evaluators produced no verdict at all. Re-run before reading this as "nothing to fix".`
+              : ' — nothing to recommend.'}
+        </p>
       )}
       {recs && recs.length > 0 && (
         <div className="mt-4 space-y-2.5">
@@ -272,18 +303,30 @@ function inputFields(raw: string): [string, string][] | null {
 function CaseCard({ c, index }: { c: EvalCase; index: number }) {
   const [showResponse, setShowResponse] = useState(false);
   const fields = inputFields(c.input);
+  // `c.passed` is three-valued and its wire DEFAULT is now `null`. The old
+  // `c.passed ? tick : cross` had two arms, so INCOMPLETE — every evaluator that ran
+  // passed, but not every evaluator attempted ran — drew the red cross and the red ring,
+  // asserting a failure nobody observed.
+  const state = caseState(c.passed);
+  const triple = caseTriple(c);
 
   return (
     <div
       className={`bg-white/90 backdrop-blur-sm rounded-2xl border p-5 ${
-        c.passed ? 'border-slate-200/70' : 'border-red-200 ring-1 ring-red-100'
+        state === 'passed'
+          ? 'border-slate-200/70'
+          : state === 'failed'
+            ? 'border-red-200 ring-1 ring-red-100'
+            : 'border-dashed border-slate-300'
       }`}
     >
       <div className="flex items-start gap-3">
-        {c.passed ? (
+        {state === 'passed' ? (
           <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
-        ) : (
+        ) : state === 'failed' ? (
           <XCircle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
+        ) : (
+          <CircleDashed className="w-5 h-5 text-slate-300 shrink-0 mt-0.5" />
         )}
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
@@ -291,6 +334,19 @@ function CaseCard({ c, index }: { c: EvalCase; index: number }) {
             <span className="text-[10px] text-slate-400 tabular-nums">
               {(c.latencyMs / 1000).toFixed(1)}s · ${c.estCostUsd.toFixed(3)}
             </span>
+            {state === 'incomplete' && (
+              <span
+                className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-full bg-slate-50 text-slate-500 border border-dashed border-slate-300"
+                title="Every evaluator that produced a verdict passed, but not every evaluator attempted produced one. This is neither a pass nor a failure."
+              >
+                Incomplete
+              </span>
+            )}
+            {triple && triple.unmeasured > 0 && (
+              <span className="text-[10px] text-slate-400">
+                {triple.measured} of {triple.total} evaluators returned a verdict · {triple.unmeasured} did not
+              </span>
+            )}
           </div>
           <p className="mt-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">Sent to the agent</p>
           {fields ? (
@@ -327,18 +383,19 @@ function CaseCard({ c, index }: { c: EvalCase; index: number }) {
           )}
 
           <div className="mt-3 space-y-1.5">
-            {c.judgeVerdicts.map((v) => (
-              <div
-                key={v.evaluatorId}
-                className={`rounded-lg border px-3 py-2 ${
-                  v.passed ? 'bg-slate-50 border-slate-200/70' : 'bg-red-50/60 border-red-200'
-                }`}
-              >
+            {c.judgeVerdicts.map((v) => {
+              // Same three arms as the case card above, for the same reason: a
+              // judge-unavailable verdict carries `passed: null` and `score: null`, and
+              // the two-arm ternary painted it as the worst possible result.
+              const tone = v.passed === true ? 'passing' : v.passed === false ? 'failing' : 'unmeasured';
+              return (
+              <div key={v.evaluatorId} className={`rounded-lg border px-3 py-2 ${SCORE_TONE_CLASS[tone].card}`}>
                 <div className="flex items-center gap-2">
-                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${v.passed ? 'bg-emerald-500' : 'bg-red-500'}`} />
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${SCORE_TONE_CLASS[tone].dot}`} />
                   <span className="text-xs font-bold text-slate-800">{v.evaluatorName}</span>
-                  <span className={`text-xs font-bold tabular-nums ml-auto ${v.passed ? 'text-slate-700' : 'text-red-600'}`}>
-                    {v.score}%
+                  <EvidenceChip evidenceType={v.evidenceType} />
+                  <span className={`text-xs font-bold tabular-nums ml-auto ${SCORE_TONE_CLASS[tone].text}`}>
+                    {hasScore(v.score) ? scoreTextExact(v.score) : NOT_MEASURED}
                   </span>
                 </div>
                 {EVALUATOR_INFO[v.evaluatorId] && (
@@ -346,11 +403,20 @@ function CaseCard({ c, index }: { c: EvalCase; index: number }) {
                     Checks: {EVALUATOR_INFO[v.evaluatorId]}
                   </p>
                 )}
+                {/* THE MISLABEL THIS FIXES
+                    Every verdict on this surface was prefixed "Judge:" — including
+                    `latency-sla`, whose reasoning string literally opens "Stopwatch,
+                    not a judge: ...", and `cost-per-decision`, a budget ratio. The
+                    prefix now comes from the evidence type the backend sends, so a
+                    reader can tell an opinion from an arithmetic result without
+                    reading the prose for clues. */}
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  <span className="font-semibold text-slate-500">Judge:</span> {v.reasoning}
+                  <span className="font-semibold text-slate-500">{reasoningPrefix(v.evidenceType)}</span>{' '}
+                  {v.reasoning}
                 </p>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </div>

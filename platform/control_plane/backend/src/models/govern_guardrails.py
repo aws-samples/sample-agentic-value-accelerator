@@ -47,9 +47,16 @@ class GuardrailSummary(BaseModel):
             "still returned a response. NOT a refusal count - use `blocked` for that."
         ),
     )
-    blocked: int = Field(
-        0,
-        description="InvocationsBlocked: refusals only. Always <= interventions.",
+    blocked: Optional[int] = Field(
+        None,
+        description=(
+            "InvocationsBlocked: refusals only, always <= interventions - or NULL when "
+            "unmeasured, which is the live state. AWS does not publish an "
+            "InvocationsBlocked metric in AWS/Bedrock/Guardrails (measured 2026-11-01, "
+            "us-east-1: 128 metrics across four names, none of them this one), so the "
+            "value is null rather than 0. A 0 here previously shipped under live=true and "
+            "two surfaces read it as 'no refusals occurred'."
+        ),
     )
     intervention_rate_pct: float = 0.0
     has_metrics: bool = Field(False, description="True when CloudWatch returned data for this guardrail")
@@ -72,7 +79,19 @@ class GuardrailTelemetryResponse(BaseModel):
     total_guardrails: int = 0
     total_invocations: int = 0
     total_interventions: int = 0
-    total_blocked: int = Field(0, description="Sum of InvocationsBlocked; refusals only")
+    total_blocked: Optional[int] = Field(
+        None,
+        description=(
+            "Sum of InvocationsBlocked across guardrails that reported one - refusals "
+            "only - or NULL when no guardrail reported the metric. NULL IS THE LIVE "
+            "STATE: AWS publishes no InvocationsBlocked series, so this is unmeasured "
+            "rather than zero, and `note` says so. Do NOT infer the refusal/masking split "
+            "from it, and do NOT derive an 'allowed' count by subtracting interventions "
+            "from invocations - an intervention is any guardrail action, so that "
+            "arithmetic reported a 98.3% refusal rate on an estate with no measured "
+            "refusals at all."
+        ),
+    )
     intervention_rate_pct: float = Field(0.0, description="interventions / invocations * 100 over the window")
     guardrails_with_metrics: int = 0
     window_days: int = 30

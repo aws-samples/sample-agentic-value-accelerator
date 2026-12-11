@@ -6,6 +6,26 @@
  * - Click to expand node details
  * - Base model identification (for fine-tuned models)
  * - Export as ML-SBOM (JSON format)
+ *
+ * ── WHERE THE SENTENCES LIVE, AFTER THE 2026-11-09 PROSE PASS ────────────────────────────
+ * Measured 8 paragraphs by the `test_model_prose_density` metric. All eight are gone and not
+ * one sentence was deleted:
+ *
+ *   header subtitle                  -> `div`. Five words of label, not body copy; the
+ *                                       convention `models/ModelRuntimeView` holds at zero.
+ *   the failed-read remediation       -> `title=` on the error message it qualifies, naming
+ *                                       the same three `sagemaker:List*` actions the
+ *                                       Unavailable badge's tooltip already names.
+ *   the empty-state explanation AND   -> ONE collapsed `<details>`. The summary announces
+ *   the ML-SBOM consequence              that a read note ARRIVED when `lineage.note` is
+ *                                        present, so a shut block cannot hide its existence.
+ *   "Click a node…" / "No lineage      -> `div`s. Each is the entire content of its
+ *   data available"                      container, with nothing for a tooltip to hang off.
+ *   the node-type label               -> `div`. One interpolated word, never prose.
+ *
+ * The `No SageMaker model lineage found in this account` heading and `{lineage.error}` both
+ * stay permanently visible: they are the findings, and the honest-degrade distinction between
+ * "empty" and "could not look" is carried by WHICH of the two arms renders.
  */
 
 import { useState, useMemo, useEffect, useCallback } from 'react';
@@ -159,7 +179,9 @@ export default function ModelLineageViewer({ isOpen, onClose }: Props) {
             </div>
             <div>
               <h2 className="text-xl font-semibold text-slate-900">Model Lineage</h2>
-              <p className="text-sm text-slate-500">Model provenance and supply chain governance</p>
+              {/* A five-word subtitle is a label, not body copy — `div`, per the house
+                  convention `models/ModelRuntimeView.tsx` holds at zero paragraphs. */}
+              <div className="text-sm text-slate-500">Model provenance and supply chain governance</div>
             </div>
             {lineage.live ? (
               <LiveDataBadge source="SageMaker" detail="SageMaker ML Lineage (ListArtifacts / ListContexts / ListAssociations)" />
@@ -271,11 +293,20 @@ export default function ModelLineageViewer({ isOpen, onClose }: Props) {
             <div className="flex-1 flex items-center justify-center p-6">
               <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 max-w-md text-center">
                 <Icon name="exclamation-triangle" className="w-8 h-8 text-rose-500 mx-auto mb-2" />
-                <p className="text-sm text-rose-700">{lineage.error}</p>
-                <p className="text-xs text-rose-500 mt-1">
-                  SageMaker ML Lineage could not be loaded. Check connectivity and that
-                  sagemaker:ListArtifacts / ListContexts / ListAssociations are granted.
-                </p>
+                {/*
+                  The failed-read arm is the ENTIRE content of its container, so it is a
+                  `div` and not a paragraph — the same exception `drift/ModelDriftPanel`
+                  makes for its own failed-read card. The remediation that used to stack
+                  under it as a second paragraph now qualifies it from a `title=`, which is
+                  the element it was describing all along; the dotted underline is this
+                  repo's advertisement that a tooltip is there.
+                */}
+                <div
+                  className="text-sm text-rose-700 cursor-help underline decoration-dotted decoration-rose-300"
+                  title="SageMaker ML Lineage could not be loaded. Check connectivity and that sagemaker:ListArtifacts / ListContexts / ListAssociations are granted."
+                >
+                  {lineage.error}
+                </div>
               </div>
             </div>
           ) : isEmpty ? (
@@ -287,16 +318,33 @@ export default function ModelLineageViewer({ isOpen, onClose }: Props) {
                 <h3 className="text-sm font-semibold text-slate-800 mb-1">
                   No SageMaker model lineage found in this account
                 </h3>
-                <p className="text-xs text-slate-500 leading-relaxed">
-                  {lineage.note
-                    || 'SageMaker ML Lineage tracking is not enabled, or no models, datasets, or endpoints have been registered. Lineage entities appear here once SageMaker records model provenance.'}
-                </p>
-                <div className="mt-4 inline-flex items-start gap-2 text-left bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-                  <Icon name="document-arrow-down" className="w-4 h-4 text-slate-400 mt-0.5 flex-shrink-0" />
-                  <p className="text-[11px] text-slate-500">
-                    ML-SBOM export requires SageMaker model-registry / lineage metadata — none found.
-                  </p>
-                </div>
+                {/*
+                  WHY it is empty, and what that absence costs the ML-SBOM export, behind
+                  ONE collapsed block instead of two stacked paragraphs. The finding itself
+                  stays on the heading above. The summary line announces that a read note
+                  ARRIVED whenever `lineage.note` is present, so a shut block cannot hide
+                  its existence — the property `drift/ModelDriftPanel`'s provenance footer
+                  was built for.
+                */}
+                <details className="mt-3 text-left bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                  <summary className="text-[11px] text-slate-500 cursor-pointer select-none">
+                    Why it is empty{lineage.note ? ', including the note the read returned,' : ''}{' '}
+                    and what it costs the ML-SBOM export
+                    <span className="text-slate-400"> · click to expand</span>
+                  </summary>
+                  <div className="mt-1.5 space-y-1.5 text-[11px] text-slate-500 leading-relaxed">
+                    <div>
+                      {lineage.note
+                        || 'SageMaker ML Lineage tracking is not enabled, or no models, datasets, or endpoints have been registered. Lineage entities appear here once SageMaker records model provenance.'}
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <Icon name="document-arrow-down" className="w-4 h-4 text-slate-400 mt-0.5 flex-shrink-0" />
+                      <span>
+                        ML-SBOM export requires SageMaker model-registry / lineage metadata — none found.
+                      </span>
+                    </div>
+                  </div>
+                </details>
               </div>
             </div>
           ) : viewMode === 'graph' ? (
@@ -329,7 +377,9 @@ export default function ModelLineageViewer({ isOpen, onClose }: Props) {
             ) : (
               <div className="p-6 text-center text-slate-500">
                 <Icon name="cursor-arrow-rays" className="w-10 h-10 mx-auto mb-3 text-slate-400" />
-                <p className="text-sm">Click a node to see its details and lineage</p>
+                {/* The entire content of its container, so there is no element for a
+                    tooltip to qualify — kept verbatim and visible, as a `div`. */}
+                <div className="text-sm">Click a node to see its details and lineage</div>
               </div>
             )}
 
@@ -379,7 +429,9 @@ function GraphView({ nodes, edges, viewBox, selectedNode, onSelectNode }: GraphV
       <div className="flex-1 flex items-center justify-center">
         <div className="text-center text-slate-500">
           <Icon name="link" className="w-12 h-12 mx-auto mb-3 text-slate-300" />
-          <p className="text-sm">No lineage data available</p>
+          {/* Entire content of its container — `div`, same exception as the other two
+              empty states in this file. */}
+          <div className="text-sm">No lineage data available</div>
         </div>
       </div>
     );
@@ -646,7 +698,8 @@ function NodeDetails({ node, edges, allNodes, onSelectNode }: NodeDetailsProps) 
           </div>
           <div>
             <h3 className="text-sm font-semibold text-slate-900">{node.displayName}</h3>
-            <p className="text-xs text-slate-500 capitalize">{node.type}</p>
+            {/* One interpolated word. A label, never prose. */}
+            <div className="text-xs text-slate-500 capitalize">{node.type}</div>
           </div>
         </div>
 

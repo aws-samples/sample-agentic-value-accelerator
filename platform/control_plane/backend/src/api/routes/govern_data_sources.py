@@ -64,7 +64,7 @@ async def get_data_sources_status(_=Depends(require_role(Role.VIEWER))):
 
     Probes run concurrently in a thread pool, and the pool is awaited off the
     event loop so a slow AWS endpoint cannot block other requests. Results are
-    cached per source (5 min for the 46 free probes, 6 h for the four billed
+    cached per source (5 min for the 59 free probes, 6 h for the four billed
     Cost Explorer probes); `summary.billed_usd` reports what this call actually
     spent, which is $0 whenever the Cost Explorer results came from cache.
     """
@@ -77,8 +77,12 @@ async def get_data_sources_status(_=Depends(require_role(Role.VIEWER))):
     }
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("/refresh")
-async def refresh_all_sources(_=Depends(require_role(Role.OPERATOR))):
+def refresh_all_sources(_=Depends(require_role(Role.OPERATOR))):
     """Force a refresh of all data source caches and re-probe on the next read.
 
     Note this clears the probe cache too, so the following /status call re-runs

@@ -26,6 +26,25 @@ import GovernPageLayout from '../GovernPageLayout';
 import { MockDataBadge } from '../DataSourceIndicator';
 import StatCard from '../StatCard';
 import { Icon, type IconName } from '../icons';
+/**
+ * ARTICLE 73 FACTS ARE IMPORTED, NEVER RESTATED. This file used to have ZERO imports from
+ * euAiActArticle73.ts and instead typed every Article 73 fact inline — including a local
+ * `Article73Deadline` interface that SHADOWED the canonical exported one of the same name,
+ * so a reader could not tell which contract was in play. Two of the restated facts were
+ * wrong (a 14-day follow-up deadline that does not exist in the Regulation, and an
+ * inverted reading of the Art. 99(6) SME fine rule). That is precisely the failure mode
+ * the one-module rule exists to prevent: a fact restated in a second place rots
+ * independently of the first.
+ *
+ * The local fixture interface is now `DemoArt73Deadline` — named for what it is, a DEMO
+ * row, and no longer colliding with the canonical type.
+ */
+import {
+  ART_73_DEADLINES,
+  ART_73_APPLIES_FROM,
+  ART_73_DAY_UNIT_UNVERIFIED,
+  ART_73_ADJACENT_OBLIGATIONS,
+} from '../euAiActArticle73';
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -63,7 +82,13 @@ interface PlaybookExecution {
   incidentId: string | null;
 }
 
-interface Article73Deadline {
+/**
+ * A DEMO deadline row. Renamed from `Article73Deadline`, which collided with the canonical
+ * exported interface in euAiActArticle73.ts — same name, different shape, one import away
+ * from each other. `clockDays` stays a 2|10|15 union because these are fixtures, but the
+ * authority for what those numbers MEAN is ART_73_DEADLINES, not this file.
+ */
+interface DemoArt73Deadline {
   id: string;
   incidentId: string;
   incidentTitle: string;
@@ -244,7 +269,7 @@ function isoDaysFromToday(offsetDays: number): string {
   return new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10);
 }
 
-const MOCK_DEADLINES: Article73Deadline[] = [
+const MOCK_DEADLINES: DemoArt73Deadline[] = [
   {
     id: 'dl-001',
     incidentId: 'INC-2026-0043',
@@ -284,14 +309,41 @@ const MOCK_DEADLINES: Article73Deadline[] = [
 // relative to this via isoDaysFromToday).
 const TODAY = isoDaysFromToday(0);
 
-function daysBetween(fromIso: string, toIso: string): number {
+/**
+ * Whole days between two ISO dates, or **null** when either date is unparseable.
+ *
+ * It returned `Number.POSITIVE_INFINITY` on an unparseable date, and that is a fall-through
+ * onto a REASSURING verdict: the urgency ladder below is
+ * `days < 0 ? 'overdue' : days <= 3 ? 'critical' : days <= 7 ? 'approaching' : 'ok'`, and
+ * `Infinity` fails every test and lands on `'ok'` with the label "Infinity days left".
+ * A statutory reporting deadline that could not be read is an UNKNOWN, and an unknown must
+ * not render as a calm one. `null` forces every caller to handle it; see `urgencyOf`.
+ *
+ * Exported for the test that pins this, because the old behaviour was invisible on screen
+ * unless a fixture happened to carry a bad date.
+ */
+export function daysBetween(fromIso: string, toIso: string): number | null {
   const from = Date.parse(fromIso);
   const to = Date.parse(toIso);
-  if (Number.isNaN(from) || Number.isNaN(to)) return Number.POSITIVE_INFINITY;
+  if (Number.isNaN(from) || Number.isNaN(to)) return null;
   return Math.round((to - from) / (1000 * 60 * 60 * 24));
 }
 
-function formatDaysRemaining(days: number): string {
+/** 'unknown' is a FOURTH arm, deliberately — it is neither 'ok' nor 'overdue'. */
+export type DeadlineUrgency = 'unknown' | 'overdue' | 'critical' | 'approaching' | 'ok';
+
+export function urgencyOf(daysRemaining: number | null): DeadlineUrgency {
+  if (daysRemaining === null) return 'unknown';
+  if (daysRemaining < 0) return 'overdue';
+  if (daysRemaining <= 3) return 'critical';
+  if (daysRemaining <= 7) return 'approaching';
+  return 'ok';
+}
+
+export function formatDaysRemaining(days: number | null): string {
+  // An unreadable deadline says so. It does not borrow "overdue" (alarming) or
+  // "N days left" (reassuring) — neither is a measurement of anything.
+  if (days === null) return 'Deadline unreadable';
   if (days < 0) return `${Math.abs(days)}d overdue`;
   if (days === 0) return 'Due today';
   if (days === 1) return '1 day left';
@@ -311,7 +363,7 @@ const statusBadge: Record<PlaybookExecution['status'], string> = {
   cancelled: 'bg-slate-100 text-slate-700',
 };
 
-const deadlineStatusBadge: Record<Article73Deadline['status'], string> = {
+const deadlineStatusBadge: Record<DemoArt73Deadline['status'], string> = {
   pending: 'bg-slate-100 text-slate-700',
   approaching: 'bg-amber-100 text-amber-700',
   overdue: 'bg-rose-100 text-rose-700',
@@ -334,15 +386,34 @@ export default function IncidentPlaybooks() {
   const [showExecuteModal, setShowExecuteModal] = useState(false);
   const [executionFilter, setExecutionFilter] = useState<'all' | PlaybookExecution['status']>('all');
 
-  // Calculate deadline statistics
+  /**
+   * Deadline statistics. THREE BUCKETS, NEVER TWO: approaching + overdue + ok + unreadable
+   * === total, and the test pins that sum.
+   *
+   * The comparisons here were `days >= 0 && days <= 7` and `days < 0` against a function
+   * that returned `Infinity` for an unparseable date. Now that it returns `null`, a naive
+   * `null >= 0 && null <= 7` would be TRUE — JavaScript coerces `null` to 0 in a relational
+   * comparison — so an unreadable deadline would have been counted as "approaching", and
+   * `null < 0` is FALSE so it would never have been counted as overdue. An unmeasured input
+   * must be EXCLUDED and counted in its own bucket, not silently absorbed into a measured
+   * one. Hence the explicit `=== null` arm first.
+   */
   const deadlineStats = useMemo(() => {
-    const approaching = MOCK_DEADLINES.filter(d => {
-      const days = daysBetween(TODAY, d.deadline);
-      return days >= 0 && days <= 7;
-    }).length;
-    const overdue = MOCK_DEADLINES.filter(d => daysBetween(TODAY, d.deadline) < 0).length;
+    let approaching = 0;
+    let overdue = 0;
+    let ok = 0;
+    let unreadable = 0;
+    for (const d of MOCK_DEADLINES) {
+      const u = urgencyOf(daysBetween(TODAY, d.deadline));
+      if (u === 'unknown') unreadable += 1;
+      else if (u === 'overdue') overdue += 1;
+      else if (u === 'critical' || u === 'approaching') approaching += 1;
+      else ok += 1;
+    }
+    // `clockDays === 2` is the Art. 73(3) limb, which is a property of the FIXTURE, not a
+    // reading of the clock, so it needs no unreadable arm.
     const critical = MOCK_DEADLINES.filter(d => d.clockDays === 2).length;
-    return { approaching, overdue, critical, total: MOCK_DEADLINES.length };
+    return { approaching, overdue, ok, unreadable, critical, total: MOCK_DEADLINES.length };
   }, []);
 
   const filteredExecutions = useMemo(() => {
@@ -641,41 +712,60 @@ export default function IncidentPlaybooks() {
             <div className="flex items-center gap-2 px-5 py-3 bg-amber-50/70 border-b border-amber-200">
               <Icon name="clipboard-list" className="w-4 h-4 text-amber-600" />
               <h2 className="text-sm font-semibold text-amber-900">EU AI Act Article 73 - Serious Incident Reporting</h2>
-              <span className="ml-auto text-[10px] text-amber-700 font-medium">in force 2026-08-02</span>
+              {/* Date IMPORTED, not typed. Art. 73 sits in Chapter IX, which appears in none
+                  of Art. 113's exceptions, so it takes the general date of application. */}
+              <span className="ml-auto text-[10px] text-amber-700 font-medium">in force {ART_73_APPLIES_FROM}</span>
             </div>
             <div className="px-5 py-4">
-              <p className="text-[12px] text-slate-600 leading-relaxed mb-4 max-w-3xl">
-                Providers of high-risk AI systems must report serious incidents to market surveillance authorities within statutory deadlines.
-                Failure to comply can result in significant fines (up to 3% of global annual turnover for SMEs, higher for larger enterprises).
+              {/* THE FINE FIGURE IS GONE, AND IS NOT REPLACED WITH ANOTHER ONE.
+                *
+                * It read: "Failure to comply can result in significant fines (up to 3% of
+                * global annual turnover for SMEs, higher for larger enterprises)." Art. 99(6)
+                * appears to INVERT that — the SME/start-up rule makes each cap the LOWER of
+                * the percentage or the fixed sum, so an SME is capped lower, not higher — but
+                * Art. 99 was itself amended by Reg. (EU) 2026/1744 and the amended text has
+                * NOT been read here. So the original claim is UNVERIFIED rather than
+                * demonstrably wrong, and the honest move is to state neither number. Asserting
+                * a corrected figure read from no primary source would just swap one
+                * unsourced claim for another.
+                *
+                * If you are tempted to put a percentage back: read the consolidated Art. 99
+                * first, and put the fact in euAiActArticle73.ts where it can be cited once. */}
+              <p className="text-[12px] text-slate-600 leading-relaxed mb-3 max-w-3xl">
+                Providers of high-risk AI systems must report serious incidents to market surveillance
+                authorities within statutory deadlines. Penalties sit in Article 99, which was amended by
+                Reg. (EU) 2026/1744 and is <span className="font-medium">not restated here</span> — this page
+                carries no fine figure rather than an unverified one.
               </p>
-              <div className="grid grid-cols-3 gap-4">
-                <div className="rounded-lg border border-rose-200 bg-rose-50/50 p-3">
-                  <div className="flex items-center gap-2">
-                    <div className="text-2xl font-bold text-rose-700">2</div>
-                    <div className="text-[10px] text-rose-600 font-semibold uppercase">days</div>
+              {/* THE DAY COUNTS AND THEIR TRIGGERS NOW COME FROM ART_73_DEADLINES.
+                  They used to be three hand-typed cards. The limb text is the authoritative
+                  module's, so the 2/10/15 mapping cannot drift out of step with it — and
+                  getting that mapping wrong is a KNOWN failure in this codebase:
+                  ART_73_KNOWN_MISSTATEMENTS pins two other places that swapped the death and
+                  critical-infrastructure limbs. */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {ART_73_DEADLINES.filter(d => d.days !== null).map(d => (
+                  <div key={d.limb} className="rounded-lg border border-amber-200 bg-amber-50/50 p-3">
+                    <div className="flex items-center gap-2">
+                      <div className="text-2xl font-bold text-amber-700">{d.days}</div>
+                      <div className="text-[10px] text-amber-600 font-semibold uppercase">days</div>
+                      <span className="ml-auto text-[9px] font-mono text-slate-400">{d.paragraph}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-600 mt-1">{d.trigger}</div>
                   </div>
-                  <div className="text-[11px] text-slate-600 mt-1">
-                    Widespread infringement or serious/irreversible disruption of critical infrastructure
-                  </div>
-                </div>
-                <div className="rounded-lg border border-orange-200 bg-orange-50/50 p-3">
-                  <div className="flex items-center gap-2">
-                    <div className="text-2xl font-bold text-orange-700">10</div>
-                    <div className="text-[10px] text-orange-600 font-semibold uppercase">days</div>
-                  </div>
-                  <div className="text-[11px] text-slate-600 mt-1">
-                    Incident resulting in a person's death
-                  </div>
-                </div>
-                <div className="rounded-lg border border-amber-200 bg-amber-50/50 p-3">
-                  <div className="flex items-center gap-2">
-                    <div className="text-2xl font-bold text-amber-700">15</div>
-                    <div className="text-[10px] text-amber-600 font-semibold uppercase">days</div>
-                  </div>
-                  <div className="text-[11px] text-slate-600 mt-1">
-                    General serious incident (default reporting clock)
-                  </div>
-                </div>
+                ))}
+              </div>
+              {/* The two caveats the hand-typed cards omitted, and both matter operationally:
+                  a countdown reading "9 days left" invites the reader to think the report is
+                  not yet due, when the "immediately" duty may already have bitten. */}
+              <div className="mt-4 space-y-2 text-[11px] text-slate-500 leading-relaxed max-w-3xl">
+                <p>
+                  <span className="font-semibold text-slate-700">These are outer limits, not budgets.</span>{' '}
+                  Each limb also carries a parallel duty to report <em>immediately</em> once a causal link
+                  (or, for the 10-day limb, a suspicion of one) is established. A countdown still showing
+                  days remaining does not mean the report is not yet due.
+                </p>
+                <p>{ART_73_DAY_UNIT_UNVERIFIED}</p>
               </div>
             </div>
           </div>
@@ -683,12 +773,33 @@ export default function IncidentPlaybooks() {
           {/* Countdown timers */}
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
             <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
+              {/* SECTION-LEVEL BADGE, which this section did not have.
+                  The only badge on the page was on the GovernPageLayout header and named
+                  "AWS SSM Automation · EventBridge · Lambda" — three services that have
+                  nothing to do with these rows. So the most alarming content on the page, a
+                  statutory countdown with one row reading "2d overdue", was covered by a
+                  badge pointing somewhere else. These rows are FIXTURES: `MOCK_DEADLINES` is
+                  seeded by `isoDaysFromToday`, so the one overdue row is overdue by
+                  construction on every day the demo is opened, not because an obligation was
+                  missed. That has to be on screen beside the countdown, not only in a code
+                  comment. */}
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">Active Reporting Deadlines</h3>
-                <p className="text-[11px] text-slate-500">{MOCK_DEADLINES.length} incidents requiring statutory reporting</p>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm font-semibold text-slate-900">Active Reporting Deadlines</h3>
+                  <MockDataBadge integration="Seeded fixtures — MOCK_DEADLINES, dated relative to today by isoDaysFromToday(), so the overdue row is overdue BY CONSTRUCTION. No incident store is read here and no real reporting obligation is being tracked." />
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  {MOCK_DEADLINES.length} illustrative rows
+                  {deadlineStats.unreadable > 0
+                    ? ` · ${deadlineStats.unreadable} with an unreadable deadline (excluded from the counts above)`
+                    : ''}
+                </p>
               </div>
               <Link
-                to="/govern/audit?tab=reports"
+                // /govern/audit has no `reports` tab - its whitelist is
+                // metrics|trail|evidence, so this silently landed on Metrics. The
+                // framework report packages live on the Reports page.
+                to="/govern/reports?tab=framework"
                 className="text-xs text-blue-600 hover:text-blue-700 font-medium"
               >
                 View Compliance Reports
@@ -697,7 +808,10 @@ export default function IncidentPlaybooks() {
             <div className="divide-y divide-slate-100">
               {MOCK_DEADLINES.map(deadline => {
                 const daysRemaining = daysBetween(TODAY, deadline.deadline);
-                const urgency = daysRemaining < 0 ? 'overdue' : daysRemaining <= 3 ? 'critical' : daysRemaining <= 7 ? 'approaching' : 'ok';
+                // `urgencyOf` rather than the inline ladder this used to carry: the ladder
+                // had no arm for an unreadable deadline and so landed it on 'ok'. One tested
+                // implementation, not a copy per render site.
+                const urgency = urgencyOf(daysRemaining);
 
                 return (
                   <div key={deadline.id} className="p-4 hover:bg-slate-50/60 transition">
@@ -716,10 +830,15 @@ export default function IncidentPlaybooks() {
                             urgency === 'approaching' ? 'text-amber-600' :
                             'text-slate-600'
                           }`}>
-                            {Math.abs(daysRemaining)}
+                            {/* `Math.abs(null)` is 0, so an unreadable deadline used to render
+                                the big number "0" over the words "days left" — which reads
+                                as "due today", a date nobody computed. An em dash is the only
+                                honest glyph here. */}
+                            {daysRemaining === null ? '—' : Math.abs(daysRemaining)}
                           </div>
                           <div className="text-[9px] font-semibold uppercase text-slate-500">
-                            {daysRemaining < 0 ? 'overdue' : 'days left'}
+                            {daysRemaining === null ? 'unreadable'
+                              : daysRemaining < 0 ? 'overdue' : 'days left'}
                           </div>
                         </div>
 
@@ -762,20 +881,28 @@ export default function IncidentPlaybooks() {
                       </div>
                     </div>
 
-                    {/* Progress bar */}
+                    {/* Progress bar.
+                        AN UNREADABLE DEADLINE RENDERED A FULL EMERALD BAR. `daysRemaining`
+                        was `Infinity`, then `null`; `(clockDays - null) / clockDays * 100`
+                        is 100, and 'unknown' fell through the urgency ladder to
+                        `bg-emerald-400`. So a deadline the page could not compute displayed
+                        as a completed green bar — the most reassuring thing on the card,
+                        reached entirely by fall-through. It now renders no bar at all. */}
                     <div className="mt-4 ml-24">
                       <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all ${
-                            urgency === 'overdue' ? 'bg-rose-500' :
-                            urgency === 'critical' ? 'bg-rose-400' :
-                            urgency === 'approaching' ? 'bg-amber-400' :
-                            'bg-emerald-400'
-                          }`}
-                          style={{
-                            width: `${Math.max(0, Math.min(100, ((deadline.clockDays - daysRemaining) / deadline.clockDays) * 100))}%`
-                          }}
-                        />
+                        {daysRemaining !== null && (
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              urgency === 'overdue' ? 'bg-rose-500' :
+                              urgency === 'critical' ? 'bg-rose-400' :
+                              urgency === 'approaching' ? 'bg-amber-400' :
+                              'bg-emerald-400'
+                            }`}
+                            style={{
+                              width: `${Math.max(0, Math.min(100, ((deadline.clockDays - daysRemaining) / deadline.clockDays) * 100))}%`
+                            }}
+                          />
+                        )}
                       </div>
                       <div className="flex justify-between mt-1 text-[9px] text-slate-400">
                         <span>Detected</span>
@@ -794,14 +921,67 @@ export default function IncidentPlaybooks() {
             <div className="flex items-start gap-3">
               <Icon name="information-circle" className="w-5 h-5 text-blue-500 flex-shrink-0 mt-0.5" />
               <div className="text-[12px] text-blue-900 leading-relaxed">
+                {/* "Initial reports can be followed up with additional details within 14
+                    days" was DELETED. There is no such period in the Regulation.
+                    euAiActArticle73.ts records the opposite as the verified reading:
+                    satisfying the deadline needs only the Art. 73(5) initial report, which
+                    may be incomplete, and the Regulation sets NO deadline for the complete
+                    report that follows. A fabricated 14-day follow-up clock is worse than a
+                    missing sentence: an operator who believes it will treat a complete report
+                    as overdue on day 15 and may also treat the initial filing as provisional
+                    when it is what discharges the duty.
+                    Note there IS a seven-day period in Art. 73(8) — it binds the MARKET
+                    SURVEILLANCE AUTHORITY from receipt, not the provider. That one is the
+                    easiest in the Article to mis-scrape into an operator dashboard as a
+                    fourth clock, which is why ART_73_ADJACENT_OBLIGATIONS names it and why
+                    it is rendered below as an adjacent obligation rather than as a deadline. */}
                 <span className="font-semibold">Reporting Requirements.</span> Article 73 reports must include: incident description,
                 AI system identification, root cause analysis (if known), corrective measures taken or planned, and contact information.
-                Initial reports can be followed up with additional details within 14 days. See the{' '}
-                <Link to="/govern/compliance?framework=euaiact" className="font-medium underline decoration-blue-300 hover:text-blue-700">
+                The deadline is met by the Art. 73(5) initial report, which may be incomplete; the Regulation sets
+                <span className="font-semibold"> no deadline</span> for the complete report that follows. See the{' '}
+                {/* `eu-ai-act`, NOT `euaiact`. The id is a `COMPLIANCE_CENTER_FRAMEWORKS[].id`
+                    and the old value matched no framework at all, so this link was broken
+                    twice over: the destination did not read `?framework=` (fixed 2026-11-20),
+                    and the value would not have resolved once it did. */}
+                <Link to="/govern/compliance?framework=eu-ai-act" className="font-medium underline decoration-blue-300 hover:text-blue-700">
                   EU AI Act compliance center
                 </Link>{' '}
                 for report templates and submission guidance.
               </div>
+            </div>
+          </div>
+
+          {/* Obligations that are NOT Article 73.
+              Rendered from ART_73_ADJACENT_OBLIGATIONS so the list stays the verified one.
+              This exists because the page previously carried a fabricated "14 days" follow-up
+              period, and the likeliest origin of a spurious fourth clock is one of these
+              four — above all Art. 73(8)'s seven days, which binds the market surveillance
+              authority from receipt and not the provider at all. Naming them is how a reader
+              checks that a countdown on this page is the right countdown. */}
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
+            <div className="flex items-center gap-2 flex-wrap mb-1">
+              <Icon name="shield-check" className="w-4 h-4 text-slate-400" />
+              <h3 className="text-sm font-semibold text-slate-900">Nearby obligations that are not Article 73</h3>
+              <MockDataBadge integration="Reference list read from the Regulation — ART_73_ADJACENT_OBLIGATIONS in euAiActArticle73.ts. Not a measurement of this estate." />
+            </div>
+            <p className="text-[11px] text-slate-500 mb-3 max-w-3xl">
+              None of these carries a 2/10/15-day provider clock. They are listed because each is
+              routinely mistaken for Article 73, and a countdown drawn from one of them would assert a
+              duty that does not apply.
+            </p>
+            <div className="divide-y divide-slate-100">
+              {ART_73_ADJACENT_OBLIGATIONS.map(o => (
+                <div key={o.id} className="py-2.5">
+                  <div className="flex items-baseline gap-2 flex-wrap">
+                    <span className="text-[10px] font-mono font-semibold text-slate-700">{o.article}</span>
+                    <span className="text-[11px] font-medium text-slate-900">{o.who}</span>
+                    <span className="ml-auto text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                      {o.deadline}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-1 leading-snug">{o.detail}</p>
+                </div>
+              ))}
             </div>
           </div>
         </div>

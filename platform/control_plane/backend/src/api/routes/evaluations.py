@@ -28,6 +28,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 
+from core import aws_clients
 from core.config import settings
 from core.rbac import Role, require_role
 from models.evaluations import (
@@ -101,7 +102,10 @@ def _reconcile(run: dict) -> dict:
     return run
 
 
-_inventory_cache: dict = {"at": 0.0, "data": None, "table": None}
+#: Holds the SCANNED ROWS only. The table handle itself lives in
+#: aws_clients.process_cached, which rebuilds it when credentials rotate - see
+#: _deployed_apps.
+_inventory_cache: dict = {"at": 0.0, "data": None}
 _INVENTORY_TTL = 15.0
 
 
@@ -170,23 +174,28 @@ def _deployed_apps() -> List[dict]:
     A missing table means the platform isn't deployed here → genuinely empty
     (the frontend shows its demo catalog). Any OTHER failure — expired
     credentials above all — raises 503 so the UI shows an honest error
-    instead of silently masquerading as demo data. Fresh Session per call so
-    refreshed credentials are picked up without a backend restart. Cached
-    briefly — the inventory changes on deploys, not per page view."""
+    instead of silently masquerading as demo data. Cached briefly — the
+    inventory changes on deploys, not per page view.
+
+    The table handle comes from aws_clients.process_cached, so a credential
+    rotation under a scoped role is an ordinary cache miss. It used to be
+    memoised in _inventory_cache and only dropped on failure, which cost one
+    user-visible 503 per rotation to self-heal."""
     import time as time_mod
 
-    import boto3
     from botocore.exceptions import ClientError
 
     if _inventory_cache["data"] is not None and time_mod.monotonic() - _inventory_cache["at"] < _INVENTORY_TTL:
         return list(_inventory_cache["data"])
     try:
-        # Reuse the cached connection (pool) across calls; rebuild only after a
-        # failure — same connection-reuse-vs-refresh tradeoff as EvaluationStore.
-        if _inventory_cache["table"] is None:
-            _inventory_cache["table"] = boto3.session.Session().resource(
-                "dynamodb", region_name=settings.AWS_REGION).Table(settings.DEPLOYMENTS_TABLE_NAME)
-        table = _inventory_cache["table"]
+        # Reuse the cached connection (pool) across calls; process_cached rebuilds it
+        # when the credentials behind it rotate, which is the only reason it ever needs
+        # replacing.
+        table = aws_clients.process_cached(
+            "evaluations:deployments-table",
+            lambda: aws_clients.resource(
+                "dynamodb", settings.AWS_REGION).Table(settings.DEPLOYMENTS_TABLE_NAME),
+        )
         items = []
         kwargs = {}
         while True:  # paginate — a deployment past the 1MB page must not vanish
@@ -200,7 +209,6 @@ def _deployed_apps() -> List[dict]:
         _inventory_cache.update(at=time_mod.monotonic(), data=data)
         return list(data)
     except ClientError as exc:
-        _inventory_cache["table"] = None  # likely expired creds — rebuild next call
         code = exc.response.get("Error", {}).get("Code", "")
         if code == "ResourceNotFoundException":
             logger.info("deployments table absent — treating inventory as empty")
@@ -209,7 +217,6 @@ def _deployed_apps() -> List[dict]:
         raise HTTPException(status_code=503,
                             detail=f"Deployments inventory unreachable ({code}) — backend AWS credentials may have expired")
     except Exception as exc:
-        _inventory_cache["table"] = None
         logger.warning("deployments inventory unavailable: %s", exc)
         raise HTTPException(status_code=503,
                             detail=f"Deployments inventory unreachable ({type(exc).__name__}) — backend AWS credentials may have expired")
@@ -296,8 +303,12 @@ def get_app(deployment_id: str, _=Depends(require_role(Role.VIEWER))):
     raise HTTPException(status_code=404, detail=f"No evaluation state for deployment {deployment_id}")
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/apps/{deployment_id}/suite")
-async def get_current_suite(deployment_id: str, _=Depends(require_role(Role.VIEWER))):
+def get_current_suite(deployment_id: str, _=Depends(require_role(Role.VIEWER))):
     """Latest suite for a deployment — the suite builder opens pre-filled
     with the current cases instead of an empty editor."""
     suites = get_store().suites_for_deployment(deployment_id)
@@ -307,7 +318,7 @@ async def get_current_suite(deployment_id: str, _=Depends(require_role(Role.VIEW
 
 
 @router.get("/apps/{deployment_id}/suites")
-async def list_suites(deployment_id: str, _=Depends(require_role(Role.VIEWER))):
+def list_suites(deployment_id: str, _=Depends(require_role(Role.VIEWER))):
     """All suite versions for a deployment, newest first — the first entry is
     what Run Evaluation will use.
 
@@ -332,7 +343,7 @@ def delete_run(run_id: str, _=Depends(require_role(Role.OPERATOR))):
 
 
 @router.delete("/suites/{suite_id}")
-async def delete_suite(suite_id: str, _=Depends(require_role(Role.OPERATOR))):
+def delete_suite(suite_id: str, _=Depends(require_role(Role.OPERATOR))):
     """Delete a suite version — failed authoring iterations shouldn't linger.
     Deleting the current suite promotes the next-newest; completed runs are
     untouched (they carry their own copy of the suite's name and cases)."""
@@ -342,7 +353,7 @@ async def delete_suite(suite_id: str, _=Depends(require_role(Role.OPERATOR))):
 
 
 @router.get("/runs/{run_id}", response_model=EvalRun)
-async def get_run(run_id: str, _=Depends(require_role(Role.VIEWER))):
+def get_run(run_id: str, _=Depends(require_role(Role.VIEWER))):
     run = get_store().get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
@@ -351,7 +362,7 @@ async def get_run(run_id: str, _=Depends(require_role(Role.VIEWER))):
 
 
 @router.post("/suites", status_code=201)
-async def create_suite(req: SuiteCreateRequest, _=Depends(require_role(Role.OPERATOR))):
+def create_suite(req: SuiteCreateRequest, _=Depends(require_role(Role.OPERATOR))):
     unknown = [e.id for e in req.evaluators if e.id not in EVALUATORS_BY_ID]
     if unknown:
         raise HTTPException(status_code=422, detail=f"Unknown evaluators: {unknown}")
@@ -371,7 +382,7 @@ async def create_suite(req: SuiteCreateRequest, _=Depends(require_role(Role.OPER
 
 
 @router.post("/runs", status_code=202)
-async def start_run(req: RunCreateRequest, _=Depends(require_role(Role.OPERATOR))):
+def start_run(req: RunCreateRequest, _=Depends(require_role(Role.OPERATOR))):
     store = get_store()
     suites = store.suites_for_deployment(req.deployment_id)
     suite = store.get_suite(req.suite_id) if req.suite_id else (suites[0] if suites else None)
@@ -420,6 +431,14 @@ async def start_run(req: RunCreateRequest, _=Depends(require_role(Role.OPERATOR)
         "judgeModel": JUDGE_MODEL_ID,
         "startedAt": _now(), "status": "running",
         "results": [], "cases": [],
+        # WHICH INITIATIVE THIS RUN IS EVIDENCE FOR, recorded at launch. Spread
+        # CONDITIONALLY so an unattributed run carries no key at all: the attribute is
+        # sparse by contract (see evaluation_service._scope_attrs), and this dict is the
+        # one every later `save_run({**run, ...})` in `_execute` is built from, so a None
+        # planted here would be re-put on every progress step. `req.scope_use_case_id` is
+        # already normalised and validated by `RunCreateRequest`'s ScopeUseCaseId
+        # coercion - a malformed id 422s before reaching here rather than being nulled.
+        **({"scope_use_case_id": req.scope_use_case_id} if req.scope_use_case_id else {}),
     }
     store.save_run(run)
 
@@ -465,7 +484,16 @@ async def run_events(run_id: str, token: Optional[str] = None):
     is validated here (dev-auth mode skips validation like every other route).
     The generator is async and drains a thread-fed queue non-blockingly — a
     sync generator would pin one AnyIO threadpool token per open stream for
-    the run's whole lifetime, exhausting the pool at ~40 viewers."""
+    the run's whole lifetime, exhausting the pool at ~40 viewers.
+
+    `async def` ON PURPOSE, and the one exception to this module's otherwise sync
+    handlers: the reason above is why the generator cannot be sync, and a sync handler
+    cannot return an async generator's stream. That makes the existence check below the
+    only blocking call on the request path, so it is pushed to a thread explicitly rather
+    than left inline — `store.get_run` is a DynamoDB read, and inline it would hold the
+    single event loop for its round trip on every subscribe."""
+    from starlette.concurrency import run_in_threadpool
+
     from core.rbac import _decode_jwt, _is_dev_auth_allowed
 
     if not _is_dev_auth_allowed():
@@ -476,7 +504,7 @@ async def run_events(run_id: str, token: Optional[str] = None):
         except Exception:
             raise HTTPException(status_code=401, detail="Invalid token")
     store = get_store()
-    if not store.get_run(run_id):
+    if not await run_in_threadpool(store.get_run, run_id):
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
     q: "queue_mod.Queue" = queue_mod.Queue()
     with _subs_lock:
@@ -540,7 +568,7 @@ def _badge_svg(label: str, value: str, color: str) -> str:
 
 
 @router.get("/apps/{deployment_id}/badge.svg")
-async def evaluation_badge(deployment_id: str):
+def evaluation_badge(deployment_id: str):
     """CI-style status badge — embeddable anywhere an <img> works, so no auth
     (it reveals only the verdict and score, same as the fleet page)."""
     runs = [r for r in get_store().runs_for_deployment(deployment_id) if r.get("status") == "completed"]
@@ -602,7 +630,7 @@ def compare_pairwise(req: PairwiseRequest, _=Depends(require_role(Role.OPERATOR)
 
 
 @router.get("/runs/{run_id}/report")
-async def export_report(run_id: str, format: str = "md", _=Depends(require_role(Role.VIEWER))):
+def export_report(run_id: str, format: str = "md", _=Depends(require_role(Role.VIEWER))):
     """Self-contained evaluation report — the model-risk-management artifact
     for this run. format=html renders a print-styled page (browser Print →
     Save as PDF is the PDF pipeline)."""
@@ -619,7 +647,7 @@ async def export_report(run_id: str, format: str = "md", _=Depends(require_role(
 
 
 @router.get("/compare/report")
-async def export_compare_report(a: str, b: str, format: str = "md", _=Depends(require_role(Role.VIEWER))):
+def export_compare_report(a: str, b: str, format: str = "md", _=Depends(require_role(Role.VIEWER))):
     """A/B comparison report for two runs. Includes the head-to-head battle
     section when one has been run for this pair (it is never auto-run here —
     that is dozens of judge calls the reader should trigger deliberately)."""
@@ -664,7 +692,7 @@ def enroll_deployment(deployment_id: str, _=Depends(require_role(Role.OPERATOR))
 
 
 @router.post("/runs/{run_id}/recommendations")
-async def generate_recommendations(run_id: str, _=Depends(require_role(Role.OPERATOR))):
+def generate_recommendations(run_id: str, _=Depends(require_role(Role.OPERATOR))):
     """Optimization advice for a completed run — synthesized from the failing
     judge verdicts, cached on the run record. This is the 'optimize' step of
     the evaluate → optimize → A/B loop."""

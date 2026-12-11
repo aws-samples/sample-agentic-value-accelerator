@@ -15,6 +15,9 @@ import {
   governConformanceApi, DEFAULT_ISO42001_CATEGORIES,
   type ConformanceRecord, type ConformanceCategory,
 } from '../../api/client';
+import { Icon } from './icons';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 
 const STATUSES = ['pass', 'in-progress', 'fail', 'not-started', 'not-applicable'] as const;
 const statusMeta: Record<string, { label: string; badge: string }> = {
@@ -48,6 +51,15 @@ export default function ConformanceView({ embedded = false }: { embedded?: boole
       .catch(() => { if (mounted.current) setState('empty'); });
     return () => { mounted.current = false; };
   }, []);
+
+  // `POST /govern/conformance/records` and `PUT /govern/conformance/records/{id}` are both
+  // `require_role(Role.OPERATOR)` (`govern_conformance.py`). The status `<select>` is the
+  // one worth noticing: it writes on CHANGE, with no confirm step, so a read-only user
+  // moved a control to "Conformant", watched the optimistic value land, and then saw it
+  // revert with a generic "check the backend connection" — a 403 reported as an outage.
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(roleRead ? roleLevel : null, 'OPERATOR', 'Editing the conformance record');
+  const roleBlocked = !gate.allowed;
 
   async function createDefault() {
     setBusy(true);
@@ -100,7 +112,13 @@ export default function ConformanceView({ embedded = false }: { embedded?: boole
           <div className="bg-white/80 rounded-xl border border-slate-200/60 shadow-sm p-6 text-center">
             <div className="text-sm font-semibold text-slate-800 mb-1">No conformance record yet</div>
             <p className="text-[11px] text-slate-500 mb-3 max-w-md mx-auto">Create a starter ISO/IEC 42001 record (Clauses 4-9) to begin tracking AIMS conformance.</p>
-            <button disabled={busy} onClick={createDefault} className="text-[11px] font-medium px-3 py-1.5 rounded-lg bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-50">Build ISO 42001 catalog</button>
+            <button disabled={busy || roleBlocked} title={gate.reason ?? undefined} onClick={createDefault} className="text-[11px] font-medium px-3 py-1.5 rounded-lg bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-50">Build ISO 42001 catalog</button>
+            {gate.reason && (
+              <div className="mt-3 flex items-start gap-2 text-left text-[11px] text-amber-800 bg-amber-50/70 border border-amber-200 rounded-lg px-3 py-2 max-w-md mx-auto">
+                <Icon name="lock-closed" className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                <span>{gate.reason}</span>
+              </div>
+            )}
           </div>
         )}
 
@@ -110,6 +128,13 @@ export default function ConformanceView({ embedded = false }: { embedded?: boole
               <div className="text-sm font-semibold text-slate-900">{record.name}</div>
               <div className="text-[10px] text-slate-400">{record.standard}{record.next_audit ? ` · next audit ${record.next_audit}` : ''}</div>
             </div>
+
+            {gate.reason && (
+              <div className="flex items-start gap-2 text-[11px] text-amber-800 bg-amber-50/70 border border-amber-200 rounded-lg px-3 py-2">
+                <Icon name="lock-closed" className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                <span>{gate.reason}</span>
+              </div>
+            )}
 
             {saveError && <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">{saveError}</div>}
 
@@ -135,6 +160,8 @@ export default function ConformanceView({ embedded = false }: { embedded?: boole
                         {ctrl.owner && <div className="text-[10px] text-slate-400">owner: {ctrl.owner}</div>}
                       </div>
                       <select value={ctrl.status} onChange={e => setStatus(ci, cj, e.target.value)}
+                        disabled={roleBlocked}
+                        title={gate.reason ?? undefined}
                         aria-label={`Status for ${ctrl.label}`}
                         className="text-[10px] border border-slate-200 rounded px-2 py-1 text-slate-600">
                         {STATUSES.map(s => <option key={s} value={s}>{statusMeta[s].label}</option>)}

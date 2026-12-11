@@ -15,17 +15,165 @@ import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
 } from 'recharts';
 import { MODELS, MODEL_DETAILS, tooltipStyle } from './mockData';
+import type { ModelDetail } from './mockData';
 import { getRiskTierFromScore, getRiskTierColors } from './riskScoring';
 import type { RiskTier } from './riskScoring';
 import { Icon } from './icons';
 import { useGovernModels } from './useGovernModels';
 import type { AwsModelMetricsResponse, AwsModelRuntimeMetrics } from '../../api/client';
-import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
+import { ProvenanceBadge } from './DataSourceIndicator';
 
 interface Props {
   isOpen: boolean;
   onClose: () => void;
   initialModels?: string[];
+}
+
+/**
+ * THE MEASURED AVERAGE LATENCY for a CloudWatch runtime row, or null when there is none.
+ *
+ * `avg_latency_ms` is NOT nullable on the wire, and that is the whole trap. Measured by me
+ * 2026-11-10 against `GET /api/v1/govern/models/runtime-metrics?days=7` on the running
+ * backend: 5 of the 9 `by_model` rows carry `invocations: 0, avg_latency_ms: 0.0,
+ * active_regions: []`, and one of those five is
+ * `anthropic.claude-sonnet-4-5-20250929-v1:0` - a model BOTH this screen and the drawer can
+ * display, because `sonnet-4-5` is also a seeded id.
+ *
+ * That 0.0 is a SENTINEL, not a measurement, and the backend says so at
+ * `govern_models_service.py`:
+ *     lat = round(b["_lat_weighted"] / lat_inv, 1) if lat_inv > 0 else 0.0
+ * It reaches 0.0 on TWO separate paths: the model recorded no invocations at all, and
+ * CloudWatch answered `Invocations` but never published `InvocationLatency` for it. The same
+ * function made `error_rate_pct` nullable for precisely this reason - its comment reads "a
+ * rate over a zero denominator is undefined, not zero" - and left latency behind as a bare
+ * float, so the wire cannot distinguish the two and the client has to.
+ *
+ * Consequence before this guard, verified against today's response: "Avg Latency (live)"
+ * rendered `0.00s` under a Live badge for five models, and the radar's Latency axis scored
+ * them `latencyMsToScore(0)` = 100, the BEST attainable value. That is the identical shape
+ * as the `?? 0` cost defect this file's own comments document at length: a measurement
+ * failure rendered as the winning answer.
+ *
+ * 0.0ms is not a reachable mean for a model invocation, so BOTH zero arms are the sentinel
+ * and both return null. A real sub-millisecond model is not a thing this needs to serve.
+ */
+export function measuredLatencyMs(
+  row: { invocations: number; avg_latency_ms: number } | null | undefined,
+): number | null {
+  if (!row) return null;
+  if (row.invocations <= 0) return null;
+  return row.avg_latency_ms > 0 ? row.avg_latency_ms : null;
+}
+
+/**
+ * A MEASURED error rate as a percentage string, or null when it was never measured.
+ *
+ * Exported and shared by ModelDrawer so the guard exists in ONE place rather than two that
+ * can drift: a null coerced to 0 here renders "0.00%", which is the single most flattering
+ * thing an error-rate cell can say, over an estate nobody could measure.
+ *
+ * Measured 2026-11-10: AWS/Bedrock answered 0 of 20
+ * InvocationClientErrors/InvocationServerErrors reads, so `error_rate_pct` is null on ALL
+ * NINE `by_model` rows and `fleet_error_rate_pct` is null too. Null is "not measured".
+ *
+ * A measured 0 still prints "0.00%", because a series that exists and really summed to zero
+ * is a finding and must not be hidden behind the same label as a failed read. The test is
+ * `== null`, never falsiness.
+ */
+export function formatErrorRatePct(v: number | null | undefined): string | null {
+  if (v == null) return null;
+  return `${v.toFixed(2)}%`;
+}
+
+/**
+ * Why a live runtime cell has no number, as a tooltip. THREE states, and the point is that
+ * they never collapse onto one dash:
+ *   - the read has not answered yet        -> handled by ProvenanceBadge's `loading` arm
+ *   - it answered with no row for a model  -> `hasRow === false` below
+ *   - the row exists, the series does not  -> `hasRow === true` below
+ * The third is what `fleet_error_rate_pct: null` is, and it is NOT 0%.
+ */
+export function runtimeGapTitle(hasRow: boolean, metric: string): string {
+  return hasRow
+    ? `${metric} not measured. This model has a CloudWatch row, but AWS/Bedrock published no datapoint for this series in the window. That is not a measured zero.`
+    : `${metric} not measured. CloudWatch returned no row for this model over the window.`;
+}
+
+/**
+ * Tooltip for a provenance badge: the response's OWN `source` and `note`, never a
+ * restatement of them. This is how the runtime read's "Error rate NOT MEASURED: 0 of 20
+ * InvocationClientErrors/InvocationServerErrors reads returned a datapoint" sentence reaches
+ * the screen instead of living only in a server log.
+ *
+ * A period, not an em dash: em dashes are banned in rendered strings here.
+ */
+export function provenanceDetail(
+  r: { source: string; note?: string | null } | null | undefined,
+): string | undefined {
+  if (!r) return undefined;
+  return r.note ? `${r.source}. ${r.note}` : r.source;
+}
+
+/**
+ * The model selector's own statement of scope, with every count carrying its denominator.
+ *
+ * Null while the catalog read is unanswered or not live: an unanswered read has no count,
+ * and "0 of 0 models" is a measurement nobody made. The shown count really is a subset -
+ * this component slices the catalog to 30 - and 126 was measured today, so the gap between
+ * the two numbers is real and was previously invisible.
+ */
+export function catalogScopeLabel(
+  shown: number,
+  catalog: { total: number; providers: string[] } | null | undefined,
+  live: boolean,
+): string | null {
+  if (!catalog || !live) return null;
+  return `Showing ${shown} of ${catalog.total} models, ${catalog.providers.length} providers`;
+}
+
+/** How many compared models CloudWatch had a row for, with its denominator. */
+export function runtimeMatchLabel(matched: number, compared: number): string {
+  return `${matched} of ${compared} matched in CloudWatch`;
+}
+
+/**
+ * AWS's own `lifecycleStatus`, read straight off `ListFoundationModels`, as a chip.
+ *
+ * null is NOT "ACTIVE". The catalog response publishes `lifecycle_unreported` as its own
+ * count for exactly that reason (0 today, 126 models, 118 ACTIVE / 8 LEGACY measured
+ * 2026-11-10), so a model with no lifecycle on record gets a neutral chip rather than the
+ * reassuring one. An unrecognised value is rendered VERBATIM rather than mapped to a known
+ * band, so a new AWS state shows up as itself instead of being silently flattened.
+ */
+export function lifecycleChip(
+  lifecycle: string | null,
+): { label: string; cls: string; title: string } {
+  if (lifecycle === null) {
+    return {
+      label: 'Lifecycle unknown',
+      cls: 'bg-slate-100 text-slate-400',
+      title: 'AWS published no lifecycle status for this model. That is not the same as Active.',
+    };
+  }
+  if (lifecycle === 'ACTIVE') {
+    return {
+      label: 'Active',
+      cls: 'bg-emerald-100 text-emerald-700',
+      title: 'AWS reports this model as ACTIVE in ListFoundationModels.',
+    };
+  }
+  if (lifecycle === 'LEGACY') {
+    return {
+      label: 'Legacy',
+      cls: 'bg-amber-100 text-amber-700',
+      title: 'AWS reports this model as LEGACY in ListFoundationModels. It still answers, but it is on a retirement path and should not take new workloads.',
+    };
+  }
+  return {
+    label: lifecycle,
+    cls: 'bg-slate-100 text-slate-600',
+    title: `AWS reports lifecycle status "${lifecycle}" for this model. This surface has no band for that value, so it is shown as AWS sent it.`,
+  };
 }
 
 // Model-family tokens for tolerant matching between a catalog/mock model and a
@@ -65,7 +213,15 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
   const [selectedModels, setSelectedModels] = useState<string[]>(initialModels.slice(0, 3));
 
   // Live Bedrock model catalog + CloudWatch AWS/Bedrock runtime metrics.
-  const { catalog, catalogLive, cost, metrics, metricsLive } = useGovernModels(7, 3);
+  // `loading` is pulled too, and it is not decoration: every badge below used to read
+  // `live` alone, which is `false` before the response exists, so for the first seconds of
+  // every open this modal told the reader their AWS account was not connected. "Not yet
+  // read" is not "not connected" - see ProvenanceBadge's docblock.
+  const { loading, catalog, catalogLive, cost, metrics, metricsLive } = useGovernModels(7, 3);
+  // Pass `loading && !payload`, never bare `loading`: a background poll must not retract a
+  // verdict that has already landed, or the badge flickers Live -> Pending every 60s.
+  const catalogPending = loading && !catalog;
+  const metricsPending = loading && !metrics;
 
   // Build unified model list: live catalog when available, mock fallback
   const unifiedModels = useMemo(() => {
@@ -94,17 +250,41 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
           // See ModelRegistry: an eval score is the output of an evaluation, and 75 also fell
           // in the amber band so it read as a real middling result.
           evalScore: mockMatch?.evalScore ?? null,
-          useCases: mockMatch?.useCases ?? 0,
-          monthlyCost: modelCost ?? mockMatch?.monthlyCost ?? 0,
+          // `number | null`, and the null is the point. A live catalog model with no
+          // seeded counterpart has no recorded use-case count; 0 renders as a measured
+          // "no workloads depend on this model".
+          useCases: mockMatch?.useCases ?? null,
+          // `number | null`, and the null is the point: this is the cost JOIN, and a join
+          // that MISSED is not a cost of zero.
+          //
+          // `?? 0` here was the single most demo-visible wrong answer in the module. On the
+          // Cost Efficiency radar axis the score is `100 - monthlyCost / 500`, so a cost of
+          // 0 scores 100 — the BEST possible value — and the Recommendation below weights
+          // that same term at 10%. A model whose cost join failed therefore won on cost and
+          // could win overall: a measurement failure rendered as the winning answer.
+          //
+          // Note `??` not `||`, deliberately, on all three arms: a connector that reports a
+          // genuine $0 for this model must keep its measured 0 and must still rank first on
+          // cost. `||` would discard it and walk on to the next fallback.
+          monthlyCost: modelCost ?? mockMatch?.monthlyCost ?? null,
           lastValidated: mockMatch?.lastValidated ?? 'N/A',
+          // LIVE, straight off Bedrock ListFoundationModels. `string | null`, and the null
+          // is AWS's, not a default - the catalog counts `lifecycle_unreported` separately.
+          // The seeded `status` beside it is a governance decision; this is AWS's own
+          // retirement state for the same model, and the two can disagree. 8 of 126 are
+          // LEGACY today, which is material to a model someone is about to pick.
+          lifecycle: liveModel.lifecycle,
           isLive: true,
         };
       });
     }
-    return MODELS.map(m => ({ ...m, isLive: false }));
+    // The seeded fallback has no AWS lifecycle, and null says exactly that rather than
+    // borrowing ACTIVE for five hand-typed rows.
+    return MODELS.map(m => ({ ...m, lifecycle: null as string | null, isLive: false }));
   }, [catalog, cost]);
 
   const showingLiveData = catalogLive && unifiedModels.some(m => m.isLive);
+  const scopeLabel = catalogScopeLabel(unifiedModels.length, catalog, showingLiveData);
 
   const comparisonData = useMemo(() => {
     return selectedModels.map(id => {
@@ -120,7 +300,23 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
       // the display: several live models showed identical risk figures, and the Recommendation
       // below weights residualScore at 30% and avgCompliance at 20%, so a borrowed record
       // helped decide which model this screen recommends.
-      const detail = MODEL_DETAILS[id];
+      // The annotation is load-bearing, not decoration. `MODEL_DETAILS` is a
+      // `Record<string, ModelDetail>` and this project does not set
+      // `noUncheckedIndexedAccess`, so without it TypeScript types this as a present
+      // `ModelDetail`. Every `detail?.x ?? null` below then widened back to `number`
+      // (the null branch looked unreachable to the compiler) and the renderer was free
+      // to do arithmetic on, and dereference, values that are null at runtime for any
+      // live catalog model with no seeded governance record — the exact case the comment
+      // above says is now expected. That produced a rendered "NaN%" risk reduction, a
+      // literal "null/100" score, and a hard TypeError on `m.pricing.input`.
+      // The cast, not an annotation, is what makes this honest — and the difference is
+      // not cosmetic. `const detail: ModelDetail | undefined = MODEL_DETAILS[id]` reads
+      // as the fix but is INERT: TypeScript narrows a `const` from the type of its
+      // initializer, and the initializer is typed `ModelDetail`, so every later use was
+      // narrowed straight back to a present record. Measured: with the annotation,
+      // `const p: null = detail` reported "Type 'ModelDetail' is not assignable" and
+      // `detail?.riskProfile?.inherentScore ?? null` was still plain `number`.
+      const detail = MODEL_DETAILS[id] as ModelDetail | undefined;
       if (!model) return null;
 
       // Live CloudWatch AWS/Bedrock runtime signals for this model, when present.
@@ -162,23 +358,45 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
         hasGovernanceRecord: !!detail,
         monthlyCost: model.monthlyCost,
         useCases: model.useCases,
-        costPerUseCase: model.useCases > 0 ? Math.round(model.monthlyCost / model.useCases) : 0,
+        // `number | null`, and the null is the point. Needs BOTH inputs measured: an
+        // absent cost or an absent use-case count yields no ratio, and the old `: 0`
+        // reported "$0 per use case" for every model that simply had no denominator.
+        // A measured $0 over a measured 1+ use cases still renders a real 0.
+        costPerUseCase:
+          model.monthlyCost === null || model.useCases === null || model.useCases === 0
+            ? null
+            : Math.round(model.monthlyCost / model.useCases),
         avgCompliance,
         contextWindow: detail?.contextWindow ?? null,
         pricing: detail?.pricing ?? null,
         revalidationStatus: detail?.revalidation?.status ?? 'unknown',
         nextRevalidation: detail?.revalidation?.nextDue ?? 'N/A',
-        // Live runtime signals (CloudWatch AWS/Bedrock); undefined when no live row.
-        liveLatencyMs: liveRow?.avg_latency_ms,
-        liveErrorRate: liveRow?.error_rate_pct,
-        liveInvocations: liveRow?.invocations,
+        // AWS's own lifecycle for this model. Present only on the live-catalog arm; the
+        // seeded `MODELS` rows carry no such field, so `in` is the test rather than an
+        // optional chain that would read `undefined` as "AWS said nothing".
+        lifecycle: 'lifecycle' in model ? model.lifecycle : null,
+        // Live runtime signals (CloudWatch AWS/Bedrock); null when no live row.
+        // `measuredLatencyMs`, not `liveRow?.avg_latency_ms` - see its docblock. The raw
+        // field is 0.0 for five of today's nine rows and 0 is the best value on both the
+        // table and the radar axis, so reading it straight is a fabricated best case.
+        liveLatencyMs: measuredLatencyMs(liveRow),
+        // Already nullable on the wire and deliberately so: `error_rate_pct` is null for
+        // ALL NINE rows today, because AWS/Bedrock published 0 of 20 error series. Null is
+        // "not measured", never 0%.
+        liveErrorRate: liveRow?.error_rate_pct ?? null,
+        // A measured 0 here IS honest and stays: the ModelId dimension exists and summed to
+        // zero over the window. Only an absent row is unmeasured, hence `?? null`.
+        liveInvocations: liveRow ? liveRow.invocations : null,
         hasLiveMetrics: !!liveRow,
       };
     }).filter(Boolean);
   }, [selectedModels, unifiedModels, metrics]);
 
-  // Live runtime data present for at least one compared model.
-  const anyRuntimeLive = metricsLive && comparisonData.some(m => m?.hasLiveMetrics);
+  // How many of the compared models CloudWatch actually had a row for. Rendered WITH its
+  // denominator beside the badge, because "Live" alone does not say how much of the table
+  // the live read reached - and before this it reached as little as one column in three
+  // with nothing on screen distinguishing that from all three.
+  const runtimeMatched = comparisonData.filter(m => m?.hasLiveMetrics).length;
 
   const radarData = useMemo(() => {
     const dimensions = ['Safety', 'Quality', 'Latency', 'Compliance', 'Cost Efficiency'];
@@ -198,7 +416,19 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
             break;
           }
           case 'Compliance': if (model.avgCompliance != null) point[model.name] = model.avgCompliance; break;
-          case 'Cost Efficiency': point[model.name] = Math.max(0, 100 - (model.monthlyCost / 500)); break;
+          // The axis every other arm here was already guarding, and the one where the
+          // fabrication was worst. On this scale cost efficiency is `100 - cost/500`, so
+          // an unjoined cost of 0 scored 100 — the BEST attainable value on the axis —
+          // and drew the failed model's hull at the outer edge. A measurement failure was
+          // rendered as the winning answer. Omitted now, exactly like Safety and Quality.
+          //
+          // A genuinely free model keeps its measured 0 and still scores 100, because the
+          // test is `=== null`, not falsiness.
+          case 'Cost Efficiency':
+            if (model.monthlyCost !== null) {
+              point[model.name] = Math.max(0, 100 - (model.monthlyCost / 500));
+            }
+            break;
         }
       });
       return point;
@@ -206,10 +436,15 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
   }, [comparisonData]);
 
   const riskComparisonData = useMemo(() => {
+    // `inherentScore`/`residualScore` are deliberately null above for a model with no
+    // governance record. `|| 0` put them back as a measured 0 — the LOWEST score in the
+    // scheme — so an unassessed model charted as the least risky and its tooltip read
+    // "Inherent Risk: 0". Recharts draws no bar for null, matching the omission this file
+    // already uses for `avgCompliance`. A measured 0 still charts as 0.
     return comparisonData.map(model => ({
       name: model?.name.split(' ')[0] || '',
-      inherent: model?.inherentScore || 0,
-      residual: model?.residualScore || 0,
+      inherent: model?.inherentScore ?? null,
+      residual: model?.residualScore ?? null,
     }));
   }, [comparisonData]);
 
@@ -234,7 +469,10 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-gradient-to-r from-slate-50 to-blue-50">
           <div>
             <h2 className="text-xl font-semibold text-slate-900">Model Comparison</h2>
-            <p className="text-sm text-slate-500">Compare up to 3 models side-by-side</p>
+            {/* A `div`, matching the house header shape. It is the modal's affordance and
+                its LIMIT (three models) rather than body copy, and the limit is what stops
+                a reader hunting for a fourth slot, so it stays on screen. */}
+            <div className="text-sm text-slate-500">Compare up to 3 models side-by-side</div>
           </div>
           <button onClick={onClose} className="p-2 hover:bg-slate-100 rounded-lg transition-colors" aria-label="Close">
             <Icon name="x-mark" className="w-5 h-5 text-slate-500" strokeWidth={2} />
@@ -245,10 +483,29 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
         <div className="px-6 py-4 border-b border-slate-100 bg-slate-50/50">
           <div className="flex items-center gap-3">
             <span className="text-sm font-medium text-slate-700">Select models:</span>
-            {showingLiveData ? (
-              <LiveDataBadge source="Bedrock" detail="Live model catalog from AWS Bedrock" />
-            ) : (
-              <MockDataBadge integration="Connect to AWS Bedrock for live model catalog" />
+            {/* LIVE: GET /api/v1/govern/models/catalog, source `bedrock-list-foundation-models`.
+                126 models / 118 active / 18 providers, measured by curl 2026-11-10.
+                Three arms, not two. The old ternary read `showingLiveData` alone, so the
+                in-flight state rendered "Integration needed: Connect to AWS Bedrock" over an
+                account that IS connected. The not-live arm keeps that exact sentence, because
+                when the read really fails it is still the right instruction. */}
+            <ProvenanceBadge
+              loading={catalogPending}
+              live={showingLiveData}
+              source="Bedrock ListFoundationModels"
+              integration="Connect to AWS Bedrock for live model catalog"
+              detail={provenanceDetail(catalog)}
+            />
+            {/* A `div`, house style for a count line. Null until the catalog answers live:
+                the selector slices to 30 and the catalog holds 126, and that gap was
+                previously unstated anywhere on screen. */}
+            {scopeLabel && (
+              <span
+                className="text-xs text-slate-500 tabular-nums"
+                title="Counted from the catalog response itself: the models shown, with total and providers.length as the denominators. The slice is the first 30 in the order AWS returned them, so it is a sample of the catalog and not a ranking."
+              >
+                {scopeLabel}
+              </span>
             )}
             <div className="flex gap-2 flex-wrap">
               {unifiedModels.map(m => (
@@ -312,10 +569,22 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
                         <span className={`text-[10px] px-2 py-0.5 rounded ${
                           model.status === 'Production' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
                         }`}>{model.status}</span>
+                        {/* LIVE: AWS's own lifecycleStatus from ListFoundationModels, which
+                            is a different claim from the governance `status` above it. A
+                            LEGACY model sitting under a seeded "Production" chip is the
+                            disagreement a reader most needs to see. */}
+                        {(() => {
+                          const lc = lifecycleChip(model.lifecycle);
+                          return (
+                            <span className={`text-[10px] px-2 py-0.5 rounded ${lc.cls}`} title={lc.title}>
+                              {lc.label}
+                            </span>
+                          );
+                        })()}
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="grid grid-cols-4 gap-2 text-center">
                       <div className="p-2 bg-slate-50 rounded-lg">
                         <div
                           className={`text-xl font-bold ${model.evalScore === null ? 'text-slate-400' : 'text-slate-900'}`}
@@ -326,12 +595,45 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
                         <div className="text-[9px] text-slate-500">Eval Score</div>
                       </div>
                       <div className="p-2 bg-slate-50 rounded-lg">
-                        <div className="text-xl font-bold text-emerald-600">${model.monthlyCost.toLocaleString()}</div>
+                        {/* Em dash, not "$0". Emerald `$0` is the most reassuring thing
+                            this card can say and it was what an unjoined cost rendered. */}
+                        <div
+                          className={`text-xl font-bold ${model.monthlyCost === null ? 'text-slate-400' : 'text-emerald-600'}`}
+                          title={model.monthlyCost === null
+                            ? 'No cost measured — this model was not matched in Cost Explorer. This is not a finding of zero spend.'
+                            : 'Measured 30-day spend attributed to this model'}
+                        >
+                          {model.monthlyCost === null ? '—' : `$${model.monthlyCost.toLocaleString()}`}
+                        </div>
                         <div className="text-[9px] text-slate-500">Monthly</div>
                       </div>
                       <div className="p-2 bg-slate-50 rounded-lg">
-                        <div className="text-xl font-bold text-blue-600">{model.useCases}</div>
+                        <div
+                          className={`text-xl font-bold ${model.useCases === null ? 'text-slate-400' : 'text-blue-600'}`}
+                          title={model.useCases === null ? 'No use-case count on record for this model.' : undefined}
+                        >
+                          {model.useCases ?? '—'}
+                        </div>
                         <div className="text-[9px] text-slate-500">Use Cases</div>
+                      </div>
+                      {/* LIVE: the only measured number on this card. CloudWatch AWS/Bedrock
+                          `Invocations` over the window, from
+                          GET /api/v1/govern/models/runtime-metrics. A 0 here is a real
+                          measured zero (the ModelId dimension exists and summed to nothing
+                          over the window) and is shown as 0; an absent row is not measured
+                          and is shown as such. The three tiles beside it are seeded. */}
+                      <div className="p-2 bg-slate-50 rounded-lg">
+                        <div
+                          className={`text-xl font-bold ${model.liveInvocations === null ? 'text-slate-400' : 'text-slate-900'}`}
+                          title={model.liveInvocations === null
+                            ? runtimeGapTitle(model.hasLiveMetrics, 'Invocations')
+                            : `Measured by CloudWatch AWS/Bedrock over ${metrics?.window_days ?? 7} days. A zero means the metric answered and summed to zero, not that the read failed.`}
+                        >
+                          {model.liveInvocations === null
+                            ? <span className="italic text-xs">Not measured</span>
+                            : model.liveInvocations.toLocaleString()}
+                        </div>
+                        <div className="text-[9px] text-slate-500">Invocations ({metrics?.window_days ?? 7}d)</div>
                       </div>
                     </div>
                   </div>
@@ -344,7 +646,17 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
                 <div className="bg-white rounded-xl border border-slate-200 p-4">
                   <div className="flex items-center gap-2 mb-3">
                     <h3 className="text-sm font-semibold text-slate-900">Multi-Dimension Comparison</h3>
-                    {anyRuntimeLive && <LiveDataBadge source="CloudWatch" detail="Latency axis from live AWS/Bedrock metrics" />}
+                    {/* This badge used to be `anyRuntimeLive && <LiveDataBadge/>`, so on the
+                        not-live arm it rendered NOTHING: the Latency axis silently fell back
+                        to the seeded eval figure with no badge of any kind over it. Three
+                        arms now, and the unbadged state is gone. */}
+                    <ProvenanceBadge
+                      loading={metricsPending}
+                      live={metricsLive}
+                      source="CloudWatch AWS/Bedrock"
+                      integration="CloudWatch AWS/Bedrock runtime metrics for the live latency axis"
+                      detail={provenanceDetail(metrics)}
+                    />
                   </div>
                   <ResponsiveContainer width="100%" height={280}>
                     <RadarChart data={radarData}>
@@ -388,10 +700,25 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
                 <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center gap-2">
                   <h3 className="text-sm font-semibold text-slate-900">Detailed Comparison</h3>
-                  {anyRuntimeLive ? (
-                    <LiveDataBadge source="CloudWatch" detail="Latency, error rate & invocations from AWS/Bedrock metrics" />
-                  ) : (
-                    <MockDataBadge integration="CloudWatch AWS/Bedrock runtime metrics for live latency/error/invocations" />
+                  {/* LIVE: GET /api/v1/govern/models/runtime-metrics?days=7, source
+                      `cloudwatch-aws-bedrock`. `live` is the PAYLOAD's own flag, not
+                      "a row matched" - those are two different claims and conflating them
+                      badged a successful read as Demo whenever the fuzzy id match missed.
+                      The match rate is now stated separately, with its denominator. */}
+                  <ProvenanceBadge
+                    loading={metricsPending}
+                    live={metricsLive}
+                    source="CloudWatch AWS/Bedrock"
+                    integration="CloudWatch AWS/Bedrock runtime metrics for live latency/error/invocations"
+                    detail={provenanceDetail(metrics)}
+                  />
+                  {metricsLive && comparisonData.length > 0 && (
+                    <span
+                      className="text-[11px] text-slate-500 tabular-nums"
+                      title="A compared model is matched when its catalog id, or its model family tokens, resolve to a by_model row in the CloudWatch response. An unmatched model is not a model with zero traffic: nothing was read for it, and its live rows read Not measured."
+                    >
+                      {runtimeMatchLabel(runtimeMatched, comparisonData.length)}
+                    </span>
                   )}
                 </div>
                 <table className="w-full text-sm">
@@ -407,40 +734,90 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {[
-                      { label: 'Safety Score', key: 'safety', format: (v: number) => `${v}/100` },
-                      { label: 'Quality Score', key: 'quality', format: (v: number) => `${v}/100` },
-                      { label: 'Latency Score', key: 'latency', format: (v: number) => `${v}/100` },
-                      { label: 'Avg Latency (live)', key: 'liveLatency', format: (_: unknown, m: typeof comparisonData[0]) => (m?.liveLatencyMs != null ? `${(m.liveLatencyMs / 1000).toFixed(2)}s` : '—') },
-                      { label: 'Error Rate (live)', key: 'liveError', format: (_: unknown, m: typeof comparisonData[0]) => (m?.liveErrorRate != null ? `${m.liveErrorRate}%` : '—') },
-                      { label: 'Invocations (live)', key: 'liveInvocations', format: (_: unknown, m: typeof comparisonData[0]) => (m?.liveInvocations != null ? m.liveInvocations.toLocaleString() : '—') },
-                      { label: 'Inherent Risk', key: 'inherentTier', format: (v: string) => v },
-                      { label: 'Residual Risk', key: 'residualTier', format: (v: string) => v },
-                      { label: 'Risk Reduction', key: 'reduction', format: (_: unknown, m: typeof comparisonData[0]) => m ? `${Math.round(((m.inherentScore - m.residualScore) / m.inherentScore) * 100)}%` : '-' },
-                      { label: 'Avg Compliance', key: 'avgCompliance', format: (v: number) => `${v}%` },
-                      { label: 'Monthly Cost', key: 'monthlyCost', format: (v: number) => `$${v.toLocaleString()}` },
-                      { label: 'Cost per Use Case', key: 'costPerUseCase', format: (v: number) => `$${v.toLocaleString()}` },
-                      { label: 'Context Window', key: 'contextWindow', format: (v: string) => v },
-                      { label: 'Input Price', key: 'pricing', format: (_: unknown, m: typeof comparisonData[0]) => m ? `$${m.pricing.input}/1K` : '-' },
-                      { label: 'Output Price', key: 'pricing', format: (_: unknown, m: typeof comparisonData[0]) => m ? `$${m.pricing.output}/1K` : '-' },
-                      { label: 'Revalidation', key: 'revalidationStatus', format: (v: string) => v === 'current' ? <><Icon name="check" className="w-3.5 h-3.5 inline-block align-middle mr-0.5" />Current</> : v === 'due-soon' ? '! Due Soon' : v === 'overdue' ? <><Icon name="x-mark" className="w-3.5 h-3.5 inline-block align-middle mr-0.5" />Overdue</> : v },
+                      /* Every `v`-keyed row below takes `number | null` / `string | null`,
+                         because the value reaches it through
+                         `row.format(model[row.key] as never, model)` — and `as never`
+                         silences the compiler on exactly these arms. They are not
+                         type-checked, so the null handling has to be written by hand.
+                         Before this, a model with no governance record rendered the
+                         literal strings "null/100", "null%" and "$null" in a table whose
+                         header can carry a Live badge. */
+                      { label: 'Safety Score', key: 'safety', format: (v: number | null) => (v === null ? '—' : `${v}/100`) },
+                      { label: 'Quality Score', key: 'quality', format: (v: number | null) => (v === null ? '—' : `${v}/100`) },
+                      { label: 'Latency Score', key: 'latency', format: (v: number | null) => (v === null ? '—' : `${v}/100`) },
+                      /* LIVE from AWS, and the three dashes below are now three DIFFERENT
+                         statements rather than one ambiguous em dash. `runtimeGapTitle`
+                         carries which of the two gaps it is. */
+                      { label: 'AWS Lifecycle', key: 'lifecycle', format: (_: unknown, m: typeof comparisonData[0]) => {
+                        const lc = lifecycleChip(m?.lifecycle ?? null);
+                        return <span className={`text-xs font-semibold px-2 py-0.5 rounded ${lc.cls}`} title={lc.title}>{lc.label}</span>;
+                      } },
+                      { label: `Avg Latency (${metrics?.window_days ?? 7}d)`, key: 'liveLatency', format: (_: unknown, m: typeof comparisonData[0]) => (
+                        m?.liveLatencyMs != null
+                          ? <span title={`Invocation-weighted mean of CloudWatch AWS/Bedrock InvocationLatency over ${metrics?.window_days ?? 7} days.`}>{`${(m.liveLatencyMs / 1000).toFixed(2)}s`}</span>
+                          : <span className="text-slate-400 italic" title={runtimeGapTitle(!!m?.hasLiveMetrics, 'Average latency')}>Not measured</span>
+                      ) },
+                      { label: `Error Rate (${metrics?.window_days ?? 7}d)`, key: 'liveError', format: (_: unknown, m: typeof comparisonData[0]) => (
+                        formatErrorRatePct(m?.liveErrorRate) === null
+                          ? <span className="text-slate-400 italic" title={runtimeGapTitle(!!m?.hasLiveMetrics, 'Error rate')}>Not measured</span>
+                          : <span title="client_errors + server_errors over invocations, both read from CloudWatch AWS/Bedrock.">{formatErrorRatePct(m?.liveErrorRate)}</span>
+                      ) },
+                      { label: `Invocations (${metrics?.window_days ?? 7}d)`, key: 'liveInvocations', format: (_: unknown, m: typeof comparisonData[0]) => (
+                        m?.liveInvocations != null
+                          ? <span title={`CloudWatch AWS/Bedrock Invocations over ${metrics?.window_days ?? 7} days. A zero is measured: the metric answered and summed to zero.`}>{m.liveInvocations.toLocaleString()}</span>
+                          : <span className="text-slate-400 italic" title={runtimeGapTitle(!!m?.hasLiveMetrics, 'Invocations')}>Not measured</span>
+                      ) },
+                      { label: 'Inherent Risk', key: 'inherentTier', format: (v: string | null) => v ?? 'Not assessed' },
+                      { label: 'Residual Risk', key: 'residualTier', format: (v: string | null) => v ?? 'Not assessed' },
+                      /* Needs BOTH scores. `(null - null) / null` is `0 / 0`, so this used
+                         to render the literal "NaN%" — and it typechecked only because
+                         the `MODEL_DETAILS` lookup claimed to always return a record. */
+                      { label: 'Risk Reduction', key: 'reduction', format: (_: unknown, m: typeof comparisonData[0]) => (
+                        m && m.inherentScore !== null && m.residualScore !== null && m.inherentScore !== 0
+                          ? `${Math.round(((m.inherentScore - m.residualScore) / m.inherentScore) * 100)}%`
+                          : '—'
+                      ) },
+                      { label: 'Avg Compliance', key: 'avgCompliance', format: (v: number | null) => (v === null ? '—' : `${v}%`) },
+                      { label: 'Monthly Cost', key: 'monthlyCost', format: (v: number | null) => (v === null ? '—' : `$${v.toLocaleString()}`) },
+                      { label: 'Cost per Use Case', key: 'costPerUseCase', format: (v: number | null) => (v === null ? '—' : `$${v.toLocaleString()}`) },
+                      { label: 'Context Window', key: 'contextWindow', format: (v: string | null) => v ?? '—' },
+                      /* `m.pricing` is null for a model with no governance record, so
+                         `m.pricing.input` was a hard TypeError that would blank the whole
+                         drawer — not a wrong number, a crash. The old type hid it. */
+                      { label: 'Input Price', key: 'pricing', format: (_: unknown, m: typeof comparisonData[0]) => (m?.pricing ? `$${m.pricing.input}/1K` : '—') },
+                      { label: 'Output Price', key: 'pricing', format: (_: unknown, m: typeof comparisonData[0]) => (m?.pricing ? `$${m.pricing.output}/1K` : '—') },
+                      { label: 'Revalidation', key: 'revalidationStatus', format: (v: string | null) => v === 'current' ? <><Icon name="check" className="w-3.5 h-3.5 inline-block align-middle mr-0.5" />Current</> : v === 'due-soon' ? '! Due Soon' : v === 'overdue' ? <><Icon name="x-mark" className="w-3.5 h-3.5 inline-block align-middle mr-0.5" />Overdue</> : (v ?? '—') },
                       { label: 'Active Controls', key: 'controls', format: (_: unknown, m: typeof comparisonData[0]) => m ? `${m.controls.filter(c => c.status === 'active').length}/${m.controls.length}` : '-' },
                     ].map(row => (
                       <tr key={row.label} className="hover:bg-slate-50/50">
                         <td className="px-4 py-2.5 text-slate-600 font-medium">{row.label}</td>
                         {comparisonData.map((model, i) => {
                           if (!model) return <td key={i} className="text-center px-4 py-2.5">-</td>;
-                          const modelKeyedRows = ['reduction', 'pricing', 'controls', 'liveLatency', 'liveError', 'liveInvocations'];
+                          const modelKeyedRows = ['reduction', 'pricing', 'controls', 'lifecycle', 'liveLatency', 'liveError', 'liveInvocations'];
                           const value = modelKeyedRows.includes(row.key)
                             ? row.format(null as never, model)
                             : row.format((model as Record<string, unknown>)[row.key] as never, model);
 
                           const isRiskTier = row.key === 'inherentTier' || row.key === 'residualTier';
-                          const tierColors = isRiskTier ? getRiskTierColors((model as Record<string, unknown>)[row.key] as RiskTier) : null;
+                          const rawTier = (model as Record<string, unknown>)[row.key] as RiskTier | null;
+                          // Only colour a tier that EXISTS. `getRiskTierColors(null)` does
+                          // not fail loudly: `getRiskTierConfigByName` ends in
+                          // `|| RISK_TIER_CONFIG[3]`, and index 3 of that array is `Low`,
+                          // so an unassessed model was handed the emerald Low palette and
+                          // rendered a green risk chip. Neutral slate instead — absent is
+                          // not the best band. (The shared fallback in riskScoring.ts is
+                          // unchanged here: it has other callers and its own blast radius.)
+                          const tierColors = isRiskTier && rawTier != null ? getRiskTierColors(rawTier) : null;
 
                           return (
                             <td key={model.id} className="text-center px-4 py-2.5">
                               {isRiskTier ? (
-                                <span className={`text-xs font-semibold px-2 py-0.5 rounded ${tierColors?.bg} ${tierColors?.text}`}>
+                                <span
+                                  className={`text-xs font-semibold px-2 py-0.5 rounded ${
+                                    tierColors ? `${tierColors.bg} ${tierColors.text}` : 'bg-slate-100 text-slate-400'
+                                  }`}
+                                  title={tierColors ? undefined : 'No risk assessment on record for this model.'}
+                                >
                                   {value}
                                 </span>
                               ) : (
@@ -472,18 +849,32 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
                         // — which live models without a MODEL_DETAILS entry do not have.
                         // Ranking on a missing record is what the removed
                         // `?? MODEL_DETAILS[MODELS[0].id]` fallback used to hide.
-                        (m): m is typeof m & { evalScore: number; residualScore: number; avgCompliance: number } =>
-                          !!m && m.evalScore !== null && m.residualScore !== null && m.avgCompliance !== null,
+                        //
+                        // `monthlyCost` is the fourth weighted input and it belongs in this
+                        // list for the same reason as the other three. It carries 10% as
+                        // `100 - cost/500`, so an unjoined cost contributed the maximum 10
+                        // points — a model whose cost lookup failed was handed a perfect
+                        // cost score and could be named the winner off a failed read. An
+                        // unjoined model is EXCLUDED and reported as unranked below, not
+                        // awarded first place.
+                        //
+                        // A real measured $0 passes this filter (`!== null`, not truthiness)
+                        // and still earns the full 10 points, which is correct: free is the
+                        // best possible cost.
+                        (m): m is typeof m & { evalScore: number; residualScore: number; avgCompliance: number; monthlyCost: number } =>
+                          !!m && m.evalScore !== null && m.residualScore !== null && m.avgCompliance !== null
+                          && m.monthlyCost !== null,
                       );
                       const skipped = comparisonData.filter(
-                        m => m && (m.evalScore === null || m.residualScore === null || m.avgCompliance === null),
+                        m => m && (m.evalScore === null || m.residualScore === null || m.avgCompliance === null
+                          || m.monthlyCost === null),
                       ).length;
 
                       if (scorable.length < 2) {
                         return (
                           <>
                             Not enough evaluated models to make a recommendation.
-                            {skipped > 0 && ` ${skipped} of the ${comparisonData.length} models being compared are missing an evaluation score, a residual-risk score or a compliance record — together 90% of the weight in this ranking.`}
+                            {skipped > 0 && ` ${skipped} of the ${comparisonData.length} models being compared are missing an evaluation score, a residual-risk score, a compliance record or a measured cost — together 100% of the weight in this ranking.`}
                             {' '}Add a governance record and run an evaluation to compare them.
                           </>
                         );
@@ -505,8 +896,8 @@ export default function ModelComparison({ isOpen, onClose, initialModels = [] }:
                           {skipped > 0 && (
                             <span className="block mt-1 text-[11px] text-blue-700/80">
                               Ranked {scorable.length} of {comparisonData.length} models. {skipped} excluded for
-                              missing an evaluation score, a residual-risk score or a compliance record — they are
-                              not ranked below the others, they are unranked.
+                              missing an evaluation score, a residual-risk score, a compliance record or a
+                              measured cost — they are not ranked below the others, they are unranked.
                             </span>
                           )}
                         </>

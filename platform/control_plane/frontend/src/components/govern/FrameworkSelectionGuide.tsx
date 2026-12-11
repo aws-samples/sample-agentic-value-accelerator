@@ -11,6 +11,8 @@ import { useState, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { Icon } from './icons';
 import { usePersistedState } from './usePersistedState';
+// The ONE source of truth for what is known about SR 26-2. See ./sr26Provenance.
+import { SR26_AI_SCOPE_IS_INFERENCE, SR26_VERIFIED_TITLE } from './sr26Provenance';
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -59,10 +61,48 @@ interface FrameworkRecommendation {
 const FRAMEWORKS: Framework[] = [
   {
     id: 'sr-26-2',
-    name: 'SR 26-2 (Federal Reserve AI Guidance)',
+    // Was "SR 26-2 (Federal Reserve AI Guidance)" with an AI-risk-management
+    // description. Two refuted claims: the letter is INTERAGENCY (Federal Reserve, OCC
+    // and FDIC), and it is a model risk management letter rather than AI guidance — its
+    // attachment's footnote 3 places generative and agentic AI expressly OUTSIDE scope.
+    // This comment used to say "it does not mention AI or ML at all", which was read off
+    // the cover note and is false of the attachment; the description below imports
+    // SR26_AI_SCOPE_IS_INFERENCE so the correction reaches the screen automatically.
+    // See ./sr26Provenance.
+    name: `SR 26-2 (${SR26_VERIFIED_TITLE})`,
     shortName: 'SR 26-2',
-    description: 'Federal Reserve guidance on AI risk management for supervised banking organizations.',
-    controlCount: 47,
+    description:
+      'Interagency (Federal Reserve, OCC, FDIC) supervisory guidance on model risk '
+      + 'management for supervised banking organizations, superseding SR 11-7 and '
+      + 'SR 21-8. ' + SR26_AI_SCOPE_IS_INFERENCE,
+    // 36, COUNTED from the catalog this product can actually attest against, not 47.
+    //
+    // THE FOUR COUNTS, RECONCILED
+    // ---------------------------
+    // The product carried four different control counts for this one instrument. They
+    // are not four opinions about one quantity — three of them measure different things
+    // and one was unsourced:
+    //
+    //  36 — `backend/src/data/compliance_catalog.json`, framework `sr26-2`: 9 + 6 + 4 +
+    //       4 + 4 + 4 + 5 controls across 7 categories. This is the ATTESTABLE catalog,
+    //       the set the Compliance Center scores and stores attestations against, and
+    //       it is therefore the only count that answers "how many controls are there".
+    //       It is AVA's own reframing of the guidance's structure, not clauses
+    //       transcribed from the letter — which is what `SR26_PROVENANCE_NOTE` says.
+    //  16 — the "Was" column of the table in ./README.md: the PREVIOUS catalog size,
+    //       before the catalog was expanded to 36. Historical and correctly labelled as
+    //       such; not a competing claim about today.
+    //  11 — the requirement rows carried by `operations/FrameworkReportsModule.tsx`,
+    //       which is a MOCK reporting fixture that models a handful of requirements in
+    //       depth (evidence, test dates, owners) rather than enumerating the catalog.
+    //       It measures "requirements illustrated in the demo report", not "controls".
+    //  47 — this field. Unsourced. It matches no catalog, no subset and no sum of the
+    //       others, and the one surface that used it to rank frameworks by size was
+    //       ranking on a number nobody could trace. Replaced, not reconciled.
+    //
+    // So the honest reconciliation is: ONE real count (36), one historical predecessor
+    // of it (16), one count of a different thing (11), and one invented figure (47).
+    controlCount: 36,
     color: '#8b5cf6',
     applicability: {
       industries: ['banking'],
@@ -74,10 +114,15 @@ const FRAMEWORKS: Framework[] = [
     priorityWeight: 100,
   },
   {
+    // FACT-CHECKED 2026-10-23 against OSFI; full record in ./osfiE23Provenance.ts. The
+    // description said "6 core sections plus Appendix 1". The guideline's own headings are
+    // the four lettered sections A-D plus "Appendix 1: Information tracking for models" —
+    // the six are AVA's groupings of its outcomes, which is also where the 26 count
+    // comes from.
     id: 'osfi-e23',
-    name: 'OSFI E-23 (Model Risk Management)',
+    name: 'OSFI E-23 (Model Risk Management, 2027)',
     shortName: 'OSFI E-23',
-    description: 'Canadian OSFI guideline for model risk management at federally regulated financial institutions. Principles-based with 6 core sections plus Appendix 1 inventory requirements.',
+    description: 'Canadian OSFI guideline for model risk management at federally regulated financial institutions; AI/ML models are in scope by its own definition of "model". Published 2025-09-11, effective 2027-05-01. Principles-based: sections A-D plus Appendix 1 (information tracking for models), decomposed here into 26 AVA controls.',
     controlCount: 26,
     color: '#ec4899',
     applicability: {

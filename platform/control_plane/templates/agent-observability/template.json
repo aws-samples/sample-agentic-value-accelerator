@@ -106,7 +106,7 @@
       "name": "langfuse_image_tag",
       "type": "string",
       "required": false,
-      "default": "2",
+      "default": "4",
       "description": "Langfuse Docker image tag"
     },
     {

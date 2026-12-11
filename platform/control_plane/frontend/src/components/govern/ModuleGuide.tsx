@@ -293,7 +293,9 @@ export const ModelExplainabilityGuide = ({ onNavigate }: { onNavigate?: (nav: st
       { step: '1', title: 'Attribute', desc: 'See which features drove a prediction with SHAP, LIME, and Anchor rule explanations.', color: '#4338ca' },
       { step: '2', title: 'Explain Decisions', desc: 'Generate ECOA/Reg B adverse-action notices and counterfactual "what would change the outcome" paths.', color: '#8b5cf6' },
       { step: '3', title: 'Test Fairness', desc: 'Check disparate impact (four-fifths rule) and subgroup metrics across protected attributes.', color: '#a21caf' },
-      { step: '4', title: 'Trace & Audit', desc: 'Diagnose drift root-cause and review the tamper-evident decision audit trail.', color: '#ec4899' },
+      // "tamper-evident" removed: the decision audit trail carries an opaque record
+      // id, not a digest or a signature. See AuditSection in ModelExplainability.tsx.
+      { step: '4', title: 'Trace & Audit', desc: 'Diagnose drift root-cause and review the per-decision audit trail.', color: '#ec4899' },
     ]}
     maturityStages={[
       { stage: 'Opaque', desc: 'Black-box decisions, no explanations', focus: 'Feature Attribution', color: '#4338ca' },
@@ -490,13 +492,21 @@ export const AISafetyGuide = ({ onNavigate }: { onNavigate?: (nav: string) => vo
       { step: '1', title: 'Assess', desc: 'Read the RAI Coverage Rubric across AWS\'s 8 Responsible-AI dimensions, then decompose exposure with MAESTRO threat modeling.', color: '#4338ca' },
       { step: '2', title: 'Prevent', desc: 'Gate deployment on the Frontier Capability Thresholds register — per-model CBRN/cyber/autonomy attestation (FMSF, RSP, Preparedness).', color: '#e11d48' },
       { step: '3', title: 'Assure', desc: 'Evidence safety with GSN/CAE Safety Cases and continuous Red-Team & Safety Evals (HarmBench, WMDP, AILuminate, Cybench).', color: '#f59e0b' },
-      { step: '4', title: 'Respond', desc: 'Manage incidents and near-misses with EU AI Act Article 73 reporting clocks (2/10/15-day).', color: '#10b981' },
+      /* "near-misses" removed from both this step and the 'Responsive' stage below: the merge
+         into operations/IncidentManagement.tsx retired the second incident domain model, and
+         `near-miss` was one of its severity values with no equivalent in the surviving
+         Critical/High/Medium/Low store (`IncidentSeverity` in api/client.ts). A near miss is
+         also, by definition, NOT a serious incident under EU AI Act Art. 3(49), so advertising
+         it in the same breath as the Art. 73 clocks was doubly wrong. The replacement wording
+         matches UnifiedGuide.tsx, which was corrected first; `postmortem` is named instead
+         because that surface does exist in IncidentManagement.tsx. */
+      { step: '4', title: 'Respond', desc: 'Manage incidents with EU AI Act Article 73 reporting clocks (2/10/15-day).', color: '#10b981' },
     ]}
     maturityStages={[
       { stage: 'Aware', desc: 'RAI dimensions mapped, gaps visible', focus: 'Coverage Rubric', color: '#ef4444' },
       { stage: 'Gated', desc: 'Frontier thresholds block risky deploys', focus: 'Capability Thresholds', color: '#f59e0b' },
       { stage: 'Assured', desc: 'Safety cases + evals evidence each release', focus: 'Safety Cases', color: '#3b82f6' },
-      { stage: 'Responsive', desc: 'Incident clocks + near-miss learning loop', focus: 'Incident Management', color: '#10b981' },
+      { stage: 'Responsive', desc: 'Incident clocks + postmortem learning loop', focus: 'Incident Management', color: '#10b981' },
     ]}
   />
 );
@@ -541,25 +551,6 @@ export const FleetOverviewGuide = ({ onNavigate }: { onNavigate?: (nav: string) 
       { label: 'Risk Heatmap', nav: 'fleet', color: '#e11d48' },
       { label: 'Emergency Controls', nav: 'fleet', color: '#f59e0b' },
       { label: 'Guardrail Metrics', nav: 'fleet', color: '#10b981' },
-    ]}
-  />
-);
-
-export const TrustStackGuide = ({ onNavigate }: { onNavigate?: (nav: string) => void }) => (
-  <ModuleGuide
-    title="How to Use Trust Stack"
-    onNavigate={onNavigate}
-    steps={[
-      { step: '1', title: 'Understand Layers', desc: 'Review the 3-layer trust architecture: Foundation, Guardrails, Governance.', color: '#4338ca' },
-      { step: '2', title: 'Check Layer Health', desc: 'Each layer shows status indicators for its key components.', color: '#8b5cf6' },
-      { step: '3', title: 'Explore Components', desc: 'Click into any layer to see detailed configuration and metrics.', color: '#a21caf' },
-      { step: '4', title: 'Validate Integration', desc: 'Ensure all layers are connected and working together.', color: '#ec4899' },
-    ]}
-    maturityStages={[
-      { stage: 'Foundation', desc: 'Basic infra, no guardrails', focus: 'Platform Setup', color: '#4338ca' },
-      { stage: 'Protected', desc: 'Guardrails active, basic policies', focus: 'Guardrail Config', color: '#8b5cf6' },
-      { stage: 'Governed', desc: 'Full 3-layer coverage, audited', focus: 'Governance Layer', color: '#a21caf' },
-      { stage: 'Integrated', desc: 'Layers connected, auto-enforced', focus: 'End-to-End Trust', color: '#ec4899' },
     ]}
   />
 );

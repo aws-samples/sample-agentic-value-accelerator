@@ -741,27 +741,44 @@ export const DATA_SOURCE_REGISTRY: Record<string, DataSourceDefinition[]> = {
 
   'path-jail': [
     {
+      // "Retrieves path jailing rules from the AVA backend DATABASE" and "Rules are STORED
+      // in the AVA backend" were both false, and they were rendered on the same page as the
+      // amber banner that says "These rules are not stored." There is no database: the store
+      // is a module-level Python list in `api/routes/govern_path_jail.py` (`_custom_rules`),
+      // and the response says so itself with `persisted: false` plus
+      // `RULES_NOT_PERSISTED_NOTE`. "database" and "stored" are precisely the two claims that
+      // note exists to deny, so a reader who expanded this panel was told the opposite of
+      // what the endpoint reports. This entry is static metadata and reads no payload, so it
+      // could never have picked the correction up on its own.
       name: 'Path Jail Rules',
       service: 'AVA Backend',
       apiActions: ['AVA API: GET /govern/path-jail/rules'],
       iamPermissions: [],
-      description: 'Retrieves path jailing rules from the AVA backend database.',
+      description:
+        'Retrieves path jailing rules from the AVA backend. NOT a database: the rule store is a module-level list in process memory, so a rule created or edited here is lost on restart and a disabled built-in pattern reverts. The response declares persisted: false. The rules are enforced for the life of the process - ephemeral configuration, not fictional.',
       refreshInterval: 'On demand',
       troubleshooting: [
-        'Rules are stored in the AVA backend, not AWS',
-        'Check backend connectivity if rules are not loading',
+        'Rules come from the AVA backend, not AWS - and from its process memory, not a table',
+        'A rule that has "disappeared" was almost certainly lost to a backend restart, which is expected: nothing here is persisted',
+        'With more than one backend worker each holds a different list, so a rule created through one is invisible to requests served by another',
+        'Check backend connectivity if rules are not loading at all',
       ],
     },
     {
+      // "Shows recent path access violations logged by AI coding tools" was false: the
+      // endpoint returned five hardcoded sample records with invented operator identities
+      // and 2026-08-03 timestamps. Nothing logs here, so the panel is empty and the
+      // response says so with live=false + a note.
       name: 'Violation History',
       service: 'AVA Backend',
       apiActions: ['AVA API: GET /govern/path-jail/violations'],
       iamPermissions: [],
-      description: 'Shows recent path access violations logged by AI coding tools.',
-      refreshInterval: '60s',
+      description:
+        'Not measured. No recorder is wired: core.path_jail enforces at its call site but does not publish events to this endpoint, so the response is an empty list with live=false and an explanatory note. An empty panel means unmeasured, not zero attempts.',
+      refreshInterval: 'On demand',
       troubleshooting: [
-        'Violations are logged when AI tools attempt blocked paths',
-        'Ensure AI tools are configured to report to AVA',
+        'Nothing populates this feed yet - a harness must be wired to report violations to AVA',
+        'Until then the empty list is the honest answer, not a sign of a healthy jail',
       ],
     },
   ],

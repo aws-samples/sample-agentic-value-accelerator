@@ -1,0 +1,8 @@
+boto3>=1.26.0
+hypothesis>=6.0.0
+requests>=2.28.0
+PyJWT>=2.8.0
+# cryptography is required by PyJWT for RS256/RSA signature verification
+# (token_validator.verify_signature). Without it PyJWT cannot verify
+# Cognito-signed tokens and the authorizer fails closed.
+cryptography>=42.0.0

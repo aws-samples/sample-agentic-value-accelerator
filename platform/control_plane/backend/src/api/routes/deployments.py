@@ -1,8 +1,10 @@
 """Deployment CRUD API routes"""
 
-from fastapi import APIRouter, HTTPException, Query, UploadFile, File as FastAPIFile, Header
+from fastapi import APIRouter, HTTPException, Query, Request, UploadFile, File as FastAPIFile, Header
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
+import asyncio
+import hashlib
 import logging
 import json
 import time
@@ -14,28 +16,35 @@ import uuid
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from datetime import datetime
-from models.deployment import DeploymentCreate, DeploymentResponse, DeploymentStatus, StatusHistoryEntry
+from models.deployment import (
+    DeploymentCreate,
+    DeploymentResponse,
+    DeploymentStatus,
+    ProvisioningEvidence,
+    StatusHistoryEntry,
+    classify_provisioning_evidence,
+)
 from services.deployment_service import DeploymentService
 from services.s3_delivery_service import S3DeliveryService
 from services.template_catalog import TemplateCatalog
 from services.pipeline_service import PipelineService
+from services.template_job_service import has_pipeline_jobs
 from services.langfuse_provisioning import LangfuseProvisioningService
 from core.config import settings
 from fastapi import Depends as RBACDepends
-from core.rbac import Role, require_role
+from core.rbac import Role, audit_actor, require_role
+from core import aws_clients
+from core.security_utils import mask_aws_error
+from core.deployment_outputs import mask_outputs
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/deployments", tags=["deployments"])
 
 _catalog = None
-_deploy_svc = None
-_s3_svc = None
-_pipeline_svc = None
 
 # In-memory store for async test results (safe for single-task ECS)
 _test_results: dict[str, dict] = {}
@@ -99,6 +108,146 @@ def _fail_deployment(svc: DeploymentService, deployment_id: str, summary: str) -
     return message
 
 
+def _no_destroy_path_refusal(deployment, template) -> "tuple[ProvisioningEvidence, str]":
+    """The verdict and the 409 body for a destroy request against a template that has no
+    destroy path. Both come back together so the log line and the response cannot end up
+    describing two different classifications of the same record.
+
+    WHY THIS IS NOT THE MIRROR OF THE CREATE GATE. `create_deployment` answers "no
+    lifecycle jobs" by skipping the Step Functions pipeline, because a jobless template's
+    deployment genuinely IS the S3 bundle delivery. There is no equivalent for destroy:
+    packaging a bundle to S3 deletes nothing, so skipping the pipeline here would return
+    200 and leave every resource the deployment created running and unowned. A silent
+    non-deletion is far more dangerous than a loud failure, so this path keeps failing —
+    it just stops failing opaquely. Before this, `start_destroy_pipeline` raised
+    "Template '<id>' has no offboarding job defined" inside the try/except below, which
+    turned it into a generic 500 "Destroy pipeline failed" AND marked the deployment
+    FAILED, i.e. mutated the record on a request that did nothing.
+
+    Three distinguishable outcomes, because "we cannot destroy this" and "there is nothing
+    to destroy" are different facts and an operator acts differently on each. The third —
+    "the record cannot tell us" — is deliberately NOT folded into the second: assuming the
+    benign reading of an unmeasured input is how a live resource gets orphaned.
+
+    Only two values are interpolated, and both have a constrained shape, so the string
+    needs no masking and cannot forge a log record: `deployment_id` is minted server-side
+    (`models/deployment.py`, `default_factory=lambda: str(uuid.uuid4())`) and
+    `template.metadata.id` has passed `TemplateMetadata.validate_id` (alphanumeric plus
+    hyphens). `deployment_name`, `error_message`, `failed_stage`, `s3_bucket`,
+    `execution_arn` and `target_role_arn` are all deliberately absent — they are
+    caller- or pipeline-supplied and two of them routinely hold an ARN.
+    """
+    verdict, reason = classify_provisioning_evidence(deployment)
+    deployment_id = deployment.deployment_id
+    template_id = template.metadata.id
+
+    no_path = (
+        f"template '{template_id}' declares no pipeline jobs, so there is no offboarding "
+        "job for the destroy pipeline to run, and there is no S3-only destroy path"
+    )
+
+    if verdict is ProvisioningEvidence.NEVER_PROVISIONED:
+        return verdict, (
+            f"Nothing to destroy for deployment {deployment_id}: {no_path}. Its record "
+            f"shows no infrastructure was ever provisioned ({reason}), so its deployment "
+            "was the S3 bundle delivery alone and the bundle under its recorded s3_key is "
+            "the only artifact. The record is left in its current status rather than "
+            "reported as destroyed, because no teardown ran."
+        )
+
+    if verdict is ProvisioningEvidence.UNKNOWN:
+        return verdict, (
+            f"Cannot determine what deployment {deployment_id} provisioned, so refusing to "
+            f"destroy it: {no_path}. Its record cannot say whether any infrastructure was "
+            f"provisioned ({reason}), and unknown is not nothing. Confirm against the "
+            "target account and region recorded on the deployment, remove any resources "
+            "with the IaC under the template's deployment-pattern directory (terraform "
+            "destroy / cdk destroy), then retire the record."
+        )
+
+    return verdict, (
+        f"Cannot destroy deployment {deployment_id}: {no_path}. Its record shows "
+        f"infrastructure was provisioned ({reason}), so reporting success here would "
+        "leave those resources running and unowned. Remove them with the IaC under the "
+        "template's deployment-pattern directory (terraform destroy / cdk destroy) "
+        "against the account and region recorded on the deployment, then retire the "
+        f"record. Giving template '{template_id}' an offboarding job is what would make "
+        "this endpoint able to do it."
+    )
+
+
+#: Length of the account-derived tag baked into foundation-stack resource names. Six is
+#: not a preference — it is what the tightest name cap in the Langfuse module leaves once
+#: the fixed `fdn-` prefix and the module's own suffixes are subtracted. The arithmetic is
+#: re-derived in full in `create_deployment` below; this constant and that comment must
+#: move together.
+_ACCOUNT_TAG_LEN = 6
+
+
+def _account_name_tag(account_id: str) -> str:
+    """Six stable characters that tell one account's foundation stack from another's,
+    without putting a digit of the account id into a resource name.
+
+    The prefix of ``sha256(<twelve digits>)``. Three properties the call site depends on:
+
+    * **Stable and idempotent per account.** Pure function of the account id, no salt, no
+      clock, no randomness — so the same account yields the same tag on every deploy, which
+      is what makes the generated names addressable at all. A per-call random value would
+      give two deploys in one account two different names and nothing could find either.
+    * **Inside the same six-character budget** as the digit suffix it replaces, so no name
+      cap moves. Lowercase hex, which every sanitiser and name charset downstream already
+      accepts (S3 bucket names are lowercase-only; `[a-f]` is as legal as `[0-9]` to the
+      ALB target-group, ElastiCache replication-group and ECS/IAM/RDS name rules).
+    * **No account digits.** Nothing in a response, a log, a screenshot, a shared dashboard
+      or a regex sweep of any of those reveals a digit of the account id.
+
+    WHAT THIS IS NOT, STATED RATHER THAN IMPLIED. It is not a secret and it is not a
+    one-way function in any useful sense, because the input space is tiny: an account id is
+    twelve digits, so 10**12 candidates, and enumerating 10**12 SHA-256 digests is minutes
+    of commodity GPU work. A six-hex-character prefix therefore narrows the account id to
+    roughly 10**12 / 16**6, about 6e4 candidates, for anyone who bothers to build the
+    table. That is FEWER surviving candidates than the 10**6 the old six-digit suffix left
+    — so this is not "strictly less disclosure by every measure". What it removes is the
+    entire class of INCIDENTAL disclosure (a partial account id matched by eye, by a
+    grep, or against a half-known account), and it removes the account id from the data
+    itself, which is what makes the field safe to render. It does not withstand a
+    deliberate preimage search.
+
+    The only form that would is a keyed HMAC with an install-scoped salt. Deliberately not
+    taken here: the salt becomes a piece of key material whose loss makes every already
+    deployed stack unaddressable by the control plane, which is a key-management decision
+    and not this function's to make.
+
+    COLLISIONS. 16**6 = 16,777,216 tags. By the birthday bound, P(any two accounts sharing
+    a tag) is about 1 - exp(-n(n-1)/(2 * 16**6)): ~0.03% at 100 accounts, ~3% at 1,000,
+    near-certain at 10,000. A collision is COSMETIC, not harmful, and the reason is that
+    the tag's whole job is to separate ACCOUNTS: every resource it names is scoped per
+    account and region (ALB target group, ElastiCache replication group, ECS cluster, IAM
+    role, RDS cluster identifier), so two accounts sharing a tag still occupy separate
+    namespaces and neither deploy can see the other's names. The one globally-named
+    resource in the module — `aws_s3_bucket.langfuse` — carries its own
+    `random_string.suffix`, so it is disambiguated without reference to this tag. And for
+    comparison the scheme this replaces had a 10**6 space, 16.8x smaller, so collision
+    probability goes DOWN, not up.
+
+    Raises:
+        ValueError: if `account_id` is not the twelve-digit shape. An unmeasured input is
+            EXCLUDED, never defaulted. Hashing a blank or truncated value would return six
+            characters that look exactly as measured as a real tag — `sha256("")` begins
+            `e3b0c4` — and would then be baked into live resource names. The caller treats
+            this the same way it treats an STS failure: no tag, and a warning.
+    """
+    candidate = (account_id or "").strip()
+    if len(candidate) != 12 or not candidate.isdigit():
+        # The rejected value is NOT quoted. Only its length, which is the thing that
+        # failed, and a length is not an identifier.
+        raise ValueError(
+            "cannot derive an account name tag: expected a twelve-digit account id, "
+            f"got {len(candidate)} character(s) of a non-account shape"
+        )
+    return hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:_ACCOUNT_TAG_LEN]
+
+
 def get_catalog():
     global _catalog
     if _catalog is None:
@@ -108,35 +257,40 @@ def get_catalog():
 
 
 def get_deploy_svc():
-    global _deploy_svc
-    if _deploy_svc is None:
-        _deploy_svc = DeploymentService(
+    def _build():
+        return DeploymentService(
             table_name=settings.DEPLOYMENTS_TABLE_NAME,
             region=settings.AWS_REGION,
         )
-    return _deploy_svc
+
+    return aws_clients.process_cached("deployments:get_deploy_svc", _build)
 
 
 def get_s3_svc():
-    global _s3_svc
-    if _s3_svc is None:
-        _s3_svc = S3DeliveryService(region=settings.AWS_REGION)
-    return _s3_svc
+    def _build():
+        return S3DeliveryService(region=settings.AWS_REGION)
+
+    return aws_clients.process_cached("deployments:get_s3_svc", _build)
 
 
 def get_pipeline_svc():
-    global _pipeline_svc
-    if _pipeline_svc is None:
-        _pipeline_svc = PipelineService(
+    def _build():
+        return PipelineService(
             state_machine_arn=settings.STATE_MACHINE_ARN,
             region=settings.AWS_REGION,
         )
-    return _pipeline_svc
+
+    return aws_clients.process_cached("deployments:get_pipeline_svc", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("", status_code=201, response_model=DeploymentResponse)
-async def create_deployment(
+def create_deployment(
     req: DeploymentCreate,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=RBACDepends(require_role(Role.OPERATOR)),
 ):
@@ -147,8 +301,8 @@ async def create_deployment(
 
     # Validate required parameters
     for param in template.metadata.parameters or []:
-        if param.get("required") and param.get("name") not in req.parameters:
-            raise HTTPException(status_code=400, detail=f"Required parameter missing: {param.get('name')}")
+        if param.required and param.name not in req.parameters:
+            raise HTTPException(status_code=400, detail=f"Required parameter missing: {param.name}")
 
     # Consult the Approval Policy engine BEFORE any state change so a
     # `deny` verdict blocks the deploy cleanly and an `auto_approve`
@@ -183,44 +337,118 @@ async def create_deployment(
     if template.metadata.type == "foundation" and settings.CONTROL_PLANE_VPC_ID:
         req.parameters.setdefault("existing_vpc_id", settings.CONTROL_PLANE_VPC_ID)
 
-    # Auto-rewrite project_name for foundation-stack with a SHORT account suffix.
+    # Auto-rewrite project_name for foundation-stack with a SHORT per-account tag.
     #
     # The langfuse module bakes its inputs into a chain of resources:
-    #   var.name = "${var.project_name}-langfuse"        (root TF)
-    #   replication_group_id = "${var.name}-langfuse-cache"   (inside module)  → 40-char cap
-    #   aws_lb_target_group.name = "${var.name}-langfuse"     (inside module)  → 32-char cap
+    #   var.name = "${var.project_name}-langfuse"        (root TF, main.tf)
+    #   replication_group_id      = "${var.name}-langfuse-cache"  (redis.tf)  → 40-char cap
+    #   aws_lb_target_group.name  = "${var.name}-langfuse"        (alb.tf)    → 32-char cap
+    #   aws_s3_bucket.bucket      = "${var.name}-${var.name}-${random6}" (s3.tf) → 63-char
+    #                               cap, and note it carries project_name TWICE
     #
-    # So `${project_name}-langfuse-langfuse-cache` and `${project_name}-langfuse-langfuse`
-    # are the binding constraints. The default project_name="foundation" produces
-    # "foundation-langfuse-langfuse-cache" (34) and "foundation-langfuse-langfuse" (28),
-    # which fit. But re-deploys on the same account collide on those globally-named
-    # resources, so we need uniqueness.
+    # The default project_name="foundation" (10 chars) fits all three. But every account
+    # that deploys this stack would then create identically-named resources, so the name
+    # carries a per-account tag.
     #
-    # Strategy: replace the user-supplied project_name with `fdn-{last-6-of-account}`
-    # (10 chars total). That gives:
-    #   ${project_name}-langfuse-langfuse-cache = "fdn-739298-langfuse-langfuse-cache" = 34 ✓ (≤40)
-    #   ${project_name}-langfuse-langfuse       = "fdn-739298-langfuse-langfuse"       = 28 ✓ (≤32)
-    # Idempotent: skips if project_name is already "fdn-{6digits}".
+    # Strategy: replace the user-supplied project_name with `fdn-{6-char account tag}`
+    # (10 chars total). `tttttt` below stands in for the tag; the arithmetic turns on its
+    # LENGTH, which is `_ACCOUNT_TAG_LEN`, not on its content:
+    #   ${project_name}-langfuse-langfuse       = "fdn-tttttt-langfuse-langfuse"       = 28 ✓ (≤32)
+    #   ${project_name}-langfuse-langfuse-cache = "fdn-tttttt-langfuse-langfuse-cache" = 34 ✓ (≤40)
+    #   bucket_prefix(=var.name)-var.name-rnd6  = 19 + 1 + 19 + 1 + 6                  = 46 ✓ (≤63)
+    # Inverted, the caps allow project_name ≤ 14 (target group, the BINDING one), ≤ 16
+    # (replication group) and ≤ 18 (bucket, which consumes it at 2x). 10 fits with 4 to
+    # spare. Idempotent: skips if project_name is already "fdn-{tag}".
+    #
+    # THE ACCOUNT ID IS NO LONGER IN THESE NAMES. This block used to use
+    # `account_id[-6:]`, putting six of the account's twelve digits into
+    # `parameters["project_name"]` (stored in DynamoDB, baked into live resource names) and
+    # into `deployment_name` (stored in DynamoDB and returned by every DeploymentResponse,
+    # which deliberately does NOT mask it — see below). It now uses `_account_name_tag`,
+    # a six-character SHA-256 prefix: same length, same stability and idempotence per
+    # account, no account digits. Read that function's docstring before trusting the tag
+    # with anything: it is NOT a secret, because a twelve-digit input space is enumerable,
+    # and it says so in detail along with the collision arithmetic.
+    #
+    # NO MIGRATION, AND THAT WAS CHECKED RATHER THAN HOPED. A previous pass left generation
+    # alone believing a backfill and a dual-read window were required. They are not, because
+    # NOTHING RECOMPUTES EITHER NAME — every consumer READS the stored value:
+    #   - destroy re-packages the bundle with the STORED `deployment.parameters`, so the
+    #     tfvars terraform destroy sees carry the original project_name
+    #     (s3_delivery_service._generate_tfvars writes `deploy.auto.tfvars.json` verbatim);
+    #   - terraform state is keyed on `deployments/{deployment_id}/terraform.tfstate`, not
+    #     on either name, in all three places that string is built;
+    #   - no terraform, buildspec or shell code in the foundation path derives a name from
+    #     `aws_caller_identity` / `$AWS_ACCOUNT`; the single apply-time account-id use in
+    #     the module is an ECR registry hostname;
+    #   - neither name is a DynamoDB key or a GSI key (pk is `DEPLOY#{deployment_id}`);
+    #   - `project_name` never reaches the Step Functions input at all — PipelineInput emits
+    #     a fixed key set that does not contain it;
+    #   - the Secrets Manager id the old note named as the blocker does not in fact carry
+    #     the tag: `llm_gateway_provisioning` truncates the synthetic id to `[:8]`, which is
+    #     the head of the use-case name, and that path is gated on `template_id` starting
+    #     with "foundry-" while this rewrite only fires for `type == "foundation"`
+    #     (template id "foundation-stack"), so the two never meet.
+    # So changing generation affects NEW deployments only; existing records keep their
+    # stored names and keep resolving. One consequence is worth knowing rather than
+    # discovering: the first foundation deploy in an account that already ran one under the
+    # digit scheme will not collide with it, so it creates a SECOND parallel Langfuse stack
+    # instead of failing on a duplicate name. That accidental duplicate-deploy guard is not
+    # what the tag is for, and this template is documented "deploy once per account/region".
+    #
+    # THE API RESPONSE IS DELIBERATELY NOT MASKED. `deployment_name` in the response IS the
+    # stored name and it is the only string an operator can use to match a row in the UI to
+    # a resource in the AWS console; applications.py builds a synthetic id from a
+    # CLIENT-SUPPLIED name, so a masked name in a response would produce a different id
+    # than the server's. With no account digits in the name there is nothing left to mask.
     if template.metadata.type == "foundation":
         try:
-            account_id = boto3.client("sts").get_caller_identity()["Account"]
-            account_suffix = account_id[-6:]
-            short_project = f"fdn-{account_suffix}"
+            # Region-agnostic: get_caller_identity answers from the credentials, not the
+            # endpoint, so there is no region tier to preserve. Routed so the account named
+            # here is the identity that will actually create these resources.
+            account_id = aws_clients.client("sts", None).get_caller_identity()["Account"]
+            # Raises on anything that is not twelve digits, which the handler below treats
+            # exactly like an STS failure: no tag rather than a fabricated one.
+            account_tag = _account_name_tag(account_id)
+            short_project = f"fdn-{account_tag}"
             current_project = req.parameters.get("project_name", "foundation")
             if current_project != short_project:
                 req.parameters["project_name"] = short_project
-            # deployment_name is just the human-facing label (used in DDB), not
-            # baked into resources. Keep it readable + unique per account.
-            if not req.deployment_name.endswith(account_suffix):
-                req.deployment_name = f"{req.deployment_name}-{account_suffix}"
+            # deployment_name is the human-facing label (used in DDB), not baked into
+            # resources. Keep it readable + distinct per account.
+            if not req.deployment_name.endswith(account_tag):
+                req.deployment_name = f"{req.deployment_name}-{account_tag}"
+            # A LOG IS NOT EXEMPT, AND THE TAG IS STILL REDACTED HERE. The tag contains no
+            # account digits, so this is no longer load-bearing for digit disclosure — it
+            # is kept because the tag is a deterministic digest of an enumerable
+            # twelve-digit space (see `_account_name_tag`), which makes it account-derived
+            # data, and log sinks are shipped, searched and shared. Redaction is an exact
+            # string substitution of the value just computed, not a pattern: six hex
+            # characters are far too common a shape to mask generically, and a generic mask
+            # would eat parts of the human-supplied name. Nothing reads this log back, so
+            # redacting it costs nothing; the stored names and the response carry the real
+            # tag, which is what operators correlate with.
             logger.info(
-                f"Foundation-stack deploy: deployment_name={req.deployment_name} "
-                f"project_name={req.parameters['project_name']}"
+                "Foundation-stack deploy: deployment_name=%s project_name=%s "
+                "(per-account name tag redacted in this log)",
+                req.deployment_name.replace(account_tag, "******"),
+                req.parameters["project_name"].replace(account_tag, "******"),
             )
         except Exception as e:
-            # If STS call fails, fall through with the original name. Better to
-            # let the deploy fail with a clear collision error than to mask it.
-            logger.warning(f"Could not derive account suffix for foundation stack: {e}")
+            # If the STS call fails — or returns something that is not a twelve-digit
+            # account id — fall through with the original name. An unmeasured input is
+            # EXCLUDED, never defaulted: no tag is appended, rather than a placeholder tag
+            # that would be indistinguishable from a measured one in a resource name.
+            # Better to let the deploy fail with a clear duplicate-name error than to
+            # bake a fabricated tag into live infrastructure.
+            #
+            # The exception text is masked: a denied sts:GetCallerIdentity quotes the
+            # caller's own assumed-role ARN and the full twelve-digit account id, which is
+            # the whole identifier this block exists to keep out of resource names.
+            logger.warning(
+                "Could not derive the per-account name tag for foundation stack: %s",
+                mask_aws_error(str(e)),
+            )
 
     # Resolve foundation dependencies
     if template.metadata.dependencies:
@@ -270,7 +498,7 @@ async def create_deployment(
             template_path=template.path,
             template_id=req.template_id,
             deployment_id=deployment.deployment_id,
-            iac_path=pattern.get("path") if pattern else "iac/terraform",
+            iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
             parameters=req.parameters,
             s3_bucket=deployment.s3_bucket,
         )
@@ -280,17 +508,35 @@ async def create_deployment(
         detail = _fail_deployment(svc, deployment.deployment_id, "Delivery failed")
         raise HTTPException(status_code=500, detail=detail)
 
-    # Start the deployment pipeline (Step Functions)
-    try:
-        pipeline_svc = get_pipeline_svc()
-        execution_arn = pipeline_svc.start_pipeline(deployment, template)
-        deployment.execution_arn = execution_arn
-        svc.table.put_item(Item=svc._to_item(deployment))
-    except Exception:
-        # The "never let a bookkeeping failure hide the real cause" nested try that used to
-        # be here now lives in _fail_deployment, so all four failure sites get it.
-        detail = _fail_deployment(svc, deployment.deployment_id, "Pipeline start failed")
-        raise HTTPException(status_code=500, detail=detail)
+    # Start the deployment pipeline (Step Functions) — only for templates that
+    # declare lifecycle jobs.
+    #
+    # `start_pipeline` extracts the template's `onboarding` job and raises if there
+    # isn't one. Calling it unconditionally therefore failed every deployment of a
+    # jobless template at the last step, AFTER the template had already been
+    # packaged and delivered to S3 — 22 of the 32 shipped templates declare no jobs.
+    # A jobless template's deployment IS the S3 delivery above, which is why the
+    # status has already advanced to DELIVERED. The destroy path uses the same gate to
+    # REFUSE rather than to skip, because there is no S3-only destroy path; see
+    # _no_destroy_path_refusal.
+    if has_pipeline_jobs(template):
+        try:
+            pipeline_svc = get_pipeline_svc()
+            execution_arn = pipeline_svc.start_pipeline(deployment, template)
+            deployment.execution_arn = execution_arn
+            svc.table.put_item(Item=svc._to_item(deployment))
+        except Exception:
+            # The "never let a bookkeeping failure hide the real cause" nested try that used to
+            # be here now lives in _fail_deployment, so all four failure sites get it.
+            detail = _fail_deployment(svc, deployment.deployment_id, "Pipeline start failed")
+            raise HTTPException(status_code=500, detail=detail)
+    else:
+        logger.info(
+            "Deployment %s: template '%s' declares no lifecycle jobs; "
+            "delivered to S3 without a Step Functions execution.",
+            deployment.deployment_id,
+            req.template_id,
+        )
 
     # Create an Approval Queue row for the deploy (audit trail).
     # * If policy said auto_approve → row starts APPROVED (no human
@@ -303,7 +549,12 @@ async def create_deployment(
     if _deploy_verdict is not None:
         try:
             from services import agent_registry_client as _reg
-            _initial = "approved" if _deploy_verdict.mode == "auto_approve" else "pending"
+            # ONE DERIVATION. This compared the STRING LITERAL "auto_approve" rather than
+            # `policy.MODE_AUTO_APPROVE`, so renaming the constant would have silently
+            # matched nothing and landed every deploy `pending` with no error anywhere --
+            # a fourth spelling of one decision across seven routes. See
+            # `statuses_for_mode` in agent_registry_client.py for the whole story.
+            _, _initial = _reg.statuses_for_mode(_deploy_verdict.mode)
             _reg.enqueue_approval(
                 # We don't have a registry record for the deploy — pass a
                 # synthetic dict so the queue row still carries useful
@@ -316,13 +567,23 @@ async def create_deployment(
                     "name":        req.template_id,
                 },
                 kind="application",
-                requested_by=x_user_email or "unknown",
+                requested_by=audit_actor(request, x_user_email),
                 justification=(
                     f"Deploy '{req.template_id}' → deployment_id={deployment.deployment_id}"
                 ),
                 verdict=_deploy_verdict,
                 initial_status=_initial,
                 action="deploy",
+                # THE ONE `enqueue_approval` CALL SITE THAT HAS A USE CASE. `DeploymentCreate`
+                # already declares and validates `scope_use_case_id`, so the deploy decision
+                # can be attributed without asking the operator a second time. Read off the
+                # stored `deployment` rather than off `req`, so it is the value that was
+                # actually persisted (both go through the same coercion; reading the record
+                # means a future server-side default or correction travels here for free).
+                # The other seven call sites pass nothing, deliberately: a registry record is
+                # not a use case. Sparse at the far end - an unattributed deploy writes no
+                # attribute at all.
+                scope_use_case_id=deployment.scope_use_case_id,
             )
         except Exception as e:
             logger.warning(f"Approval queue row for deploy {deployment.deployment_id} failed: {e}")
@@ -330,9 +591,8 @@ async def create_deployment(
     return DeploymentResponse(**deployment.dict())
 
 
-
 @router.get("", response_model=List[DeploymentResponse])
-async def list_deployments(
+def list_deployments(
     _=RBACDepends(require_role(Role.VIEWER)),
     status: Optional[str] = Query(None),
     template_id: Optional[str] = Query(None),
@@ -353,7 +613,7 @@ async def list_deployments(
 
 
 @router.get("/templates/{template_id}/dependencies")
-async def get_template_dependencies(template_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_template_dependencies(template_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     catalog = get_catalog()
     template = catalog.get_template(template_id)
     if not template:
@@ -371,6 +631,16 @@ async def get_template_dependencies(template_id: str, _=RBACDepends(require_role
             "delivered", "deployed",
             DeploymentStatus.DELIVERED.value, DeploymentStatus.DEPLOYED.value,
         )]
+        # NOT masked, and that is not an oversight - see get_deployment_status below for
+        # the route that is. These values are INPUTS, not display: `DeploymentCreate.tsx`
+        # copies every entry into `form.parameters` and POSTs them to /deployments, where
+        # they become the terraform tfvars of the dependent deploy (the same merge
+        # `resolve_dependencies` performs server-side). `foundation-stack` publishes
+        # `vpc_id`, `private_subnet_ids`, `security_group_id`, `langfuse_host` and
+        # `langfuse_secret_name` here precisely so a dependent template can be wired to
+        # them. Masking any of those would hand terraform asterisks and the deploy would
+        # fail inside CodeBuild. Anyone narrowing this must move the prefill server-side
+        # first.
         outputs = {}
         if active:
             latest = sorted(active, key=lambda d: d.created_at, reverse=True)[0]
@@ -384,12 +654,24 @@ async def get_template_dependencies(template_id: str, _=RBACDepends(require_role
     return result
 
 
-
 @router.get("/{deployment_id}/status")
-async def get_deployment_status(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_deployment_status(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     """Return current deployment status, history, outputs, and error info.
 
     Reads directly from DynamoDB for <500ms response time.
+
+    `outputs` IS MASKED HERE TOO, and this route is the reason the mask had to be callable
+    outside the model. It hand-builds its body, so `DeploymentResponse`'s validators never
+    run on it - and it is not a minor path: `DeploymentDetail.tsx` polls it every 5s and
+    OVERWRITES the outputs it already loaded from GET /deployments/{id} with whatever this
+    returns. Masking only the model would have left the same map published masked on three
+    routes and raw on the fourth, feeding the same component.
+
+    Not applied to GET /deployments/templates/{id}/dependencies, deliberately: those
+    outputs are not shown, they are turned into the NEXT deployment's terraform parameters
+    (`DeploymentCreate.tsx` copies every entry into `form.parameters`, and
+    `resolve_dependencies` does the same server-side). A masked `vpc_id` there would reach
+    terraform as asterisks.
     """
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
@@ -400,7 +682,7 @@ async def get_deployment_status(deployment_id: str, _=RBACDepends(require_role(R
         "deployment_id": deployment.deployment_id,
         "status": deployment.status if isinstance(deployment.status, str) else deployment.status.value,
         "status_history": [entry.dict() for entry in deployment.status_history],
-        "outputs": deployment.outputs,
+        "outputs": mask_outputs(deployment.outputs),
         "failed_stage": deployment.failed_stage,
         "error_message": deployment.error_message,
         "build_id": deployment.build_id,
@@ -408,7 +690,7 @@ async def get_deployment_status(deployment_id: str, _=RBACDepends(require_role(R
 
 
 @router.get("/{deployment_id}/logs")
-async def get_deployment_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_deployment_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     """Retrieve CodeBuild execution logs for a deployment.
 
     Returns 404 if no build_id is associated with the deployment.
@@ -431,7 +713,7 @@ async def get_deployment_logs(deployment_id: str, _=RBACDepends(require_role(Rol
 
 
 @router.get("/{deployment_id}/runtime-logs")
-async def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     """Tail AgentCore runtime APPLICATION_LOGS for a deployment.
 
     Requires the deployment to have been provisioned with
@@ -467,10 +749,16 @@ async def get_runtime_logs(deployment_id: str, _=RBACDepends(require_role(Role.V
 
 
 @router.post("/{deployment_id}/destroy", status_code=200)
-async def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
-    """Initiate the offboarding/destroy pipeline for a DEPLOYED deployment.
+def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+    """Initiate the offboarding/destroy pipeline for a DEPLOYED or FAILED deployment.
 
-    Returns 409 Conflict if the deployment is not in DEPLOYED status.
+    Returns 409 Conflict in two cases, both of which leave the record untouched:
+
+    * the deployment is in neither DEPLOYED nor FAILED status;
+    * its template declares no lifecycle jobs, so there is no destroy path to run. The
+      body then distinguishes "infrastructure was provisioned and must be removed another
+      way", "nothing was ever provisioned" and "the record cannot say which" — see
+      `_no_destroy_path_refusal`.
     """
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
@@ -487,7 +775,7 @@ async def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role
     # Foundry use cases use a synthetic template_id (foundry-<use_case>) that
     # doesn't resolve via the standard template catalog. Their deploys also
     # build the SFN input by hand (see applications.py). Match that here so
-    # the UI Destroy button works for all 34 Foundry use cases — without this
+    # the UI Destroy button works for all 35 Foundry use cases — without this
     # branch, destroy silently fails at catalog.get_template() below.
     is_foundry = deployment.template_id and deployment.template_id.startswith("foundry-")
 
@@ -540,6 +828,23 @@ async def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role
         if not template:
             raise HTTPException(status_code=404, detail=f"Template not found: {deployment.template_id}")
 
+        # No offboarding job means no destroy path at all. Checked HERE — before the
+        # repackage below, which overwrites the deployment's bundle in S3 — so the
+        # request fails cleanly instead of part-way through a teardown it cannot finish.
+        # 22 of the 32 shipped templates declare no jobs; see _no_destroy_path_refusal for
+        # why this refuses rather than mirroring create_deployment's skip-the-pipeline
+        # gate, and for the three outcomes it distinguishes.
+        if not has_pipeline_jobs(template):
+            verdict, detail = _no_destroy_path_refusal(deployment, template)
+            logger.warning(
+                "Refusing destroy of deployment %s: template %s declares no pipeline jobs "
+                "(provisioning evidence: %s)",
+                deployment.deployment_id,
+                template.metadata.id,
+                verdict.value,
+            )
+            raise HTTPException(status_code=409, detail=detail)
+
         # Re-package template so destroy.sh is included in the zip
         try:
             s3_svc = get_s3_svc()
@@ -548,7 +853,7 @@ async def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role
                 template_path=template.path,
                 template_id=deployment.template_id,
                 deployment_id=deployment.deployment_id,
-                iac_path=pattern.get("path") if pattern else "iac/terraform",
+                iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
                 parameters=deployment.parameters,
                 s3_bucket=deployment.s3_bucket,
             )
@@ -595,7 +900,7 @@ async def destroy_deployment(deployment_id: str, _=RBACDepends(require_role(Role
 
 
 @router.post("/{deployment_id}/redeploy", status_code=200)
-async def redeploy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def redeploy_deployment(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
     """Re-trigger the deployment pipeline for a DEPLOYED or FAILED deployment."""
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
@@ -622,7 +927,7 @@ async def redeploy_deployment(deployment_id: str, _=RBACDepends(require_role(Rol
             template_path=template.path,
             template_id=deployment.template_id,
             deployment_id=deployment.deployment_id,
-            iac_path=pattern.get("path") if pattern else "iac/terraform",
+            iac_path=(pattern.path if pattern and pattern.path else "iac/terraform"),
             parameters=deployment.parameters,
             s3_bucket=deployment.s3_bucket,
         )
@@ -682,7 +987,7 @@ def _run_agentcore_test(test_id: str, runtime_arn: str, region: str, payload: di
             read_timeout=600,  # 10 minutes - allows multi-agent parallel orchestrators to complete
             connect_timeout=10
         )
-        agentcore_client = boto3.client("bedrock-agentcore", region_name=region, config=agentcore_config)
+        agentcore_client = aws_clients.client("bedrock-agentcore", region, config=agentcore_config)
         payload_bytes = json.dumps(payload).encode("utf-8")
 
         response = agentcore_client.invoke_agent_runtime(
@@ -736,7 +1041,7 @@ def _run_agentcore_test(test_id: str, runtime_arn: str, region: str, payload: di
 
 
 @router.post("/{deployment_id}/test", status_code=202)
-async def test_deployment(deployment_id: str, req: TestDeploymentRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def test_deployment(deployment_id: str, req: TestDeploymentRequest, _=RBACDepends(require_role(Role.OPERATOR))):
     """Start an async AgentCore runtime invocation and return a test_id for polling."""
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
@@ -799,9 +1104,17 @@ async def get_test_result(deployment_id: str, test_id: str, _=RBACDepends(requir
 
 @router.post("/{deployment_id}/upload-test-data", status_code=200)
 async def upload_test_data(deployment_id: str, file: UploadFile = FastAPIFile(...), _=RBACDepends(require_role(Role.OPERATOR))):
-    """Upload a test data file to the deployment's S3 data bucket."""
+    """Upload a test data file to the deployment's S3 data bucket.
+
+    `async def` ON PURPOSE — the only async handler left in this module. `UploadFile.read`
+    is genuinely awaitable, so this one cannot become a plain `def` like its neighbours.
+    Everything else here is synchronous AWS work and is pushed to a thread explicitly:
+    `get_deployment` is a DynamoDB read and `put_object` uploads the whole file body, so
+    inline they would hold the single event loop for the length of the upload. Measured
+    cost of that mistake elsewhere in this app: one 52.7s request made GET /ping time out.
+    """
     svc = get_deploy_svc()
-    deployment = svc.get_deployment(deployment_id)
+    deployment = await asyncio.to_thread(svc.get_deployment, deployment_id)
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
 
@@ -813,9 +1126,13 @@ async def upload_test_data(deployment_id: str, file: UploadFile = FastAPIFile(..
     s3_key = f"test-data/{deployment_id}/{file.filename}"
 
     try:
-        s3_client = boto3.client("s3", region_name=deployment.aws_region or settings.AWS_REGION)
         contents = await file.read()
-        s3_client.put_object(Bucket=bucket, Key=s3_key, Body=contents)
+
+        def _put() -> None:
+            s3_client = aws_clients.client("s3", deployment.aws_region or settings.AWS_REGION)
+            s3_client.put_object(Bucket=bucket, Key=s3_key, Body=contents)
+
+        await asyncio.to_thread(_put)
         logger.info(f"Uploaded test data to s3://{bucket}/{s3_key}")
         return {"s3_key": s3_key}
     except Exception:
@@ -881,7 +1198,7 @@ def _run_test_script_bg(test_id: str, script_path: str, env: dict, cwd: str, dep
 
 
 @router.post("/{deployment_id}/run-script", status_code=202)
-async def run_test_script(deployment_id: str, req: RunScriptRequest, _=RBACDepends(require_role(Role.OPERATOR))):
+def run_test_script(deployment_id: str, req: RunScriptRequest, _=RBACDepends(require_role(Role.OPERATOR))):
     """Start async test script execution and return a test_id for polling."""
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
@@ -925,7 +1242,7 @@ async def run_test_script(deployment_id: str, req: RunScriptRequest, _=RBACDepen
 
 
 @router.get("/{deployment_id}/sample-data", status_code=200)
-async def get_sample_data(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_sample_data(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     """Return sample test data for the deployment's use case."""
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
@@ -946,7 +1263,7 @@ async def get_sample_data(deployment_id: str, _=RBACDepends(require_role(Role.VI
         raise HTTPException(status_code=404, detail=f"No sample JSON files found for use case: {use_case_name}")
 
     try:
-        with open(json_files[0], "r") as f:
+        with open(json_files[0], "r", encoding="utf-8") as f:
             data = json.load(f)
         return data
     except Exception:
@@ -958,7 +1275,7 @@ async def get_sample_data(deployment_id: str, _=RBACDepends(require_role(Role.VI
 
 
 @router.post("/{deployment_id}/provision-gateway", status_code=200)
-async def provision_gateway(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
+def provision_gateway(deployment_id: str, _=RBACDepends(require_role(Role.OPERATOR))):
     """Provision a dedicated gateway for a deployed use case and attach to its runtime."""
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
@@ -983,7 +1300,7 @@ async def provision_gateway(deployment_id: str, _=RBACDepends(require_role(Role.
 
 
 @router.get("/{deployment_id}", response_model=DeploymentResponse)
-async def get_deployment(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
+def get_deployment(deployment_id: str, _=RBACDepends(require_role(Role.VIEWER))):
     svc = get_deploy_svc()
     deployment = svc.get_deployment(deployment_id)
     if not deployment:
@@ -992,7 +1309,7 @@ async def get_deployment(deployment_id: str, _=RBACDepends(require_role(Role.VIE
 
 
 @router.get("/{deployment_id}/source-zip")
-async def get_deployment_source_zip(
+def get_deployment_source_zip(
     deployment_id: str,
     _=RBACDepends(require_role(Role.VIEWER)),
 ):
@@ -1021,14 +1338,34 @@ async def get_deployment_source_zip(
         )
 
     try:
-        s3 = boto3.client("s3", region_name=settings.AWS_REGION)
+        # Measured BEFORE the client is built, so one `credentials()` read covers both.
+        # `ExpiresIn=900` used to be a flat literal, which is a promise this endpoint
+        # cannot keep under a scoped role: S3 stops honouring a presigned URL the moment
+        # the credentials that signed it expire, so the real lifetime is
+        # min(900, credential time remaining) - as little as ~600s just before a refresh.
+        # The failure surfaces later, as a signature error at click time, where it reads
+        # as a broken link rather than as an expiry. Raising the number would not extend
+        # the credential; it would only widen the gap. See aws_clients.presign_lifetime.
+        lifetime = aws_clients.presign_lifetime(900)
+        s3 = aws_clients.client("s3", settings.AWS_REGION)
         url = s3.generate_presigned_url(
             "get_object",
             Params={"Bucket": bucket, "Key": key},
-            ExpiresIn=900,
+            ExpiresIn=lifetime.effective_s,
         )
     except Exception as e:
         logger.error(f"Failed to presign source zip for {deployment_id}: {e}")
         raise HTTPException(status_code=500, detail="Failed to generate download URL")
 
-    return {"download_url": url, "s3_bucket": bucket, "s3_key": key}
+    return {
+        "download_url": url,
+        "s3_bucket": bucket,
+        "s3_key": key,
+        # The true lifetime, in the RESPONSE rather than in a comment: the caller holding
+        # the URL is the one who finds out it stopped working. `expires_at` is null when
+        # the signing credentials' expiry is not measurable (the ambient path) - a derived
+        # `now + 900` there would be a fabricated expiry, and `note` says so instead.
+        "expires_in_seconds": lifetime.effective_s,
+        "expires_at": lifetime.expires_at.isoformat() if lifetime.expires_at else None,
+        "note": lifetime.note,
+    }

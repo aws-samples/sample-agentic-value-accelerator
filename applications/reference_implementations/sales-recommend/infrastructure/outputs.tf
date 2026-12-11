@@ -32,6 +32,11 @@ output "alb_dns_name" {
   value       = module.ecs.alb_dns_name
 }
 
+output "ui_image_uri" {
+  description = "Exact UI image URI used by ECS (digest-pinned when deployed through deploy.sh)"
+  value       = var.ui_image_uri != "" ? var.ui_image_uri : "${module.ecr.ui_repo_url}:latest"
+}
+
 output "ecs_cluster_name" {
   description = "ECS cluster name"
   value       = module.ecs.cluster_name

@@ -244,12 +244,12 @@ export default function WorkflowsPage() {
 
   // Real AVA data
   const {
-    loading: aggLoading,
     summary,
     useCases,
     deployments,
     policies,
     serviceApprovalRuns,
+    sourceLiveness,
   } = useGovernanceAggregator();
 
   const {
@@ -270,8 +270,13 @@ export default function WorkflowsPage() {
       });
     }
 
-    // Recommend security posture if guardrails are failing
-    if (guardrailsFailed > 0) {
+    // Recommend security posture if guardrails are failing.
+    //
+    // `!== null` first: the hook withholds this count when the store behind it could not
+    // be read, and `(guardrailsFailed ?? 0) > 0` would silently turn that into "nothing is
+    // failing" - a recommendation withheld on the strength of a number nobody measured.
+    // Withholding it is still what happens, but now the page is not asserting the reason.
+    if (guardrailsFailed !== null && guardrailsFailed > 0) {
       recs.push({
         workflowId: 'security-posture',
         reason: `${guardrailsFailed} guardrails in failed state`,
@@ -289,11 +294,30 @@ export default function WorkflowsPage() {
     }
 
     // Recommend use case risk if high-risk use cases
-    const highRiskCount = useCases.filter(uc => (uc.computed?.composite ?? 0) >= 70).length;
+    //
+    // `(uc.computed?.composite ?? 0) >= 70` made UNSCORED use cases invisible here: 0
+    // clears neither band, so they were silently dropped and raised no recommendation.
+    // That is the reassuring direction, and on this card it is self-defeating — the
+    // recommendation is literally "need assessment", so the use cases that have never
+    // been assessed are the ones it most needs to surface, and they were the only ones
+    // it could not see. The same expression was already fixed this way further down this
+    // file (see the `scored` / `unscored` split in the findings memo); this call site was
+    // missed. A measured composite of 0 is still scored and still correctly not high-risk.
+    const scoredUseCases = useCases.filter(uc => typeof uc.computed?.composite === 'number');
+    const unscoredUseCases = useCases.length - scoredUseCases.length;
+    const highRiskCount = scoredUseCases.filter(uc => (uc.computed?.composite ?? 0) >= 70).length;
     if (highRiskCount > 0) {
       recs.push({
         workflowId: 'use-case-risk',
-        reason: `${highRiskCount} high-risk use cases need assessment`,
+        reason: `${highRiskCount} high-risk use cases need assessment`
+          + (unscoredUseCases > 0 ? ` (${unscoredUseCases} more are unscored)` : ''),
+        priority: 1,
+      });
+    } else if (unscoredUseCases > 0) {
+      // Not an alarm and not an all-clear: a statement that the question is open.
+      recs.push({
+        workflowId: 'use-case-risk',
+        reason: `${unscoredUseCases} of ${useCases.length} use cases have no risk score — unassessed, not low-risk`,
         priority: 1,
       });
     }
@@ -353,7 +377,7 @@ export default function WorkflowsPage() {
     }
 
     if (step.id.includes('guardrail') || step.id.includes('security')) {
-      if (guardrailsFailed > 0) {
+      if (guardrailsFailed !== null && guardrailsFailed > 0) {
         findings.push({
           type: 'error',
           title: `${guardrailsFailed} Guardrails Failing`,
@@ -362,7 +386,10 @@ export default function WorkflowsPage() {
           link: '/secure/guardrails',
         });
       }
-      if (guardrailsActive > 0) {
+      // A `success` finding is the one that must NOT be produced from an unread store:
+      // "N Guardrails Active" over a null count would be the clean bill of health this
+      // whole change exists to stop.
+      if (guardrailsActive !== null && guardrailsActive > 0) {
         findings.push({
           type: 'success',
           title: `${guardrailsActive} Guardrails Active`,
@@ -401,8 +428,14 @@ export default function WorkflowsPage() {
     }
 
     if (step.id.includes('risk') || step.id.includes('use-case')) {
-      const highRisk = useCases.filter(uc => (uc.computed?.composite ?? 0) >= 70).length;
-      const medRisk = useCases.filter(uc => {
+      // `computed` is absent for a use case nobody has risk-scored. `?? 0` keeps those out
+      // of both bands (0 clears neither threshold), which is correct — but it also made
+      // them invisible to the all-clear below, so an estate with NOTHING scored reported
+      // "Risk Levels Acceptable". Unscored is counted, named, and gates the all-clear.
+      const scored = useCases.filter(uc => typeof uc.computed?.composite === 'number');
+      const unscored = useCases.length - scored.length;
+      const highRisk = scored.filter(uc => (uc.computed?.composite ?? 0) >= 70).length;
+      const medRisk = scored.filter(uc => {
         const score = uc.computed?.composite ?? 0;
         return score >= 40 && score < 70;
       }).length;
@@ -423,11 +456,20 @@ export default function WorkflowsPage() {
           detail: 'Standard controls and monitoring recommended',
         });
       }
-      if (highRisk === 0 && medRisk === 0) {
+      if (unscored > 0) {
+        findings.push({
+          type: 'warning',
+          title: `${unscored} Use Cases Not Risk-Scored`,
+          detail: 'No composite risk score exists for these — unscored is not low-risk.',
+          action: 'View Risk Register',
+          link: '/govern/risk',
+        });
+      }
+      if (highRisk === 0 && medRisk === 0 && scored.length > 0) {
         findings.push({
           type: 'success',
           title: 'Risk Levels Acceptable',
-          detail: `${useCases.length} use cases within acceptable risk thresholds`,
+          detail: `${scored.length} of ${useCases.length} scored use cases within acceptable risk thresholds`,
         });
       }
     }
@@ -533,12 +575,52 @@ export default function WorkflowsPage() {
     return { status: 'success', label: 'All Clear', color: '#10b981' };
   }, [stepResults]);
 
-  if (aggLoading) {
+  // GATE ON `loading && !data`, NOT ON `loading` ALONE.
+  //
+  // This was `if (aggLoading)` returning a bare centred spinner, and it made this the
+  // only Govern page that hard-gated its ENTIRE render on the aggregator's 18-call
+  // fan-out. Measured 2026-10-22: the body was literally just "Loading governance
+  // data..." and stayed that way for 195 SECONDS with no response arriving - an
+  // effective white screen, and the worst-looking page in the module.
+  //
+  // `aggLoading` can also fail to clear at all: the aggregator sets loading on every
+  // run but clears it in its own promise's `.finally`, so under StrictMode's
+  // double-invoke an unsettled request leaves it true forever. Gating on
+  // `loading && nothing arrived` means a page whose data HAS landed renders even then.
+  //
+  // It still gates rather than rendering through, deliberately: every section here
+  // derives from these arrays, so rendering early would publish zeros for an estate
+  // nobody had read yet - the defect this module has spent a long sweep removing. The
+  // honest middle is to say what is happening and how long it can take.
+  // THE PREVIOUS FORM OF THIS GATE COULD NEVER FIRE.
+  //
+  // It was `Boolean(summary || useCases.length || deployments.length || ...)`, and
+  // `summary` is a NON-NULLABLE object on `GovernanceAggregatorResult` — the aggregator
+  // always returns a fully-populated `GovernanceSummary`, built from mock fallbacks on a
+  // cold start. So `Boolean(summary)` was always true, the `||` chain short-circuited on
+  // it, `aggHasAnyData` was a constant `true`, and the spinner below was dead code. This
+  // page therefore rendered straight through the whole cold load showing `0` use cases,
+  // `0` deployments and the seeded COMPLIANCE_FRAMEWORKS control counts from frame one —
+  // the exact defect the comment above it was written to prevent. A `loading && !data`
+  // gate that tests a non-nullable field is not a gate.
+  //
+  // "Nothing has arrived" is now asked of the thing that actually knows: no source has
+  // settled yet. This is independent of `aggLoading`, so it also survives the StrictMode
+  // case described above, where `loading` can stay true forever.
+  const aggHasAnyData = sourceLiveness.census.pending < sourceLiveness.census.total;
+  if (!aggHasAnyData) {
     return (
-      <div className="min-h-[calc(100vh-4rem)] flex items-center justify-center">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 border-4 border-indigo-200 border-t-indigo-600 rounded-full animate-spin" />
-          <span className="text-slate-500">Loading governance data...</span>
+      <div className="min-h-[calc(100vh-4rem)] flex items-center justify-center p-6">
+        <div className="max-w-md text-center">
+          <div className="w-8 h-8 border-4 border-indigo-200 border-t-indigo-600 rounded-full animate-spin mx-auto mb-4" />
+          <div className="text-sm font-medium text-slate-700 mb-1">
+            Reading the governance aggregate
+          </div>
+          <p className="text-xs text-slate-500 leading-relaxed">
+            This page derives every step from live AVA and AWS reads, so it waits for them
+            rather than showing zeros for an estate it has not read yet. A cold read can
+            take up to a minute.
+          </p>
         </div>
       </div>
     );

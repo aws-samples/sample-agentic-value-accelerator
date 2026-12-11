@@ -9,13 +9,14 @@ import boto3
 from botocore.exceptions import ClientError
 
 from models.knowledge import KnowledgeRegistration, KnowledgeRegistrationCreate
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
 
 class KnowledgeService:
     def __init__(self, table_name: str, region: str = "us-east-1"):
-        self.dynamodb = boto3.resource("dynamodb", region_name=region)
+        self.dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self.dynamodb.Table(table_name)
 
     def _to_item(self, reg: KnowledgeRegistration) -> dict:
@@ -37,6 +38,18 @@ class KnowledgeService:
         if req.type == "knowledge_base":
             tools = ["retrieve", "retrieve_and_generate", "get_status", "sync"]
             mcp_server = "ava-kb-mcp-server"
+        elif req.type == "context":
+            # AWS Context MCP exposes four tools. AgenticRetrieve is only
+            # callable via the context-mcp endpoint (not AgentCore Gateway);
+            # the Gateway target we provision for agent runtime use will only
+            # carry SearchContextGraph + TraverseContextGraph.
+            tools = [
+                "SearchContextGraph",
+                "TraverseContextGraph",
+                "AgenticRetrieve",
+                "CreateChangeSet",
+            ]
+            mcp_server = "aws-context-mcp"
         else:
             tools = ["manage_aws_glue_databases", "manage_aws_glue_tables", "manage_aws_athena_query_executions", "manage_aws_athena_databases_and_tables"]
             mcp_server = "ava-datalake-mcp-server"

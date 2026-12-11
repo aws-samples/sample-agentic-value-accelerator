@@ -36,21 +36,49 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
 from core.config import settings
+from core import aws_clients
+from core.model_decision_store import DECISION_PROVENANCE_AUTO
+from core.use_case_scope import scope_item_attrs
 
 logger = logging.getLogger(__name__)
 
-# Cached clients — one per module load, lazy-initialized on first use.
-_control = None
-
-
 def control_client():
-    global _control
-    if _control is None:
-        _control = boto3.client("agent-registry-control", region_name=settings.AWS_REGION)
-    return _control
+    # Cached for the process lifetime through aws_clients.process_cached rather than a
+    # module-level global: the client is built through core.aws_clients, so under a scoped
+    # role it holds assumed credentials STATICALLY and a plain global starts raising
+    # ExpiredToken ~50 minutes in. process_cached makes a rotation an ordinary cache miss.
+    def _build():
+        # BOUNDED ON PURPOSE. Without a Config, botocore defaults to a 60s connect and
+        # 60s read with 5 retries - up to ~10 MINUTES on one call. Measured 2026-10-22:
+        # GET /api/v1/agents/list never returned, and because the route awaited this
+        # synchronously on the event loop it wedged the WHOLE backend - /ping went from
+        # ~5ms to timing out, and stayed down for 8+ minutes after the client gave up.
+        # Agent Registry is a core nav item, so one click took the module out.
+        #
+        # agent-registry-control is an optional dependency here (AGENT_REGISTRY_ID is
+        # frequently unset), so failing fast and degrading is strictly better than
+        # blocking: a caller that cannot read the registry shows "unread", which this
+        # codebase already handles everywhere.
+        # AGENT_REGISTRY_REGION, not AWS_REGION. The registry describes agents that live in
+        # the GOVERNED region, and building the client against the control-plane region
+        # pointed it at a region holding no registry - which returns zero records, not an
+        # error, so it reads exactly like an empty registry. settings resolves an empty
+        # value to GOVERN_AWS_REGION, so there is one place that decides.
+        return aws_clients.client(
+            "agent-registry-control",
+            settings.AGENT_REGISTRY_REGION,
+            config=BotoConfig(
+                connect_timeout=3,
+                read_timeout=5,
+                retries={"max_attempts": 1},
+            ),
+        )
+
+    return aws_clients.process_cached("agent_registry:control", _build)
 
 
 def _registry_id() -> str:
@@ -565,6 +593,62 @@ def publish_a2a_server(
 # the registry record; deny calls `set_status(REJECTED)`.
 
 
+#: The ONE place a policy mode becomes a pair of statuses.
+#:
+#: ══════════════════════════════════════════════════════════════════════════════════════
+#: WHY THIS EXISTS: ONE VALUE WAS READ TWICE WITH OPPOSITE FALLBACKS
+#: ══════════════════════════════════════════════════════════════════════════════════════
+#:
+#: Found 2026-11-16 two ways at once -- by a mutation sweep (two survivors: a call site
+#: could hardcode `initial_status="approved"` and every test stayed green) and
+#: independently by a peer session reviewing the same commit. Both landed on the same
+#: asymmetry. Across seven registration routes the decision was spelled FOUR ways:
+#:
+#:     record status   "APPROVED" if mode == MODE_AUTO_APPROVE else "PENDING_APPROVAL"
+#:     row status      "pending"  if mode == MODE_REQUIRE_APPROVAL else "approved"
+#:     deployments.py  "approved" if mode == "auto_approve" else "pending"   <- STRING literal
+#:     identity_prov.  approved = mode == MODE_AUTO_APPROVE; then ... if approved
+#:
+#: The first two are keyed on DIFFERENT constants with OPPOSITE fallbacks. An unrecognised
+#: mode therefore falls to the STRICT side on the record (`PENDING_APPROVAL`) and the
+#: PERMISSIVE side on the queue row (`approved`) -- producing a record stuck pending
+#: forever **beside a queue row asserting it was approved**, carrying a synthetic decision
+#: naming a policy that never decided. That is a fabricated-evidence defect of exactly the
+#: class this commit removed from `deployments.py`, reachable by a different route.
+#:
+#: And `deployments.py` compares the STRING `"auto_approve"` rather than the constant, so
+#: renaming `MODE_AUTO_APPROVE` would silently match nothing and land every deploy
+#: `pending` with no error anywhere.
+#:
+#: No fourth mode is reachable today -- `evaluate()` has three returns and all three are
+#: handled -- so this was LATENT, not live. It is collapsed here anyway, because the old
+#: guard against adding a mode ("it won't enqueue") was easy to check and its replacement
+#: ("one value is read twice with opposite defaults") is not.
+#:
+#: AN UNKNOWN MODE FALLS STRICT ON BOTH. A mode this function does not recognise is a mode
+#: nobody has reasoned about, and the safe reading of "I do not know" in an approval
+#: pipeline is "a human looks at it", never "it is approved".
+_MODE_STATUSES: Dict[str, Tuple[str, str]] = {
+    # mode                 -> (record status, queue-row status)
+    "auto_approve":          ("APPROVED", "approved"),
+    "require_approval":      ("PENDING_APPROVAL", "pending"),
+    # DENY never reaches here: the call sites raise 403 before enqueueing. Mapped anyway so
+    # the table is total over the engine's modes and a reader does not have to go and check.
+    "deny":                  ("PENDING_APPROVAL", "pending"),
+}
+
+
+def statuses_for_mode(mode: Optional[str]) -> Tuple[str, str]:
+    """`(record_status, row_status)` for a policy mode. Unknown falls STRICT on both.
+
+    Call sites must use this rather than comparing the mode themselves -- that is the whole
+    point, and `test_approval_queue_records_why.py` asserts no route spells the mapping on
+    its own. Takes the mode STRING so it works with the engine's constants and with
+    `deployments.py`'s string literal without either having to change first.
+    """
+    return _MODE_STATUSES.get(str(mode or ""), ("PENDING_APPROVAL", "pending"))
+
+
 def enqueue_approval(
     *,
     record: Dict[str, Any],
@@ -574,12 +658,36 @@ def enqueue_approval(
     verdict: Optional[Any] = None,  # PolicyVerdict (avoid circular import)
     initial_status: str = "pending",  # 'pending' | 'approved' — for audit-only rows
     action: str = "publish",  # 'publish' | 'deploy' | 'delete' | ...
+    scope_use_case_id: Optional[str] = None,
 ) -> Optional[str]:
     """Best-effort — write an Approval Queue row for the just-created
     record. If a `verdict` is supplied (from approval_policy_engine.evaluate)
     it carries the required_role / quorum / sla_hours from the matched
     policy plus a full snapshot for audit; otherwise the row falls back to
     'OPERATOR / quorum=1 / sla=72h' defaults.
+
+    `scope_use_case_id` is the registered-use-case anchor (`uc-<10hex>`) this approval is
+    about, and it is OPTIONAL because most callers honestly have none: a registry record -
+    an MCP server, an A2A agent, a skill, a custom resource, an identity provider - is not
+    a use case, and inventing an attribution for one would be worse than leaving it
+    unattributed. Of the eight call sites, exactly ONE has a use case in hand today
+    (`routes/deployments.py`, whose `DeploymentCreate` already carries the field), and it
+    passes it.
+
+    SPARSE, through `core.use_case_scope.scope_item_attrs`, so an unattributed row carries
+    NO `scope_use_case_id` attribute at all. That is what makes
+    `GovernUseCaseApprovalService` able to report a per-use-case zero as a FLOOR -
+    "0 attributed decisions, and N decisions in the store carry no attribution" - rather
+    than as a measurement. A NULL or an empty string here would make every unattributed
+    decision look like a decision attributed to nothing in particular.
+
+    UNVALIDATED INPUT, VALIDATED STORAGE. Unlike `RequestCreate.scope_use_case_id`, this is
+    a plain keyword argument with no pydantic boundary in front of it, so a malformed value
+    cannot be refused with a 422 from here. `scope_item_attrs` normalises and DROPS anything
+    that is not a `uc-` id, which is the correct degradation for a best-effort audit write:
+    the row lands honestly unattributed rather than carrying a typo every later reader would
+    try to join on. The caller that cares about refusal validates at its own boundary, which
+    `DeploymentCreate` does.
     """
     if not settings.APPROVAL_REQUESTS_TABLE_NAME:
         logger.warning("APPROVAL_REQUESTS_TABLE_NAME not set; skipping queue row for record")
@@ -597,6 +705,38 @@ def enqueue_approval(
     sla_hours     = int(getattr(verdict, "sla_hours", 72) or 72)
     snapshot      = dict(getattr(verdict, "snapshot", {}) or {})
 
+    # ── WAS A POLICY ACTUALLY CONSULTED? ────────────────────────────────────────────────
+    #
+    # ADDED 2026-11-16. `acd77a6c` added `governed` to the verdict precisely so an auditor
+    # could tell "policy `prod-allow` permitted this" from "no rule mentioned this kind" --
+    # its own field comment says the point is to make the ungoverned case "legible to an
+    # auditor reading a queue row". **The row never carried it.** Measured: no call site
+    # read `verdict.governed`, the verdict was never persisted wholesale, and nothing on the
+    # approvals surface rendered it. The analysis landed; the plumbing did not.
+    #
+    # DEFAULTS TO False, NOT True, and that asymmetry is the whole point. A verdict that
+    # does not carry the attribute is one this code cannot vouch for -- an older caller, a
+    # synthetic verdict, a duck-typed stand-in -- and an audit trail must not upgrade
+    # "unknown provenance" to "a policy approved it". The engine sets `governed=True` only
+    # on the branch where a policy genuinely matched.
+    # THREE STATES, NOT TWO, and the third is why `governed` alone is not enough.
+    # Raised by a peer session reviewing this change, and it is the measurement P1 depends
+    # on:
+    #
+    #   verdict is None   -> policy was NEVER CONSULTED on this path
+    #   governed=False    -> consulted, store read fine, NO RULE MATCHED  (the gap)
+    #   governed=True     -> a real policy matched
+    #
+    # Collapsing the first two into `false` reproduces, one level up, the exact conflation
+    # `governed` was created to break -- and it would make a gap-rate measurement count
+    # "nobody wired the engine here" together with "nobody wrote a rule", which are
+    # different problems with different fixes. `verdict=None` is a LEGAL call: this
+    # function's own docstring offers it ("otherwise the row falls back to ...defaults").
+    policy_evaluated = verdict is not None
+    governed       = bool(getattr(verdict, "governed", False))
+    policy_read_ok = bool(getattr(verdict, "policy_read_ok", False))
+    verdict_reason = str(getattr(verdict, "reason", "") or "")
+
     request_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
     # For `initial_status='approved'` (audit-only rows), record a
@@ -604,11 +744,42 @@ def enqueue_approval(
     # and the "who approved this" column in the UI has content.
     decisions: List[Dict[str, Any]] = []
     if initial_status == "approved":
+        # THE COMMENT MUST NOT CLAIM A POLICY DID THIS WHEN NONE MATCHED. It read
+        # "Auto-approved by policy (audit-only row)" unconditionally -- a stored audit
+        # string attributing the decision to a policy that, in the ungoverned case, does
+        # not exist. That is a fabricated attribution in an audit trail, the same class as
+        # a random number labelled as a SHA-256 hash elsewhere in this repo.
+        if governed:
+            comment = (
+                f"Auto-approved by policy '{policy_name}' ({policy_id}) — audit-only row"
+            )
+        elif not policy_evaluated:
+            comment = (
+                "AUTO-APPROVED WITHOUT CONSULTING THE APPROVAL POLICY ENGINE — no verdict "
+                "was supplied on this path, so no rule was even looked for. This is a "
+                "WIRING gap, not a policy gap."
+            )
+        else:
+            comment = (
+                "AUTO-APPROVED WITH NO MATCHING POLICY — this is a governance GAP, not an "
+                "approval. The policy store was read and no rule mentions this resource "
+                "kind, so nothing decided it. "
+                + (f"Engine reason: {verdict_reason}" if verdict_reason else "")
+            ).strip()
         decisions.append({
             "by": requested_by or "system",
             "outcome": "approved",
-            "comment": "Auto-approved by policy (audit-only row)",
+            "comment": comment,
             "at": now.isoformat(),
+            # STAMPED `auto`, and this is the half of the pair that matters most. This
+            # entry exists so the queue UI's "who approved this" column has content, and
+            # `by` is the REQUESTER - a real address - so by shape it is identical to a
+            # decision an approver recorded. Anything counting "approval decisions
+            # recorded for this use case" therefore counted this row, whose own `comment`
+            # above can read "AUTO-APPROVED WITH NO MATCHING POLICY - this is a governance
+            # GAP, not an approval". Naming the provenance is what lets a gate honour that
+            # sentence instead of contradicting it.
+            "provenance": DECISION_PROVENANCE_AUTO,
         })
     row = {
         "request_id": request_id,
@@ -619,6 +790,24 @@ def enqueue_approval(
         "justification": justification,
         "policy_id": policy_id,
         "policy_name": policy_name,
+        #: TRUE only when a real policy MATCHED. False means nothing decided this -- see the
+        #: block above. Persisted because `policy_id == ""` already encoded it and nothing
+        #: read it, which is exactly why `acd77a6c` added a field named for the question.
+        "governed": governed,
+        #: Was the policy engine consulted on this path AT ALL? Distinguishes "nobody wired
+        #: the engine here" from "nobody wrote a rule" -- different problems, different
+        #: fixes, and a gap-rate measurement that adds them together sizes the blast radius
+        #: wrong. See the three-state note above.
+        "policy_evaluated": policy_evaluated,
+        #: FALSE when the policy store could not be read at all. Distinct from `governed`:
+        #: an unreadable store fails CLOSED (the engine returns require_approval), so this
+        #: row would be `pending` rather than an audit-only `approved` -- but an auditor
+        #: still needs to know the difference between "no rule matched" and "we could not
+        #: look".
+        "policy_read_ok": policy_read_ok,
+        #: The engine's own sentence for this verdict. Stored so the row explains itself
+        #: without a reader having to reconstruct the decision from the other fields.
+        "policy_reason": verdict_reason,
         # Snapshot of the matched policy — persisted so audit sees the
         # exact rule that fired, even if the policy is later edited.
         "verdict_snapshot": snapshot,
@@ -635,9 +824,13 @@ def enqueue_approval(
         # the registry instead of just flipping the queue row's status.
         "registry_record_id": record.get("recordId") or "",
         "registry_record_arn": record.get("recordArn") or "",
+        # SPARSE. Splatted rather than assigned because an assignment cannot express
+        # "omit", and omission is the contract - see the docstring and
+        # `core.use_case_scope.scope_item_attrs`.
+        **scope_item_attrs(scope_use_case_id),
     }
     try:
-        ddb = boto3.resource("dynamodb", region_name=settings.AWS_REGION).Table(
+        ddb = aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
             settings.APPROVAL_REQUESTS_TABLE_NAME
         )
         ddb.put_item(Item=row)

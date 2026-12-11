@@ -28,8 +28,135 @@ import GovernPageLayout from '../GovernPageLayout';
 import GovernTabs, { type GovernTab } from '../GovernTabs';
 import { Icon, type IconName } from '../icons';
 import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
+import { roleGate, type RoleGate } from '../rbacGate';
+import { useCallerRole } from '../useCallerRole';
 
 type TabId = 'browse' | 'my-subscriptions';
+
+/** The em dash, for a value nobody measured. Matches `KpiProvenance.NOT_MEASURED`. */
+export const NOT_MEASURED = '—';
+
+// ═══════════════════════════════════════════════════════════════════════════════════════
+// `live: false` MEANS TWO DIFFERENT THINGS ON THIS API, AND ONE OF THEM IS A FAILED READ
+//
+// Every marketplace response carries the honest-degrade triple `live` / `source` / `note`,
+// and `live` is a statement about THE READ — never about the row count. A measured zero is
+// `live: true, total: 0`. Read out of `govern_marketplace_service.py` on 2026-11-20, the
+// four payloads these two screens consume each have TWO non-live arms with opposite
+// meanings:
+//
+//   SEEDED  the DynamoDB table is absent, so the service substitutes `_demo_subscriptions()`
+//           / `_demo_listings()` and labels it `source="demo"` (`:574`, `:589`, `:1292`,
+//           `:1359`, `:948`) or, for analytics, aggregates the demo rows under its only
+//           source name, `"aggregation"` (`:1612-1670`, which falls back to the demo rows on
+//           BOTH its non-live paths). The numbers are real, plausible and non-zero. A Demo
+//           badge over them is this repo's documented convention and is honest.
+//
+//   FAILED  the scan or query RAISED and the handler returns an empty envelope:
+//           `AdminSubscriptionsResponse(subscriptions=[], total=0, source="error",
+//           note=str(e))` (`:1398`), `PendingApprovalsResponse(..., source="error", ...)`
+//           (`:1322`), `MySubscriptionsResponse(..., source="error", ...)` (`:976`). Every
+//           count is then the Pydantic `= 0` default and `total_cost_30d` is `0.0`.
+//
+// A BADGE CANNOT SEPARATE THESE and both screens relied on one to. `<MockDataBadge/>`
+// labels where a number came from; it does not stop "Revoked: 0" reading as "nothing has
+// been revoked", "$0.00" as "nothing was spent", or an emerald "No pending approvals" tile
+// as a cleared queue. Those are measurements nobody took, and the `note` that says which
+// AWS call failed was rendered on neither screen.
+//
+// THE ALLOWLIST IS DELIBERATELY AN ALLOWLIST, not `source !== 'error'`. A denylist fails
+// toward rendering a number: rename the failure arm and five zeros silently come back under
+// a Demo badge, with nothing red anywhere. This way an unrecognised source degrades to the
+// em dash — visible, honest, and wrong in the direction that cannot mislead.
+// ═══════════════════════════════════════════════════════════════════════════════════════
+
+/**
+ * Sources that are entitled to render a number while `live` is false, each mapped to why.
+ *
+ * Membership is a WIRE FACT with a citation, not a judgement — add an entry only after
+ * reading the constructor that emits it. `src/tests/test_dev_tools_live_gate.test.ts` pins
+ * the exact membership, so shrinking or widening this set shows up in a diff.
+ */
+export const SEEDED_MARKETPLACE_SOURCES = new Map<string, string>([
+  // govern_marketplace_service.py:574 / :589 / :948 / :1292 / :1359 — the table is absent
+  // or the scan failed, and `_demo_*()` rows are substituted wholesale.
+  ['demo', 'Seeded demo catalogue — the marketplace table is not provisioned in this account.'],
+  // govern_marketplace_service.py:1612-1670 — `get_usage_analytics` has ONE source name for
+  // all three of its paths, and both non-live paths aggregate `_demo_subscriptions()`. So
+  // `live: false` here always means seeded, never a failed read.
+  ['aggregation', 'Seeded demo usage — aggregated from demo subscriptions, not from the table.'],
+]);
+// A `Map`, NOT a `Record<string, string>`. Without `noUncheckedIndexedAccess` (and this
+// project does not set it — `tsconfig.app.json`), a `Record` index reads as `string`
+// rather than `string | undefined`, so `SEEDED[src] ?? fallback` is a TS2869 error on
+// TypeScript 5.6+ ("right operand of ?? is unreachable") AND, worse, every call site
+// reading the reason for an unknown source would be typed as having got one while getting
+// `undefined` at runtime. `.get()` returns `string | undefined` honestly.
+
+/** What a marketplace read is entitled to put on screen. */
+export type MarketplaceProvenance = 'measured' | 'seeded' | 'unmeasured';
+
+/**
+ * Classify a marketplace payload.
+ *
+ * `measured` renders the figures, INCLUDING a real zero. `seeded` renders them under a Demo
+ * badge. `unmeasured` renders no figure at all — only the em dash and the server's `note`.
+ */
+export function marketplaceProvenance(
+  payload: { live: boolean; source?: string } | null | undefined,
+): MarketplaceProvenance {
+  if (payload == null) return 'unmeasured';
+  if (payload.live === true) return 'measured';
+  return payload.source != null && SEEDED_MARKETPLACE_SOURCES.has(payload.source)
+    ? 'seeded'
+    : 'unmeasured';
+}
+
+/** True when a number from this payload may be rendered at all. */
+export function mayRenderNumber(
+  payload: { live: boolean; source?: string } | null | undefined,
+): boolean {
+  return marketplaceProvenance(payload) !== 'unmeasured';
+}
+
+/**
+ * Why there is no number, in the server's own words where it has them.
+ *
+ * The failure arms set `note=str(e)` — the boto exception — which is the only actionable
+ * half of the response. A hand-written "data unavailable" throws it away.
+ */
+export function marketplaceUnmeasuredReason(
+  payload: { live: boolean; source?: string; note?: string | null } | null | undefined,
+  subject: string,
+): string {
+  if (payload == null) {
+    return `The ${subject} read did not answer, so this is unmeasured — not zero.`;
+  }
+  const src = payload.source ? ` (source: ${payload.source})` : '';
+  return payload.note
+    ? `Not measured${src}: ${payload.note}`
+    : `The ${subject} read answered but reported itself not live${src}, so there is no measurement here. This is not zero.`;
+}
+
+/**
+ * WHY THE SUBSCRIBE AND UNSUBSCRIBE CONTROLS ARE DISABLED, ON SCREEN.
+ *
+ * File-local rather than a new shared primitive — `rbacGate.ts` and `useCallerRole.ts` are
+ * the primitives and this is rendering. It exists as a function only because this one file
+ * needs the same notice in three places (the catalog, the subscribe form, the subscription
+ * table); the other gated surfaces render it inline.
+ *
+ * Renders NOTHING when the caller may act, so an operator or admin never sees it.
+ */
+function RoleNotice({ gate }: { gate: RoleGate }) {
+  if (!gate.reason) return null;
+  return (
+    <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 flex items-start gap-2">
+      <Icon name="lock-closed" className="w-4 h-4 mt-0.5 flex-shrink-0" />
+      <span>{gate.reason}</span>
+    </div>
+  );
+}
 
 const TABS: GovernTab[] = [
   { id: 'browse', label: 'Browse Catalog' },
@@ -84,10 +211,13 @@ function CatalogCard({
   item,
   onSubscribe,
   onViewDetails,
+  gate,
 }: {
   item: CatalogItem;
   onSubscribe: (item: CatalogItem) => void;
   onViewDetails: (item: CatalogItem) => void;
+  /** The subscribe gate, resolved once by the page. See `MarketplaceLanding`. */
+  gate: RoleGate;
 }) {
   const hasSubscription = !!item.user_subscription_status;
   const isActive = item.user_subscription_status === 'active';
@@ -147,7 +277,9 @@ function CatalogCard({
         {!isActive && !isPending && (
           <button
             onClick={() => onSubscribe(item)}
-            className="flex-1 px-3 py-1.5 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded transition-colors"
+            disabled={!gate.allowed}
+            title={gate.reason ?? undefined}
+            className="flex-1 px-3 py-1.5 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:hover:bg-slate-300 rounded transition-colors"
           >
             {item.approval_mode === 'auto_approve' ? 'Subscribe' : 'Request Access'}
           </button>
@@ -174,10 +306,17 @@ function SubscribeModal({
   item,
   onClose,
   onSubmit,
+  gate,
 }: {
   item: CatalogItem;
   onClose: () => void;
   onSubmit: (data: { business_unit: string; cost_center: string; justification: string }) => void;
+  /**
+   * The same subscribe gate the catalog button carries. Gated here too even though a
+   * blocked card cannot open this modal: the drawer opens it by a second path, and a
+   * submit that the server will 403 is the defect this gate exists to remove.
+   */
+  gate: RoleGate;
 }) {
   const [businessUnit, setBusinessUnit] = useState('');
   const [costCenter, setCostCenter] = useState('');
@@ -186,6 +325,9 @@ function SubscribeModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    // Re-checked in the handler as well as on the button: a form can be submitted by
+    // pressing Enter in a field, which does not go through the disabled button.
+    if (!gate.allowed) return;
     setSubmitting(true);
     try {
       await onSubmit({ business_unit: businessUnit, cost_center: costCenter, justification });
@@ -255,6 +397,8 @@ function SubscribeModal({
                 </div>
               </div>
             )}
+
+            <RoleNotice gate={gate} />
           </div>
 
           <div className="flex gap-3 mt-6">
@@ -267,7 +411,8 @@ function SubscribeModal({
             </button>
             <button
               type="submit"
-              disabled={submitting || !businessUnit || !costCenter}
+              disabled={submitting || !businessUnit || !costCenter || !gate.allowed}
+              title={gate.reason ?? undefined}
               className="flex-1 px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-300 rounded-md transition-colors"
             >
               {submitting ? 'Submitting...' : item.approval_mode === 'auto_approve' ? 'Subscribe' : 'Submit Request'}
@@ -283,10 +428,13 @@ function CatalogDetailDrawer({
   itemId,
   onClose,
   onSubscribe,
+  gate,
 }: {
   itemId: string;
   onClose: () => void;
   onSubscribe: (item: CatalogItem) => void;
+  /** The subscribe gate. This drawer is the second path to the subscribe form. */
+  gate: RoleGate;
 }) {
   const [detail, setDetail] = useState<CatalogItemDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -495,11 +643,14 @@ function CatalogDetailDrawer({
               </div>
             )}
 
-            <div className="border-t border-slate-200 pt-4">
+            <div className="border-t border-slate-200 pt-4 space-y-3">
+              {!isActive && !isPending && <RoleNotice gate={gate} />}
               {!isActive && !isPending && (
                 <button
                   onClick={() => onSubscribe(item)}
-                  className="w-full px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-md transition-colors"
+                  disabled={!gate.allowed}
+                  title={gate.reason ?? undefined}
+                  className="w-full px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:hover:bg-slate-300 rounded-md transition-colors"
                 >
                   {item.approval_mode === 'auto_approve' ? 'Subscribe' : 'Request Access'}
                 </button>
@@ -544,6 +695,43 @@ export default function MarketplaceLanding() {
   const [subscribeSuccess, setSubscribeSuccess] = useState<string | null>(null);
   const [detailItemId, setDetailItemId] = useState<string | null>(null);
 
+  /**
+   * OPERATOR ON BOTH WRITES, MIRRORING THE SERVER — and both were raised to it on
+   * 2026-11-11.
+   *
+   * `POST /govern/marketplace/subscriptions` and
+   * `DELETE /govern/marketplace/subscriptions/{subscription_id}` are both
+   * `require_role(Role.OPERATOR)`, read out of `routes/govern_marketplace.py`. Until that
+   * commit both were `require_role(Role.VIEWER)`, which is `user_role < 0` — a gate that
+   * authenticates and then treats read-only, operator and admin alike — so a read-only
+   * user could take an entitlement action and remove one. (Not reachable
+   * unauthenticated; `_extract_role` 401s first. Wording corrected 2026-11-12.)
+   *
+   * TWO GATES RATHER THAN ONE, at the same level, because the SENTENCE differs: a disabled
+   * Unsubscribe explained as "subscribing needs the operator role" is a confusing non-answer,
+   * and `roleGate` requires the act phrase for exactly that reason. One `useCallerRole()`
+   * read serves both.
+   *
+   * NOT gated: browsing the catalog, the filters, View Details, and the subscription table
+   * itself. `GET /catalog`, `GET /catalog/{id}` and `GET /subscriptions/mine` are all
+   * `require_role(Role.VIEWER)`, so a read-only user keeps the whole discovery journey —
+   * which is what this surface is mostly for.
+   *
+   * THERE IS NO ACCEPT-ATTESTATION CONTROL HERE. The server's
+   * `POST /subscriptions/{id}/accept-attestation` is ADMIN (a legal commitment recorded
+   * against the organisation), but no file in this frontend calls it — the only mention is
+   * a row in `Documentation.tsx`'s endpoint table. So there is no affordance to gate at
+   * ADMIN on this page, and inventing one here would be building a feature rather than
+   * gating one.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const subscribeGate = roleGate(
+    roleRead ? roleLevel : null, 'OPERATOR', 'Subscribing to a marketplace resource',
+  );
+  const unsubscribeGate = roleGate(
+    roleRead ? roleLevel : null, 'OPERATOR', 'Removing a marketplace subscription',
+  );
+
   useEffect(() => {
     loadCatalog();
   }, [resourceTypeFilter, categoryFilter, search]);
@@ -575,6 +763,7 @@ export default function MarketplaceLanding() {
 
   const handleSubscribe = async (data: { business_unit: string; cost_center: string; justification: string }) => {
     if (!subscribeItem) return;
+    if (!subscribeGate.allowed) return;
     try {
       const result = await governMarketplaceApi.requestSubscription({
         listing_id: subscribeItem.id,
@@ -617,6 +806,11 @@ export default function MarketplaceLanding() {
 
       {tab === 'browse' && (
         <div className="space-y-4">
+          {/* The blocker once for the whole catalog rather than once per card: the grid
+              carries up to 50 subscribe buttons and fifty copies of the same sentence
+              would bury it. Each card still carries it as a `title=`. */}
+          <RoleNotice gate={subscribeGate} />
+
           {/* Filters */}
           <div className="bg-white border border-slate-200 rounded-lg p-4">
             <div className="flex flex-wrap gap-4">
@@ -681,14 +875,32 @@ export default function MarketplaceLanding() {
           {/* Catalog grid */}
           {!loading && !error && catalog && (
             <>
+              {/* VERIFIED SAFE AS IT STOOD, AND ROUTED THROUGH THE GATE ANYWAY.
+                  `CatalogResponse` inherits its `live`/`source` straight from
+                  `list_listings` (`govern_marketplace_service.py:776-777`), and BOTH of that
+                  method's non-live arms are `source="demo"` with `_demo_listings()` rows
+                  (`:574`, `:589`) — there is no arm that publishes `total: 0` from a failed
+                  read, so this counter was never a fabricated zero. It goes through
+                  `mayRenderNumber` so that stays true by construction rather than by a
+                  reading of the service that nothing re-checks: the day `list_listings`
+                  grows an `except` arm like its three siblings already have, this renders
+                  the em dash instead of "0 resources available". */}
               <div className="flex items-center justify-between">
                 <div className="text-sm text-slate-500">
-                  {catalog.total} resources available
+                  {mayRenderNumber(catalog) ? catalog.total : NOT_MEASURED} resources available
                   {catalog.live ? <span className="ml-2"><LiveDataBadge /></span> : <span className="ml-2"><MockDataBadge /></span>}
                 </div>
               </div>
 
-              {catalog.items.length === 0 ? (
+              {!mayRenderNumber(catalog) ? (
+                <div className="text-center py-12 bg-white border border-slate-200 rounded-lg">
+                  <Icon name="exclamation-triangle" className="w-12 h-12 text-amber-300 mx-auto mb-3" />
+                  <div className="text-slate-600 font-medium mb-1">The catalogue could not be read</div>
+                  <div className="text-xs text-slate-500 max-w-xl mx-auto">
+                    {marketplaceUnmeasuredReason(catalog, 'catalogue')}
+                  </div>
+                </div>
+              ) : catalog.items.length === 0 ? (
                 <div className="text-center py-12 bg-white border border-slate-200 rounded-lg">
                   <Icon name="inbox-stack" className="w-12 h-12 text-slate-300 mx-auto mb-3" />
                   <p className="text-slate-500">No resources found matching your filters</p>
@@ -701,6 +913,7 @@ export default function MarketplaceLanding() {
                       item={item}
                       onSubscribe={setSubscribeItem}
                       onViewDetails={handleViewDetails}
+                      gate={subscribeGate}
                     />
                   ))}
                 </div>
@@ -711,7 +924,7 @@ export default function MarketplaceLanding() {
       )}
 
       {tab === 'my-subscriptions' && (
-        <MySubscriptionsTab />
+        <MySubscriptionsTab gate={unsubscribeGate} />
       )}
 
       {/* Subscribe Modal */}
@@ -720,6 +933,7 @@ export default function MarketplaceLanding() {
           item={subscribeItem}
           onClose={() => setSubscribeItem(null)}
           onSubmit={handleSubscribe}
+          gate={subscribeGate}
         />
       )}
 
@@ -732,13 +946,21 @@ export default function MarketplaceLanding() {
             setDetailItemId(null);
             setSubscribeItem(item);
           }}
+          gate={subscribeGate}
         />
       )}
     </GovernPageLayout>
   );
 }
 
-function MySubscriptionsTab() {
+function MySubscriptionsTab({ gate }: {
+  /**
+   * The UNSUBSCRIBE gate, resolved once by the page rather than re-read here — a second
+   * `useCallerRole()` in this child would be a second identity request per mount, which is
+   * the duplication `useCallerRole.ts` was extracted to end.
+   */
+  gate: RoleGate;
+}) {
   const [subscriptions, setSubscriptions] = useState<MySubscriptionsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -762,6 +984,7 @@ function MySubscriptionsTab() {
 
   const handleUnsubscribe = async () => {
     if (!unsubscribeId) return;
+    if (!gate.allowed) return;
     try {
       await governMarketplaceApi.unsubscribe(unsubscribeId);
       setUnsubscribeId(null);
@@ -788,6 +1011,30 @@ function MySubscriptionsTab() {
     );
   }
 
+  const provenance = marketplaceProvenance(subscriptions);
+
+  // A ROW COUNT IS NOT A LIVENESS TEST, and this early return was the whole gate for the
+  // three figures below it.
+  //
+  // `govern_marketplace_service.py:976` answers a failed DynamoDB query with
+  // `MySubscriptionsResponse(subscriptions=[], total=0, source="error", note=str(e))`, so
+  // `!subscriptions.subscriptions.length` was TRUE on a failed read and this screen told
+  // the user "You don't have any subscriptions yet" — a measured claim about their own
+  // entitlements, from a query that raised — and offered a Browse Catalog button as the
+  // remedy. The three states are now distinguished, and the failure one names the AWS call
+  // that failed instead of a cheerful nothing.
+  if (provenance === 'unmeasured') {
+    return (
+      <div className="text-center py-12 bg-white border border-slate-200 rounded-lg">
+        <Icon name="exclamation-triangle" className="w-12 h-12 text-amber-300 mx-auto mb-3" />
+        <div className="text-slate-600 font-medium mb-1">Your subscriptions could not be read</div>
+        <div className="text-xs text-slate-500 max-w-xl mx-auto">
+          {marketplaceUnmeasuredReason(subscriptions, 'subscription')}
+        </div>
+      </div>
+    );
+  }
+
   if (!subscriptions?.subscriptions?.length) {
     return (
       <div className="text-center py-12 bg-white border border-slate-200 rounded-lg">
@@ -805,6 +1052,28 @@ function MySubscriptionsTab() {
 
   return (
     <div className="space-y-4">
+      <RoleNotice gate={gate} />
+
+      {/* THIS PANEL CARRIED NO PROVENANCE MARK OF ANY KIND. The only badge in this file
+          was on the catalog counter (`catalog.live ? …`); the three figures below — one of
+          them a dollar amount — rendered identically whether they came from DynamoDB or
+          from `_demo_subscriptions()`. A Demo badge is the minimum this screen owes a user
+          looking at their own 30-day spend. */}
+      {provenance === 'measured' ? (
+        <div className="flex items-center gap-2 text-xs text-slate-500">
+          Your subscriptions
+          <LiveDataBadge source={subscriptions.source} />
+        </div>
+      ) : (
+        <div className="flex items-start gap-2 text-xs text-slate-500">
+          <span>Your subscriptions</span>
+          <MockDataBadge integration={
+            SEEDED_MARKETPLACE_SOURCES.get(subscriptions.source)
+            ?? marketplaceUnmeasuredReason(subscriptions, 'subscription')
+          } />
+        </div>
+      )}
+
       {/* Summary cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-4">
@@ -859,7 +1128,9 @@ function MySubscriptionsTab() {
                   {sub.status === 'active' && (
                     <button
                       onClick={() => setUnsubscribeId(sub.id)}
-                      className="text-sm text-red-600 hover:text-red-800"
+                      disabled={!gate.allowed}
+                      title={gate.reason ?? undefined}
+                      className="text-sm text-red-600 hover:text-red-800 disabled:text-slate-400 disabled:hover:text-slate-400"
                     >
                       Unsubscribe
                     </button>
@@ -882,7 +1153,8 @@ function MySubscriptionsTab() {
             <p className="text-slate-600 mb-6">
               Are you sure you want to unsubscribe from this resource? You will lose access immediately.
             </p>
-            <div className="flex justify-end gap-3">
+            <RoleNotice gate={gate} />
+            <div className="flex justify-end gap-3 mt-4">
               <button
                 onClick={() => setUnsubscribeId(null)}
                 className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md"
@@ -891,7 +1163,9 @@ function MySubscriptionsTab() {
               </button>
               <button
                 onClick={handleUnsubscribe}
-                className="px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-md"
+                disabled={!gate.allowed}
+                title={gate.reason ?? undefined}
+                className="px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 disabled:bg-slate-300 disabled:hover:bg-slate-300 rounded-md"
               >
                 Unsubscribe
               </button>

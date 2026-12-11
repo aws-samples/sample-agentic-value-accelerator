@@ -15,6 +15,12 @@
 # that one prompt succeeds with no tfvars at all. This file exists because the defaults that
 # are *safe* are not the ones the demo account needs, and the difference is invisible at
 # apply time - a wrong region does not fail, it returns the wrong region's inventory.
+#
+# NARROWED 2026-12-08: that last sentence used to cover aws_region too, and no longer does.
+# aws_region's default was us-east-2 and is now us-east-1, which IS what the demo needs - see
+# the correction on it below. What still holds is govern_aws_region (undefaulted on purpose)
+# and guardrails_table_region (defaults to "", which the demo overrides). So the gap between
+# the safe default and the demo's value is now smaller than this paragraph implies.
 
 
 # ── Regions ──────────────────────────────────────────────────────────────────────
@@ -29,7 +35,28 @@
 # Tier 1, control plane. Everything this root CREATES lives here: the DynamoDB tables, the
 # ECS cluster and task definitions, both ALBs, the VPC. Read-write, so single-region by
 # construction - a table has exactly one home.
-aws_region = "us-east-2"
+#
+# CORRECTED 2026-12-08: THIS SAID us-east-2, AND THE PREMISE BEHIND IT WAS FALSE.
+# us-east-2 was carried here as "the demo account's control-plane region". It is not that.
+# It is the LOCAL COMPOSE region, pinned in docker-compose.override.yaml, and nothing else -
+# so the local-development region had been written down as the deployment's.
+#
+# The DEPLOYED control plane reads us-east-1. Measured 2026-12-07 from the ECS service -
+# cluster ava-cp-dev-110193-cluster -> service ava-cp-dev-110193-service -> task definition
+# ava-cp-dev-110193-task:28, all 4 running tasks on that revision - which sets
+# AWS_REGION=us-east-1 and AWS_DEFAULT_REGION=us-east-1. That reading is second-hand in this
+# edit and was NOT independently re-verified here (no credentials).
+#
+# This is not a cosmetic correction, because the wrong value here does not fail loudly.
+# All 23 fsi-control-plane-* tables exist in BOTH regions and the copies have DIVERGED
+# (measured 2026-12-07, same second-hand caveat): govern-operations holds 51 items in
+# us-east-1 against 31 in us-east-2, business-cases 14 against 8, prioritization 11 against
+# 10. Nothing reconciles them. So an apply from this root pointed at us-east-2 targets a
+# full, plausible, WRONG copy - the silent wrong-region failure this file warns about above,
+# in its worst form. It does not come back empty: a previous session wrote rows to
+# us-east-2, confirmed them with a Scan, and the deployed app went on serving the us-east-1
+# copy, whose item ids were IDENTICAL.
+aws_region = "us-east-1"
 
 # Tier 2, governed fleet. Where the CUSTOMER's Bedrock agents, AgentCore runtimes,
 # guardrails and the CloudWatch metrics they emit live. Read-only, so this may legitimately
@@ -48,9 +75,21 @@ aws_region = "us-east-2"
 # estate is in aws_region, which is right for most single-region deployments. The difference
 # is that saying so is now a decision rather than an omission.
 #
-# THE DEMO ACCOUNT MUST SET US-EAST-1. Its control plane is in us-east-2 while its Bedrock
-# estate is in us-east-1, so answering the prompt with Enter moves every governed read to
-# us-east-2 and the AI estate renders as zero rather than erroring.
+# CORRECTED 2026-12-08: THE REASON STATED HERE WAS FALSE, THOUGH THE VALUE IS RIGHT.
+# This said: "THE DEMO ACCOUNT MUST SET US-EAST-1. Its control plane is in us-east-2 while
+# its Bedrock estate is in us-east-1, so answering the prompt with Enter moves every
+# governed read to us-east-2 and the AI estate renders as zero rather than erroring."
+#
+# The control plane is NOT in us-east-2 - see the correction on aws_region above - so that
+# specific failure mode cannot arise as described. With aws_region = us-east-1, pressing
+# Enter resolves the governed fleet to us-east-1 as well, which is the right answer for the
+# demo by coincidence rather than by decision.
+#
+# us-east-1 is still stated explicitly, on purpose. The demo's Bedrock/AgentCore estate is
+# in us-east-1 for ITS OWN reasons (tier 2), independent of where AVA's own tables live, and
+# saying so is what keeps the two tiers from silently re-collapsing into one the next time
+# aws_region moves. An omission here would be answered by whatever aws_region happens to be,
+# which is the behaviour this variable's missing default exists to prevent.
 govern_aws_region = "us-east-1"
 
 # Per-table region override for the guardrails table, mirroring the backend's
@@ -59,9 +98,32 @@ govern_aws_region = "us-east-1"
 # Leave EMPTY for a fresh deploy: aws_dynamodb_table.guardrails is created by this root's
 # provider, so the table is in aws_region by construction and an override can only be wrong.
 #
-# THE DEMO ACCOUNT MUST SET THIS TOO - its guardrails table was provisioned in us-east-1
-# before the control plane moved to us-east-2, and it holds real templates. Without it the
-# backend Scans a us-east-2 table that does not exist.
+# CORRECTED 2026-12-08: BOTH REASONS STATED HERE WERE FALSE. The VALUE is deliberately left
+# alone - see the last paragraph.
+#
+# This said: "THE DEMO ACCOUNT MUST SET THIS TOO - its guardrails table was provisioned in
+# us-east-1 before the control plane moved to us-east-2, and it holds real templates.
+# Without it the backend Scans a us-east-2 table that does not exist."
+#
+# (1) The control plane never moved to us-east-2. us-east-2 is the local-compose region and
+#     the deployed control plane reads us-east-1 - see the correction on aws_region above,
+#     measured 2026-12-07 from task definition ava-cp-dev-110193-task:28, second-hand here
+#     and not independently re-verified in this edit.
+# (2) fsi-control-plane-guardrails does not hold real templates, because it does not exist.
+#     describe_table returned ResourceNotFoundException in all twelve regions probed
+#     (boto3, region passed explicitly, 2026-12-07 - also second-hand here). See
+#     environments/dev/README.md, which records the same measurement.
+#
+# So this override does not rescue a mis-regioned table. It points at a table that no region
+# holds, and table_region("GUARDRAILS") resolving to a region with no such table returns an
+# empty result with NO error. Note also that with aws_region now us-east-1 this override is
+# a no-op: it names the region it would have fallen through to anyway.
+#
+# THE VALUE IS NOT CHANGED, AND THAT IS A DECISION. Which region should hold this table is a
+# provisioning question, not a documentation one; environments/dev/README.md records that the
+# variable default, this override and the Compose pin are all being left exactly as they are
+# until the table is actually created or imported. Editing the region here would only change
+# which empty answer you get.
 guardrails_table_region = "us-east-1"
 
 
@@ -73,8 +135,16 @@ aws_profile = ""
 # Prebuilt ECR image URIs. This root references them; it does not create the ECR repo or
 # build the images. Run scripts/deploy-backend.sh / scripts/deploy-frontend.sh first, then
 # set these to the resulting URIs in your own account.
-backend_image  = "<ACCOUNT_ID>.dkr.ecr.us-east-2.amazonaws.com/ava-control-plane-backend:latest"
-frontend_image = "<ACCOUNT_ID>.dkr.ecr.us-east-2.amazonaws.com/ava-control-plane-frontend:latest"
+#
+# CORRECTED 2026-12-08: the region in both URIs said us-east-2. ECR is TIER 1, so it belongs
+# in the control-plane region - infrastructure/README.md says exactly that where it documents
+# the docker login step - and the deployed control-plane region is us-east-1, not us-east-2.
+# This one is DERIVED from the tier-1 correction on aws_region above rather than measured
+# against ECR itself, so treat it as a consistency fix: keep the region in these URIs equal
+# to aws_region. An ECS task definition in us-east-1 pulling from a us-east-2 repository is a
+# cross-region pull at best and a pull failure at worst.
+backend_image  = "<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/ava-control-plane-backend:latest"
+frontend_image = "<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/ava-control-plane-frontend:latest"
 
 
 # ── Misc ─────────────────────────────────────────────────────────────────────────

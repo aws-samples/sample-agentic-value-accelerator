@@ -20,6 +20,7 @@ import {
 } from './expectedCost';
 import { UNIT_ECONOMICS } from '../mockData';
 import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
+import WindowUndeterminedNotice from './WindowUndeterminedNotice';
 
 type Source = 'live' | 'computed' | 'mock';
 
@@ -42,7 +43,7 @@ const usd0 = (n: number) => `$${Math.round(n).toLocaleString()}`;
 
 export default function UnitEconomics() {
   const { useCases } = useGovernanceAggregator();
-  const { data: spend } = useAwsUseCaseSpend(30);
+  const { loading: spendLoading, data: spend } = useAwsUseCaseSpend(30);
 
   const { rows, source } = useMemo<{ rows: UnitRow[]; source: Source }>(() => {
     // 1) REAL — metered per-use-case spend.
@@ -127,11 +128,22 @@ export default function UnitEconomics() {
         )}
       </div>
 
+      {/* The fourth bucket. Only on the `live` arm: the computed and mock arms do not come
+          from the spend store, so borrowing its window census to qualify them would be
+          attaching one payload's caveat to a different payload's number. */}
+      {source === 'live' && (
+        <WindowUndeterminedNotice data={spend} loading={spendLoading} total={totals.monthly} />
+      )}
+
       {/* Summary strip */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
           <div className="text-2xl font-bold text-slate-900 tabular-nums">{usd0(totals.monthly)}</div>
-          <div className="text-xs text-slate-500">Total monthly</div>
+          <div className="text-xs text-slate-500">
+            {/* The label states what the number is. On the live arm a floor is not a total,
+                and `=== true` because `undefined` from an older server is not a floor claim. */}
+            {source === 'live' && spend?.total_is_floor === true ? 'Total monthly (floor)' : 'Total monthly'}
+          </div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
           <div className="text-2xl font-bold text-indigo-600 tabular-nums">{usd(totals.blended)}</div>

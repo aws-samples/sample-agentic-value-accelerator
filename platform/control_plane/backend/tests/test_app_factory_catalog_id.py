@@ -25,19 +25,14 @@ A scripted fake states the scenario in one line and lets each test assert the ca
 which is how "did it retry?" is actually observed.
 """
 
+import json
+
+import boto3
 import pytest
-from boto3.dynamodb.types import TypeDeserializer
 from botocore.exceptions import ClientError
 from fastapi import HTTPException
 
 import api.routes.app_factory as route
-
-_deser = TypeDeserializer()
-
-
-def _plain(item: dict) -> dict:
-    """Low-level DynamoDB JSON back to Python natives, for assertions."""
-    return {k: _deser.deserialize(v) for k, v in item.items()}
 
 
 def _cancelled(*reasons: str) -> ClientError:
@@ -169,13 +164,13 @@ def test_claim_and_submission_land_in_one_transaction():
     items = client.calls[0]["TransactItems"]
     assert len(items) == 2, "the claim and the submission must be one atomic write"
 
-    claim = _plain(items[0]["Put"]["Item"])
+    claim = items[0]["Put"]["Item"]
     assert claim["pk"] == "CATALOG_ID#AB01"
     # sk="CLAIM", not "META": list_submissions() scans with FilterExpression sk = :sk for
     # "META", so a claim item must not be visible to it as a submission.
     assert claim["sk"] == "CLAIM"
 
-    submission = _plain(items[1]["Put"]["Item"])
+    submission = items[1]["Put"]["Item"]
     assert submission["pk"] == "SUBMISSION#11111111-2222-3333-4444-555555555555"
     assert submission["sk"] == "META"
     assert submission["catalog_id"] == "AB01"
@@ -198,10 +193,10 @@ def test_concurrent_claim_forces_the_next_id():
     assert route._claim_catalog_id(table, "AB", 1, _submission()) == "AB02"
 
     assert len(client.calls) == 2, "the loser of the race must retry, not give up or duplicate"
-    assert _plain(client.calls[0]["TransactItems"][0]["Put"]["Item"])["pk"] == "CATALOG_ID#AB01"
-    assert _plain(client.calls[1]["TransactItems"][0]["Put"]["Item"])["pk"] == "CATALOG_ID#AB02"
+    assert client.calls[0]["TransactItems"][0]["Put"]["Item"]["pk"] == "CATALOG_ID#AB01"
+    assert client.calls[1]["TransactItems"][0]["Put"]["Item"]["pk"] == "CATALOG_ID#AB02"
     # The submission written on the winning attempt carries the ID it actually claimed.
-    assert _plain(client.calls[1]["TransactItems"][1]["Put"]["Item"])["catalog_id"] == "AB02"
+    assert client.calls[1]["TransactItems"][1]["Put"]["Item"]["catalog_id"] == "AB02"
 
 
 def test_the_retry_is_what_prevents_the_duplicate(monkeypatch):
@@ -231,7 +226,7 @@ def test_a_burst_of_claims_walks_forward_without_repeating():
     assert route._claim_catalog_id(table, "AB", 5, _submission()) == "AB08"
 
     issued = [
-        _plain(c["TransactItems"][0]["Put"]["Item"])["pk"] for c in client.calls
+        c["TransactItems"][0]["Put"]["Item"]["pk"] for c in client.calls
     ]
     assert issued == [
         "CATALOG_ID#AB05",
@@ -272,7 +267,7 @@ def test_transaction_conflict_retries_the_same_id():
     assert route._claim_catalog_id(table, "AB", 1, _submission()) == "AB01"
 
     assert len(client.calls) == 2
-    ids = [_plain(c["TransactItems"][0]["Put"]["Item"])["pk"] for c in client.calls]
+    ids = [c["TransactItems"][0]["Put"]["Item"]["pk"] for c in client.calls]
     assert ids == ["CATALOG_ID#AB01", "CATALOG_ID#AB01"]
 
 
@@ -322,7 +317,48 @@ def test_claim_records_which_submission_took_the_id():
 
     route._claim_catalog_id(table, "AB", 7, sub)
 
-    claim = _plain(client.calls[0]["TransactItems"][0]["Put"]["Item"])
+    claim = client.calls[0]["TransactItems"][0]["Put"]["Item"]
     assert claim["submission_id"] == sub["submission_id"]
     assert claim["claimed_at"] == sub["created_at"]
     assert claim["catalog_id"] == "AB07"
+
+
+# --------------------------------------------------------------------------------------
+# Wire format
+# --------------------------------------------------------------------------------------
+
+
+class _WireCaptured(Exception):
+    pass
+
+
+def test_items_reach_the_wire_as_single_serialized_dynamodb_json():
+    """Regression: every submission failed with [ValidationError, None].
+
+    _claim_catalog_id used to pre-serialize both items with TypeSerializer and then hand
+    them to table.meta.client. That client belongs to a Table resource, so boto3 runs its
+    own TypeSerializer on the request as well - pk left as {"M": {"S": ...}} and DynamoDB
+    refused the claim arm: "Type mismatch for key pk expected: S actual: M". The fakes
+    above cannot see this because they skip boto3's serialization entirely, so this test
+    uses a REAL Table resource and reads the request body botocore would have sent.
+    """
+    session = boto3.Session(
+        aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1"
+    )
+    table = session.resource("dynamodb").Table("test-app-factory")
+    captured = {}
+
+    def _capture(request, **_):
+        captured["body"] = json.loads(request.body)
+        raise _WireCaptured()
+
+    table.meta.client.meta.events.register("before-send.dynamodb.TransactWriteItems", _capture)
+
+    with pytest.raises(_WireCaptured):
+        route._claim_catalog_id(table, "AB", 1, _submission())
+
+    claim, submission = (t["Put"]["Item"] for t in captured["body"]["TransactItems"])
+    assert claim["pk"] == {"S": "CATALOG_ID#AB01"}
+    assert claim["sk"] == {"S": "CLAIM"}
+    assert submission["pk"] == {"S": "SUBMISSION#11111111-2222-3333-4444-555555555555"}
+    assert submission["catalog_id"] == {"S": "AB01"}

@@ -16,13 +16,44 @@ function readLocal(): BusinessCase[] {
 }
 function writeLocal(items: BusinessCase[]) { localStorage.setItem(LS_KEY, JSON.stringify(items)); }
 
-function hydrate(req: BusinessCaseCreate, base?: BusinessCase): BusinessCase {
+/**
+ * `hydrate` is called two ways and they disagree about ONE field's null.
+ *
+ * The drawer passes a `BusinessCaseCreate`, where the scope anchor is `string | undefined`:
+ * a request may NAME a use case or say nothing, and `null` is deliberately not a request
+ * shape (see `businessCasePayload` — an omitted key is the only way to mean "untouched").
+ * The local update fallback below passes a stored `BusinessCase` spread over one, and a
+ * RESPONSE may carry an explicit `null`, because the backend model serialises
+ * `Optional[str]` rather than dropping it.
+ *
+ * So the widening lives HERE, on an internal parameter, rather than on `BusinessCaseCreate`
+ * — widening the request type would make `scope_use_case_id: null` a legal thing to send,
+ * which is exactly the fabricated-join-key shape the whole writer is built to avoid.
+ *
+ * `Omit<..> &`, NOT a bare `&`: an intersection NARROWS a shared property rather than
+ * widening it (`string | undefined` ∩ `string | null | undefined` is `string | undefined`),
+ * so the obvious spelling compiles into exactly the type it was meant to relax and tsc
+ * still rejects the call below. Measured — it was written that way first and `tsc --noEmit`
+ * returned the identical TS2345 with `HydrateInput` substituted for `BusinessCaseCreate` in
+ * the message, which is the tell.
+ */
+type HydrateInput =
+  Omit<BusinessCaseCreate, 'scope_use_case_id'> & { scope_use_case_id?: string | null };
+
+function hydrate(req: HydrateInput, base?: BusinessCase): BusinessCase {
   const now = new Date().toISOString();
   const inputs = req.inputs ?? base?.inputs ?? DEFAULT_INPUTS;
   const costs = req.costs ?? base?.costs ?? DEFAULT_COSTS;
   const benefits = req.benefits ?? base?.benefits ?? DEFAULT_BENEFITS;
   const riskScores = req.risk_scores ?? base?.risk_scores ?? DEFAULT_RISK;
   const riskWeights = req.risk_weights ?? base?.risk_weights ?? DEFAULT_RISK_WEIGHTS;
+  // THE OFFLINE MIRROR MUST CARRY THE SCOPE ANCHOR TOO, or the one path that runs when the
+  // API is unreachable silently drops it — and this mirror is what the list then renders,
+  // so an operator would see a business case they just attributed come back unattributed
+  // with no error anywhere. Same precedence as every field above (request wins, then the
+  // record being edited), and the SAME sparse shape as the request body and the stored
+  // DynamoDB item: absent means "not attributed", never '' and never null.
+  const scope = req.scope_use_case_id ?? base?.scope_use_case_id ?? '';
   return {
     business_case_id: base?.business_case_id ?? genId(),
     name: req.name,
@@ -35,6 +66,7 @@ function hydrate(req: BusinessCaseCreate, base?: BusinessCase): BusinessCase {
     risk_scores: riskScores,
     risk_weights: riskWeights,
     computed: computeBC(inputs, costs, benefits, riskScores, riskWeights),
+    ...(scope ? { scope_use_case_id: scope } : {}),
   };
 }
 

@@ -1,0 +1,67 @@
+[
+  {
+    "_comment": "Deployment environment name — used as a prefix for all resource names. Allowed: dev | staging | prod",
+    "ParameterKey": "Environment",
+    "ParameterValue": "staging"
+  },
+  {
+    "_comment": "S3 bucket NAME (not ARN, not URL) that stores nested CloudFormation templates uploaded via deploy scripts. e.g. my-project-cfn-templates",
+    "ParameterKey": "TemplatesBucket",
+    "ParameterValue": "REPLACE_WITH_YOUR_TEMPLATES_BUCKET"
+  },
+  {
+    "_comment": "S3 bucket NAME (not ARN, not URL) that stores Lambda deployment ZIP packages. e.g. my-project-lambda-code",
+    "ParameterKey": "LambdaCodeBucket",
+    "ParameterValue": "REPLACE_WITH_YOUR_LAMBDA_CODE_BUCKET"
+  },
+  {
+    "_comment": "Globally-unique prefix for the Cognito Hosted UI domain — becomes https://<prefix>.auth.<region>.amazoncognito.com. Lowercase letters, numbers and hyphens only. The authorizer JWKS/issuer/audience are derived in-stack from the Cognito User Pool (no manual IdP URLs needed).",
+    "ParameterKey": "CognitoDomainPrefix",
+    "ParameterValue": "REPLACE_WITH_UNIQUE_COGNITO_PREFIX-staging"
+  },
+  {
+    "_comment": "Email of the initial admin user seeded into the Cognito User Pool. Cognito emails a temporary password to this address on first deploy.",
+    "ParameterKey": "AdminEmail",
+    "ParameterValue": "REPLACE_WITH_ADMIN_EMAIL"
+  },
+  {
+    "_comment": "Cognito resource-server identifier that namespaces the custom gateway scope. The machine-to-machine (client-credentials) token requests the scope '<identifier>/gateway.invoke'. Default 'orders-api' matches the Gateway target configuration.",
+    "ParameterKey": "ResourceServerIdentifier",
+    "ParameterValue": "orders-api"
+  },
+  {
+    "_comment": "Cognito machine-to-machine app client secret. LEAVE AS PLACEHOLDER: Cognito generates this inside the Backend stack. The deploy script reads it after stack creation (aws cognito-idp describe-user-pool-client --query UserPoolClient.ClientSecret) and overrides this value before deploying the AgentCore stack. Never commit a real secret.",
+    "ParameterKey": "CognitoM2MClientSecret",
+    "ParameterValue": "PLACEHOLDER_SET_BY_DEPLOY_SCRIPT"
+  },
+  {
+    "_comment": "JSON string mapping authorized user identities to their permissions. Use '{}' to allow all authenticated users, or '{\"super-user@example.com\": {\"permissions\": [\"GET\", \"POST\", \"PUT\"], \"resources\": [\"*\"] }, \"readonly-user@example.com\": {\"permissions\": [\"GET\"],\"resources\": [\"*\"]}}' to restrict access.",
+    "ParameterKey": "AuthorizedUsers",
+    "ParameterValue": "{}"
+  },
+  {
+    "_comment": "Amazon Bedrock model ID to use for AI inference — format: <region-prefix>.<provider>.<model-name>. Find available IDs in the Bedrock console under 'Model catalog'.",
+    "ParameterKey": "BedrockModelId",
+    "ParameterValue": "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+  },
+  {
+    "_comment": "Lambda function log verbosity level — use DEBUG for dev (verbose), INFO for staging/prod. Allowed: DEBUG | INFO | WARNING | ERROR | CRITICAL",
+    "ParameterKey": "LogLevel",
+    "ParameterValue": "INFO"
+  },
+  {
+    "_comment": "CloudFront edge location pricing tier — PriceClass_200 = US/EU/Asia (mid-tier, good for staging). Options: PriceClass_100 | PriceClass_200 | PriceClass_All",
+    "ParameterKey": "CloudFrontPriceClass",
+    "ParameterValue": "PriceClass_200"
+  },
+  {
+    "_comment": "ACM Certificate ARN (not URL, not name) for HTTPS on CloudFront — MUST be in us-east-1 regardless of deployment region. Leave empty to use the default CloudFront certificate. Format: arn:aws:acm:us-east-1:<account-id>:certificate/<uuid>",
+    "ParameterKey": "SslCertificateArn",
+    "ParameterValue": ""
+  },
+  {
+    "_comment": "SNS Topic ARN (not name, not URL) for deployment or alarm notifications. Leave empty to disable notifications. Format: arn:aws:sns:<region>:<account-id>:<topic-name>",
+    "ParameterKey": "SnsTopicArn",
+    "ParameterValue": ""
+  }
+]

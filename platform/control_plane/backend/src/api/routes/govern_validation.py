@@ -9,11 +9,11 @@ RBAC:
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.config import settings
-from core.rbac import Role, require_role
+from core.rbac import Role, audit_actor, require_role
 from models.govern_validation_panel import (
     ValidationPanel,
     ValidationPanelCreate,
@@ -27,23 +27,26 @@ router = APIRouter(prefix="/govern/validation", tags=["govern-validation"])
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_validation", region_scope.CONTROL_PLANE, prefix="/govern/validation")
 
-_svc: Optional[GovernValidationService] = None
-
 
 def get_service() -> GovernValidationService:
     """Get or create the validation service singleton."""
-    global _svc
-    if _svc is None:
-        _svc = GovernValidationService(
+    def _build() -> GovernValidationService:
+        return GovernValidationService(
             table_name=settings.GOVERN_VALIDATION_PANEL_TABLE_NAME,
             region=settings.AWS_REGION,
         )
-    return _svc
+
+    return aws_clients.process_cached("govern_validation:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.post("/panels", response_model=ValidationPanel, status_code=201)
-async def create_panel(
+def create_panel(
     req: ValidationPanelCreate,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=Depends(require_role(Role.OPERATOR))
 ):
@@ -55,17 +58,22 @@ async def create_panel(
     - No New Vulnerabilities: 19% (critical)
     - Best Practices: 14%
 
-    The actor on every write in this file comes from the `x-user-email` header, or
-    `"unknown"` when absent - `require_role` returns only a Role, never a principal.
-    The previous literal "user" read like a real principal, so an adversarial-review
-    record with no recorded reviewer looked fully attributed. Same header
-    core/rbac.py:88 reads to decide the role.
+    The actor on every write in this file resolves the VERIFIED bearer token's `email`
+    claim first, then the `x-user-email` header, then `"unknown"` - see
+    `core.rbac.audit_actor`. The previous literal "user" read like a real principal, so
+    an adversarial-review record with no recorded reviewer looked fully attributed.
+    Reading the header alone was not a fix either: `_extract_role` in core/rbac.py
+    honours `x-user-email` ONLY under the dev-auth bypass, so in production the role
+    comes from the verified JWT and the header is ignored for authorization - leaving a
+    reviewer name any caller who reached the endpoint could set to anything. The header
+    is kept because it is still the identity in dev, which is where `_extract_role`
+    reads it.
     """
-    return get_service().create_panel(req, created_by=x_user_email or "unknown")
+    return get_service().create_panel(req, created_by=audit_actor(request, x_user_email))
 
 
 @router.get("/panels", response_model=List[ValidationPanel])
-async def list_panels(
+def list_panels(
     target_type: Optional[str] = Query(None, description="Filter by target type"),
     finalized_only: bool = Query(False, description="Only return finalized panels"),
     limit: int = Query(100, ge=1, le=500),
@@ -76,7 +84,7 @@ async def list_panels(
 
 
 @router.get("/panels/{panel_id}", response_model=ValidationPanel)
-async def get_panel(
+def get_panel(
     panel_id: str,
     _=Depends(require_role(Role.VIEWER))
 ):
@@ -88,9 +96,10 @@ async def get_panel(
 
 
 @router.post("/panels/{panel_id}/findings", response_model=ValidationPanel)
-async def submit_finding(
+def submit_finding(
     panel_id: str,
     req: ValidationPanelFindingSubmit,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=Depends(require_role(Role.OPERATOR))
 ):
@@ -103,7 +112,7 @@ async def submit_finding(
     Cannot submit findings to finalized panels.
     """
     panel = get_service().submit_finding(
-        panel_id, req, submitted_by=x_user_email or "unknown"
+        panel_id, req, submitted_by=audit_actor(request, x_user_email)
     )
     if not panel:
         raise HTTPException(status_code=404, detail="Validation panel not found")
@@ -111,8 +120,9 @@ async def submit_finding(
 
 
 @router.post("/panels/{panel_id}/finalize", response_model=ValidationPanel)
-async def finalize_panel(
+def finalize_panel(
     panel_id: str,
+    request: Request,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=Depends(require_role(Role.ADMIN))
 ):
@@ -129,7 +139,7 @@ async def finalize_panel(
     3. Persona verdict aggregation (confidence-weighted)
     """
     panel = get_service().calculate_verdict(
-        panel_id, finalized_by=x_user_email or "unknown"
+        panel_id, finalized_by=audit_actor(request, x_user_email)
     )
     if not panel:
         raise HTTPException(status_code=404, detail="Validation panel not found")
@@ -137,7 +147,7 @@ async def finalize_panel(
 
 
 @router.put("/panels/{panel_id}/criteria/{criterion_name}", response_model=ValidationPanel)
-async def update_criterion_score(
+def update_criterion_score(
     panel_id: str,
     criterion_name: str,
     score: float = Query(..., ge=0.0, le=100.0),
@@ -164,7 +174,7 @@ async def update_criterion_score(
 
 
 @router.delete("/panels/{panel_id}", response_model=ValidationPanel)
-async def delete_panel(
+def delete_panel(
     panel_id: str,
     _=Depends(require_role(Role.ADMIN))
 ):

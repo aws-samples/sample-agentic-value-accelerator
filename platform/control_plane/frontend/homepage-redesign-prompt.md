@@ -27,7 +27,7 @@ The current homepage has the right content structure (Strategy / Platform / Appl
    - Observability: Agent Safety guardrails and Langfuse tracing
 
 3. **Application** (blue)
-   - FSI Foundry (34 use cases): Multi-agent applications across 6 FSI domains
+   - FSI Foundry (35 use cases): Multi-agent applications across 6 FSI domains
    - Reference Apps: End-to-end full-stack solutions
    - Templates: Scaffold custom agents with IaC
    - App Factory (Coming Soon): Describe use case, generate blueprint

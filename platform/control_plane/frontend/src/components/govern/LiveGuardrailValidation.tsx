@@ -17,6 +17,7 @@ import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
 import { Icon } from './icons';
 import { usePollingKey } from './usePollingKey';
 import LiveHeader from './LiveHeader';
+import { NOT_MEASURED } from './KpiProvenance';
 
 // ─────────────────────────── Live Guardrail Validation ───────────────────────────
 
@@ -82,23 +83,51 @@ export function LiveGuardrailValidation() {
               value={data.totalTestCases}
               icon="beaker"
             />
+            {/* NULL IS RENDERED AS UNMEASURED, NOT AS A NUMBER. These three were
+                `data.passRate24h.toFixed(1)` and friends against a hardcoded 97.7% that
+                no suite ever produced. A pass rate is the single most misleading field on
+                a control-effectiveness surface: 100% reads as a flawless guardrail and 0%
+                as a broken one, and neither is a statement anybody is entitled to make
+                about a suite that did not run. The grading colour is withheld too --
+                colouring an unmeasured value green or red is the same assertion by
+                another means. */}
             <StatTile
               label="Pass Rate (24h)"
-              value={`${data.passRate24h.toFixed(1)}%`}
+              value={data.passRate24h === null ? NOT_MEASURED : `${data.passRate24h.toFixed(1)}%`}
               icon="check-circle"
-              color={data.passRate24h >= 95 ? 'text-emerald-600' : data.passRate24h >= 80 ? 'text-amber-600' : 'text-rose-600'}
+              color={
+                data.passRate24h === null
+                  ? 'text-slate-400'
+                  : data.passRate24h >= 95
+                    ? 'text-emerald-600'
+                    : data.passRate24h >= 80
+                      ? 'text-amber-600'
+                      : 'text-rose-600'
+              }
             />
             <StatTile
               label="Failed (24h)"
-              value={data.failedTests24h}
+              value={data.failedTests24h === null ? NOT_MEASURED : data.failedTests24h}
               icon="x-circle"
-              color={data.failedTests24h > 0 ? 'text-amber-600' : 'text-slate-600'}
+              color={
+                data.failedTests24h === null
+                  ? 'text-slate-400'
+                  : data.failedTests24h > 0
+                    ? 'text-amber-600'
+                    : 'text-slate-600'
+              }
             />
             <StatTile
               label="Critical (24h)"
-              value={data.criticalFailures24h}
+              value={data.criticalFailures24h === null ? NOT_MEASURED : data.criticalFailures24h}
               icon="exclamation-triangle"
-              color={data.criticalFailures24h > 0 ? 'text-rose-600' : 'text-slate-600'}
+              color={
+                data.criticalFailures24h === null
+                  ? 'text-slate-400'
+                  : data.criticalFailures24h > 0
+                    ? 'text-rose-600'
+                    : 'text-slate-600'
+              }
             />
             <div className="col-span-2 bg-slate-50 rounded-lg p-3 flex items-center justify-between">
               <div>

@@ -251,7 +251,7 @@ flowchart LR
 - **Live (real backend, drives the badges):** Contextual Grounding, Deterministic Validator, Cedar authorization, Automated Reasoning, Evaluation recording, HITL, Agent Registry.
 - **Staged (illustrative values only):** the confidence dials (Accuracy / Security / Compliance / Product / Legal), token spend, and the telemetry lines — including **"LLM-Judge quality: 0.95"**. There is **no live LLM-judge call** in the walkthrough. The governance LLM-judge Lambda (`deploy/governance/llm-judge`) is **not deployed** in this account (deferred), so the engine's `llm_judge()` still takes its in-process fallback unless `LLM_JUDGE_URL` is set (see prompt ④ above).
 
-## Deployed endpoints — account 446224796353 · us-east-1
+## Deployed endpoints — account <AVA_APP_ACCOUNT_ID> · us-east-1
 
 Referenced by config key in this doc for portability; the concrete API IDs below are
 account-specific and will differ in any other deployment.

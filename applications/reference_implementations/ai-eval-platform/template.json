@@ -1,0 +1,42 @@
+{
+  "id": "ai-eval-platform",
+  "name": "AI Agent Evaluation Platform — FSI",
+  "description": "Seven-phase evaluation pipeline for financial-services agents on Amazon Bedrock AgentCore. Scores model quality (BLEU/ROUGE/judge), prompt variants (Promptfoo), grounded RAG answers, deployed-agent trajectories, multi-agent coordination (orchestrator + 2 specialists), Bedrock Guardrail safety, and Cedar-ENFORCE authorization through an MCP gateway. Ships a React dashboard (private CloudFront + optional AVA FSI SSO), FastAPI Lambda, 6 AgentCore runtimes, self-hosted Langfuse v3, and seeded datasets + registry records.",
+  "version": "1.0.0",
+  "pattern_type": "evaluation",
+  "type": "reference",
+  "hidden": false,
+  "jobs": [
+    {"name": "onboarding",  "incoming_event": "ai_eval_platform_onboarding_request",  "outgoing_event": "ai_eval_platform_onboarding_success"},
+    {"name": "offboarding", "incoming_event": "ai_eval_platform_offboarding_request", "outgoing_event": "ai_eval_platform_offboarding_success"}
+  ],
+  "frameworks": [
+    {"id": "strands", "name": "Strands Agents SDK", "path": "agents", "description": "All six AgentCore runtimes (runner, trade-ops agent, Risk MCP server, orchestrator, Equities + FI specialists) use Strands."}
+  ],
+  "deployment_patterns": [
+    {"id": "cdk", "name": "AWS CDK + AgentCore CLI", "description": "8 CDK stacks (network, storage, auth, guardrail, observability/Langfuse, api, dashboard, waf) + 6 agentcore deploys + Phase 7 Cedar gateway, orchestrated by scripts/deploy.sh", "path": "."}
+  ],
+  "parameters": [
+    {"name": "project_name", "type": "string", "description": "Resource-name prefix (lets a second isolated copy coexist)", "required": false, "default": "ai-eval-fsi"},
+    {"name": "aws_region", "type": "string", "description": "AWS region to deploy into (WAF is pinned to us-east-1 regardless)", "required": false, "default": "us-east-1", "enum": ["us-east-1", "us-east-2", "us-west-2"]}
+  ],
+  "example_use_cases": [
+    "Model/prompt/RAG/agent/multi-agent/safety/authorization scoring in one pipeline",
+    "Promptfoo-driven prompt A/B with explicit assertions",
+    "Cedar ENFORCE-mode persona-to-tool authorization matrix verification",
+    "Langfuse-grounded trajectory evaluation of deployed AgentCore runtimes"
+  ],
+  "author": "AWS FSI PACE",
+  "license": "MIT-0",
+  "tags": ["evaluation", "fsi", "agentcore", "strands", "langfuse", "cedar", "mcp", "bedrock-guardrails", "cloudfront", "cdk", "ava-sso"],
+  "outputs": {
+    "dashboard_url": "CloudFront URL for the React dashboard (opens through AVA SSO)",
+    "api_url": "HTTP API Gateway endpoint (dashboard reaches it same-origin via /api/*)",
+    "langfuse_url": "Self-hosted Langfuse v3 URL (trace deep-links)",
+    "runner_arn": "aievaldemorunner AgentCore runtime ARN (invoke to run a pipeline)",
+    "mcp_gateway_url": "Phase 7 MCP gateway URL (CUSTOM_JWT + Cedar ENFORCE)",
+    "guardrail_id": "Bedrock Guardrail ID used by Phase 6",
+    "datasets_bucket": "S3 bucket holding the 7 phase datasets"
+  },
+  "dependencies": []
+}

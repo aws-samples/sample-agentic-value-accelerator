@@ -6,11 +6,43 @@ import json
 from typing import Dict, List, Optional
 from datetime import datetime
 
+from botocore.exceptions import BotoCoreError, ClientError
+
+from core.security_utils import mask_arn, mask_arn_in_text
+from core.deployment_outputs import RUNTIME_ARN_OUTPUT_KEYS
+
+# THE tag key, imported and never spelled out here - not even in a comment, so that
+# "this module contains no literal spelling of the key" is a one-line, checkable pin
+# (tests/test_deployment_use_case_tag.py asserts exactly that). `core/use_case_scope.py`
+# is the single definition and `models/govern_agentcore.py` imports the same constant as
+# SCOPE_TAG_KEY. A SECOND spelling of this key, differing only by a suffix, was already a
+# shipped bug on this branch: the two Govern surfaces read different keys, so a tag
+# written to satisfy either was invisible to the other. A literal here would re-open it.
+from core.use_case_scope import AGENT_USE_CASE_TAG
+from core import aws_clients
 from models.deployment import (
     Deployment, DeploymentCreate, DeploymentStatus, StatusHistoryEntry, VALID_TRANSITIONS
 )
 
 logger = logging.getLogger(__name__)
+
+# Output keys that can carry an AgentCore runtime ARN.
+#
+# MOVED, not copied. The tuple and its full derivation now live in
+# `core/deployment_outputs.py`, because `DeploymentResponse` has to mask these same keys at
+# the response boundary and a model cannot import this service - `deployment_service`
+# imports `models.deployment` above, so the dependency only runs one way. core/ imports
+# nothing but `re`, so both sides can read one list. A second copy beside it would drift,
+# and the drift would be invisible until a runtime went untagged.
+#
+# The local name is kept so the two readers below, and anything outside this module that
+# already reads it, are unaffected.
+_RUNTIME_ARN_OUTPUT_KEYS = RUNTIME_ARN_OUTPUT_KEYS
+
+#: The only service whose resources this module's tag write is allowed to touch. The ARN
+#: is read out of an untrusted-ish outputs map, and `bedrock-agentcore-control.tag_resource`
+#: on something that is not an AgentCore resource is a mis-tag, not an error we would see.
+_AGENTCORE_ARN_SERVICE = "bedrock-agentcore"
 
 
 def _generate_bucket_name(template_id: str) -> str:
@@ -23,24 +55,80 @@ def _generate_bucket_name(template_id: str) -> str:
 
 
 def _get_current_account() -> str:
-    sts = boto3.client("sts")
+    # Region-agnostic: get_caller_identity answers from the credentials, not the endpoint,
+    # so there is no region tier to preserve and None is correct. Routed because the only
+    # caller (create_deployment) records this as the deployment's aws_account next to an
+    # aws_clients S3 bucket create - under a scoped role the ambient account id would name
+    # a different account than the one the bucket is actually created in.
+    sts = aws_clients.client("sts", None)
     return sts.get_caller_identity()["Account"]
+
+
+def _runtime_arn_for_tagging(outputs: Dict[str, str]) -> Optional[str]:
+    """The AgentCore runtime ARN from a deployment's outputs, or None.
+
+    Returns None rather than a best guess for every non-AgentCore shape: a deploy whose
+    outputs carry only a `ui_url` has no runtime to tag, and that is a real state. The
+    service field is checked because the value comes out of a free-form outputs map and
+    tagging the wrong resource type is a silent mis-attribution, not a visible failure.
+    """
+    for key in _RUNTIME_ARN_OUTPUT_KEYS:
+        candidate = str((outputs or {}).get(key) or "").strip()
+        if not candidate.startswith("arn:"):
+            continue
+        parts = candidate.split(":")
+        if len(parts) >= 6 and parts[2] == _AGENTCORE_ARN_SERVICE:
+            return candidate
+    return None
+
+
+def _region_from_arn(arn: str) -> Optional[str]:
+    """The region field of an ARN, or None.
+
+    The runtime is tagged in ITS OWN region, which is not necessarily the control plane's.
+    `DeploymentService.region` is the region of the deployments TABLE, while a deploy can
+    target `deployment.aws_region`; calling tag_resource in the wrong region returns
+    ResourceNotFoundException, which this module swallows as a warning by design - i.e.
+    the tag would silently never be written, which is the exact failure class being fixed.
+    The ARN is self-describing, so it is the authority here.
+    """
+    parts = (arn or "").split(":")
+    if len(parts) > 3 and parts[3]:
+        return parts[3]
+    return None
 
 
 class DeploymentService:
     def __init__(self, table_name: str = "fsi-control-plane-deployments", region: str = "us-east-1"):
         self.table_name = table_name
         self.region = region
-        self.dynamodb = boto3.resource("dynamodb", region_name=region)
+        self.dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self.dynamodb.Table(table_name)
 
     def _to_item(self, deployment: Deployment) -> dict:
-        return {
+        item = {
             "pk": f"DEPLOY#{deployment.deployment_id}",
             "sk": "META",
             **deployment.dict(),
             "status_history": [e.dict() for e in deployment.status_history],
         }
+        # Keep the scope anchor SPARSE. `.dict()` emits None for an unset Optional and
+        # boto3 serialises that as a DynamoDB NULL, so the attribute would be present-
+        # but-empty on every unattributed deployment. Two consequences, both bad: a
+        # sparse GSI keyed on scope_use_case_id rejects the entire PutItem with
+        # ValidationException for a NULL or "" key (an unrelated deploy starts failing),
+        # and a NULL reads as a value rather than as "no attribution". Omission is the
+        # only shape that is correct both before and after that index exists.
+        #
+        # The strip lives here, not at each call site, because _to_item is the single
+        # place the item is built and route code calls it directly before its own
+        # put_item at nine sites across four modules (api/routes/deployments.py x5,
+        # applications.py x2, app_factory.py, frontier_agents.py) on top of the five
+        # put_item calls in this file. A per-call-site strip would leave some of those
+        # paths writing NULL, and the next one added would default to wrong.
+        if not item.get("scope_use_case_id"):
+            item.pop("scope_use_case_id", None)
+        return item
 
     def _from_item(self, item: dict) -> Deployment:
         item.pop("pk", None)
@@ -52,7 +140,7 @@ class DeploymentService:
         account_id = _get_current_account()
 
         # Create the bucket in the same account
-        s3 = boto3.client("s3", region_name=self.region)
+        s3 = aws_clients.client("s3", self.region)
         create_args = {"Bucket": bucket_name}
         if self.region != "us-east-1":
             create_args["CreateBucketConfiguration"] = {"LocationConstraint": self.region}
@@ -67,6 +155,9 @@ class DeploymentService:
             aws_region=req.aws_region,
             s3_bucket=bucket_name,
             parameters=req.parameters,
+            # Carried through verbatim. None stays None: this service does not resolve a
+            # Foundry slug to a use case, so it has nothing to fall back to.
+            scope_use_case_id=req.scope_use_case_id,
             created_by=created_by,
         )
         now = datetime.utcnow().isoformat()
@@ -126,8 +217,145 @@ class DeploymentService:
             # registry outage doesn't block the deploy from being reported as
             # successful.
             self._auto_publish_as_agent(deployment)
+            # Bind the deployed runtime to its registered use case AS AN AWS RESOURCE TAG.
+            # Deliberately a sibling call with its own try/except rather than a block
+            # inside _auto_publish_as_agent: the registry publish can fail on its own
+            # (registry outage, policy-engine denial) and a tag write nested inside its
+            # try would then be skipped - leaving the agent untagged, i.e. indistinguishable
+            # from shadow A.I., because an unrelated service was down.
+            self._tag_runtime_with_use_case(deployment)
 
         return deployment
+
+    def _tag_runtime_with_use_case(self, deployment) -> None:
+        """Best-effort: write the AGENT_USE_CASE_TAG tag onto the deployed AgentCore runtime.
+
+        WHY A TAG AND NOT A SIDE TABLE
+        ------------------------------
+        AVA already knows this binding - `deployment.scope_use_case_id` is in the
+        deployments table. Writing it again as a resource tag is not redundancy, it is the
+        whole point: the tag lives ON THE RESOURCE, so AWS Config and the Resource Groups
+        Tagging API can see it too. That is what makes HKMA Principle A.3 ("restrict the
+        use of solutions not covered in the inventory") DETECTABLE WITHOUT CONSULTING AVA -
+        an untagged AgentCore runtime IS the shadow-A.I. finding, and an auditor, a Config
+        rule or an SCP can establish that from the AWS APIs alone. A side table can only
+        ever say what AVA was told; a tag says what the account contains. It also survives
+        AVA: if this control plane is turned off tomorrow, the attribution stays on the
+        resource.
+
+        Two Govern surfaces already READ this tag and nothing wrote it, which is why
+        `FleetSummary.not_in_inventory` (the shadow-A.I. count) sat permanently equal to
+        `total` under a Live badge - measured live at 0 of 38 agents in inventory. The
+        readers are `govern_fleet_service._use_case_from_tags` and
+        `govern_agentcore_service._read_scope_tag`; both match the key case-insensitively
+        and both require the value to be a well-formed `uc-` id, which
+        `Deployment.scope_use_case_id` already guarantees.
+
+        IAM PREREQUISITE - GRANTED, AND THIS NOTE USED TO SAY OTHERWISE
+        ---------------------------------------------------------------
+        This needs `bedrock-agentcore:TagResource`. It IS granted, in three places, and
+        the previous version of this paragraph asserted the opposite - which sent an
+        operator looking for a missing grant that had already landed:
+
+          * `infrastructure/modules/ecs/main.tf` - `ecs_task_bedrock_agentcore`
+            ("bedrock-agentcore-access") and the dedicated `ecs_task_agent_tagging`
+            policy (Sid `TagAgentResources`), which also covers `bedrock:TagResource`
+            for classic agents and both `ListTagsForResource` reads.
+          * `infrastructure/iam/ava-govern-role.yaml` - Sid `ScopeAttributionTagWrite`
+            in the opt-in `AVAGovernWriteActions` managed policy, because this is a
+            WRITE and must not sit in an always-on read policy. The matching READ is in
+            `AgentCoreRead`/`BedrockAgentsRead` instead, so attribution stays measurable
+            on a deployment that never opts into writes.
+
+        So a failure here is now a real anomaly rather than the expected state - and the
+        GRANT above is the whole reason for that, not any particular tag count. The gap
+        this docstring was written for was never the write; it was the READ, which is what
+        made every agent render as unattributed.
+
+        THE TAG COUNT THAT USED TO CARRY THAT SENTENCE HAS MOVED TO ZERO, and the sentence
+        does not depend on it. This read "Verified on the reference estate 2026-10-26: 23
+        of 31 AgentCore runtimes and 7 of 7 classic agents already CARRY this tag, all
+        resolving to registered use cases", which was a real reading on that date.
+        RE-MEASURED 2026-11-29 in us-east-1 by paginating
+        `bedrock-agentcore-control:ListAgentRuntimes` and calling `ListTagsForResource` on
+        every runtime returned: 55 runtimes, 0 carrying the tag, 0 tag reads denied or
+        errored. The zero-errors figure is what makes that a MEASURED ZERO rather than a
+        gap in the read, so it is not a floor. Note the boundary: that predicate covers
+        AgentCore runtimes only, so it says nothing about classic Bedrock agents.
+
+        DO NOT READ THE ZERO AS EVIDENCE THIS WRITE IS BROKEN. The runtimes measured on
+        2026-11-29 are not the ones measured on 2026-10-26 - they were recreated between
+        the two reads - so most never passed through this code path and had no opportunity
+        to be tagged by it. No cause beyond the recreation is asserted. If you need to know
+        whether the write still works, tag a runtime and read it back, or run
+        `tests/test_deployment_use_case_tag.py`; an untagged estate cannot answer it.
+
+        A denial is still not an absent tag, and that distinction is modelled properly in
+        `govern_agentcore_service._read_scope_tag` (SCOPE_TAGS_DENIED, scope_live=False).
+        Note that `govern_fleet_service` does NOT yet make it: its tag read is a bare
+        `except -> pass`, so a denied read is counted into `not_in_inventory` and renders
+        as a red "shadow AI" number. Do not read that surface as evidence about tags.
+
+        FAILURE CONTRACT
+        ----------------
+        Best-effort, exactly like `_auto_publish_as_agent`: a tagging failure logs a warning
+        and never propagates, so it cannot turn a successful deploy into a failed one. A
+        deployment with no declared use case, or with no AgentCore runtime in its outputs
+        (a web-app deploy), is skipped quietly - that is a real state, not an error.
+        `tag_resource` is additive and idempotent at the AWS level: it sets this one key and
+        leaves every other tag on the runtime alone, so re-running it is safe and no
+        ListTagsForResource read (the denied call) is needed first.
+        """
+        use_case_id = getattr(deployment, "scope_use_case_id", None)
+        if not use_case_id:
+            # No declared use case. Nothing to assert, and inventing one from the template
+            # slug would attribute the runtime to an initiative nobody chose.
+            logger.debug(
+                "Deployment %s declares no scope_use_case_id; skipping %s tag.",
+                getattr(deployment, "deployment_id", "?"), AGENT_USE_CASE_TAG,
+            )
+            return
+
+        runtime_arn = _runtime_arn_for_tagging(getattr(deployment, "outputs", None) or {})
+        if not runtime_arn:
+            logger.debug(
+                "Deployment %s has no AgentCore runtime ARN in outputs (keys checked: %s); "
+                "skipping %s tag.",
+                getattr(deployment, "deployment_id", "?"),
+                ", ".join(_RUNTIME_ARN_OUTPUT_KEYS), AGENT_USE_CASE_TAG,
+            )
+            return
+
+        region = (
+            _region_from_arn(runtime_arn)
+            or getattr(deployment, "aws_region", None)
+            or self.region
+        )
+        try:
+            client = aws_clients.client("bedrock-agentcore-control", region)
+            client.tag_resource(
+                resourceArn=runtime_arn,
+                tags={AGENT_USE_CASE_TAG: use_case_id},
+            )
+        except (BotoCoreError, ClientError) as e:
+            # The ARN is masked and so is the exception text: botocore's ClientError message
+            # quotes AWS's own "User: <caller arn> is not authorized to perform ... on
+            # resource: <target arn>", i.e. the account id and the task role, verbatim.
+            # mask_arn_in_text keeps the error code, the operation and the resource tail -
+            # which is what an operator needs to fix the IAM gap - without the account.
+            logger.warning(
+                "Use-case tagging failed for deployment %s (runtime %s in %s): %s. "
+                "The deploy is unaffected; this runtime stays unattributed until "
+                "bedrock-agentcore:TagResource is granted or the call is retried.",
+                getattr(deployment, "deployment_id", "?"),
+                mask_arn(runtime_arn), region, mask_arn_in_text(str(e)),
+            )
+        else:
+            logger.info(
+                "Tagged runtime %s in %s with %s=%s (deployment %s).",
+                mask_arn(runtime_arn), region, AGENT_USE_CASE_TAG, use_case_id,
+                getattr(deployment, "deployment_id", "?"),
+            )
 
     def _auto_publish_as_agent(self, deployment):
         """Best-effort AGENT-record publication on successful deploy.
@@ -155,7 +383,16 @@ class DeploymentService:
                 or outputs.get("dashboard_url")
                 or ""
             )
-            runtime_arn = outputs.get("agent_runtime_arn") or outputs.get("agentcore_runtime_arn") or ""
+            # PRE-EXISTING BUG, fixed. This read only two of the three spellings and
+            # missed `runtime_arn` - the CANONICAL output name every Foundry template
+            # declares in `iac/terraform/outputs.tf`, which the buildspec copies into the
+            # record verbatim. So a Foundry deploy fell through the `elif runtime_arn`
+            # branch below entirely and published as runtime="deployment" with the
+            # deployment_id as its reference, instead of as an agent runtime with its ARN.
+            # `_runtime_arn_for_tagging` checks all three in preference order and rejects
+            # a non-AgentCore ARN. The same fix is applied in the
+            # deployment_success_hook Lambda, which is the path that actually runs.
+            runtime_arn = _runtime_arn_for_tagging(outputs) or ""
             runtime_id  = outputs.get("agentcore_runtime_id") or ""
             if frontend_url:
                 runtime = "web-app"
@@ -222,7 +459,7 @@ class DeploymentService:
             use_case_name = deployment.template_id.replace("foundry-", "").replace("_", "-")
             gateway_name = f"{use_case_name}-gateway"
 
-            agentcore = boto3.client("bedrock-agentcore-control", region_name=self.region)
+            agentcore = aws_clients.client("bedrock-agentcore-control", self.region)
 
             # Reuse the platform gateway's IAM role for per-use-case gateways.
             # (Previously hardcoded to a specific account's role ARN, which broke
@@ -315,18 +552,58 @@ class DeploymentService:
 
                     if old_gateway != gateway_url:
                         env_vars["GATEWAY_URL"] = gateway_url
-                        agentcore.update_agent_runtime(
-                            agentRuntimeId=runtime_id,
-                            roleArn=runtime_detail["roleArn"],
-                            networkConfiguration=runtime_detail["networkConfiguration"],
-                            agentRuntimeArtifact=runtime_detail["agentRuntimeArtifact"],
-                            environmentVariables=env_vars,
-                        )
+                        # Read the three carry-over fields against what the API actually
+                        # guarantees, because two of them are OPTIONAL on the GET and this
+                        # code used to subscript all three. Measured on botocore 1.43.118:
+                        #   GetAgentRuntime REQUIRED output: agentRuntimeArn, agentRuntimeId,
+                        #     agentRuntimeName, agentRuntimeVersion, createdAt, lastUpdatedAt,
+                        #     lifecycleConfiguration, roleArn, status
+                        #   UpdateAgentRuntime REQUIRED input: agentRuntimeArtifact,
+                        #     agentRuntimeId, roleArn
+                        # So each field needs its own handling, not one blanket rule:
+                        #  - roleArn is required on BOTH, so subscripting it is honest.
+                        #  - networkConfiguration is optional on both: when the GET omits it,
+                        #    OMIT it from the update rather than failing. Passing None would
+                        #    be a different request from passing nothing.
+                        #  - agentRuntimeArtifact is optional on the GET but REQUIRED on the
+                        #    update, so its absence means the update is IMPOSSIBLE. That is a
+                        #    hard stop, not something to default.
+                        # Before this, a missing optional raised KeyError straight into the
+                        # broad `except` below, which logged "Failed to update runtime
+                        # GATEWAY_URL" - so the rewrite silently did not happen and the
+                        # runtime kept pointing at the wrong gateway while the deployment
+                        # reported success.
+                        artifact = runtime_detail.get("agentRuntimeArtifact")
+                        if artifact is None:
+                            raise RuntimeError(
+                                "GetAgentRuntime returned no agentRuntimeArtifact, which "
+                                "UpdateAgentRuntime requires, so GATEWAY_URL cannot be "
+                                "rewritten for this runtime"
+                            )
+                        update_kwargs = {
+                            "agentRuntimeId": runtime_id,
+                            "roleArn": runtime_detail["roleArn"],
+                            "agentRuntimeArtifact": artifact,
+                            "environmentVariables": env_vars,
+                        }
+                        network = runtime_detail.get("networkConfiguration")
+                        if network is not None:
+                            update_kwargs["networkConfiguration"] = network
+                        agentcore.update_agent_runtime(**update_kwargs)
                         logger.info(f"Updated runtime {runtime_id} GATEWAY_URL: {old_gateway} -> {gateway_url}")
                     else:
                         logger.info(f"Runtime {runtime_id} already points to {gateway_url}")
                 except Exception as re:
-                    logger.error(f"Failed to update runtime GATEWAY_URL: {re}")
+                    # The gateway is built but the runtime still points elsewhere, so this is
+                    # a real functional failure and not a cosmetic one. Record it on the
+                    # deployment so the caller is not told the wiring succeeded; the log alone
+                    # was invisible to anyone reading the deployment. mask_arn_in_text first -
+                    # masking the account id first breaks the ARN regex and leaves
+                    # assumed-role/<role>/<session> exposed.
+                    masked = mask_arn_in_text(str(re))
+                    logger.error(f"Failed to update runtime GATEWAY_URL: {masked}")
+                    deployment.outputs = deployment.outputs or {}
+                    deployment.outputs["gateway_url_rewrite_error"] = masked
 
             # Store gateway info in deployment outputs
             deployment.outputs = deployment.outputs or {}

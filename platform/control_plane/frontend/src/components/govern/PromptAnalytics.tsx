@@ -24,6 +24,13 @@ import {
   type AwsInvocationSafetyResponse,
 } from '../../api/client';
 import { usePollingKey } from './usePollingKey';
+// ONE predicate, not a second opinion. `LivePromptTelemetry` and this file are both
+// mounted only by `PromptGovernance.tsx` and both render the SAME two telemetry payloads,
+// so a local copy of the degrade rule here would be a divergence a reader could see by
+// switching tabs. Importing it also keeps the model module's prose-density population
+// unchanged — neither file is in that import closure.
+import { telemetryGate } from './LivePromptTelemetry';
+import { NOT_MEASURED } from './KpiProvenance';
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -716,6 +723,38 @@ function LiveStatsPanel() {
   const guardrailsLive = !!guardrailData?.live;
   const invocationsLive = !!invocationData?.live;
 
+  // ── AND THE SAME FIX HAD TO BE MADE ONE LEVEL IN. 2026-11-20 ────────────────────────
+  // The paragraph above fixed the BADGE and left the NUMBERS, which is the defect class
+  // it was written to describe, one step short. `guardrailsLive` fed only the badge; the
+  // four tiles opened on `{guardrailData && (`, which is true on a degrade because both of
+  // the service's `live: false` arms return a fully-formed response with zeroed counts
+  // (`govern_guardrails_service.py:178` and `:231`). So "Block Rate 0.0%" rendered under a
+  // Demo badge — and 0.0% on a BLOCK RATE is the reassuring direction: it reads as
+  // "nothing needed blocking". The sibling file deleted a fabricated `passRate24h: 97.7`
+  // for exactly this reason in the opposite direction; 0 and 100 are the same lie.
+  //
+  // ── AND THE FIRST VERSION OF *THIS* FIX SPLIT THE DEGRADE ON A FIELD THAT NEVER
+  //    ARRIVES, which is worth recording because it is the same mistake one level out.
+  // It branched on `source: "no-guardrails"` vs `"unavailable-fallback"` — a real and
+  // useful distinction ("nothing to block with" vs "we cannot tell") that the SERVICE
+  // makes and the ROUTE throws away: `api/routes/govern_guardrails.py:154` rewrites
+  // `source` to `f"bedrock-guardrails+cloudwatch ({n_live} region(s))"` on every arm.
+  // So the branch was dead code that read as a feature.
+  // The cause survives in `note` (the region merge prefixes each region's own service
+  // sentence), and this panel ALREADY renders `guardrailData.note` above the tiles — so
+  // the reason is the server's, quoted, and the degrade block below states only the
+  // consequence. See `telemetryGate`'s docblock for the full measurement.
+  const guardrailGate = telemetryGate(guardrailData, false, 'guardrail metrics');
+  const guardrailMeasured = guardrailGate.kind === 'measured' ? guardrailData : null;
+  // The invocation group already renders the server's `note` and its own
+  // `logging_enabled` line, so it needs the measured/unmeasured split but not a second
+  // copy of the reason. Same predicate, so the two groups cannot disagree about what
+  // `live` means.
+  const invocationMeasured =
+    telemetryGate(invocationData, false, 'invocation telemetry').kind === 'measured'
+      ? invocationData
+      : null;
+
   // The header badge is the conjunction over the groups actually RENDERED, so it can only claim
   // Live when every number below it is measured. `every` over the rendered set rather than
   // `guardrailsLive && invocationsLive`, because a feed that failed to load renders no tiles at
@@ -776,32 +815,62 @@ function LiveStatsPanel() {
           {guardrailData.note && (
             <div className="text-[10px] text-slate-500 mb-2">{guardrailData.note}</div>
           )}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div className="bg-slate-50 rounded-lg p-3 text-center">
-              <Icon name="shield-check" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
-              <div className="text-lg font-bold text-slate-800">{guardrailData.total_guardrails}</div>
-              <div className="text-[10px] text-slate-500">Guardrails</div>
-            </div>
-            <div className="bg-slate-50 rounded-lg p-3 text-center">
-              <Icon name="bolt" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
-              <div className="text-lg font-bold text-slate-800">{formatNum(guardrailData.total_invocations)}</div>
-              <div className="text-[10px] text-slate-500">Invocations (30d)</div>
-            </div>
-            <div className="bg-slate-50 rounded-lg p-3 text-center">
-              <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-500 mx-auto mb-1" />
-              <div className={`text-lg font-bold ${guardrailData.total_interventions > 0 ? 'text-amber-600' : 'text-slate-800'}`}>
-                {formatNum(guardrailData.total_interventions)}
+          {guardrailMeasured ? (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div className="bg-slate-50 rounded-lg p-3 text-center">
+                <Icon name="shield-check" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
+                <div className="text-lg font-bold text-slate-800">{guardrailMeasured.total_guardrails}</div>
+                <div className="text-[10px] text-slate-500">Guardrails</div>
               </div>
-              <div className="text-[10px] text-slate-500">Interventions</div>
-            </div>
-            <div className="bg-slate-50 rounded-lg p-3 text-center">
-              <Icon name="chart-bar" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
-              <div className={`text-lg font-bold ${guardrailData.intervention_rate_pct > 5 ? 'text-rose-600' : 'text-slate-800'}`}>
-                {guardrailData.intervention_rate_pct.toFixed(1)}%
+              <div className="bg-slate-50 rounded-lg p-3 text-center">
+                <Icon name="bolt" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
+                <div className="text-lg font-bold text-slate-800">{formatNum(guardrailMeasured.total_invocations)}</div>
+                <div className="text-[10px] text-slate-500">Invocations (30d)</div>
               </div>
-              <div className="text-[10px] text-slate-500">Block Rate</div>
+              <div className="bg-slate-50 rounded-lg p-3 text-center">
+                <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-500 mx-auto mb-1" />
+                <div className={`text-lg font-bold ${guardrailMeasured.total_interventions > 0 ? 'text-amber-600' : 'text-slate-800'}`}>
+                  {formatNum(guardrailMeasured.total_interventions)}
+                </div>
+                <div className="text-[10px] text-slate-500">Interventions</div>
+              </div>
+              <div className="bg-slate-50 rounded-lg p-3 text-center">
+                <Icon name="chart-bar" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
+                <div className={`text-lg font-bold ${guardrailMeasured.intervention_rate_pct > 5 ? 'text-rose-600' : 'text-slate-800'}`}>
+                  {guardrailMeasured.intervention_rate_pct.toFixed(1)}%
+                </div>
+                <div className="text-[10px] text-slate-500">Block Rate</div>
+              </div>
             </div>
-          </div>
+          ) : (
+            /* NO NUMBERS AND NO COLOUR. Four dashes rather than four zeros, with the arm
+               named: `nothing_to_measure` is an estate fact ("no guardrails exist, so
+               there is nothing to block with") and `read_failed` is an unknown. The
+               rose/slate grade is withheld too — an emerald or a calm slate 0.0% on a
+               block rate is the same assertion the number was just stopped from making. */
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-1.5">
+                {['Guardrails', 'Invocations (30d)', 'Interventions', 'Block Rate'].map(label => (
+                  <div key={label} className="text-center">
+                    <div className="text-lg font-bold text-slate-300">{NOT_MEASURED}</div>
+                    <div className="text-[10px] text-slate-400">{label}</div>
+                  </div>
+                ))}
+              </div>
+              <div className="text-[10px] text-slate-600 leading-snug">
+                <span className="font-medium">Whether anything was blocked is unknown.</span>{' '}
+                {/* The server's own sentence, and ONLY when it has one. `guardrailData.note`
+                    is rendered above this block, so the reason is not duplicated — this
+                    fallback covers the case where the response carried no note at all,
+                    where the panel would otherwise show four dashes and no explanation. */}
+                {!guardrailData.note && guardrailGate.kind === 'not_measured'
+                  ? `${guardrailGate.reason} `
+                  : ''}
+                A 0.0% block rate here would read as &ldquo;nothing needed blocking&rdquo;, which is
+                not what was measured.
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -831,25 +900,53 @@ function LiveStatsPanel() {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <div className="bg-slate-50 rounded-lg p-3 text-center">
               <Icon name="cpu-chip" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
-              <div className="text-lg font-bold text-slate-800">{formatNum(invocationData.total_calls)}</div>
-              <div className="text-[10px] text-slate-500">API Calls (7d)</div>
+              {/* THE ONE UNGATED TILE IN THIS GROUP, and the disclosure above it was not a
+                  substitute. `total_calls` is a plain `int` with a `0` default, so both
+                  `logging-disabled` and `unavailable-fallback` published "API Calls 0".
+                  Its three siblings were safe only because the service sends THEM as
+                  null. A sentence saying "a zero here means nothing was recorded" beside
+                  a rendered 0 still leaves a number on screen for someone to quote. */}
+              <div className={`text-lg font-bold ${invocationMeasured ? 'text-slate-800' : 'text-slate-300'}`}>
+                {invocationMeasured ? formatNum(invocationMeasured.total_calls) : NOT_MEASURED}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                {invocationMeasured ? 'API Calls (7d)' : 'API Calls (not measured)'}
+              </div>
             </div>
             <div className="bg-slate-50 rounded-lg p-3 text-center">
               <Icon name="arrow-right" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
-              <div className="text-lg font-bold text-slate-800">{formatNum(invocationData.input_tokens)}</div>
-              <div className="text-[10px] text-slate-500">Input Tokens</div>
+              {/* `!= null`, never truthiness. Logs Insights omits the token column
+                  entirely when no record carried the field (an embedding-only log
+                  group), which is unmeasured. A measured 0 still renders as 0. */}
+              <div className={`text-lg font-bold ${invocationData.input_tokens != null ? 'text-slate-800' : 'text-slate-400'}`}>
+                {invocationData.input_tokens != null ? formatNum(invocationData.input_tokens) : '—'}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                {invocationData.input_tokens != null ? 'Input Tokens' : 'Input Tokens (not measured)'}
+              </div>
             </div>
             <div className="bg-slate-50 rounded-lg p-3 text-center">
               <Icon name="arrow-down" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
-              <div className="text-lg font-bold text-slate-800">{formatNum(invocationData.output_tokens)}</div>
-              <div className="text-[10px] text-slate-500">Output Tokens</div>
+              <div className={`text-lg font-bold ${invocationData.output_tokens != null ? 'text-slate-800' : 'text-slate-400'}`}>
+                {invocationData.output_tokens != null ? formatNum(invocationData.output_tokens) : '—'}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                {invocationData.output_tokens != null ? 'Output Tokens' : 'Output Tokens (not measured)'}
+              </div>
             </div>
             <div className="bg-slate-50 rounded-lg p-3 text-center">
               <Icon name="lock-closed" className="w-4 h-4 text-slate-400 mx-auto mb-1" />
-              <div className={`text-lg font-bold ${invocationData.guardrail_intervened > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
-                {formatNum(invocationData.guardrail_intervened)}
+              {/* An unmeasured count must not land on the reassuring emerald arm. */}
+              <div className={`text-lg font-bold ${
+                invocationData.guardrail_intervened == null
+                  ? 'text-slate-400'
+                  : invocationData.guardrail_intervened > 0 ? 'text-amber-600' : 'text-emerald-600'
+              }`}>
+                {invocationData.guardrail_intervened != null ? formatNum(invocationData.guardrail_intervened) : '—'}
               </div>
-              <div className="text-[10px] text-slate-500">Blocked</div>
+              <div className="text-[10px] text-slate-500">
+                {invocationData.guardrail_intervened != null ? 'Blocked' : 'Blocked (not measured)'}
+              </div>
             </div>
           </div>
         </div>
@@ -891,7 +988,9 @@ function LiveStatsPanel() {
             {invocationData.trend.map((d, i) => {
               const maxCalls = Math.max(...invocationData.trend.map(t => t.calls), 1);
               const height = (d.calls / maxCalls * 100);
-              const interventionHeight = d.calls > 0 ? (d.guardrail_intervened / d.calls * height) : 0;
+              const interventionHeight = d.guardrail_intervened != null && d.calls > 0
+                ? (d.guardrail_intervened / d.calls * height)
+                : 0;
               return (
                 <div key={d.date} className="flex-1 flex flex-col items-center">
                   <div className="w-full bg-blue-100 rounded-t relative" style={{ height: `${height}%`, minHeight: '4px' }}>

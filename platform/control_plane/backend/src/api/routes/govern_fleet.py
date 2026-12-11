@@ -12,6 +12,7 @@ from core import region_scope
 from core.config import settings
 from core.rbac import Role, require_role
 from models.govern_fleet import (
+    AgentLineageResponse,
     FleetExceptionsResponse,
     FleetInventoryResponse,
     FleetSegmentsResponse,
@@ -82,3 +83,24 @@ def get_fleet_inventory(_=Depends(require_role(Role.VIEWER))):
     Used for the registry-lens view (what's deployed, by count and percentage).
     """
     return get_service().get_inventory()
+
+
+@router.get("/{agent_id}/lineage", response_model=AgentLineageResponse)
+def get_agent_lineage(agent_id: str, _=Depends(require_role(Role.VIEWER))):
+    """One agent's measured component lineage.
+
+    HKMA Annex C(b) wants an inventory of material agents with "clear component lineage"
+    across interconnected models, data, tools, infrastructure and third-party services,
+    because interdependencies are what make an incident's root cause and impact hard to
+    establish.
+
+    Measured: execution role, memory store, code artifact, workload identity, network
+    mode, platform version, gateways and their tool targets. NOT measured and reported in
+    `unmeasured`: the model (it lives in the code artifact), which gateways this specific
+    agent calls, and outbound third-party services. Read the `unmeasured` list before
+    treating this as a dependency graph.
+
+    Not cached: it is a single-agent read reached from a detail view, and during an
+    incident a stale lineage is worse than a slow one.
+    """
+    return get_service().get_agent_lineage(agent_id)

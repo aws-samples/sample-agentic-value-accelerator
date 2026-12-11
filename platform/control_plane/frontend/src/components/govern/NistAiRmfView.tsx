@@ -22,17 +22,12 @@ import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 import { Icon } from './icons';
 import { COMPLIANCE_CENTER_FRAMEWORKS } from './mockData';
-import { useControlEvaluation } from './useControlEvaluation';
-import type { ControlEvaluation } from '../../api/client';
+import { useControlEvaluation, resolveVerdict } from './useControlEvaluation';
 
-// Maps a live control-evaluation status onto the lifecycle control status union.
-// 'not-evaluated' surfaces as 'not-started' so it flows through the existing
-// applicable = total - notStarted denominator convention.
-function liveControlStatus(
-  status: ControlEvaluation['status'],
-): 'pass' | 'fail' | 'in-progress' | 'not-started' {
-  return status === 'not-evaluated' ? 'not-started' : status;
-}
+// The local `liveControlStatus` mapper this file used to carry is gone; see `resolveVerdict`
+// in ./useControlEvaluation. It was typed against a `ControlEvaluation['status']` union that
+// did not match the wire, so it type-checked while returning the raw strings 'partial',
+// 'unknown' and 'error' into a four-member control status field.
 
 // ─────────────────────────── Types ───────────────────────────
 
@@ -455,7 +450,12 @@ export default function NistAiRmfView({ embedded = false, onNavigateToProgram }:
       controls: fn.controls.map(ctrl => {
         const ev = liveEvaluations.get(`NIST-${ctrl.id}`);
         if (!ev) return ctrl;
-        return { ...ctrl, status: liveControlStatus(ev.status), evidence: ev.evidence || ctrl.evidence };
+        const verdict = resolveVerdict(ev.status);
+        // No verdict ('unknown' / 'error') leaves the control alone. It is neither a pass
+        // nor a fail, and the previous mapper wrote those raw strings straight into
+        // `status`, so the row rendered with no status config at all.
+        if (verdict.kind !== 'verdict') return ctrl;
+        return { ...ctrl, status: verdict.status, evidence: ev.evidence || ctrl.evidence };
       }),
     }));
   }, [controlsLive, liveEvaluations]);

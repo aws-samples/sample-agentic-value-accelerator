@@ -1,17 +1,135 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
-import type { UseCase, UseCaseCreate } from '../api/client';
-import { useCaseStore, type Source } from './prioritization/store';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { prioritizationApi } from '../api/client';
+import type {
+  BusinessCaseRequirement,
+  UseCase,
+  UseCaseCreate,
+  UseCaseLifecycleJoinResponse,
+  UseCaseLifecycleJoinRow,
+} from '../api/client';
+import { useCaseStore, type Source, type UseCaseSaveResult } from './prioritization/store';
 import { verdictColor } from './prioritization/scoring';
 import { AI_TYPES, STATUSES } from './prioritization/types';
 import UseCaseDrawer from './prioritization/UseCaseDrawer';
 import ValueCostReport from './prioritization/ValueCostReport';
 import ConfirmDialog from './ConfirmDialog';
 import { Icon } from './govern/icons';
+import type { IconName } from './govern/icons';
 import ExportReportButton from './ExportReportButton';
 import { buildUseCaseReport } from './prioritization/report';
 
 type SortKey = 'composite' | 'risk' | 'readiness' | 'updated' | 'name';
+
+/* ───────────────── the governed stage and the business case, on Plan's table ─────────────
+ *
+ * WHAT THIS ADDS AND WHY IT IS TWO REQUESTS. A use case could not be identified through its
+ * lifecycle from Plan: this table had NO reference to the governed lifecycle stage and none
+ * at all to a business case, so the one screen where a use case is created and ranked could
+ * not say where governance had taken it or whether the justification REQ-05 asks for exists.
+ * `GET /prioritization/lifecycle-join` answers both, and it is fetched ALONGSIDE
+ * `useCaseStore.list()` rather than replacing it - if the join fails, every Plan row still
+ * renders and only these two columns degrade.
+ *
+ * A FAILED READ IS A THIRD STATE, NOT AN ABSENCE. "registered at stage X", "no lifecycle
+ * record exists" and "the lifecycle store could not be read" are three different facts, and
+ * the last must never draw as the second: that would manufacture a governance finding out of
+ * a DynamoDB error. Same for the business case. So `JoinCell` has `reading` / `not-read` /
+ * `joined` arms, and the joined arm defers to the row's own `stage_state` /
+ * `business_case` / `business_case_requirement`, each of which carries its own third value.
+ */
+type JoinState =
+  | { kind: 'reading' }
+  | { kind: 'failed'; reason: string }
+  | { kind: 'ok'; response: UseCaseLifecycleJoinResponse };
+
+/** What the two joined columns can say about ONE Plan row. */
+type JoinCell =
+  | { kind: 'reading' }
+  | { kind: 'not-read'; why: string }
+  | { kind: 'joined'; row: UseCaseLifecycleJoinRow };
+
+/**
+ * The cell state for one use case. The `not-read` arm has THREE causes and they are reported
+ * with different sentences, because "the request failed", "the join could not read the
+ * use-case table" and "this row was not in the join's population" are different things for a
+ * reader to do something about - and none of them is "this use case is not in governance".
+ */
+function joinCellFor(
+  state: JoinState,
+  byUseCase: Map<string, UseCaseLifecycleJoinRow>,
+  useCaseId: string,
+): JoinCell {
+  if (state.kind === 'reading') return { kind: 'reading' };
+  if (state.kind === 'failed') return { kind: 'not-read', why: state.reason };
+  const row = byUseCase.get(useCaseId);
+  if (row) return { kind: 'joined', row };
+  if (!state.response.plan.live) {
+    return {
+      kind: 'not-read',
+      why:
+        'The join could not read the use-case table, so it published no rows at all and '
+        + 'this use case was never looked up. Nothing here is a statement about its '
+        + 'governance.',
+    };
+  }
+  return {
+    kind: 'not-read',
+    why:
+      'This use case is not in the join\'s own read of the use-case table - it was probably '
+      + 'created after that read, or this row came from the offline copy. Refresh to join it; '
+      + 'this is not a statement that it is outside governance.',
+  };
+}
+
+/**
+ * The six REQ-05 verdicts, rendered. A TOTAL `Record`, so a seventh value on the wire does
+ * not compile until somebody decides how it reads - the backend publishes six and the
+ * `unknown` one exists precisely because a store can fail.
+ *
+ * `missing-past-gate` IS DELIBERATELY THE STRONGEST OF THE SIX (rose, bold, ringed). It is
+ * the only value on this axis that is a control FINDING rather than a status: the use case
+ * advanced past the gate REQ-05 sits on without the justification that gate asks for, which
+ * is possible because a transition is checked against the transition table and never against
+ * the requirement gate. The expected absences - `not-needed-yet` at a pre-governance stage,
+ * `not-applicable` at a terminal one - are deliberately the quietest, or this column would
+ * accuse every idea in the funnel of missing paperwork nobody owes yet.
+ */
+const REQUIREMENT_META: Record<
+  BusinessCaseRequirement,
+  { label: string; className: string; icon: IconName }
+> = {
+  'attached': {
+    label: 'Attached',
+    className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    icon: 'check-circle',
+  },
+  'not-needed-yet': {
+    label: 'Not needed yet',
+    className: 'bg-slate-50 text-slate-600 border-slate-200',
+    icon: 'minus-circle',
+  },
+  'needed-to-advance': {
+    label: 'Needed to advance',
+    className: 'bg-amber-50 text-amber-800 border-amber-300',
+    icon: 'clock',
+  },
+  'missing-past-gate': {
+    label: 'Missing · past the gate',
+    className: 'bg-rose-50 text-rose-800 border-rose-400 ring-1 ring-rose-200 font-bold',
+    icon: 'shield-exclamation',
+  },
+  'not-applicable': {
+    label: 'Not applicable',
+    className: 'bg-slate-50 text-slate-500 border-slate-200 border-dashed',
+    icon: 'no-symbol',
+  },
+  'unknown': {
+    label: 'Not read',
+    className: 'bg-amber-50/60 text-amber-700 border-amber-200 border-dashed',
+    icon: 'eye-slash',
+  },
+};
 
 export default function Prioritization({ embedded = false }: { embedded?: boolean } = {}) {
   const [items, setItems] = useState<UseCase[]>([]);
@@ -32,8 +150,30 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
   const [sortKey, setSortKey] = useState<SortKey>('composite');
   const [sortDesc, setSortDesc] = useState(true);
 
+  /* The governed stage + business case for every row. Its own state, its own failure, so a
+   * Govern store being down cannot empty Plan's table or block it from rendering. */
+  const [joinState, setJoinState] = useState<JoinState>({ kind: 'reading' });
+
   const refresh = async () => {
     setLoading(true);
+    setJoinState({ kind: 'reading' });
+    // FIRED TOGETHER, SETTLED SEPARATELY. The join is not awaited before the list renders -
+    // it resolves into its own state and the two columns fill in - and its rejection is
+    // handled here rather than propagating, so a 500 on the join cannot reach the catch
+    // below and be reported as "failed to load use cases".
+    const joining = prioritizationApi
+      .lifecycleJoin()
+      .then((response) => setJoinState({ kind: 'ok', response }))
+      .catch((e: any) =>
+        setJoinState({
+          kind: 'failed',
+          reason:
+            'The governed-stage and business-case join could not be read'
+            + (e?.message ? ` (${e.message})` : '')
+            + '. Both columns therefore say NOT READ: this is an outage on that read, and '
+            + 'says nothing about whether these use cases are in governance.',
+        }),
+      );
     try {
       const res = await useCaseStore.list();
       setItems(res.items);
@@ -44,6 +184,7 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
     } finally {
       setLoading(false);
     }
+    void joining;
   };
 
   useEffect(() => { refresh(); }, []);
@@ -51,15 +192,85 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
   const handleCreate = () => { setEditing(null); setDrawerOpen(true); };
   const handleEdit = (uc: UseCase) => { setEditing(uc); setDrawerOpen(true); };
 
-  const handleSubmit = async (req: UseCaseCreate, id?: string) => {
-    if (id) {
-      const res = await useCaseStore.update(id, req);
-      setSource(res.source);
+  /* ──────────────────────── `?record=<use_case_id>` ────────────────────────
+   *
+   * THE LINK EXISTED AND THE ID WAS DISCARDED. `UseCasesHub.tsx:22` branches on
+   * `params.has('record')` to select the Prioritize tab, and NOTHING read the value - so a
+   * deep link carrying a use-case id landed on the right tab with the wrong (or no) row
+   * selected, and the user had to find it by hand in the table.
+   *
+   * It is not a dead parameter. `transformation_value_model/EntityDetail.tsx:110` navigates
+   * to `/use-cases?record=${created.use_case_id}` IMMEDIATELY AFTER creating a use case from
+   * a catalog entity, which is the exact moment the user expects to land on the thing they
+   * just made. `FinOps.tsx` even documents the defect in passing ("`/use-cases?record=` only
+   * selects a tab; nothing consumes the value") as the reason it removed a DIFFERENT link,
+   * while leaving this one live.
+   *
+   * A URL MAY PRESELECT. A URL MAY NEVER ACT. Opening the drawer is preselection: the drawer
+   * requires an explicit submit, so nothing is written by arriving here. That is the same
+   * doctrine `govern/ActOnAgentLink.tsx` and `agentDeepLinkResolve.ts` already state, reused
+   * rather than reinvented.
+   *
+   * ONE-SHOT, VIA A REF, AND THAT IS LOAD-BEARING. Without it the effect reopens the drawer
+   * every time `items` changes - and `handleSubmit` calls `refresh()`, so saving would
+   * immediately reopen the drawer on the row just saved, and closing it would reopen it
+   * again. The user would be unable to leave. The ref records that this id has been honoured;
+   * the param is also cleared on close so a reload does not resurrect it.
+   *
+   * AN UNRESOLVED ID IS REPORTED, NOT SWALLOWED. Here that genuinely means stale or deleted -
+   * unlike the FinOps case, where the identifier was a Foundry slug that could NEVER match a
+   * registry key, so the "no match" state blamed a stale link for a structural mismatch. This
+   * id comes from the prioritization store's own namespace and is resolved against the rows
+   * actually loaded, so "not found" is a true statement about the estate.
+   */
+  const [params, setParams] = useSearchParams();
+  const requestedRecord = params.get('record');
+  const honouredRecord = useRef<string | null>(null);
+  const [recordNotFound, setRecordNotFound] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!requestedRecord || loading) return;
+    if (honouredRecord.current === requestedRecord) return;
+    honouredRecord.current = requestedRecord;
+    const match = items.find(u => u.use_case_id === requestedRecord);
+    if (match) {
+      setRecordNotFound(null);
+      handleEdit(match);
     } else {
-      const res = await useCaseStore.create(req);
-      setSource(res.source);
+      // Only a real miss once the list has actually loaded, which `loading` above guarantees.
+      setRecordNotFound(requestedRecord);
     }
+  }, [requestedRecord, loading, items]);
+
+  /** Drop `?record=` so closing the drawer does not leave a param that reopens on reload. */
+  const clearRecordParam = () => {
+    if (!params.has('record')) return;
+    const next = new URLSearchParams(params);
+    next.delete('record');
+    // `tab` is preserved: the hub derives the Prioritize tab from `record` OR `tab`, so
+    // deleting the former without setting the latter would bounce the user to the catalog.
+    if (!next.has('tab')) next.set('tab', 'prioritize');
+    setParams(next, { replace: true });
+  };
+
+  /**
+   * Save one use case and REPORT WHERE IT LANDED.
+   *
+   * The return value used to be `void`, and widening it is what lets the drawer's Score step
+   * attach a risk-tier proposal to the record it just saved. Two fields, because two
+   * different things can go wrong: `use_case_id` is the anchor the proposal is POSTed
+   * against, and `source` says whether a SERVER record exists at all - `useCaseStore` falls
+   * back to localStorage when the API does not answer, minting its own id and reporting
+   * `local`. A caller that read the id alone would POST against an id the server has never
+   * seen, and then report the use case as tiered.
+   */
+  const handleSubmit = async (req: UseCaseCreate, id?: string): Promise<UseCaseSaveResult> => {
+    const res = id
+      ? await useCaseStore.update(id, req)
+      : await useCaseStore.create(req);
+    setSource(res.source);
     await refresh();
+    return { use_case_id: res.item.use_case_id, source: res.source };
   };
 
   const handleDeleteClick = (uc: UseCase) => {
@@ -107,6 +318,17 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
     no: items.filter(u => u.computed?.go_no_go === 'NO GO').length,
     avg: items.length ? round(items.reduce((s, u) => s + (u.computed?.composite ?? 0), 0) / items.length) : 0,
   }), [items]);
+
+  /* Joined by `use_case_id`, the anchor both stores key on. A Map rather than a `.find()` per
+   * row: the join is Plan's whole population, so the nested scan would be O(n²) on the one
+   * table that grows. */
+  const joinByUseCase = useMemo(() => {
+    const m = new Map<string, UseCaseLifecycleJoinRow>();
+    if (joinState.kind === 'ok') {
+      for (const r of joinState.response.rows) m.set(r.use_case_id, r);
+    }
+    return m;
+  }, [joinState]);
 
   const handlePrint = () => window.print();
 
@@ -258,6 +480,29 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
           </div>
         </div>
 
+        {/* A `?record=` THAT RESOLVED TO NOTHING SAYS SO, rather than silently landing on an
+            unfiltered table - which reads as "the link worked and this use case is one of
+            these", with no way to tell which. Amber, not red: a stale link is not an error in
+            the estate, and the rest of the page is perfectly usable. */}
+        {!loading && recordNotFound && (
+          <div className="flex items-start gap-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4">
+            <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+            <span>
+              This link named use case <span className="font-mono">{recordNotFound}</span>, which
+              is not in the list below &mdash; it has probably been deleted since the link was
+              made. Nothing is preselected, so the table is showing everything rather than
+              implying the record is one of these rows.
+            </span>
+          </div>
+        )}
+
+        {/* The two axes, and what was actually read to fill them. Rendered ABOVE the table
+            rather than tucked into a tooltip: two similarly-named columns invite the
+            assumption that one of them is wrong. */}
+        {!loading && !error && filtered.length > 0 && (
+          <GovernedAxisNote joinState={joinState} />
+        )}
+
         {/* List / Empty / Loading */}
         {loading && <div className="text-sm text-slate-500 py-12 text-center">Loading use cases…</div>}
         {!loading && error && (
@@ -268,13 +513,43 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
         )}
         {!loading && !error && filtered.length > 0 && (
           <div className="bg-white rounded-2xl border border-slate-200 overflow-x-auto">
-            <table className="w-full min-w-[1100px] text-sm">
+            <table className="w-full min-w-[1400px] text-sm">
               <thead className="bg-slate-50/60 border-b border-slate-200">
                 <tr className="text-left text-[10px] font-bold text-slate-500 uppercase tracking-wider">
                   <th className="px-5 py-3">Rank</th>
                   <th className="px-5 py-3">Use Case</th>
                   <th className="px-5 py-3">AI Type</th>
-                  <th className="px-5 py-3">Status</th>
+                  <th
+                    className="px-5 py-3"
+                    title={
+                      'Status is the OWNER\'S OWN disposition, recorded on the Plan record '
+                      + '(Concept / Active / Pilot / Production / Paused / Archived). It is '
+                      + 'not the governed stage in the next column, and the two legitimately '
+                      + 'disagree.'
+                    }
+                  >
+                    Status
+                  </th>
+                  <th
+                    className="px-5 py-3"
+                    title={
+                      'Where the GOVERNED lifecycle has actually taken this use case, read '
+                      + 'from the lifecycle store. A different axis from Status: a use case '
+                      + 'an owner calls Production may never have been registered here.'
+                    }
+                  >
+                    Governed stage
+                  </th>
+                  <th
+                    className="px-5 py-3"
+                    title={
+                      'Whether a business case is attributed to this use case, judged against '
+                      + 'REQ-05 "Business justification documented", which gates Submitted '
+                      + 'to Risk Assessed. Hover any verdict for the reason behind it.'
+                    }
+                  >
+                    Business case
+                  </th>
                   <th className="px-5 py-3 text-right">Composite</th>
                   <th className="px-5 py-3 text-right">Risk</th>
                   <th className="px-5 py-3 text-right">Readiness</th>
@@ -283,7 +558,9 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filtered.map((u, i) => (
+                {filtered.map((u, i) => {
+                  const joinCell = joinCellFor(joinState, joinByUseCase, u.use_case_id);
+                  return (
                   <tr key={u.use_case_id} className="hover:bg-slate-50/40 transition-colors">
                     <td className="px-5 py-3">
                       <span className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-slate-100 text-slate-600 text-xs font-bold">{i + 1}</span>
@@ -297,9 +574,16 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
                       </div>
                     </td>
                     <td className="px-5 py-3 whitespace-nowrap"><AiTypeBadge type={u.ai_type} /></td>
+                    {/* Plan's OWN field. It STAYS, and is deliberately not merged with the
+                        governed stage beside it - see `GovernedAxisNote`. */}
                     <td className="px-5 py-3 text-slate-600 whitespace-nowrap">{u.status}</td>
+                    <td className="px-5 py-3 whitespace-nowrap"><GovernedStageCell cell={joinCell} /></td>
+                    <td className="px-5 py-3 whitespace-nowrap"><BusinessCaseCell cell={joinCell} /></td>
                     <td className="px-5 py-3 text-right">
-                      <div className="font-bold tabular-nums text-slate-800">{(u.computed?.composite ?? 0).toFixed(2)}</div>
+                      {/* '—' when the record carries no computed block, matching the Risk and
+                          Verdict columns. `?? 0` published a confident 0.00 composite for a use
+                          case nothing had scored. A scored 0 still prints as 0.00. */}
+                      <div className="font-bold tabular-nums text-slate-800">{u.computed ? u.computed.composite.toFixed(2) : '—'}</div>
                       <div className="h-1 w-20 ml-auto bg-slate-100 rounded-full overflow-hidden mt-1">
                         <div
                           className="h-full bg-gradient-to-r from-blue-500 to-indigo-500"
@@ -317,7 +601,7 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
                         <Icon name="shield-check" className="w-3.5 h-3.5 text-slate-400 hover:text-blue-500" />
                       </Link>
                     </td>
-                    <td className="px-5 py-3 text-right tabular-nums text-slate-700">{(u.computed?.readiness_score ?? 0).toFixed(2)}</td>
+                    <td className="px-5 py-3 text-right tabular-nums text-slate-700">{u.computed ? u.computed.readiness_score.toFixed(2) : '—'}</td>
                     <td className="px-5 py-3 whitespace-nowrap">
                       <span className={`inline-block text-[10px] font-bold px-2 py-1 rounded-full border whitespace-nowrap ${verdictColor(u.computed?.go_no_go ?? 'CONDITIONAL GO')}`}>
                         {u.computed?.go_no_go ?? '—'}
@@ -331,7 +615,8 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -341,7 +626,8 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
       <UseCaseDrawer
         open={drawerOpen}
         initial={editing}
-        onClose={() => setDrawerOpen(false)}
+        /* `?record=` is cleared on close, or a reload reopens the drawer the user just shut. */
+        onClose={() => { setDrawerOpen(false); clearRecordParam(); }}
         onSubmit={handleSubmit}
       />
 
@@ -361,6 +647,267 @@ export default function Prioritization({ embedded = false }: { embedded?: boolea
         onConfirm={handleDeleteConfirm}
         onCancel={() => setConfirmDelete(null)}
       />
+    </div>
+  );
+}
+
+/* ─────────────────────────── the two joined columns, rendered ───────────────────────────── */
+
+/** The chip every "could not be read" state uses, so an outage can never look like an absence. */
+function NotReadChip({ why, label = 'Not read' }: { why: string; label?: string }) {
+  return (
+    <span
+      title={why}
+      className="inline-flex items-center gap-1 w-fit text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded-full border border-dashed border-amber-300 bg-amber-50/60 text-amber-700"
+    >
+      <Icon name="eye-slash" className="w-3 h-3" />
+      {label}
+    </span>
+  );
+}
+
+const BAND_LABEL: Record<'pre-governance' | 'governance' | 'terminal', string> = {
+  'pre-governance': 'Pre-governance',
+  'governance': 'Governance',
+  'terminal': 'Terminal',
+};
+
+/**
+ * Where governance has taken this use case: the stage, or one of the TWO different reasons
+ * there is no stage.
+ *
+ * `not-registered` and `unreadable` both arrive with `governed_stage: null` and only
+ * `stage_state` tells them apart. The first is an absence somebody closes by registering the
+ * use case; the second is an outage nobody closes by doing governance work. They are drawn
+ * differently on purpose.
+ */
+function GovernedStageCell({ cell }: { cell: JoinCell }) {
+  if (cell.kind === 'reading') {
+    return (
+      <span className="text-[10px] uppercase tracking-wider text-slate-400" title="The governed-stage read is still in flight.">
+        Reading…
+      </span>
+    );
+  }
+  if (cell.kind === 'not-read') return <NotReadChip why={cell.why} />;
+
+  const row = cell.row;
+  if (row.stage_state === 'unreadable') {
+    return (
+      <NotReadChip
+        why={
+          'The lifecycle store could not be READ for this use case, so its governed stage is '
+          + 'unknown. This is NOT "not in governance" - nobody can currently see where this '
+          + 'use case is on the governed axis.'
+        }
+      />
+    );
+  }
+  if (row.stage_state === 'not-registered') {
+    return (
+      <span
+        title={
+          'The lifecycle store answered and holds no record for this use case: it exists in '
+          + 'Plan and has never been registered on the governed lifecycle axis. It has not '
+          + 'failed a gate, it has not reached one. Anything created before the entry-stage '
+          + 'path landed reads this way.'
+        }
+        className="inline-flex items-center gap-1 w-fit text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded-full border border-dashed border-slate-300 bg-white text-slate-500"
+      >
+        <Icon name="minus-circle" className="w-3 h-3" />
+        Not in governance
+      </span>
+    );
+  }
+  // `registered`. The stage is published for every registered row; the guard below is for a
+  // contract violation, and it reports one rather than inventing a stage or drawing a blank.
+  if (!row.governed_stage) {
+    return (
+      <NotReadChip
+        why={
+          'The join reports this use case as registered but published no stage for it, so the '
+          + 'stage cannot be stated. Treat it as unread rather than absent.'
+        }
+        label="Stage not published"
+      />
+    );
+  }
+  const band = row.governed_band;
+  return (
+    <div className="flex flex-col gap-0.5">
+      <span className={`text-xs font-semibold ${band === 'terminal' ? 'text-slate-500' : 'text-slate-800'}`}>
+        {row.governed_stage}
+      </span>
+      <span className="text-[10px] text-slate-500">
+        {band ? BAND_LABEL[band] : 'Band not published'}
+        {row.governed_position !== null
+          ? ` · step ${row.governed_position}`
+          : band === 'terminal' ? ' · an outcome, not a step' : ''}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * The REQ-05 verdict, plus the attachment fact, which are TWO facts and stay separable.
+ *
+ * A pre-governance, unregistered or terminal stage decides the verdict BY ITSELF even when
+ * the business-case store is unreadable - "no business case is needed at Ideation" is true
+ * whether or not the attachment could be read - so the verdict is not downgraded in that
+ * case. The second line is what keeps the response honest: it says the ATTACHMENT was not
+ * read, beside a verdict that did not need it.
+ */
+function BusinessCaseCell({ cell }: { cell: JoinCell }) {
+  if (cell.kind === 'reading') {
+    return (
+      <span className="text-[10px] uppercase tracking-wider text-slate-400" title="The business-case read is still in flight.">
+        Reading…
+      </span>
+    );
+  }
+  if (cell.kind === 'not-read') return <NotReadChip why={cell.why} />;
+
+  const row = cell.row;
+  const meta = REQUIREMENT_META[row.business_case_requirement];
+  return (
+    <div className="flex flex-col gap-0.5">
+      {/* `requirement_note` is mandatory on the wire and is rendered here rather than
+          dropped: a bare "missing past the gate" chip is an accusation a reader cannot
+          check. */}
+      <span
+        title={row.requirement_note}
+        className={`inline-flex items-center gap-1 w-fit text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded-full border ${meta.className}`}
+      >
+        <Icon name={meta.icon} className="w-3 h-3" />
+        {meta.label}
+      </span>
+      {row.business_case === 'unreadable' && (
+        <span
+          className="text-[10px] text-amber-700"
+          title={
+            'The business-case store could not be read, so whether one is attributed to this '
+            + 'use case is unknown. The verdict above was decided by the stage alone.'
+          }
+        >
+          attachment not read
+        </span>
+      )}
+      {row.business_case === 'attached' && row.business_case_ids.length > 0 && (
+        <span
+          className="text-[10px] text-slate-500"
+          title={`Attributed by scope_use_case_id: ${row.business_case_ids.join(', ')}`}
+        >
+          {row.business_case_ids.length} attributed
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** `rows_read` is NULL on a failed read and never 0 - a 0 would claim a measured empty store. */
+function rowsReadLabel(rows: number | null): string {
+  return rows === null ? 'not read' : `${rows} row(s)`;
+}
+
+/**
+ * Why there are two status-shaped columns, what REQ-05 is, and what was actually read.
+ *
+ * The explanation is RENDERED rather than left in a tooltip because two similar-looking
+ * columns invite the assumption that one of them is a bug.
+ */
+function GovernedAxisNote({ joinState }: { joinState: JoinState }) {
+  return (
+    <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4 mb-4 print:hidden">
+      <div className="flex items-start gap-2">
+        <Icon name="information-circle" className="w-4 h-4 text-blue-500 mt-0.5 shrink-0" />
+        <div className="text-xs text-slate-600 space-y-1.5">
+          <div>
+            <span className="font-semibold text-slate-800">
+              Status and Governed stage are two different axes and they legitimately disagree.
+            </span>{' '}
+            Status is the owner&rsquo;s own disposition on the Plan record; Governed stage is
+            where the governed lifecycle has actually taken the use case. A use case an owner
+            calls Production may never have been registered in governance, so neither column
+            is wrong when they differ &mdash; the disagreement is the finding.
+          </div>
+          <div>
+            <span className="font-semibold text-slate-800">Business case</span> is judged
+            against REQ-05 &ldquo;Business justification documented&rdquo;, which gates
+            Submitted &rarr; Risk Assessed. So none is owed at the three pre-governance stages
+            (Ideation, Prototype, Prove Value), one is needed to leave Submitted, and an absent
+            one <span className="font-semibold text-rose-700">past that gate</span> is a real
+            finding rather than an expected absence.
+          </div>
+        </div>
+      </div>
+      <JoinReadSummary joinState={joinState} />
+    </div>
+  );
+}
+
+/** What the join actually read, per store, and the counts that qualify the two columns. */
+function JoinReadSummary({ joinState }: { joinState: JoinState }) {
+  if (joinState.kind === 'reading') {
+    return (
+      <div className="mt-3 pt-3 border-t border-slate-200/60 text-[11px] text-slate-400">
+        Reading the governed stage and business-case attribution&hellip;
+      </div>
+    );
+  }
+  if (joinState.kind === 'failed') {
+    return (
+      <div className="mt-3 pt-3 border-t border-slate-200/60 flex items-start gap-2 text-[11px] text-amber-800">
+        <Icon name="exclamation-triangle" className="w-3.5 h-3.5 text-amber-600 mt-0.5 shrink-0" />
+        <span>{joinState.reason}</span>
+      </div>
+    );
+  }
+
+  const r = joinState.response;
+  const missing = r.by_requirement['missing-past-gate'];
+  const unreadableStages = r.by_stage_state['unreadable'];
+  return (
+    <div className="mt-3 pt-3 border-t border-slate-200/60 space-y-1.5 text-[11px] text-slate-500">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span>
+          Lifecycle store: <span className="font-semibold text-slate-700">{r.lifecycle.source}</span>
+          {' · '}{rowsReadLabel(r.lifecycle.rows_read)}
+        </span>
+        <span>
+          Business cases: <span className="font-semibold text-slate-700">{r.business_cases.source}</span>
+          {' · '}{rowsReadLabel(r.business_cases.rows_read)}
+          {r.business_cases.attributed_rows !== null && (
+            <span>, {r.business_cases.attributed_rows} carrying a use-case anchor</span>
+          )}
+        </span>
+        <span>
+          Registered: <span className="font-semibold text-slate-700">{r.by_stage_state['registered']}</span>
+          {' · '}not in governance:{' '}
+          <span className="font-semibold text-slate-700">{r.by_stage_state['not-registered']}</span>
+          {unreadableStages > 0 && (
+            <span className="text-amber-700">{' · '}stage not read: {unreadableStages}</span>
+          )}
+        </span>
+      </div>
+      {/* THE MISSING COUNT NEVER APPEARS WITHOUT THE ATTRIBUTION FLOOR BESIDE IT. With no
+          business case carrying a `scope_use_case_id`, every "missing" is a WIRING gap, and
+          a bare count would accuse people of work they may well have done. */}
+      {missing > 0 && (
+        <div className="flex items-start gap-2 text-rose-800 bg-rose-50 border border-rose-200 rounded-lg p-2">
+          <Icon name="shield-exclamation" className="w-3.5 h-3.5 text-rose-600 mt-0.5 shrink-0" />
+          <span>
+            <span className="font-bold">{missing}</span> use case(s) are past the REQ-05 gate
+            with no business case attributed.{' '}
+            {r.business_cases.note ?? ''}
+          </span>
+        </div>
+      )}
+      {!r.live && r.note && (
+        <div className="flex items-start gap-2 text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2">
+          <Icon name="exclamation-triangle" className="w-3.5 h-3.5 text-amber-600 mt-0.5 shrink-0" />
+          <span>{r.note}</span>
+        </div>
+      )}
     </div>
   );
 }

@@ -5,80 +5,38 @@
  * viewing harness governance audit data. Shows a timeline of harness runs,
  * expandable artifacts per run, gates passed/failed visualization, and
  * JSON export capability.
+ *
+ * ALL REQUESTS GO THROUGH `governHarnessAuditApi`
+ * -----------------------------------------------
+ * This file used to carry two hand-rolled `fetch` wrappers duplicating `listRuns` and
+ * `getRun` on `governHarnessAuditApi`. They shared the same base-URL resolution, so they did
+ * not carry the hardcoded-localhost bug, but they bypassed the shared axios client's
+ * `Authorization` and `x-user-email` headers, its 401 handling (clear the token and
+ * re-authenticate), and its error shape - a rejected read surfaced as the literal string
+ * "Failed to fetch runs" instead of the backend's own `detail`. On a surface whose whole
+ * purpose is audit evidence, "why could I not read this" is the answer that matters.
+ *
+ * A FAILED READ IS NOT A MEASURED ZERO
+ * ------------------------------------
+ * The summary tiles are gated on the run-list read, not derived unconditionally from
+ * `runs` - which is `[]` both when the store is empty and when it could not be reached.
+ * Before that gate, an unreachable audit store rendered "0 runs, 0 artifacts, 0 gates
+ * failed" and a Gate Pass Rate of 100% in success green, because `passRate` fell back to
+ * `100` with an empty denominator. That is a clean audit bill of health for a store nobody
+ * read, on the page an auditor is pointed at.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import GovernPageLayout from './GovernPageLayout';
-import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
+import { MockDataBadge, LiveDataBadge, PendingDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 import { Icon } from './icons';
 import Drawer from './Drawer';
-
-// Types matching backend models
-interface HarnessAuditArtifact {
-  artifact_id: string;
-  harness_type: string;
-  action_type: 'discovery' | 'invocation' | 'tool_use' | 'validation';
-  timestamp: string;
-  user_identity: string;
-  session_id?: string;
-  model_id?: string;
-  tool_name?: string;
-  target_path?: string;
-  input_hash?: string;
-  output_hash?: string;
-  duration_ms: number;
-  token_count?: number;
-  policy_evaluation?: Record<string, unknown>;
-  gates_passed: string[];
-  gates_failed: string[];
-  verdict: 'allowed' | 'blocked' | 'needs_review';
-}
-
-interface HarnessRunSummary {
-  total_artifacts: number;
-  by_action_type: Record<string, number>;
-  by_verdict: Record<string, number>;
-  total_duration_ms: number;
-  total_tokens: number;
-  gates_passed: number;
-  gates_failed: number;
-}
-
-interface HarnessRunManifest {
-  run_id: string;
-  harness_type: string;
-  harness_version: string;
-  started_at: string;
-  completed_at?: string;
-  user_identity: string;
-  config_hash: string;
-  git_sha?: string;
-  artifacts: string[];
-  summary: HarnessRunSummary;
-}
-
-interface HarnessRunManifestWithArtifacts extends HarnessRunManifest {
-  artifact_details: HarnessAuditArtifact[];
-}
-
-// API client
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-
-async function fetchRuns(): Promise<HarnessRunManifest[]> {
-  const resp = await fetch(`${API_URL}/api/v1/govern/harness-audit/runs`, {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  if (!resp.ok) throw new Error('Failed to fetch runs');
-  return resp.json();
-}
-
-async function fetchRunWithArtifacts(runId: string): Promise<HarnessRunManifestWithArtifacts> {
-  const resp = await fetch(`${API_URL}/api/v1/govern/harness-audit/runs/${runId}`, {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  if (!resp.ok) throw new Error('Failed to fetch run');
-  return resp.json();
-}
+import {
+  governHarnessAuditApi,
+  type HarnessAuditArtifact,
+  type HarnessRunManifest,
+} from '../../api/client';
 
 // MOCK_RUNS was removed here. Its last consumer was the artifact-fetch catch below, which
 // substituted fabricated records when the store was unreachable. The run-list fetch already
@@ -88,6 +46,15 @@ async function fetchRunWithArtifacts(runId: string): Promise<HarnessRunManifestW
 // fetch error, and handleExport bundles that array into a downloadable "AVA Harness Audit
 // Bundle" - so a fetch failure produced fabricated evidence that could leave the browser as
 // audit material. The failure is now surfaced and export is disabled for that run.
+
+/** The one glyph this page uses for "not measured". Muted - never success, never alarm. */
+function Unmeasured({ why }: { why: string }) {
+  return (
+    <span className="text-slate-400 cursor-help" title={why}>
+      &mdash;
+    </span>
+  );
+}
 
 // Styling maps
 const verdictStyles: Record<string, { bg: string; text: string }> = {
@@ -225,9 +192,11 @@ function RunCard({
   onToggle: () => void;
   onExport: () => void;
   artifacts: HarnessAuditArtifact[];
-  /** True when this run's artifact fetch failed. Blocks export: an audit bundle must not
-   *  be emitted with a silently empty artifact list. */
-  artifactsUnavailable?: boolean;
+  /** The backend's own reason this run's artifact read failed, or null if it did not.
+   *  Truthy blocks export: an audit bundle must not be emitted with a silently empty
+   *  artifact list. The reason is rendered because on an audit surface a 403 and an expired
+   *  evidence store are different findings. */
+  artifactsUnavailable?: string | null;
   onSelectArtifact: (a: HarnessAuditArtifact) => void;
 }) {
   const hasFailures = run.summary.gates_failed > 0 || (run.summary.by_verdict.blocked ?? 0) > 0;
@@ -286,14 +255,14 @@ function RunCard({
               worse than no bundle. */}
           <button
             onClick={(e) => { e.stopPropagation(); if (!artifactsUnavailable) onExport(); }}
-            disabled={artifactsUnavailable}
+            disabled={!!artifactsUnavailable}
             className={`p-2 rounded-lg transition ${
               artifactsUnavailable
                 ? 'text-slate-300 cursor-not-allowed'
                 : 'text-slate-400 hover:bg-slate-100 hover:text-slate-600'
             }`}
             title={artifactsUnavailable
-              ? 'Export unavailable — the artifacts for this run could not be read, so the bundle would contain no evidence.'
+              ? `Export unavailable — the artifacts for this run could not be read, so the bundle would contain no evidence. ${artifactsUnavailable}`
               : 'Export as JSON'}
           >
             <Icon name="arrow-down-tray" className="w-4 h-4" />
@@ -324,6 +293,9 @@ function RunCard({
                     rather than substituting example artifacts — and export is disabled, because an audit
                     bundle without its evidence is not an audit bundle.
                   </span>
+                  <span className="block text-[11px] text-amber-900 mt-1 font-mono break-all">
+                    {artifactsUnavailable}
+                  </span>
                 </div>
               </div>
             ) : (
@@ -341,18 +313,26 @@ function RunCard({
 export default function HarnessAuditViewer() {
   const [runs, setRuns] = useState<HarnessRunManifest[]>([]);
   const [state, setState] = useState<'loading' | 'ready' | 'empty' | 'offline'>('loading');
+  // The backend's own reason the run-list read failed. The shared client surfaces the
+  // response `detail` where the hand-rolled fetch threw a fixed "Failed to fetch runs", and
+  // on an audit surface the reason IS the finding - a 403 and an unconfigured store are two
+  // different things for an auditor to be told.
+  const [offlineReason, setOfflineReason] = useState<string | null>(null);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   const [runArtifacts, setRunArtifacts] = useState<Record<string, HarnessAuditArtifact[]>>({});
-  // Runs whose artifact fetch failed. Kept separate from runArtifacts so an empty list
-  // (a run genuinely without artifacts) stays distinguishable from an unreadable one.
-  const [artifactErrors, setArtifactErrors] = useState<Record<string, boolean>>({});
+  // Runs whose artifact fetch failed, with the reason. Kept separate from runArtifacts so an
+  // empty list (a run genuinely without artifacts) stays distinguishable from an unreadable
+  // one; the value is the error text rather than `true` for the same reason as above.
+  const [artifactErrors, setArtifactErrors] = useState<Record<string, string>>({});
   const [selectedArtifact, setSelectedArtifact] = useState<HarnessAuditArtifact | null>(null);
   const mounted = useRef(true);
 
-  // Load runs on mount
+  // Load runs on mount. No `.catch(() => [])` anywhere here: an empty array from a failed
+  // read is a measured zero, and this page would then render it as a clean audit history.
   useEffect(() => {
     mounted.current = true;
-    fetchRuns()
+    governHarnessAuditApi
+      .listRuns()
       .then((data) => {
         if (!mounted.current) return;
         if (data.length > 0) {
@@ -362,11 +342,14 @@ export default function HarnessAuditViewer() {
           setState('empty');
         }
       })
-      .catch(() => {
+      .catch((e: unknown) => {
         if (!mounted.current) return;
         // Honest offline state — do NOT present MOCK_RUNS under a Live badge.
         // The backend/store is unreachable or unconfigured, so surface that plainly
         // instead of fabricating runs that would render beneath the LiveDataBadge.
+        setOfflineReason(
+          e instanceof Error && e.message ? e.message : 'The harness audit run-list read did not complete.',
+        );
         setState('offline');
       });
     return () => { mounted.current = false; };
@@ -382,14 +365,19 @@ export default function HarnessAuditViewer() {
 
     // Check if we already have artifacts
     if (runArtifacts[runId]) return;
-    setArtifactErrors((prev) => (prev[runId] ? { ...prev, [runId]: false } : prev));
+    setArtifactErrors((prev) => {
+      if (!(runId in prev)) return prev;
+      const next = { ...prev };
+      delete next[runId];
+      return next;
+    });
 
     try {
-      const data = await fetchRunWithArtifacts(runId);
+      const data = await governHarnessAuditApi.getRun(runId);
       if (mounted.current) {
         setRunArtifacts((prev) => ({ ...prev, [runId]: data.artifact_details }));
       }
-    } catch {
+    } catch (e: unknown) {
       // Honest failure, matching the run-list .catch above, which already states the rule:
       // do NOT present mock records under a Live badge. This branch used to substitute
       // MOCK_ARTIFACTS on any fetch error, so an unreachable artifact store rendered
@@ -397,7 +385,13 @@ export default function HarnessAuditViewer() {
       // downloadable "AVA Harness Audit Bundle", so the fabrication left the browser as
       // audit evidence. Record the failure instead and let the UI say so.
       if (mounted.current) {
-        setArtifactErrors((prev) => ({ ...prev, [runId]: true }));
+        setArtifactErrors((prev) => ({
+          ...prev,
+          [runId]:
+            e instanceof Error && e.message
+              ? e.message
+              : 'The artifact read for this run did not complete.',
+        }));
       }
     }
   }, [expandedRun, runArtifacts]);
@@ -420,34 +414,143 @@ export default function HarnessAuditViewer() {
     URL.revokeObjectURL(url);
   }, []);
 
-  // Summary stats
+  // Summary stats.
+  //
+  // `measured` is the gate, and it is the run-list READ that decides it - not `runs.length`,
+  // which is 0 both for an empty store and for one that could not be reached. With the read
+  // failed these tiles say so instead of reporting zeros.
+  //
+  // `passRate` deliberately has no fallback. It used to be `: 100`, so zero gates recorded
+  // produced "100%" in success green - a perfect audit score derived from no evidence at all,
+  // and it rendered identically whether the store was empty or unreachable. A rate needs a
+  // denominator; with none, there is no rate.
+  // `empty` REMOVED FROM `measured` 2026-12-01, same correction as the badge below and for
+  // the same measured reason: `GET /runs` is a bare list, and the route reads a Settings
+  // attribute that does not exist, so a 200 with `[]` is returned WITHOUT ANY AWS CALL. An
+  // empty list is therefore not a measured zero - it is an undetermined one.
+  //
+  // This matters more here than in the badge. `measured` gates three stat tiles, so leaving
+  // `empty` in it rendered 0 runs / 0 artifacts / 0 gates as MEASUREMENTS of an audit
+  // history nobody had read. The comment above already states the principle exactly - "a
+  // rate needs a denominator; with none, there is no rate" - and the same argument applies
+  // one level up: a count needs a read, and with none there is no count.
+  const measured = state === 'ready';
   const totalRuns = runs.length;
   const totalArtifacts = runs.reduce((acc, r) => acc + r.summary.total_artifacts, 0);
   const totalPassed = runs.reduce((acc, r) => acc + r.summary.gates_passed, 0);
   const totalFailed = runs.reduce((acc, r) => acc + r.summary.gates_failed, 0);
-  const passRate = totalPassed + totalFailed > 0
-    ? Math.round((totalPassed / (totalPassed + totalFailed)) * 100)
-    : 100;
+  const gateTotal = totalPassed + totalFailed;
+  const passRate = gateTotal > 0 ? Math.round((totalPassed / gateTotal) * 100) : null;
+
+  const unreadWhy =
+    state === 'loading'
+      ? 'The harness audit run list has not been read yet.'
+      : 'The harness audit run list could not be read, so nothing here was measured. Unknown is not zero.';
+
+  const runsStat: ReactNode = measured ? totalRuns : <Unmeasured why={unreadWhy} />;
+  const artifactsStat: ReactNode = measured ? totalArtifacts : <Unmeasured why={unreadWhy} />;
+  const failedStat: ReactNode = measured ? totalFailed : <Unmeasured why={unreadWhy} />;
+  const passRateStat: ReactNode =
+    !measured ? (
+      <Unmeasured why={unreadWhy} />
+    ) : passRate === null ? (
+      <Unmeasured why="No governance gate has been recorded on any run, so there is no denominator for a pass rate. This is not 100%." />
+    ) : (
+      `${passRate}%`
+    );
 
   return (
     <GovernPageLayout
       title="Harness Audit"
       description="Timeline of harness runs, artifacts, and governance gate results. Implements the Visa VVAH pattern for verifiable audit history."
       badge={
+        /* Three arms, not two. `empty` and `offline` used to share one MockDataBadge, so a
+           store that ANSWERED and holds no runs badged identically to one nobody could
+           read - the same conflation the tiles above were carrying. A measured zero is a
+           measurement, and PendingDataBadge is the house pattern for a named integration
+           that is not answering.
+
+           CORRECTED 2026-12-01: THE `empty` ARM WAS ASSERTING A PROVENANCE IT CANNOT HAVE.
+           It carried a LiveDataBadge reading "the harness audit store answered and holds
+           zero runs. A measured zero, not a failed lookup." Measured in the backend the
+           same day: `GET /runs` returns `List[HarnessRunManifest]` - a BARE LIST with no
+           live/source/note triple - and the route reads
+           `getattr(settings, "HARNESS_AUDIT_BUCKET", "")` for an attribute that DOES NOT
+           EXIST on the Settings model (0 occurrences in `core/config.py`). So the bucket
+           name is `""`, `_list_s3_keys` returns `[]` at its first guard WITHOUT MAKING ANY
+           AWS CALL, and the route answers 200 with `[]`.
+
+           Nothing answered. The reasoning in this arm was sound and its premise was false:
+           with a bare-list response this component genuinely CANNOT distinguish a
+           configured-and-empty store from an unconfigured one, so it must not claim either.
+           This is the same class of defect as the random number once labelled a SHA-256
+           hash on the incidents surface - a surface asserting a provenance it does not
+           have - and it deserves the same seriousness.
+
+           THE FIX IS TO STOP CLAIMING, not to guess the other way. Reporting "not
+           configured" would be the mirror-image invention: the empty list is equally
+           consistent with a correctly-wired store holding nothing. PendingDataBadge is the
+           honest badge for a named integration whose state is undetermined.
+
+           THE PROPER FIX IS IN THE BACKEND and is NOT done here: a `store-status` sibling
+           route carrying the triple, which is already the house pattern elsewhere
+           (`/govern/guardrails/store-status` reports `reachable: false`). It was left for a
+           separate change because adding a route moves the route-handler census, and two
+           other sessions were mid-flight on that same census today. */
         state === 'ready' && runs.length > 0 ? (
-          <LiveDataBadge source="Harness Audit API" detail={`${runs.length} runs`} />
+          <LiveDataBadge source="Harness Audit API" detail={`${runs.length} runs read from the harness audit store.`} />
+        ) : state === 'empty' ? (
+          <PendingDataBadge api="Harness Audit API (GET /api/v1/govern/harness-audit/runs) - returned zero runs, and this response shape cannot tell a configured-and-empty store from an unconfigured one" />
+        ) : state === 'offline' ? (
+          <PendingDataBadge api="Harness Audit API (GET /api/v1/govern/harness-audit/runs)" />
         ) : (
           <MockDataBadge integration="Harness Audit API (S3/filesystem backend)" />
         )
       }
     >
       <div className="space-y-6">
-        {/* Summary Stats */}
+        {/* Summary Stats. Every tile is gated on `measured`; none of them colours while the
+            read is unresolved or failed, because a colour is a judgement and there is
+            nothing to judge. */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-          <StatCard label="Harness Runs" value={totalRuns} />
-          <StatCard label="Artifacts" value={totalArtifacts} />
-          <StatCard label="Gate Pass Rate" value={`${passRate}%`} variant={passRate >= 90 ? 'success' : passRate >= 70 ? 'warning' : 'danger'} />
-          <StatCard label="Gates Failed" value={totalFailed} variant={totalFailed > 0 ? 'danger' : 'muted'} />
+          <StatCard
+            label="Harness Runs"
+            value={runsStat}
+            variant={measured ? undefined : 'muted'}
+            sub={measured ? undefined : 'run list unread'}
+          />
+          <StatCard
+            label="Artifacts"
+            value={artifactsStat}
+            variant={measured ? undefined : 'muted'}
+            sub={measured ? undefined : 'run list unread'}
+          />
+          <StatCard
+            label="Gate Pass Rate"
+            value={passRateStat}
+            variant={
+              measured && passRate !== null
+                ? passRate >= 90
+                  ? 'success'
+                  : passRate >= 70
+                    ? 'warning'
+                    : 'danger'
+                : 'muted'
+            }
+            sub={
+              measured
+                ? passRate === null
+                  ? 'no gates recorded'
+                  : `${totalPassed} of ${gateTotal} gates passed`
+                : 'run list unread'
+            }
+          />
+          <StatCard
+            label="Gates Failed"
+            value={failedStat}
+            variant={measured && totalFailed > 0 ? 'danger' : 'muted'}
+            sub={measured ? undefined : 'run list unread'}
+          />
         </div>
 
         {/* Loading state */}
@@ -468,10 +571,27 @@ export default function HarnessAuditViewer() {
           </div>
         )}
 
-        {/* Offline state */}
+        {/* Offline state. Distinct from `empty` on purpose: "the store answered and holds no
+            runs" and "nobody could read the store" are opposite findings for an auditor, and
+            only the first one is evidence of anything. */}
         {state === 'offline' && (
-          <div className="text-[12px] text-amber-700 bg-amber-50/70 rounded-xl border border-amber-200 px-5 py-4">
-            Backend unreachable or the harness audit store isn't configured. This surface requires the harness audit service to be running.
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-amber-200 shadow-sm px-5 py-4">
+            <div className="flex items-start gap-3">
+              <Icon name="exclamation-triangle" className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-amber-900">
+                  Could not read the harness audit run list. That is unknown, not zero runs.
+                </div>
+                <p className="text-[11px] text-amber-800 mt-1 leading-relaxed">
+                  The backend is unreachable or the harness audit store is not configured. Nothing
+                  on this page was measured, so the tiles above show em-dashes rather than zeros -
+                  harness runs may well have happened and be recorded.
+                </p>
+                {offlineReason && (
+                  <p className="text-[11px] text-amber-900 mt-1.5 font-mono break-all">{offlineReason}</p>
+                )}
+              </div>
+            </div>
           </div>
         )}
 
@@ -486,7 +606,7 @@ export default function HarnessAuditViewer() {
                 onToggle={() => handleToggleRun(run.run_id)}
                 onExport={() => handleExport(run, runArtifacts[run.run_id] || [])}
                 artifacts={runArtifacts[run.run_id] || []}
-                artifactsUnavailable={!!artifactErrors[run.run_id]}
+                artifactsUnavailable={artifactErrors[run.run_id] ?? null}
                 onSelectArtifact={setSelectedArtifact}
               />
             ))}

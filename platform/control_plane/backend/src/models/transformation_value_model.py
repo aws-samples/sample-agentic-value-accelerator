@@ -385,8 +385,16 @@ ENTITY_REGISTRY: Dict[str, EntitySpec] = {
                 junction_local="solution_id", junction_remote="use_case_id"),
         ],
     ),
+    # `catuc`, NOT `uc`. The registered-use-case generator in `models/prioritization.py`
+    # emits `uc-<10hex>` and `core/use_case_scope.py`'s UC_ID_RE (`^uc-[0-9a-f]{10}$`) is
+    # the platform-wide scope anchor derived from it. A catalog id built with the `uc`
+    # prefix is the same shape from the same generator, so it PASSES that regex while
+    # naming a design-time catalog template that no `USECASE#<id>` DynamoDB item exists
+    # for - 68 such ids ship in seed.json alone. The longer prefix keeps the two id
+    # namespaces genuinely disjoint; see tests/test_catalog_use_case_id_namespace.py,
+    # which fails if they ever re-merge.
     "use-cases": _spec(
-        "use-cases", "Use Case", orm.CatalogUseCase, CatalogUseCaseBase, "uc",
+        "use-cases", "Use Case", orm.CatalogUseCase, CatalogUseCaseBase, "catuc",
         ["name", "description", "output_summary"],
         ["use_case_type", "complexity", "criticality", "risk_tier", "lifecycle_stage", "status"],
         [

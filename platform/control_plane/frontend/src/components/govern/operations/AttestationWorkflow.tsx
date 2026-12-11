@@ -7,18 +7,20 @@
  * - Bulk attestation for multiple controls
  * - Delegation with audit trail
  * - Auto-escalation rules (overdue > 7 days)
- * - Digital signature simulation (hash + timestamp)
+ * - Opaque demo record reference per step (not a signature; see generateDemoRecordRef)
  * - Comments/notes at each approval step
  * - Evidence snapshot lock at attestation time
  * - Re-certification scheduling (quarterly/annual)
  * - Attestation history timeline
  */
 
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import { Icon } from '../icons';
 import StatCard from '../StatCard';
-import { MockDataBadge } from '../DataSourceIndicator';
-import CoreBadge from '../CoreBadge';
+import { MockDataBadge, LiveDataBadge } from '../DataSourceIndicator';
+import { complianceApi, type ControlAttestation } from '../../../api/client';
+import { COMPLIANCE_CENTER_FRAMEWORKS } from '../mockData';
+import { seededRandom } from '../seededRandom';
 import Drawer from '../Drawer';
 
 // ============================================================================
@@ -59,7 +61,8 @@ interface ApprovalStep {
   submittedAt?: string;
   completedAt?: string;
   comments?: string;
-  digitalSignature?: string;
+  /** Opaque demo record reference. NOT a signature or digest; see generateDemoRecordRef. */
+  recordRef?: string;
   evidenceSnapshotId?: string;
 }
 
@@ -121,14 +124,20 @@ const MOCK_APPROVERS: Approver[] = [
   { id: 'user-008', name: 'James Wilson', email: 'james.wilson@company.com', role: 'risk-manager', department: 'Risk Management' },
 ];
 
-function generateDigitalSignature(data: string): string {
-  // Placeholder signature for demo data only. This is a simple bit-shift
-  // hash, NOT a real cryptographic signature or SHA-256 digest.
-  const hash = Array.from(data)
-    .reduce((acc, char) => ((acc << 5) - acc + char.charCodeAt(0)) | 0, 0)
-    .toString(16)
-    .padStart(8, '0');
-  return `DEMO-SIG:${hash}-${Date.now().toString(36)}`.toUpperCase();
+// DO NOT RE-LABEL THIS AS A SIGNATURE OR A HASH. It is not a digest of anything
+// and no key signed it: `seed` only makes each demo row's label stable and
+// distinguishable, so it cannot detect a change to the step and proves nothing
+// about who approved it. It used to be called `generateDigitalSignature` and
+// rendered with a fingerprint icon and a "signature" tooltip, which is the same
+// defect removed from AuditIncidents.tsx, explainData.ts and ReportsCenter.tsx
+// (a made-up value shown where a reader expects cryptographic proof). It was
+// also built from Date.now(), so it changed on every page load. A real
+// attestation signature would need a server-side signature taken over the
+// stored step at approval time; AVA has no such capability yet.
+function generateDemoRecordRef(seed: string): string {
+  const r = seededRandom(`attestation-step-${seed}`);
+  const suffix = Array.from({ length: 10 }, () => '0123456789abcdef'[Math.floor(r() * 16)]).join('');
+  return `demo-ref-${suffix}`;
 }
 
 const MOCK_ATTESTATIONS: AttestationRecord[] = [
@@ -141,10 +150,10 @@ const MOCK_ATTESTATIONS: AttestationRecord[] = [
     currentStep: 4,
     totalSteps: 4,
     approvalChain: [
-      { id: 'step-001-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-07-01T10:00:00Z', completedAt: '2026-07-01T14:30:00Z', comments: 'Control operating as designed. All log fields captured.', digitalSignature: generateDigitalSignature('att-001-step-1'), evidenceSnapshotId: 'snap-001' },
-      { id: 'step-001-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-07-01T14:30:00Z', completedAt: '2026-07-02T09:15:00Z', comments: 'Evidence reviewed. Sampling confirms 100% capture rate.', digitalSignature: generateDigitalSignature('att-001-step-2'), evidenceSnapshotId: 'snap-001' },
-      { id: 'step-001-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-07-02T09:15:00Z', completedAt: '2026-07-02T16:00:00Z', comments: 'Risk assessment complete. Residual risk acceptable.', digitalSignature: generateDigitalSignature('att-001-step-3'), evidenceSnapshotId: 'snap-001' },
-      { id: 'step-001-4', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'approved', submittedAt: '2026-07-02T16:00:00Z', completedAt: '2026-07-03T11:00:00Z', comments: 'Final sign-off granted.', digitalSignature: generateDigitalSignature('att-001-step-4'), evidenceSnapshotId: 'snap-001' },
+      { id: 'step-001-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-07-01T10:00:00Z', completedAt: '2026-07-01T14:30:00Z', comments: 'Control operating as designed. All log fields captured.', recordRef: generateDemoRecordRef('att-001-step-1'), evidenceSnapshotId: 'snap-001' },
+      { id: 'step-001-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-07-01T14:30:00Z', completedAt: '2026-07-02T09:15:00Z', comments: 'Evidence reviewed. Sampling confirms 100% capture rate.', recordRef: generateDemoRecordRef('att-001-step-2'), evidenceSnapshotId: 'snap-001' },
+      { id: 'step-001-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-07-02T09:15:00Z', completedAt: '2026-07-02T16:00:00Z', comments: 'Risk assessment complete. Residual risk acceptable.', recordRef: generateDemoRecordRef('att-001-step-3'), evidenceSnapshotId: 'snap-001' },
+      { id: 'step-001-4', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'approved', submittedAt: '2026-07-02T16:00:00Z', completedAt: '2026-07-03T11:00:00Z', comments: 'Final sign-off granted.', recordRef: generateDemoRecordRef('att-001-step-4'), evidenceSnapshotId: 'snap-001' },
     ],
     createdAt: '2026-07-01T09:00:00Z',
     updatedAt: '2026-07-03T11:00:00Z',
@@ -164,7 +173,7 @@ const MOCK_ATTESTATIONS: AttestationRecord[] = [
     currentStep: 2,
     totalSteps: 5,
     approvalChain: [
-      { id: 'step-002-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-08-01T10:00:00Z', completedAt: '2026-08-01T15:00:00Z', comments: 'All IAM policies reviewed and compliant.', digitalSignature: generateDigitalSignature('att-002-step-1'), evidenceSnapshotId: 'snap-002' },
+      { id: 'step-002-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-08-01T10:00:00Z', completedAt: '2026-08-01T15:00:00Z', comments: 'All IAM policies reviewed and compliant.', recordRef: generateDemoRecordRef('att-002-step-1'), evidenceSnapshotId: 'snap-002' },
       { id: 'step-002-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'pending-review', submittedAt: '2026-08-01T15:00:00Z' },
       { id: 'step-002-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'draft' },
       { id: 'step-002-4', attestationType: 'audit-committee', approver: MOCK_APPROVERS[3], status: 'draft' },
@@ -188,8 +197,8 @@ const MOCK_ATTESTATIONS: AttestationRecord[] = [
     currentStep: 2,
     totalSteps: 4,
     approvalChain: [
-      { id: 'step-003-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[5], status: 'approved', submittedAt: '2026-07-20T10:00:00Z', completedAt: '2026-07-20T14:00:00Z', comments: 'PII detection operating with 99.8% accuracy.', digitalSignature: generateDigitalSignature('att-003-step-1'), evidenceSnapshotId: 'snap-003' },
-      { id: 'step-003-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[6], status: 'rejected', submittedAt: '2026-07-20T14:00:00Z', completedAt: '2026-07-21T10:00:00Z', comments: 'REJECTED: Test coverage insufficient for new PII patterns (addresses, phone numbers). Need additional test cases before approval.', digitalSignature: generateDigitalSignature('att-003-step-2-reject'), evidenceSnapshotId: 'snap-003' },
+      { id: 'step-003-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[5], status: 'approved', submittedAt: '2026-07-20T10:00:00Z', completedAt: '2026-07-20T14:00:00Z', comments: 'PII detection operating with 99.8% accuracy.', recordRef: generateDemoRecordRef('att-003-step-1'), evidenceSnapshotId: 'snap-003' },
+      { id: 'step-003-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[6], status: 'rejected', submittedAt: '2026-07-20T14:00:00Z', completedAt: '2026-07-21T10:00:00Z', comments: 'REJECTED: Test coverage insufficient for new PII patterns (addresses, phone numbers). Need additional test cases before approval.', recordRef: generateDemoRecordRef('att-003-step-2-reject'), evidenceSnapshotId: 'snap-003' },
       { id: 'step-003-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'draft' },
       { id: 'step-003-4', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'draft' },
     ],
@@ -236,7 +245,7 @@ const MOCK_ATTESTATIONS: AttestationRecord[] = [
     currentStep: 2,
     totalSteps: 3,
     approvalChain: [
-      { id: 'step-005-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-07-25T10:00:00Z', completedAt: '2026-07-25T14:00:00Z', comments: 'Drift detection thresholds calibrated.', digitalSignature: generateDigitalSignature('att-005-step-1'), evidenceSnapshotId: 'snap-005' },
+      { id: 'step-005-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-07-25T10:00:00Z', completedAt: '2026-07-25T14:00:00Z', comments: 'Drift detection thresholds calibrated.', recordRef: generateDemoRecordRef('att-005-step-1'), evidenceSnapshotId: 'snap-005' },
       { id: 'step-005-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[6], status: 'escalated', submittedAt: '2026-07-25T14:00:00Z' },
       { id: 'step-005-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'draft' },
     ],
@@ -260,10 +269,10 @@ const MOCK_ATTESTATIONS: AttestationRecord[] = [
     currentStep: 4,
     totalSteps: 4,
     approvalChain: [
-      { id: 'step-006-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-04-01T10:00:00Z', completedAt: '2026-04-01T15:00:00Z', comments: 'Injection defense operational.', digitalSignature: generateDigitalSignature('att-006-step-1'), evidenceSnapshotId: 'snap-006' },
-      { id: 'step-006-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-04-01T15:00:00Z', completedAt: '2026-04-02T10:00:00Z', comments: 'Test suite passing.', digitalSignature: generateDigitalSignature('att-006-step-2'), evidenceSnapshotId: 'snap-006' },
-      { id: 'step-006-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-04-02T10:00:00Z', completedAt: '2026-04-02T16:00:00Z', comments: 'Risk accepted.', digitalSignature: generateDigitalSignature('att-006-step-3'), evidenceSnapshotId: 'snap-006' },
-      { id: 'step-006-4', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'approved', submittedAt: '2026-04-02T16:00:00Z', completedAt: '2026-04-03T11:00:00Z', comments: 'Approved.', digitalSignature: generateDigitalSignature('att-006-step-4'), evidenceSnapshotId: 'snap-006' },
+      { id: 'step-006-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-04-01T10:00:00Z', completedAt: '2026-04-01T15:00:00Z', comments: 'Injection defense operational.', recordRef: generateDemoRecordRef('att-006-step-1'), evidenceSnapshotId: 'snap-006' },
+      { id: 'step-006-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-04-01T15:00:00Z', completedAt: '2026-04-02T10:00:00Z', comments: 'Test suite passing.', recordRef: generateDemoRecordRef('att-006-step-2'), evidenceSnapshotId: 'snap-006' },
+      { id: 'step-006-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-04-02T10:00:00Z', completedAt: '2026-04-02T16:00:00Z', comments: 'Risk accepted.', recordRef: generateDemoRecordRef('att-006-step-3'), evidenceSnapshotId: 'snap-006' },
+      { id: 'step-006-4', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'approved', submittedAt: '2026-04-02T16:00:00Z', completedAt: '2026-04-03T11:00:00Z', comments: 'Approved.', recordRef: generateDemoRecordRef('att-006-step-4'), evidenceSnapshotId: 'snap-006' },
     ],
     createdAt: '2026-04-01T09:00:00Z',
     updatedAt: '2026-04-03T11:00:00Z',
@@ -303,9 +312,9 @@ const MOCK_ATTESTATIONS: AttestationRecord[] = [
     currentStep: 3,
     totalSteps: 4,
     approvalChain: [
-      { id: 'step-008-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-08-05T10:00:00Z', completedAt: '2026-08-05T14:00:00Z', comments: 'VPC configuration verified.', digitalSignature: generateDigitalSignature('att-008-step-1'), evidenceSnapshotId: 'snap-008' },
-      { id: 'step-008-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-08-05T14:00:00Z', completedAt: '2026-08-06T09:00:00Z', comments: 'Network scan results reviewed.', digitalSignature: generateDigitalSignature('att-008-step-2'), evidenceSnapshotId: 'snap-008' },
-      { id: 'step-008-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-08-06T09:00:00Z', completedAt: '2026-08-06T15:00:00Z', comments: 'Network isolation adequate.', digitalSignature: generateDigitalSignature('att-008-step-3'), evidenceSnapshotId: 'snap-008' },
+      { id: 'step-008-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-08-05T10:00:00Z', completedAt: '2026-08-05T14:00:00Z', comments: 'VPC configuration verified.', recordRef: generateDemoRecordRef('att-008-step-1'), evidenceSnapshotId: 'snap-008' },
+      { id: 'step-008-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-08-05T14:00:00Z', completedAt: '2026-08-06T09:00:00Z', comments: 'Network scan results reviewed.', recordRef: generateDemoRecordRef('att-008-step-2'), evidenceSnapshotId: 'snap-008' },
+      { id: 'step-008-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-08-06T09:00:00Z', completedAt: '2026-08-06T15:00:00Z', comments: 'Network isolation adequate.', recordRef: generateDemoRecordRef('att-008-step-3'), evidenceSnapshotId: 'snap-008' },
       { id: 'step-008-4', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'pending-review', submittedAt: '2026-08-06T15:00:00Z' },
     ],
     createdAt: '2026-08-05T09:00:00Z',
@@ -326,11 +335,11 @@ const MOCK_ATTESTATIONS: AttestationRecord[] = [
     currentStep: 5,
     totalSteps: 5,
     approvalChain: [
-      { id: 'step-009-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-05-01T10:00:00Z', completedAt: '2026-05-01T14:00:00Z', comments: 'Q2 review complete.', digitalSignature: generateDigitalSignature('att-009-step-1'), evidenceSnapshotId: 'snap-009' },
-      { id: 'step-009-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-05-01T14:00:00Z', completedAt: '2026-05-02T09:00:00Z', comments: 'Audit passed.', digitalSignature: generateDigitalSignature('att-009-step-2'), evidenceSnapshotId: 'snap-009' },
-      { id: 'step-009-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-05-02T09:00:00Z', completedAt: '2026-05-02T14:00:00Z', comments: 'Risk acceptable.', digitalSignature: generateDigitalSignature('att-009-step-3'), evidenceSnapshotId: 'snap-009' },
-      { id: 'step-009-4', attestationType: 'audit-committee', approver: MOCK_APPROVERS[3], status: 'approved', submittedAt: '2026-05-02T14:00:00Z', completedAt: '2026-05-03T10:00:00Z', comments: 'Board review complete.', digitalSignature: generateDigitalSignature('att-009-step-4'), evidenceSnapshotId: 'snap-009' },
-      { id: 'step-009-5', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'approved', submittedAt: '2026-05-03T10:00:00Z', completedAt: '2026-05-03T15:00:00Z', comments: 'Final approval granted.', digitalSignature: generateDigitalSignature('att-009-step-5'), evidenceSnapshotId: 'snap-009' },
+      { id: 'step-009-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-05-01T10:00:00Z', completedAt: '2026-05-01T14:00:00Z', comments: 'Q2 review complete.', recordRef: generateDemoRecordRef('att-009-step-1'), evidenceSnapshotId: 'snap-009' },
+      { id: 'step-009-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-05-01T14:00:00Z', completedAt: '2026-05-02T09:00:00Z', comments: 'Audit passed.', recordRef: generateDemoRecordRef('att-009-step-2'), evidenceSnapshotId: 'snap-009' },
+      { id: 'step-009-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-05-02T09:00:00Z', completedAt: '2026-05-02T14:00:00Z', comments: 'Risk acceptable.', recordRef: generateDemoRecordRef('att-009-step-3'), evidenceSnapshotId: 'snap-009' },
+      { id: 'step-009-4', attestationType: 'audit-committee', approver: MOCK_APPROVERS[3], status: 'approved', submittedAt: '2026-05-02T14:00:00Z', completedAt: '2026-05-03T10:00:00Z', comments: 'Board review complete.', recordRef: generateDemoRecordRef('att-009-step-4'), evidenceSnapshotId: 'snap-009' },
+      { id: 'step-009-5', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'approved', submittedAt: '2026-05-03T10:00:00Z', completedAt: '2026-05-03T15:00:00Z', comments: 'Final approval granted.', recordRef: generateDemoRecordRef('att-009-step-5'), evidenceSnapshotId: 'snap-009' },
     ],
     createdAt: '2026-05-01T09:00:00Z',
     updatedAt: '2026-05-03T15:00:00Z',
@@ -373,10 +382,10 @@ const MOCK_ATTESTATIONS: AttestationRecord[] = [
     currentStep: 4,
     totalSteps: 4,
     approvalChain: [
-      { id: 'step-011-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[7], status: 'approved', submittedAt: '2026-06-01T10:00:00Z', completedAt: '2026-06-01T15:00:00Z', comments: 'Workflow thresholds verified.', digitalSignature: generateDigitalSignature('att-011-step-1'), evidenceSnapshotId: 'snap-011' },
-      { id: 'step-011-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-06-01T15:00:00Z', completedAt: '2026-06-02T10:00:00Z', comments: 'Sample review passed.', digitalSignature: generateDigitalSignature('att-011-step-2'), evidenceSnapshotId: 'snap-011' },
-      { id: 'step-011-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-06-02T10:00:00Z', completedAt: '2026-06-02T15:00:00Z', comments: 'Risk controls adequate.', digitalSignature: generateDigitalSignature('att-011-step-3'), evidenceSnapshotId: 'snap-011' },
-      { id: 'step-011-4', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'approved', submittedAt: '2026-06-02T15:00:00Z', completedAt: '2026-06-03T10:00:00Z', comments: 'Approved.', digitalSignature: generateDigitalSignature('att-011-step-4'), evidenceSnapshotId: 'snap-011' },
+      { id: 'step-011-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[7], status: 'approved', submittedAt: '2026-06-01T10:00:00Z', completedAt: '2026-06-01T15:00:00Z', comments: 'Workflow thresholds verified.', recordRef: generateDemoRecordRef('att-011-step-1'), evidenceSnapshotId: 'snap-011' },
+      { id: 'step-011-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[1], status: 'approved', submittedAt: '2026-06-01T15:00:00Z', completedAt: '2026-06-02T10:00:00Z', comments: 'Sample review passed.', recordRef: generateDemoRecordRef('att-011-step-2'), evidenceSnapshotId: 'snap-011' },
+      { id: 'step-011-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-06-02T10:00:00Z', completedAt: '2026-06-02T15:00:00Z', comments: 'Risk controls adequate.', recordRef: generateDemoRecordRef('att-011-step-3'), evidenceSnapshotId: 'snap-011' },
+      { id: 'step-011-4', attestationType: 'ciso', approver: MOCK_APPROVERS[4], status: 'approved', submittedAt: '2026-06-02T15:00:00Z', completedAt: '2026-06-03T10:00:00Z', comments: 'Approved.', recordRef: generateDemoRecordRef('att-011-step-4'), evidenceSnapshotId: 'snap-011' },
     ],
     createdAt: '2026-06-01T09:00:00Z',
     updatedAt: '2026-06-03T10:00:00Z',
@@ -396,9 +405,9 @@ const MOCK_ATTESTATIONS: AttestationRecord[] = [
     currentStep: 3,
     totalSteps: 3,
     approvalChain: [
-      { id: 'step-012-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-04-25T10:00:00Z', completedAt: '2026-04-25T14:00:00Z', comments: 'Drift monitoring operational.', digitalSignature: generateDigitalSignature('att-012-step-1'), evidenceSnapshotId: 'snap-012' },
-      { id: 'step-012-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[6], status: 'approved', submittedAt: '2026-04-25T14:00:00Z', completedAt: '2026-04-26T10:00:00Z', comments: 'Thresholds reviewed.', digitalSignature: generateDigitalSignature('att-012-step-2'), evidenceSnapshotId: 'snap-012' },
-      { id: 'step-012-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-04-26T10:00:00Z', completedAt: '2026-04-26T16:00:00Z', comments: 'Approved.', digitalSignature: generateDigitalSignature('att-012-step-3'), evidenceSnapshotId: 'snap-012' },
+      { id: 'step-012-1', attestationType: 'control-owner', approver: MOCK_APPROVERS[0], status: 'approved', submittedAt: '2026-04-25T10:00:00Z', completedAt: '2026-04-25T14:00:00Z', comments: 'Drift monitoring operational.', recordRef: generateDemoRecordRef('att-012-step-1'), evidenceSnapshotId: 'snap-012' },
+      { id: 'step-012-2', attestationType: 'reviewer', approver: MOCK_APPROVERS[6], status: 'approved', submittedAt: '2026-04-25T14:00:00Z', completedAt: '2026-04-26T10:00:00Z', comments: 'Thresholds reviewed.', recordRef: generateDemoRecordRef('att-012-step-2'), evidenceSnapshotId: 'snap-012' },
+      { id: 'step-012-3', attestationType: 'risk-manager', approver: MOCK_APPROVERS[2], status: 'approved', submittedAt: '2026-04-26T10:00:00Z', completedAt: '2026-04-26T16:00:00Z', comments: 'Approved.', recordRef: generateDemoRecordRef('att-012-step-3'), evidenceSnapshotId: 'snap-012' },
     ],
     createdAt: '2026-04-25T09:00:00Z',
     updatedAt: '2026-04-26T16:00:00Z',
@@ -581,10 +590,10 @@ function WorkflowDiagram({ attestation }: { attestation: AttestationRecord }) {
                     {step.completedAt && (
                       <span>Completed: {formatDateTime(step.completedAt)}</span>
                     )}
-                    {step.digitalSignature && (
-                      <span className="font-mono text-slate-400" title="Placeholder signature (demo data, not a verified cryptographic signature)">
-                        <Icon name="finger-print" className="w-3 h-3 inline mr-1" />
-                        {step.digitalSignature.slice(0, 20)}...
+                    {step.recordRef && (
+                      <span className="font-mono text-slate-400" title="Demo record reference. Not a signature or digest: nothing signed or hashed this approval, so it cannot verify who approved it or detect changes.">
+                        <Icon name="document-text" className="w-3 h-3 inline mr-1" />
+                        Ref: {step.recordRef}
                       </span>
                     )}
                   </div>
@@ -920,6 +929,194 @@ function AttestationStats({ attestations }: { attestations: AttestationRecord[] 
 }
 
 // ============================================================================
+// Stored attestations (LIVE) - the only non-seeded part of this page
+// ============================================================================
+//
+// Reads GET /api/v1/govern/compliance/frameworks/{id}/attestations, the same endpoint
+// useComplianceAttestations uses for the Compliance Center. The response is a BARE ARRAY
+// with no live/source/note triple, so liveness cannot be read off the payload: a resolved
+// request is live, a rejected one is "unavailable". Those are different states and are
+// rendered differently - a failed read must never look like "nothing has been attested".
+// An empty array from a reachable store IS a measured answer for that framework.
+//
+// Everything below this section (stats, filters, cards, approval chains, delegation,
+// timeline) is still the seeded MOCK_ATTESTATIONS machinery and keeps its Demo badge.
+// These rows are never fed into it.
+
+type StoredLoad =
+  | { state: 'loading' }
+  | { state: 'unavailable'; message: string }
+  | { state: 'ok'; rows: ControlAttestation[] };
+
+const STORED_STATUS_STYLE: Record<string, string> = {
+  pass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  'in-progress': 'bg-amber-50 text-amber-700 border-amber-200',
+  fail: 'bg-red-50 text-red-700 border-red-200',
+  'not-started': 'bg-slate-50 text-slate-600 border-slate-200',
+};
+
+function StoredAttestations() {
+  const [frameworkId, setFrameworkId] = useState<string>(COMPLIANCE_CENTER_FRAMEWORKS[0]?.id ?? '');
+  const [load, setLoad] = useState<StoredLoad>({ state: 'loading' });
+  const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    if (!frameworkId) return;
+    let cancelled = false;
+    setLoad({ state: 'loading' });
+    complianceApi
+      .listAttestations(frameworkId)
+      .then((rows) => {
+        if (cancelled) return;
+        // Guard the shape: a non-array 200 is not a measured empty list.
+        if (!Array.isArray(rows)) {
+          setLoad({ state: 'unavailable', message: 'Unexpected response shape from the attestations endpoint' });
+          return;
+        }
+        setLoad({ state: 'ok', rows });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setLoad({ state: 'unavailable', message: err instanceof Error ? err.message : 'Request failed' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [frameworkId, reloadKey]);
+
+  const framework = COMPLIANCE_CENTER_FRAMEWORKS.find((f) => f.id === frameworkId);
+
+  // Same join key as useComplianceAttestations: framework id + the catalog control's own `id`.
+  const labelById = useMemo(() => {
+    const m = new Map<string, string>();
+    framework?.categories.forEach((cat) => cat.controls.forEach((c) => m.set(c.id, c.label)));
+    return m;
+  }, [framework]);
+
+  const rows = load.state === 'ok' ? load.rows : [];
+  const unresolvedCount = rows.filter((r) => !labelById.has(r.control_id)).length;
+
+  return (
+    <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <div className="flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-slate-900">Stored control attestations</h3>
+          {load.state === 'ok' ? (
+            <LiveDataBadge source="compliance attestations API" detail="Attestations stored by the backend for this framework" live={load.state === 'ok'} />
+          ) : (
+            <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-50 text-slate-500 border border-slate-200">
+              {load.state === 'loading' ? 'Loading' : 'Unavailable'}
+            </span>
+          )}
+        </div>
+        <select
+          value={frameworkId}
+          onChange={(e) => setFrameworkId(e.target.value)}
+          aria-label="Framework"
+          className="px-3 py-1.5 text-sm border border-slate-200 rounded-lg"
+        >
+          {COMPLIANCE_CENTER_FRAMEWORKS.map((f) => (
+            <option key={f.id} value={f.id}>{f.shortName}</option>
+          ))}
+        </select>
+      </div>
+      <p className="text-xs text-slate-500 mb-3">
+        Per-control attestations recorded in the compliance store. These are not the multi-step approval
+        workflows shown below, which are demonstration data.
+      </p>
+
+      {load.state === 'loading' && <div className="text-sm text-slate-500 py-4">Loading attestations...</div>}
+
+      {load.state === 'unavailable' && (
+        <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+          <Icon name="exclamation-triangle" className="w-4 h-4 mt-0.5 shrink-0" />
+          <div className="flex-1">
+            Could not read attestations for {framework?.shortName ?? frameworkId}. This is a failed request, not
+            an empty result: the store may hold attestations that are not shown. ({load.message})
+          </div>
+          <button
+            onClick={() => setReloadKey((k) => k + 1)}
+            className="px-2 py-1 text-xs font-medium text-red-700 bg-white border border-red-200 rounded hover:bg-red-100"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {load.state === 'ok' && rows.length === 0 && (
+        <div className="text-sm text-slate-600 py-4">
+          No attestations are stored for {framework?.shortName ?? frameworkId}. The store was reached and holds
+          none for this framework.
+        </div>
+      )}
+
+      {load.state === 'ok' && rows.length > 0 && (
+        <>
+          <div className="text-xs text-slate-600 mb-2">
+            {rows.length} stored attestation{rows.length !== 1 ? 's' : ''}
+            {unresolvedCount > 0 && (
+              <span className="text-amber-700">
+                {' '}- {unresolvedCount} with a control id absent from the control catalog
+              </span>
+            )}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs text-slate-500 border-b border-slate-200">
+                  <th className="py-2 pr-3 font-medium">Control</th>
+                  <th className="py-2 pr-3 font-medium">Status</th>
+                  <th className="py-2 pr-3 font-medium">Owner</th>
+                  <th className="py-2 pr-3 font-medium">Last reviewed</th>
+                  <th className="py-2 pr-3 font-medium">Due</th>
+                  <th className="py-2 pr-3 font-medium">Evidence</th>
+                  <th className="py-2 font-medium">Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => {
+                  const label = labelById.get(r.control_id);
+                  return (
+                    <tr key={`${r.framework_id}#${r.control_id}`} className="border-b border-slate-100 align-top">
+                      <td className="py-2 pr-3">
+                        <div className="font-mono text-xs text-slate-900">{r.control_id}</div>
+                        {label ? (
+                          <div className="text-xs text-slate-500">{label}</div>
+                        ) : (
+                          <span
+                            className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200"
+                            title="This stored attestation's control id is not in the control catalog, so it does not appear on any Compliance Center row"
+                          >
+                            Unresolved - not in control catalog
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <span className={`text-xs px-2 py-0.5 rounded-full border ${STORED_STATUS_STYLE[r.status] ?? STORED_STATUS_STYLE['not-started']}`}>
+                          {r.status}
+                        </span>
+                        {r.auto_detected && (
+                          <div className="text-[10px] text-slate-500 mt-0.5">auto-detected</div>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3 text-slate-700">{r.owner || '-'}</td>
+                      <td className="py-2 pr-3 text-slate-700">{r.last_reviewed ? r.last_reviewed.split('T')[0] : '-'}</td>
+                      <td className="py-2 pr-3 text-slate-700">{r.due_date ? r.due_date.split('T')[0] : '-'}</td>
+                      <td className="py-2 pr-3 text-slate-700">{Array.isArray(r.evidence) ? r.evidence.length : 0}</td>
+                      <td className="py-2 text-slate-600 max-w-xs">{r.notes || '-'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
 // Main Component
 // ============================================================================
 
@@ -969,8 +1166,7 @@ export default function AttestationWorkflow() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <CoreBadge pillar="show" compact />
-          <MockDataBadge integration="Connect IAM, GRC, and Audit systems for live attestation data" />
+          <MockDataBadge integration="Multi-step approval workflows below are seeded. Connect IAM, GRC, and Audit systems for a live approval chain" />
         </div>
         <button
           disabled
@@ -981,6 +1177,15 @@ export default function AttestationWorkflow() {
           New Attestation
           <span className="text-[10px] font-normal text-slate-400">(demo)</span>
         </button>
+      </div>
+
+      {/* Live per-control attestations from the compliance store (not part of the seeded workflow) */}
+      <StoredAttestations />
+
+      {/* Seeded approval workflow */}
+      <div className="flex items-center gap-2">
+        <h3 className="text-sm font-semibold text-slate-900">Approval workflows</h3>
+        <MockDataBadge integration="Multi-step approval workflows have no backend; everything in this section is seeded" />
       </div>
 
       {/* Stats */}

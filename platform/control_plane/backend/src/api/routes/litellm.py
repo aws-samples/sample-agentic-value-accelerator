@@ -17,11 +17,11 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, NamedTuple, Optional
 
-import boto3
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from core import aws_clients
 from core import region_config
 from core.config import settings
 from core.rbac import Role, require_role
@@ -213,11 +213,8 @@ class UpdateBudgetRequest(BaseModel):
 # Service Singletons (lazy-initialized)
 # ---------------------------------------------------------------------------
 
-_config_generator = None
 _health_client = None
 _spend_aggregator = None
-_finops_writer = None
-_provisioning_svc: Optional[LiteLLMProvisioningService] = None
 
 
 def _get_provisioning_service() -> LiteLLMProvisioningService:
@@ -226,29 +223,29 @@ def _get_provisioning_service() -> LiteLLMProvisioningService:
     Raises:
         HTTPException: 503 if gateway URL or master key are not configured.
     """
-    global _provisioning_svc
-    if _provisioning_svc is None:
+    def _build() -> LiteLLMProvisioningService:
         if not settings.LITELLM_GATEWAY_URL or not settings.LITELLM_MASTER_KEY:
             raise HTTPException(
                 status_code=503,
                 detail="LiteLLM gateway is not configured. Set LITELLM_GATEWAY_URL and LITELLM_MASTER_KEY.",
             )
-        _provisioning_svc = LiteLLMProvisioningService(
+        return LiteLLMProvisioningService(
             gateway_url=settings.LITELLM_GATEWAY_URL,
             master_key=settings.LITELLM_MASTER_KEY,
             region=settings.AWS_REGION,
         )
-    return _provisioning_svc
+
+    return aws_clients.process_cached("litellm:get_provisioning_service", _build)
 
 
 def _get_config_generator():
     """Lazily create the ConfigGenerator service."""
-    global _config_generator
-    if _config_generator is None:
+    def _build():
         from services.config_generator import ConfigGenerator
 
-        _config_generator = ConfigGenerator()
-    return _config_generator
+        return ConfigGenerator()
+
+    return aws_clients.process_cached("litellm:get_config_generator", _build)
 
 
 def _get_health_client():
@@ -282,23 +279,30 @@ def _get_spend_aggregator():
 
 
 def _get_finops_writer():
-    """Lazily create the FinOpsDataStoreWriter."""
-    global _finops_writer
-    if _finops_writer is None:
+    """Lazily create the FinOpsDataStoreWriter.
+
+    The unconfigured-table check stays OUTSIDE the memo, deliberately. `None` here means
+    "no spend table is configured", which is a permanent fact about the deployment and not
+    a handle - caching it would put a null in the handle table and a later configuration
+    reload could not displace it.
+    """
+    table_name = settings.FINOPS_SPEND_TABLE_NAME
+    if not table_name:
+        return None
+
+    def _build():
         from services.spend_aggregator import FinOpsDataStoreWriter
 
-        table_name = settings.FINOPS_SPEND_TABLE_NAME
-        if not table_name:
-            return None
         # table_region(), not AWS_REGION: the writer must follow the same relocation knob as
         # the reader in govern_cost_service. Setting FINOPS_SPEND_TABLE_REGION while this one
         # stayed on AWS_REGION would write to one region and read from another - exactly the
         # split-brain that region_config.table_region() documents.
-        _finops_writer = FinOpsDataStoreWriter(
+        return FinOpsDataStoreWriter(
             table_name=table_name,
             region=region_config.table_region("FINOPS_SPEND"),
         )
-    return _finops_writer
+
+    return aws_clients.process_cached("litellm:get_finops_writer", _build)
 
 
 # ---------------------------------------------------------------------------
@@ -306,8 +310,12 @@ def _get_finops_writer():
 # ---------------------------------------------------------------------------
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/keys", response_model=List[VirtualKeyResponse])
-async def list_keys(
+def list_keys(
     team: Optional[str] = Query(default=None, description="Filter keys by team"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -345,7 +353,7 @@ async def list_keys(
 
 
 @router.post("/keys", response_model=CreateKeyResponse, status_code=201)
-async def create_key(
+def create_key(
     req: CreateKeyRequest,
     _=Depends(require_role(Role.OPERATOR)),
 ):
@@ -401,7 +409,7 @@ async def create_key(
 
 
 @router.delete("/keys/{key_id}", status_code=204)
-async def revoke_key(
+def revoke_key(
     key_id: str,
     _=Depends(require_role(Role.OPERATOR)),
 ):
@@ -427,7 +435,7 @@ async def revoke_key(
 
 
 @router.patch("/keys/{key_id}/budget", status_code=200)
-async def update_key_budget(
+def update_key_budget(
     key_id: str,
     req: UpdateBudgetRequest,
     _=Depends(require_role(Role.OPERATOR)),
@@ -463,7 +471,7 @@ async def update_key_budget(
 
 
 @router.get("/models", response_model=ModelsResponse)
-async def list_models(_=Depends(require_role(Role.VIEWER))):
+def list_models(_=Depends(require_role(Role.VIEWER))):
     """List all configured gateway models with provider, region, status, and per-model spend.
 
     Returns models from the Config Generator's model catalog, enriched with
@@ -517,7 +525,7 @@ async def list_models(_=Depends(require_role(Role.VIEWER))):
 
 
 @router.get("/spend", response_model=SpendSummaryResponse)
-async def get_spend_summary(
+def get_spend_summary(
     _=Depends(require_role(Role.VIEWER)),
     use_case: Optional[str] = Query(None, description="Filter by use case"),
     team: Optional[str] = Query(None, description="Filter by team"),
@@ -576,7 +584,7 @@ async def get_spend_summary(
 
 
 @router.get("/spend/export")
-async def export_spend_csv(
+def export_spend_csv(
     _=Depends(require_role(Role.VIEWER)),
     use_case: Optional[str] = Query(None, description="Filter by use case"),
     team: Optional[str] = Query(None, description="Filter by team"),
@@ -659,7 +667,7 @@ async def export_spend_csv(
 
 
 @router.get("/health", response_model=GatewayHealthResponse)
-async def get_gateway_health(_=Depends(require_role(Role.VIEWER))):
+def get_gateway_health(_=Depends(require_role(Role.VIEWER))):
     """Get gateway health status proxied from LiteLLM /health endpoint.
 
     Proxies the health check to the LiteLLM gateway and returns status,
@@ -704,7 +712,7 @@ class ConfigRegenerateRequest(BaseModel):
 
 
 @router.post("/config/regenerate", response_model=ConfigRegenerateResponse)
-async def regenerate_config(
+def regenerate_config(
     request: Optional[ConfigRegenerateRequest] = None,
     _=Depends(require_role(Role.OPERATOR)),
 ):
@@ -933,7 +941,7 @@ def _load_model_catalog() -> _CatalogResult:
         )
 
     try:
-        dynamodb = boto3.resource("dynamodb", region_name=region)
+        dynamodb = aws_clients.resource("dynamodb", region)
         table = dynamodb.Table(table_name)
 
         response = table.query(
@@ -1197,7 +1205,7 @@ def _get_spend_by_model() -> _SpendByModelResult:
         )
 
     try:
-        dynamodb = boto3.resource("dynamodb", region_name=region)
+        dynamodb = aws_clients.resource("dynamodb", region)
         table = dynamodb.Table(table_name)
 
         spend_by_model: Dict[str, float] = {}
@@ -1345,7 +1353,7 @@ def _query_spend_records(
         )
 
     try:
-        dynamodb = boto3.resource("dynamodb", region_name=region)
+        dynamodb = aws_clients.resource("dynamodb", region)
         table = dynamodb.Table(table_name)
 
         # Build filter expression
@@ -1514,19 +1522,17 @@ class GuardrailAssignmentListResponse(BaseModel):
 # Guardrail Assignment Service Singleton
 # ---------------------------------------------------------------------------
 
-_guardrail_service = None
-
 
 def _get_guardrail_service():
     """Lazily initialize and return the GuardrailService."""
-    global _guardrail_service
-    if _guardrail_service is None:
+    def _build():
         from services.guardrail_service import GuardrailService
 
         # Regions resolve per tier inside the service (control-plane table vs
         # governed Bedrock/CloudWatch); see core.region_config.
-        _guardrail_service = GuardrailService(table_name=settings.GUARDRAILS_TABLE_NAME)
-    return _guardrail_service
+        return GuardrailService(table_name=settings.GUARDRAILS_TABLE_NAME)
+
+    return aws_clients.process_cached("litellm:get_guardrail_service", _build)
 
 
 # ---------------------------------------------------------------------------
@@ -1535,7 +1541,7 @@ def _get_guardrail_service():
 
 
 @router.post("/guardrails/assign", response_model=GuardrailAssignResponse, status_code=201)
-async def assign_guardrail(
+def assign_guardrail(
     req: GuardrailAssignRequest,
     x_user_email: Optional[str] = Header(default=None, alias="x-user-email"),
     _=Depends(require_role(Role.OPERATOR)),
@@ -1586,7 +1592,7 @@ async def assign_guardrail(
 
 
 @router.get("/guardrails/assignments", response_model=GuardrailAssignmentListResponse)
-async def list_guardrail_assignments(
+def list_guardrail_assignments(
     team: Optional[str] = Query(default=None, description="Filter assignments by team"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -1624,7 +1630,7 @@ async def list_guardrail_assignments(
 
 
 @router.delete("/guardrails/assignments/{use_case}", status_code=204)
-async def remove_guardrail_assignment(
+def remove_guardrail_assignment(
     use_case: str,
     team: str = Query(..., description="Team identifier for the assignment to remove"),
     _=Depends(require_role(Role.OPERATOR)),
@@ -1652,7 +1658,7 @@ async def remove_guardrail_assignment(
 
 
 @router.get("/guardrails/resolve/{use_case}", response_model=GuardrailAssignResponse)
-async def resolve_guardrail_for_use_case(
+def resolve_guardrail_for_use_case(
     use_case: str,
     team: Optional[str] = Query(default=None, description="Team for fallback resolution"),
     _=Depends(require_role(Role.VIEWER)),

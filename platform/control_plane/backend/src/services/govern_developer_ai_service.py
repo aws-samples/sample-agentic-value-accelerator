@@ -41,9 +41,15 @@ from core.cloudtrail_paging import (
     LOOKUP_FAILED_MARKER,
     lookup_events_paged,
 )
+from core.model_id import short_model_name
 from core.security_utils import mask_arn
 from core.ttl_cache import get_or_load
-from core.model_pricing import ModelRate, price_tokens, rate_for_model
+from core.model_pricing import (
+    ModelRate,
+    price_tokens,
+    rate_for_model,
+    unmeasured_priced_legs,
+)
 from core.ai_tool_provenance import (
     BEDROCK_EVENT_SOURCES,
     CallPath,
@@ -59,6 +65,7 @@ from core.ai_tool_provenance import (
     detect_exec_env,
     summarise,
 )
+from core import aws_clients
 from models.govern_developer_ai import (
     AgentPolicy,
     AgenticCodingActivity,
@@ -104,11 +111,41 @@ from models.govern_developer_ai import (
 
 logger = logging.getLogger(__name__)
 
+class PolicyNotFound(ValueError):
+    """A policy id that does not exist.
+
+    SUBCLASSES ValueError DELIBERATELY, so every existing caller that catches ValueError
+    keeps working. The point is to let the ROUTE layer distinguish "you asked for
+    something that is not here" (404) from "what you asked for is impossible" (409) and
+    from a genuine programming error (500) -- which it could not do while all three were
+    the same bare ValueError.
+
+    Measured 2026-11-20: GET /govern/developer-ai/policies/{policy_id} and its /evaluate
+    sibling returned 500 for ANY unknown id, because this was a bare ValueError and the
+    route did not catch it. A mistyped URL or a stale bookmark produced an Internal
+    Server Error.
+    """
+
+
+class PolicyConflict(ValueError):
+    """The request is well-formed but cannot be satisfied (409).
+
+    Covers "policy already exists" and "cannot delete the default policy". Both were
+    bare ValueErrors and would have 500'd identically to a missing policy, telling the
+    caller nothing about which of the three happened.
+    """
+
+
+
 # CloudWatch metrics are delayed ~5 min; 10-min TTL keeps the surface snappy.
 _DEVELOPER_AI_TTL = 600
 
 # Default metric namespace for Claude Code OTel export
 DEFAULT_NAMESPACE = "claude_code"
+
+# The OTel metric names the usage cut totals. Probed as a SET so the response can say how
+# many of them answered, rather than reporting one boolean over three independent reads.
+_USAGE_METRIC_NAMES = ("token.usage", "cost.usage", "session.count")
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Bedrock token measurement — the ONLY real source of per-call token counts
@@ -156,17 +193,25 @@ _CT_LOOKUP_FAILED_MARKER = LOOKUP_FAILED_MARKER
 _BEDROCK_INVOKE_EVENTS = BEDROCK_INVOKE_EVENT_NAMES
 _BEDROCK_EVENT_SOURCES = ("bedrock.amazonaws.com", "bedrock-runtime.amazonaws.com")
 
-# Cross-region inference prefix on model ids (us.anthropic.…, eu.amazon.…).
-_REGION_PREFIX = re.compile(r"^(us|eu|apac|us-gov)\.")
-
 # Repo-name tokenizer for production detection (see _is_production_repo).
 _REPO_TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
 
 
 def _cache_note(result, cached_at: float):
-    """Stamp 'cached as of' age onto a live response."""
-    if not getattr(result, "live", False):
-        return result
+    """Stamp 'cached as of' age onto a response, measured OR not.
+
+    The age gate is the ONLY gate. It used to also require `live`, which meant an
+    UNMEASURED answer served from cache arrived with no age on it at all - so
+    "no OTel usage export detected" read identically whether it had just been
+    measured or had been sitting in the cache for the rest of the TTL. A user
+    cannot tell a fresh failure from a stale one, which is the whole point of the
+    stamp. `get_usage`'s predicate caches on `r.live or fully-probed`, so a
+    live=False answer genuinely does sit in the cache and genuinely does age.
+
+    `age < 2` stays: it is what makes the ABSENCE of a stamp mean "fresh load".
+    get_or_load stamps cached_at only on a fresh load and a hit does NOT extend
+    the expiry, so this age is the true age of the underlying read either way.
+    """
     age = time.time() - cached_at
     if age < 2:
         return result
@@ -176,27 +221,6 @@ def _cache_note(result, cached_at: float):
     # model_copy swaps only this top-level scalar, leaving the cache entry intact.
     note = f"{result.note} - {stamp}" if result.note else stamp
     return result.model_copy(update={"note": note})
-
-
-def _short_model(identifier: Optional[str]) -> str:
-    """Reduce a model id / ARN to a readable, join-safe model name.
-
-    Matches govern_invocation_safety_service._short_model exactly, which is
-    load-bearing: CloudTrail's requestParameters.modelId and the invocation
-    log's modelId are normalized with this same function so the two sources can
-    be joined on the model key. Takes the segment after the last '/' (keeping
-    any ':version' suffix, NOT splitting on ':' which would leave just '0'),
-    then strips the cross-region inference prefix.
-
-    It is also the account-id defence on this path: modelId is frequently an
-    inference-profile ARN (arn:aws:bedrock:region:ACCOUNT:inference-profile/…),
-    so reducing to the tail strips the account id before the value can reach a
-    response field or an evidence string.
-    """
-    if not identifier:
-        return "unknown"
-    name = identifier.rsplit("/", 1)[-1]
-    return _REGION_PREFIX.sub("", name)
 
 
 def _identity_key(arn: Optional[str]) -> str:
@@ -299,6 +323,68 @@ class _InvocationTokens(NamedTuple):
 
 
 _NO_TOKENS = _InvocationTokens(False, None, {}, {}, {}, {})
+
+
+class _UsageTelemetry(NamedTuple):
+    """Whether the OTel usage metric stream was readable at all.
+
+    THREE OUTCOMES, NEVER TWO — the discipline core/guardrail_coverage spells out, and
+    the reason this type exists rather than a bare bool. `_fetch_usage` previously had no
+    signal of its own, so it derived `live` from the CloudTrail shadow block instead and
+    published an unmeasured `total_tokens: 0` under it.
+
+      measured    `streams > 0`: the namespace answered and carries metric streams, so
+                  the totals computed from it are MEASUREMENTS — a genuine all-zero
+                  window still reports 0, which is the case that must survive.
+      empty       `streams == 0 and names_measured == names_total`: every usage metric
+                  name was listed successfully and the namespace holds nothing. That is a
+                  measurement of ABSENCE (no OTel export is provisioned by this
+                  deployment), not a measurement of zero usage — there is no population
+                  to total, so the totals are None.
+      unreadable  `names_measured < names_total`: at least one `list_metrics` call did
+                  not answer, so emptiness here is an artifact of the failure.
+
+    `names_measured + names_unreadable == names_total`. Only `measured` may set `live`;
+    the other two publish None totals and say which happened in `note`.
+    """
+
+    names_measured: int
+    names_total: int
+    streams: int
+    # Carried rather than read off DEFAULT_NAMESPACE: the namespace is per-instance, and a
+    # note naming the wrong one would send a reader looking in the wrong place.
+    namespace: str = DEFAULT_NAMESPACE
+
+    @property
+    def measured(self) -> bool:
+        return self.streams > 0
+
+    @property
+    def conclusive(self) -> bool:
+        """Every name answered, so emptiness (if any) is a fact about the account.
+
+        Gates the response cache: a measurably empty namespace is an answer and caches
+        like any other, exactly the argument `_lookup_bedrock_invocation_events` makes
+        for a measured-zero CloudTrail window. A partial probe is not an answer.
+        """
+        return self.names_measured == self.names_total
+
+    @property
+    def reason(self) -> str:
+        """User-facing explanation for the `note` when the totals are unmeasured."""
+        if self.conclusive:
+            return (
+                f"No {self.namespace} usage metric streams exist across "
+                f"{self.names_total} metric name(s), so token, cost and session totals "
+                f"are UNMEASURED rather than zero. These come from an OpenTelemetry "
+                f"export emitted by the coding tool itself, which this deployment does "
+                f"not provision."
+            )
+        return (
+            f"Only {self.names_measured} of {self.names_total} "
+            f"{self.namespace} usage metric names could be listed, so token, cost "
+            f"and session totals are UNMEASURED rather than zero."
+        )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -429,19 +515,19 @@ class GovernDeveloperAIService:
     def _cw(self):
         """Lazy CloudWatch client."""
         if self._client is None:
-            self._client = boto3.client("cloudwatch", region_name=self.region)
+            self._client = aws_clients.client("cloudwatch", self.region)
         return self._client
 
     def _logs(self):
         """Lazy CloudWatch Logs client for Insights queries."""
         if self._logs_client is None:
-            self._logs_client = boto3.client("logs", region_name=self.region)
+            self._logs_client = aws_clients.client("logs", self.region)
         return self._logs_client
 
     def _bedrock(self):
         """Lazy Bedrock control-plane client (invocation-logging config only)."""
         if self._bedrock_client is None:
-            self._bedrock_client = boto3.client("bedrock", region_name=self.region)
+            self._bedrock_client = aws_clients.client("bedrock", self.region)
         return self._bedrock_client
 
     # =========================================================================
@@ -565,7 +651,7 @@ class GovernDeveloperAIService:
                     _to_int_or_none(d.get("inTok")),
                     _to_int_or_none(d.get("outTok")),
                 )
-                model = _short_model(d.get("modelId"))
+                model = short_model_name(d.get("modelId"))
                 ident = _identity_key(d.get("identity.arn"))
                 by_model[model] = _merge_tokens(by_model.get(model), tok)
                 by_identity[ident] = _merge_tokens(by_identity.get(ident), tok)
@@ -578,7 +664,7 @@ class GovernDeveloperAIService:
                 day = raw_day.split(" ")[0].split("T")[0]
                 if not day:
                     continue
-                key = (day, _short_model(d.get("modelId")))
+                key = (day, short_model_name(d.get("modelId")))
                 by_date_model[key] = _merge_tokens(by_date_model.get(key), _Tokens(
                     int(float(d.get("calls", 0) or 0)),
                     _to_int_or_none(d.get("inTok")),
@@ -638,7 +724,7 @@ class GovernDeveloperAIService:
         by EventSource, and core/cloudtrail_paging for the MaxResults clamp that
         makes pagination mandatory.
         """
-        ct = boto3.client("cloudtrail", region_name=self.region)
+        ct = aws_clients.client("cloudtrail", self.region)
         start = datetime.now(timezone.utc) - timedelta(days=days)
 
         # The paging, bounding, and disclosure all live in core/cloudtrail_paging now.
@@ -663,16 +749,34 @@ class GovernDeveloperAIService:
         key = f"developer-ai:usage:{self.region}:{self.namespace}:{days}"
         result, cached_at = get_or_load(
             key, _DEVELOPER_AI_TTL, lambda: self._fetch_usage(days),
-            should_cache=lambda r: r.live,
+            # NOT bare `r.live`. `live` is now the OTel usage flag alone (see
+            # DeveloperUsageResponse), and an account with no OTel export is permanently
+            # not-live — under `r.live` it would re-probe CloudWatch and re-walk the
+            # CloudTrail event list on every single request, forever, for the quietest
+            # accounts. A CONCLUSIVE probe is an answer and caches like any other; a
+            # partial one is not, because then the emptiness is an artifact of the
+            # failure. Same argument as _lookup_bedrock_invocation_events' predicate.
+            should_cache=lambda r: (
+                r.live or r.usage_metrics_measured == r.usage_metrics_total
+            ),
         )
         return _cache_note(result, cached_at)
 
     def _fetch_usage(self, days: int = 7) -> DeveloperUsageResponse:
-        """Query CloudWatch for developer AI token/cost/session metrics."""
+        """Query CloudWatch for developer AI token/cost/session metrics.
+
+        The OTel stream is PROBED before it is totalled (`_probe_usage_telemetry`), so an
+        unreadable or unprovisioned stream yields None totals and `live=False` instead of
+        zeros wearing a flag borrowed from the CloudTrail shadow block.
+        """
         end = datetime.now(timezone.utc)
         start = end - timedelta(days=days)
         period_start = start.strftime("%Y-%m-%d")
         period_end = end.strftime("%Y-%m-%d")
+
+        # Probed FIRST and unconditionally: this is the only call here allowed to report
+        # that CloudWatch could not be read. Everything below swallows its own failures.
+        telemetry = self._probe_usage_telemetry()
 
         try:
             cw = self._cw()
@@ -768,45 +872,108 @@ class GovernDeveloperAIService:
             # Get CloudTrail-based shadow AI detection
             shadow_ai = self._get_shadow_ai_from_cloudtrail(days)
 
-            return DeveloperUsageResponse(
-                total_input_tokens=total_input,
-                total_output_tokens=total_output,
-                total_tokens=total_input + total_output,
-                total_cost_usd=total_cost,
-                total_sessions=total_sessions,
-                active_users=len(by_user),
-                by_user=by_user,
-                by_team=by_team,
-                trend=trend,
+            return self._usage_response(
+                telemetry=telemetry,
                 period_start=period_start,
                 period_end=period_end,
                 shadow_ai=shadow_ai,
-                # bool() is load-bearing: the `and` returns None (not False) when
-                # shadow_ai is None, which pydantic rejects for a bool field.
-                live=bool(len(by_user) > 0 or (shadow_ai and shadow_ai.total_shadow_events > 0)),
-                source="cloudwatch+cloudtrail" if shadow_ai else "cloudwatch",
-                note=self._compose_usage_note(by_user, shadow_ai),
+                measured_totals=(total_input, total_output, total_cost, total_sessions),
+                by_user=by_user,
+                by_team=by_team,
+                trend=trend,
             )
 
         except (ClientError, BotoCoreError, KeyError, ValueError) as e:
             logger.warning("CloudWatch developer AI metrics unavailable: %s", e)
-            # Fall back to CloudTrail-only shadow AI detection
+            # Fall back to CloudTrail-only shadow AI detection.
+            #
+            # `live` was `shadow_ai.total_shadow_events > 0` here — the same borrowed flag
+            # as the success path above. The usage aggregation just RAISED, so nothing
+            # about the totals was measured no matter how many CloudTrail events exist.
+            # Forcing the probe to unreadable is what makes that true rather than merely
+            # stated: it drives None totals, live=False, and a non-cacheable result even
+            # if the probe itself happened to answer before the aggregation blew up.
             shadow_ai = self._get_shadow_ai_from_cloudtrail(days)
-            return DeveloperUsageResponse(
+            return self._usage_response(
+                telemetry=telemetry._replace(names_measured=0, streams=0),
                 period_start=period_start,
                 period_end=period_end,
                 shadow_ai=shadow_ai,
-                live=shadow_ai is not None and shadow_ai.total_shadow_events > 0,
-                source="cloudtrail" if shadow_ai else "unavailable-fallback",
-                note=self._compose_usage_note(
-                    [], shadow_ai,
-                    prefix="OTel metrics unavailable — shadow AI detection via CloudTrail only.",
-                ),
+                measured_totals=None,
+                prefix="OTel metrics unavailable — shadow AI detection via CloudTrail only.",
             )
 
     @staticmethod
-    def _compose_usage_note(by_user, shadow_ai, prefix: Optional[str] = None) -> Optional[str]:
-        """Surface the shadow-AI token/cost caveats on the parent response.
+    def _usage_response(
+        *,
+        telemetry: _UsageTelemetry,
+        period_start: str,
+        period_end: str,
+        shadow_ai,
+        measured_totals: Optional[Tuple[int, int, float, int]],
+        by_user: Optional[List[DeveloperUsageByUser]] = None,
+        by_team: Optional[List[DeveloperUsageByTeam]] = None,
+        trend: Optional[List[DeveloperUsageTrend]] = None,
+        prefix: Optional[str] = None,
+    ) -> DeveloperUsageResponse:
+        """Assemble the usage envelope with the totals and the flag AGREEING.
+
+        One constructor for both paths, because the defect this replaces was two call
+        sites independently deciding what `live` meant — and both deciding it from the
+        CloudTrail shadow block, a different payload. The rule it enforces:
+
+            the totals are published if and only if `telemetry.measured`.
+
+        So a Live badge can never sit over an unmeasured figure, and a MEASURED ZERO
+        still publishes as 0: `measured` is `streams > 0`, which is a statement about the
+        existence of the metric stream and says nothing about the values it carries. The
+        shadow block keeps its own live/source/note and is attached either way; it is no
+        longer consulted for this envelope's flag.
+        """
+        measured = telemetry.measured
+        totals = measured_totals if (measured and measured_totals is not None) else None
+
+        return DeveloperUsageResponse(
+            # None, never 0, when unmeasured — `0` would make an unreadable stream
+            # indistinguishable from an idle week.
+            total_input_tokens=totals[0] if totals else None,
+            total_output_tokens=totals[1] if totals else None,
+            total_tokens=(totals[0] + totals[1]) if totals else None,
+            total_cost_usd=totals[2] if totals else None,
+            total_sessions=totals[3] if totals else None,
+            active_users=len(by_user or []) if totals else None,
+            # The lists stay lists: `[]` is what an empty measurement AND an unread
+            # stream both produce, and the census below is what tells those apart.
+            by_user=by_user or [],
+            by_team=by_team or [],
+            trend=trend or [],
+            period_start=period_start,
+            period_end=period_end,
+            shadow_ai=shadow_ai,
+            live=measured,
+            usage_metrics_measured=telemetry.names_measured,
+            usage_metrics_total=telemetry.names_total,
+            usage_metric_streams=telemetry.streams,
+            source=(
+                "cloudwatch" if measured
+                else "cloudwatch-no-telemetry" if telemetry.conclusive
+                else "unavailable-fallback"
+            ),
+            note=GovernDeveloperAIService._compose_usage_note(
+                telemetry, shadow_ai, prefix=prefix,
+            ),
+        )
+
+    @staticmethod
+    def _compose_usage_note(
+        telemetry: _UsageTelemetry, shadow_ai, prefix: Optional[str] = None,
+    ) -> Optional[str]:
+        """Say what the OTel probe found, then surface the shadow-AI caveats.
+
+        Keyed on the PROBE, not on `by_user`. "No OTel metrics" used to be inferred from
+        an empty user list — which is also exactly what a successful read of an idle week
+        returns. So the note contradicted the `live: true` flag on precisely the
+        responses that were honest, and agreed with it on the ones that were not.
 
         The shadow-AI block carries its own live/source/note because its token
         measurement can fail independently of the CloudTrail event discovery.
@@ -816,8 +983,10 @@ class GovernDeveloperAIService:
         parts: List[str] = []
         if prefix:
             parts.append(prefix)
-        elif not by_user:
-            parts.append("No OTel metrics — shadow AI detection via CloudTrail.")
+        if not telemetry.measured:
+            # The census in prose. The counts themselves ship as fields, so a consumer
+            # never has to parse this sentence to learn the denominator.
+            parts.append(telemetry.reason)
         if shadow_ai is not None and shadow_ai.note:
             parts.append(f"Shadow AI: {shadow_ai.note}")
         return " ".join(parts) if parts else None
@@ -1285,9 +1454,9 @@ class GovernDeveloperAIService:
 
                 # Normalize once, here: modelId is often an inference-profile ARN
                 # that embeds the AWS account id, and this value flows into
-                # response fields and evidence strings. _short_model also makes
-                # the key match the invocation-log side for the token join.
-                model_id = _short_model(raw_model_id)
+                # response fields and evidence strings. short_model_name also
+                # makes the key match the invocation-log side for the token join.
+                model_id = short_model_name(raw_model_id)
                 total_events += 1
 
                 event_time_str = event_time.isoformat() if event_time else datetime.now(timezone.utc).isoformat()
@@ -1402,9 +1571,14 @@ class GovernDeveloperAIService:
                 ))
 
             # Models with tool breakdown. model_id is already the short, masked
-            # form (see _short_model at the top of the loop).
+            # form (see short_model_name at the top of the loop).
             unpriced: List[str] = []
             unmeasured: List[str] = []
+            # Models whose cost is a FLOOR because a PRICED token leg had no measured
+            # count. `price_tokens` prices that leg at $0.00 by design (returning None
+            # would drop the row from the total with no disclosure at all), so the
+            # obligation to declare the floor sits here, in the caller.
+            partially_priced: List[str] = []
             for model_id, data in sorted(seen_models.items(), key=lambda x: -x[1]["requests"]):
                 tools_list = _join_capped(data["tools"])
                 users_list = _join_capped(data["users"])
@@ -1421,6 +1595,8 @@ class GovernDeveloperAIService:
                     cost = self._price_tokens(model_id, tok.input, tok.output)
                     if cost is None:
                         unpriced.append(model_id)
+                    elif unmeasured_priced_legs(model_id, tok.input, tok.output):
+                        partially_priced.append(model_id)
 
                 unapproved_models.append(ShadowAiUnapprovedModel(
                     model_id=model_id,
@@ -1455,6 +1631,12 @@ class GovernDeveloperAIService:
                     f"No published rate for {_join_capped(unpriced, 3)} — excluded "
                     "from the cost total rather than priced at a fallback rate"
                 )
+            if partially_priced:
+                notes.append(
+                    f"Cost for {_join_capped(partially_priced, 3)} is a FLOOR: a priced "
+                    "token leg had no measured count, so that leg contributed $0.00 to "
+                    "the estimate"
+                )
             if truncation_note:
                 notes.append(truncation_note)
 
@@ -1484,45 +1666,82 @@ class GovernDeveloperAIService:
         )
         return _cache_note(result, cached_at)
 
-    def _detect_shadow_ai(self, days: int = 30) -> ShadowAIResponse:
-        """Identify unapproved AI tool usage and unknown users."""
-        end = datetime.now(timezone.utc)
-        start = end - timedelta(days=days)
+    def _probe_metric_streams(self, metric_name: str) -> Tuple[List[dict], bool]:
+        """List one metric's streams in the namespace.
 
-        findings: List[ShadowAIFinding] = []
+        Returns `(metrics, reachable)`. `reachable` is False ONLY when CloudWatch
+        could not be called — which is a different fact from a namespace that is
+        reachable but empty, and every caller here reports the two differently.
 
+        Not paginated, matching the previous behaviour: `list_metrics` returns up
+        to 500 streams per page, so a namespace with more is truncated here.
+        """
         try:
-            cw = self._cw()
-
-            # Check for unapproved tools
-            findings.extend(self._find_unapproved_tools(cw, start, end))
-
-            # Check for unknown/unapproved users
-            findings.extend(self._find_unknown_users(cw, start, end))
-
-            # Sort by severity
-            severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-            findings.sort(key=lambda f: severity_order.get(f.severity, 4))
-
-            by_type: dict = {}
-            by_severity: dict = {}
-            for f in findings:
-                by_type[f.finding_type] = by_type.get(f.finding_type, 0) + 1
-                by_severity[f.severity] = by_severity.get(f.severity, 0) + 1
-
-            return ShadowAIResponse(
-                findings=findings,
-                total_count=len(findings),
-                by_type=by_type,
-                by_severity=by_severity,
-                approved_tools=self.approved_tools,
-                approved_user_domains=self.approved_user_domains,
-                live=True,
-                source="cloudwatch",
+            resp = self._cw().list_metrics(
+                Namespace=self.namespace,
+                MetricName=metric_name,
             )
+            return resp.get("Metrics", []), True
+        except (ClientError, BotoCoreError) as e:
+            logger.warning(
+                "Metric-stream probe failed for %s/%s: %s", self.namespace, metric_name, e
+            )
+            return [], False
 
-        except (ClientError, BotoCoreError, KeyError, ValueError) as e:
-            logger.warning("Shadow AI detection failed: %s", e)
+    def _probe_session_metrics(self) -> Tuple[List[dict], bool]:
+        """List the `session.count` metric streams once, for both shadow-AI finders.
+
+        Both finders used to issue this identical call themselves and swallow its
+        failure at debug level. That is how three distinct outcomes — clean, no
+        telemetry, and API error — all collapsed into one silent empty list. See
+        `_probe_metric_streams` for the (metrics, reachable) contract.
+        """
+        return self._probe_metric_streams("session.count")
+
+    def _probe_usage_telemetry(self) -> _UsageTelemetry:
+        """Measure whether the OTel USAGE stream is readable, before totalling it.
+
+        This is the signal `_fetch_usage` lacked. Without it, `_query_metric_by_dimension`
+        returns `{}` for a namespace that is empty AND for one whose `list_metrics` call
+        was denied, so a zero total could not be told apart from an unread one — and the
+        `live` flag was borrowed from the CloudTrail shadow block to paper over the gap.
+
+        One `list_metrics` call per usage metric name. Those calls are issued anyway by
+        `_query_metric_by_dimension` and `_discover_user_dimensions`, which swallow their
+        own failures; this probe is the one that is allowed to say "nobody could look".
+        """
+        names_measured = 0
+        streams = 0
+        for name in _USAGE_METRIC_NAMES:
+            metrics, reachable = self._probe_metric_streams(name)
+            if reachable:
+                names_measured += 1
+                streams += len(metrics)
+        return _UsageTelemetry(
+            names_measured=names_measured,
+            names_total=len(_USAGE_METRIC_NAMES),
+            streams=streams,
+            namespace=self.namespace,
+        )
+
+    def _detect_shadow_ai(self, days: int = 30) -> ShadowAIResponse:
+        """Identify unapproved AI tool usage and unknown users.
+
+        `live` is the OBSERVATION of the metric namespace, not the success of the
+        API call. `session.count` is emitted by an OpenTelemetry exporter inside
+        the coding tool itself, and no IaC in this repo provisions that export.
+        Where it was never wired the namespace is absent, both finders return
+        nothing, and `live=True` would assert "we looked, you are clean" when the
+        truth is "we could not look at all" — the one claim this product must
+        never make. Hence three explicit outcomes below.
+
+        Note `days` does not currently narrow anything: `list_metrics` enumerates
+        metric *definitions* and takes no time window, so every value of `days`
+        returns the same streams.
+        """
+        metrics, reachable = self._probe_session_metrics()
+
+        if not reachable:
             return ShadowAIResponse(
                 findings=[],
                 total_count=0,
@@ -1535,84 +1754,145 @@ class GovernDeveloperAIService:
                 note="CloudWatch metrics unreachable for shadow AI detection.",
             )
 
-    def _find_unapproved_tools(self, cw, start: datetime, end: datetime) -> List[ShadowAIFinding]:
-        """Find usage of AI tools not in the approved list."""
-        findings = []
-
-        try:
-            resp = cw.list_metrics(
-                Namespace=self.namespace,
-                MetricName="session.count",
+        if not metrics:
+            return ShadowAIResponse(
+                findings=[],
+                total_count=0,
+                by_type={},
+                by_severity={},
+                approved_tools=self.approved_tools,
+                approved_user_domains=self.approved_user_domains,
+                live=False,
+                source="cloudwatch-no-telemetry",
+                note=(
+                    f"No {self.namespace}/session.count metric streams exist, so no tool "
+                    f"and no user could be examined. This detector reads OpenTelemetry "
+                    f"session metrics emitted by the coding tool itself, and that export "
+                    f"is not provisioned by this deployment. Zero findings is absence of "
+                    f"telemetry, NOT absence of shadow AI. For agent-free detection see "
+                    f"/developer-ai/provenance, which classifies tools from CloudTrail."
+                ),
             )
 
-            seen_combos: Set[tuple] = set()
+        try:
+            findings: List[ShadowAIFinding] = []
+            findings.extend(self._find_unapproved_tools(metrics))
+            findings.extend(self._find_unknown_users(metrics))
+        except (KeyError, ValueError) as e:
+            logger.warning("Shadow AI finding extraction failed: %s", e)
+            return ShadowAIResponse(
+                findings=[],
+                total_count=0,
+                by_type={},
+                by_severity={},
+                approved_tools=self.approved_tools,
+                approved_user_domains=self.approved_user_domains,
+                live=False,
+                source="unavailable-fallback",
+                note=(
+                    f"{len(metrics)} {self.namespace}/session.count streams were returned "
+                    f"but could not be parsed, so findings are unknown rather than zero."
+                ),
+            )
 
-            for metric in resp.get("Metrics", []):
-                dims = {d["Name"]: d["Value"] for d in metric.get("Dimensions", [])}
-                tool = dims.get("tool", "unknown")
-                user_id = dims.get("user.id")
+        # Sort by severity
+        severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+        findings.sort(key=lambda f: severity_order.get(f.severity, 4))
 
-                if tool not in self.approved_tools:
-                    combo = (user_id, tool)
-                    if combo in seen_combos:
-                        continue
-                    seen_combos.add(combo)
+        by_type: dict = {}
+        by_severity: dict = {}
+        for f in findings:
+            by_type[f.finding_type] = by_type.get(f.finding_type, 0) + 1
+            by_severity[f.severity] = by_severity.get(f.severity, 0) + 1
 
-                    findings.append(ShadowAIFinding(
-                        finding_type="unapproved-tool",
-                        severity="high",
-                        user_id=user_id,
-                        email=dims.get("user.email"),
-                        tool=tool,
-                        description=f"Usage of unapproved AI tool: {tool}",
-                        evidence=f"CloudWatch metric {self.namespace}/session.count with tool={tool}",
-                        recommended_action=f"Review {tool} usage and either add to approved list or block access.",
-                    ))
+        note = f"{len(metrics)} {self.namespace}/session.count metric streams examined."
+        if not findings:
+            note += " No unapproved tool and no out-of-domain user among them."
+        if not self.approved_user_domains:
+            note += " No approved-domain list is configured, so out-of-domain users are not checked."
 
-        except (ClientError, BotoCoreError) as e:
-            logger.debug("Unapproved tool detection failed: %s", e)
+        return ShadowAIResponse(
+            findings=findings,
+            total_count=len(findings),
+            by_type=by_type,
+            by_severity=by_severity,
+            approved_tools=self.approved_tools,
+            approved_user_domains=self.approved_user_domains,
+            live=True,
+            source="cloudwatch",
+            note=note,
+        )
+
+    def _find_unapproved_tools(self, metrics: List[dict]) -> List[ShadowAIFinding]:
+        """Find usage of AI tools not in the approved list.
+
+        Takes the streams from `_probe_session_metrics` rather than querying, so
+        that an empty result is distinguishable from an unreachable one by the
+        caller instead of being swallowed here.
+        """
+        findings = []
+        seen_combos: Set[tuple] = set()
+
+        for metric in metrics:
+            dims = {d["Name"]: d["Value"] for d in metric.get("Dimensions", [])}
+            tool = dims.get("tool", "unknown")
+            user_id = dims.get("user.id")
+
+            if tool not in self.approved_tools:
+                combo = (user_id, tool)
+                if combo in seen_combos:
+                    continue
+                seen_combos.add(combo)
+
+                findings.append(ShadowAIFinding(
+                    finding_type="unapproved-tool",
+                    severity="high",
+                    user_id=user_id,
+                    email=dims.get("user.email"),
+                    tool=tool,
+                    description=f"Usage of unapproved AI tool: {tool}",
+                    evidence=f"CloudWatch metric {self.namespace}/session.count with tool={tool}",
+                    recommended_action=f"Review {tool} usage and either add to approved list or block access.",
+                ))
 
         return findings
 
-    def _find_unknown_users(self, cw, start: datetime, end: datetime) -> List[ShadowAIFinding]:
-        """Find AI tool usage from users outside approved domains."""
+    def _find_unknown_users(self, metrics: List[dict]) -> List[ShadowAIFinding]:
+        """Find AI tool usage from users outside approved domains.
+
+        Takes the streams from `_probe_session_metrics`. An empty
+        `approved_user_domains` disables this check entirely, which
+        `_detect_shadow_ai` discloses in its note rather than passing off as
+        a clean result.
+        """
         findings = []
 
         if not self.approved_user_domains:
             return findings  # No domain restriction configured
 
-        try:
-            resp = cw.list_metrics(
-                Namespace=self.namespace,
-                MetricName="session.count",
-            )
+        seen_users: Set[str] = set()
 
-            seen_users: Set[str] = set()
+        for metric in metrics:
+            dims = {d["Name"]: d["Value"] for d in metric.get("Dimensions", [])}
+            user_id = dims.get("user.id")
+            email = dims.get("user.email")
 
-            for metric in resp.get("Metrics", []):
-                dims = {d["Name"]: d["Value"] for d in metric.get("Dimensions", [])}
-                user_id = dims.get("user.id")
-                email = dims.get("user.email")
+            if not email or user_id in seen_users:
+                continue
+            seen_users.add(user_id)
 
-                if not email or user_id in seen_users:
-                    continue
-                seen_users.add(user_id)
-
-                domain = email.split("@")[-1] if "@" in email else None
-                if domain and domain not in self.approved_user_domains:
-                    findings.append(ShadowAIFinding(
-                        finding_type="unknown-user",
-                        severity="medium",
-                        user_id=user_id,
-                        email=email,
-                        tool=dims.get("tool"),
-                        description=f"AI tool usage from unapproved domain: {domain}",
-                        evidence=f"CloudWatch metric {self.namespace}/session.count with user.email={email}",
-                        recommended_action=f"Verify {email} should have AI tool access and add domain to approved list if appropriate.",
-                    ))
-
-        except (ClientError, BotoCoreError) as e:
-            logger.debug("Unknown user detection failed: %s", e)
+            domain = email.split("@")[-1] if "@" in email else None
+            if domain and domain not in self.approved_user_domains:
+                findings.append(ShadowAIFinding(
+                    finding_type="unknown-user",
+                    severity="medium",
+                    user_id=user_id,
+                    email=email,
+                    tool=dims.get("tool"),
+                    description=f"AI tool usage from unapproved domain: {domain}",
+                    evidence=f"CloudWatch metric {self.namespace}/session.count with user.email={email}",
+                    recommended_action=f"Verify {email} should have AI tool access and add domain to approved list if appropriate.",
+                ))
 
         return findings
 
@@ -1924,7 +2204,7 @@ class GovernDeveloperAIService:
                     }
 
                 user_activity[username]["requests"] += 1
-                user_activity[username]["models"].add(_short_model(model_id))
+                user_activity[username]["models"].add(short_model_name(model_id))
                 # Paging returns newest-first per event name, so first_seen has to
                 # move down as older pages arrive.
                 if event_time_str < user_activity[username]["first_seen"]:
@@ -2633,6 +2913,24 @@ class GovernDeveloperAIService:
     def get_posture(self, period: str = "7d") -> DeveloperAIPostureResponse:
         """Get combined developer AI posture including assisted and agentic coding.
 
+        Two independently-degrading halves, and the cross-cutting fields are gated on
+        exactly the halves they read. See DeveloperAIPostureResponse for the full
+        argument; the short version:
+
+        * `live` is `assisted.live AND agentic.live`. It was `or`, while the field's own
+          documentation said "True when all sources are live". Measured on the reference
+          account that disagreement shipped: assisted live, agentic NOT live (its own note
+          saying commits/PRs/autonomy are invisible to CloudTrail), published as
+          `live: true, note: null`.
+        * `partial_live` carries the one-of-two case, reusing the vocabulary
+          `PostureScore` already established rather than inventing a third.
+        * The derived fields are None when a half they read was not live. Nullability
+          rather than a flag beside a retained number, because the retained number is the
+          damage: `total_ai_coding_hours` and `agentic_ratio` both took a 0 from the
+          unread agentic half (so the total could only understate and the ratio was
+          exactly 0.0), and `governance_compliant: true` / `critical_risks: 0` were a
+          clean bill of health derived entirely from the half nobody read.
+
         Args:
             period: Time period - "24h", "7d", or "30d"
         """
@@ -2642,33 +2940,85 @@ class GovernDeveloperAIService:
         assisted = self.get_usage(days=days)
         agentic = self.get_agentic_coding(period=period)
 
-        # Calculate cross-cutting metrics
-        assisted_hours = assisted.total_sessions * 0.5  # Estimate 30 min per session
-        agentic_hours = agentic.total_task_hours
-        total_hours = assisted_hours + agentic_hours
+        # `assisted.live` is now the OTel usage flag alone (it used to be borrowed from
+        # the CloudTrail shadow block), and `_usage_response` publishes the totals if and
+        # only if that flag is set — so `total_sessions is not None` is implied. The
+        # conjunction is written out anyway so the multiplication below is provably
+        # None-free from THIS function, rather than from an invariant three screens away.
+        assisted_live = assisted.live and assisted.total_sessions is not None
+        both_live = assisted_live and agentic.live
+        partial_live = (assisted_live or agentic.live) and not both_live
 
-        agentic_ratio = agentic_hours / total_hours if total_hours > 0 else 0
+        # Cross-half metrics: a sum and a ratio over BOTH halves, so both must be read.
+        # The assisted term is an estimate even then (0.5 h per session is a convention,
+        # not a measurement) - disclosed on the field and in the note below rather than
+        # silently mixed with the agentic half's real duration sum.
+        total_ai_coding_hours: Optional[float] = None
+        agentic_ratio: Optional[float] = None
+        if both_live:
+            assisted_hours = assisted.total_sessions * 0.5  # Estimate 30 min per session
+            agentic_hours = agentic.total_task_hours
+            total_hours = assisted_hours + agentic_hours
+            total_ai_coding_hours = round(total_hours, 1)
+            agentic_ratio = round(agentic_hours / total_hours, 3) if total_hours > 0 else 0.0
 
-        # Check governance compliance (no critical risks)
-        governance_compliant = agentic.governance_risk.risk_level != "critical"
-        critical_risks = sum(
-            1 for a in agentic.unapproved_activity if a.risk_level == "critical"
-        )
+        # Agentic-only metrics: gated on the agentic half alone. Gating these on both
+        # halves would under-report - a real, measured critical risk count suppressed
+        # because CloudWatch metrics happened to be unavailable.
+        governance_compliant: Optional[bool] = None
+        critical_risks: Optional[int] = None
+        if agentic.live:
+            governance_compliant = agentic.governance_risk.risk_level != "critical"
+            critical_risks = sum(
+                1 for a in agentic.unapproved_activity if a.risk_level == "critical"
+            )
 
-        # Determine if any source is live
-        live = assisted.live or agentic.live
+        # Source composed from both halves, not a hardcoded "cloudwatch-otel" that stayed
+        # put while the agentic half fell back to CloudTrail.
+        sources = [s for s in (assisted.source, agentic.source) if s]
+        source = " + ".join(dict.fromkeys(sources)) if sources else "unknown"
+
+        # Name the unread half and the fields it nulled. "No developer AI metrics
+        # available" was the only note this could ever produce, and it was wrong in both
+        # partial cases: something WAS available, just not everything.
+        notes: List[str] = []
+        unread = [
+            name for name, half_live in (("assisted", assisted_live), ("agentic", agentic.live))
+            if not half_live
+        ]
+        if unread:
+            nulled = ["total_ai_coding_hours", "agentic_ratio"]
+            if not agentic.live:
+                nulled += ["governance_compliant", "critical_risks"]
+            notes.append(
+                f"NOT A FULL MEASUREMENT: the {' and '.join(unread)} "
+                f"{'half was' if len(unread) == 1 else 'halves were'} not read, so "
+                f"{', '.join(nulled)} {'is' if len(nulled) == 1 else 'are'} null rather "
+                f"than a number derived from an unread source. See the per-half `note` "
+                f"for why."
+            )
+        if not (assisted_live or agentic.live):
+            notes.append(
+                "Neither half is live — verify OTel export configuration and CloudTrail access."
+            )
+        if total_ai_coding_hours is not None:
+            notes.append(
+                "total_ai_coding_hours mixes units of confidence: the assisted half is an "
+                "estimate at 0.5 h per session, only the agentic half is a measured duration."
+            )
 
         return DeveloperAIPostureResponse(
             assisted=assisted,
             agentic=agentic,
-            total_ai_coding_hours=round(total_hours, 1),
-            agentic_ratio=round(agentic_ratio, 3),
+            total_ai_coding_hours=total_ai_coding_hours,
+            agentic_ratio=agentic_ratio,
             governance_compliant=governance_compliant,
             critical_risks=critical_risks,
             period=period,
-            live=live,
-            source="cloudwatch-otel",
-            note=None if live else "No developer AI metrics available — verify OTel export configuration.",
+            live=both_live,
+            partial_live=partial_live,
+            source=source,
+            note="; ".join(notes) if notes else None,
         )
 
     # -------------------------------------------------------------------------
@@ -3124,7 +3474,7 @@ class GovernDeveloperAIService:
         live = False
 
         try:
-            ct = boto3.client("cloudtrail", region_name=self.region)
+            ct = aws_clients.client("cloudtrail", self.region)
         except (ClientError, BotoCoreError) as e:
             logger.warning("CloudTrail client unavailable for provenance: %s", e)
             return _ProvenanceCalls(records=[], calls_observed=0, live=False)
@@ -3230,7 +3580,7 @@ class GovernDeveloperAIService:
         note: Optional[str] = None
 
         try:
-            ssm = boto3.client("ssm", region_name=self.region)
+            ssm = aws_clients.client("ssm", self.region)
             managed_hosts = set()
             paginator = ssm.get_paginator("describe_instance_information")
             for page in paginator.paginate(PaginationConfig={"MaxItems": 500}):
@@ -3261,7 +3611,7 @@ class GovernDeveloperAIService:
                     "managed hosts to bound request cost"
                 )
             try:
-                ssm = boto3.client("ssm", region_name=self.region)
+                ssm = aws_clients.client("ssm", self.region)
                 for instance_id in capped:
                     try:
                         resp = ssm.list_inventory_entries(
@@ -3309,7 +3659,7 @@ class GovernDeveloperAIService:
         can say "no denominator" instead of guessing one.
         """
         try:
-            ec2 = boto3.client("ec2", region_name=self.region)
+            ec2 = aws_clients.client("ec2", self.region)
             total = 0
             paginator = ec2.get_paginator("describe_instances")
             for page in paginator.paginate(
@@ -3340,7 +3690,7 @@ class GovernDeveloperAIService:
         note: Optional[str] = None
 
         try:
-            ec2 = boto3.client("ec2", region_name=self.region)
+            ec2 = aws_clients.client("ec2", self.region)
             paginator = ec2.get_paginator("describe_vpcs")
             for page in paginator.paginate(PaginationConfig={"MaxItems": 200}):
                 total_vpcs += len(page.get("Vpcs", []))
@@ -3349,7 +3699,7 @@ class GovernDeveloperAIService:
             note = f"VPC count unavailable: {str(e)[:80]}"
 
         try:
-            r53 = boto3.client("route53resolver", region_name=self.region)
+            r53 = aws_clients.client("route53resolver", self.region)
             associated_vpcs: Set[str] = set()
             paginator = r53.get_paginator("list_resolver_query_log_config_associations")
             for page in paginator.paginate(PaginationConfig={"MaxItems": 500}):
@@ -3406,7 +3756,7 @@ class GovernDeveloperAIService:
         - AGENTS.md (OpenAI Codex)
         """
         try:
-            cc = boto3.client("codecommit", region_name=self.region)
+            cc = aws_clients.client("codecommit", self.region)
 
             # List all repositories
             repos = []
@@ -3678,13 +4028,13 @@ class GovernDeveloperAIService:
         self._init_default_policy()
         if policy_id in self._policies:
             return self._policies[policy_id]
-        raise ValueError(f"Policy not found: {policy_id}")
+        raise PolicyNotFound(f"Policy not found: {policy_id}")
 
     def update_policy(self, policy_id: str, update: PolicyUpdateRequest) -> AgentPolicy:
         """Update an existing policy."""
         self._init_default_policy()
         if policy_id not in self._policies:
-            raise ValueError(f"Policy not found: {policy_id}")
+            raise PolicyNotFound(f"Policy not found: {policy_id}")
 
         policy = self._policies[policy_id]
 
@@ -3705,7 +4055,7 @@ class GovernDeveloperAIService:
         """Create a new policy."""
         self._init_default_policy()
         if policy.id in self._policies:
-            raise ValueError(f"Policy already exists: {policy.id}")
+            raise PolicyConflict(f"Policy already exists: {policy.id}")
 
         policy.created_at = datetime.now(timezone.utc).isoformat()
         policy.updated_at = policy.created_at
@@ -3715,9 +4065,9 @@ class GovernDeveloperAIService:
     def delete_policy(self, policy_id: str) -> bool:
         """Delete a policy (cannot delete default)."""
         if policy_id == "default":
-            raise ValueError("Cannot delete the default policy")
+            raise PolicyConflict("Cannot delete the default policy")
         if policy_id not in self._policies:
-            raise ValueError(f"Policy not found: {policy_id}")
+            raise PolicyNotFound(f"Policy not found: {policy_id}")
 
         del self._policies[policy_id]
 
@@ -3731,7 +4081,7 @@ class GovernDeveloperAIService:
         """Set which policy is active."""
         self._init_default_policy()
         if policy_id not in self._policies:
-            raise ValueError(f"Policy not found: {policy_id}")
+            raise PolicyNotFound(f"Policy not found: {policy_id}")
 
         self._active_policy_id = policy_id
         return self.get_policies()
@@ -4144,7 +4494,7 @@ class GovernDeveloperAIService:
                 # Normalized identically to the invocation-log side so the token
                 # join lands, and stripped of the account id that an
                 # inference-profile ARN would otherwise carry into the response.
-                model_short = _short_model(raw_model_id)
+                model_short = short_model_name(raw_model_id)
                 event_date = event_time.strftime("%Y-%m-%d") if event_time else datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
                 req_by_tool[tool_name] += 1
@@ -4162,6 +4512,14 @@ class GovernDeveloperAIService:
             # Join measured tokens onto each cut
             # ---------------------------------------------------------------
             unpriced: Set[str] = set()
+            # THE THIRD DISCLOSURE BUCKET. `core.model_pricing.price_tokens` prices an
+            # unmeasured leg at $0.00 and so returns a FLOOR, not a total, whenever a
+            # model has a published output rate but the invocation logs carried no
+            # output-token field. Returning None there would be worse — the callers
+            # read None as "no rate" and drop the row from the total with no mention —
+            # so the floor is kept and declared instead. These models are named in
+            # `note` and the figure is presented as a floor.
+            partially_priced: Set[str] = set()
 
             def price_bucket(model_tokens: dict) -> float:
                 """Sum per-model prices for one bucket, skipping unrated models.
@@ -4170,33 +4528,62 @@ class GovernDeveloperAIService:
                 rate, so the cuts and the total cannot disagree. A model with no
                 published rate contributes nothing and is collected in `unpriced`
                 for disclosure — silently pricing it would be a guess.
+
+                A model whose PRICED leg had no measured count is collected in
+                `partially_priced`: it does contribute, but only a floor.
                 """
                 total = 0.0
                 for model, t in model_tokens.items():
+                    measured_any = (
+                        t.get("input") is not None or t.get("output") is not None
+                    )
                     c = self._price_tokens(model, t.get("input"), t.get("output"))
                     if c is None:
-                        if self._rate_for_model(model) is None:
+                        # "No published rate" is only a relevant disclosure for a
+                        # model whose tokens WERE measured. A model with nothing
+                        # measured is named by `unmeasured_models` instead, and
+                        # claiming it was excluded for want of a rate would say the
+                        # wrong thing about why.
+                        if measured_any and self._rate_for_model(model) is None:
                             unpriced.add(model)
                         continue
+                    if unmeasured_priced_legs(model, t.get("input"), t.get("output")):
+                        partially_priced.add(model)
                     total += c
                 return round(total, 4)
 
             # by_tool: apportion each identity's measured (identity, model) tokens
             # across that identity's tools by CloudTrail event share.
-            tool_model_tokens: dict = defaultdict(lambda: defaultdict(lambda: {"input": 0, "output": 0}))
+            #
+            # Buckets start at None per leg, not 0. The old `{"input": 0, ...}` seed
+            # plus `+= int(round((tok.input or 0) * share))` was the usual double
+            # error: an unmeasured leg contributed a fabricated 0 to the bucket, and
+            # because the seed was also 0 a bucket that measured a genuine zero was
+            # indistinguishable from one nothing ever landed in. `_sum_opt` keeps a
+            # leg None until a measured value arrives, and a measured 0 lands as 0.
+            tool_model_tokens: dict = defaultdict(
+                lambda: defaultdict(lambda: {"input": None, "output": None})
+            )
             if tokens.available:
                 for (user, model, tool), n in ev_by_umt.items():
                     tok = tokens.by_identity_model.get((user, model))
                     denom = ev_by_um.get((user, model), 0)
+                    # The bucket is TOUCHED either way, so a model CloudTrail saw but
+                    # the invocation logs never joined to still registers as an
+                    # unmeasured CONTRIBUTOR to this tool. Skipping it outright
+                    # dropped it from `models_unmeasured` as well, and the row then
+                    # presented a partial sum as a complete total.
+                    bucket = tool_model_tokens[tool][model]
                     if tok is None or not denom:
                         continue
                     share = n / denom
-                    bucket = tool_model_tokens[tool][model]
                     # An unmeasured component contributes nothing: it cannot
                     # contribute a known amount, and the affected models are named
                     # in `note` rather than back-filled with a guess.
-                    bucket["input"] += int(round((tok.input or 0) * share))
-                    bucket["output"] += int(round((tok.output or 0) * share))
+                    for leg, measured in (("input", tok.input), ("output", tok.output)):
+                        if measured is None:
+                            continue
+                        bucket[leg] = _sum_opt(bucket[leg], int(round(measured * share)))
 
             # by_user: measured directly per (identity, model).
             user_model_tokens: dict = defaultdict(dict)
@@ -4215,16 +4602,54 @@ class GovernDeveloperAIService:
             # ---------------------------------------------------------------
             # Build the response cuts
             # ---------------------------------------------------------------
+            def sum_leg(mt: dict, leg: str) -> Optional[int]:
+                """Sum one token leg across a bucket's models, excluding unmeasured.
+
+                None when NO model in the bucket reported that leg — the same rule
+                `_sum_opt` applies pairwise, applied across a dict. A measured 0
+                survives as 0, which is the half of this invariant that the old
+                `sum((t[leg] or 0) ...)` destroyed along with the other half.
+                """
+                vals = [t.get(leg) for t in mt.values() if t.get(leg) is not None]
+                return sum(vals) if vals else None
+
+            def leg_coverage(mt: dict, contributors: Optional[set] = None) -> Tuple[int, int]:
+                """(models measured, models unmeasured) for a bucket's token sums.
+
+                A model counts as measured when it reported at least one token leg.
+                Non-zero `unmeasured` is what makes the sums above readable as a
+                FLOOR rather than a total.
+
+                `contributors` is the full model set this row covers, which for the
+                by_user cut is wider than `mt`: CloudTrail's paging is bounded and
+                counts independently, so a model can appear in the events with no
+                token record at all. Counting only `mt` would leave that model out of
+                BOTH buckets and the row would claim a complete total.
+                """
+                measured = sum(
+                    1 for t in mt.values()
+                    if t.get("input") is not None or t.get("output") is not None
+                )
+                total = len(set(contributors) | set(mt)) if contributors else len(mt)
+                return measured, total - measured
+
             tool_list = []
             for tool, requests in sorted(req_by_tool.items(), key=lambda x: -x[1]):
                 mt = tool_model_tokens.get(tool, {})
+                t_measured, t_unmeasured = leg_coverage(mt)
                 tool_list.append(CostByTool(
                     tool=tool,
                     requests=requests,
-                    input_tokens=sum(t["input"] for t in mt.values()),
-                    output_tokens=sum(t["output"] for t in mt.values()),
+                    # `sum((t[leg] or 0) ...)` here was the same coercion the comment
+                    # at the by_model cut below already calls "wrong twice", and
+                    # CostByModel was migrated off it; these two cuts were simply
+                    # missed. Following that precedent rather than inventing a shape.
+                    input_tokens=sum_leg(mt, "input"),
+                    output_tokens=sum_leg(mt, "output"),
                     estimated_cost_usd=price_bucket(mt),
                     users=len(users_by_tool[tool]),
+                    models_measured=t_measured,
+                    models_unmeasured=t_unmeasured,
                 ))
 
             # Identities the invocation logs measured but CloudTrail did not return
@@ -4234,16 +4659,24 @@ class GovernDeveloperAIService:
             user_list = []
             for user in user_keys:
                 mt = user_model_tokens.get(user, {})
-                # output may be None (models that emit no output tokens); the int
-                # field reports the measured portion, and cost is unaffected.
+                u_measured, u_unmeasured = leg_coverage(
+                    mt, models_by_user.get(user, set())
+                )
+                # output may be None (models that emit no output tokens). The old
+                # `(t["output"] or 0)` reported that as 0 output tokens for the
+                # identity — and flattened a genuine measured zero into the same
+                # value. None now means unmeasured; `models_unmeasured` says how
+                # many contributors were left out, so a partial sum reads as a floor.
                 user_list.append(CostByUser(
                     user=user,
                     requests=req_by_user.get(user, 0),
-                    input_tokens=sum((t["input"] or 0) for t in mt.values()),
-                    output_tokens=sum((t["output"] or 0) for t in mt.values()),
+                    input_tokens=sum_leg(mt, "input"),
+                    output_tokens=sum_leg(mt, "output"),
                     estimated_cost_usd=price_bucket(mt),
                     tools=sorted(tools_by_user.get(user, set())),
                     models=sorted(models_by_user.get(user, set()) or mt.keys()),
+                    models_measured=u_measured,
+                    models_unmeasured=u_unmeasured,
                 ))
             user_list.sort(key=lambda u: -u.estimated_cost_usd)
 
@@ -4257,6 +4690,13 @@ class GovernDeveloperAIService:
                 cost = self._price_tokens(model, tok.input, tok.output) if tok else None
                 if tok is not None and cost is None and self._rate_for_model(model) is None:
                     unpriced.add(model)
+                if tok is not None and cost is not None and unmeasured_priced_legs(
+                    model, tok.input, tok.output
+                ):
+                    # A priced leg with no measured count was priced at $0.00, so this
+                    # model's cost — and therefore the response total that derives from
+                    # this cut — is a FLOOR. Declared in `note` below.
+                    partially_priced.add(model)
                 # Pass the measured values through untouched. `or 0` here was
                 # wrong twice: it flattened an unmeasured model (tok is None) and
                 # a model that emits no output-token field (tok.output is None)
@@ -4310,6 +4750,13 @@ class GovernDeveloperAIService:
                     f"No published rate for {_join_capped(unpriced, 3)} — excluded from "
                     "the total rather than priced at a fallback rate"
                 )
+            if partially_priced:
+                notes.append(
+                    f"Cost for {_join_capped(sorted(partially_priced), 3)} is a FLOOR: a "
+                    "priced token leg had no measured count (CloudWatch Logs Insights "
+                    "omits the field when no record carried it), so that leg contributed "
+                    "$0.00. The total is therefore a floor, not an exact figure"
+                )
             if truncation_note:
                 notes.append(truncation_note)
 
@@ -4317,6 +4764,8 @@ class GovernDeveloperAIService:
                 period_days=days,
                 total_requests=total_requests,
                 total_estimated_cost_usd=round(total_cost, 4),
+                total_cost_is_floor=bool(partially_priced),
+                models_partially_priced=len(partially_priced),
                 by_tool=tool_list,
                 by_user=user_list[:20],
                 by_model=model_list,

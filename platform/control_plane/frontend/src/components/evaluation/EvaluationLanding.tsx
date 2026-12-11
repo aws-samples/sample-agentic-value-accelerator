@@ -9,6 +9,18 @@ import { FlaskConical, Play } from 'lucide-react';
 import type { EvaluatedApp, EvaluatorResult } from './types';
 import { EVALUATORS } from './demoData';
 import { evaluationApi } from './api';
+import {
+  HEAT_BAND_CLASS,
+  completedRunTrend,
+  evaluatorCountText,
+  hardGateHeadline,
+  hardGateTriple,
+  hasScore,
+  heatBand,
+  measuredPointCount,
+  overallScoreText,
+  runEvaluatorTriple,
+} from './scoreBasis';
 import { DemoBadge, VerdictBadge } from './ScoreCard';
 
 // Compact column labels for the fleet heatmap.
@@ -25,16 +37,11 @@ const HEAT_LABELS: Record<string, string> = {
   'cost-per-decision': 'Cost',
 };
 
-const heatClass = (score: number) =>
-  score >= 95
-    ? 'bg-emerald-100 text-emerald-800'
-    : score >= 85
-      ? 'bg-emerald-50 text-emerald-700'
-      : score >= 75
-        ? 'bg-amber-50 text-amber-700'
-        : score >= 60
-          ? 'bg-orange-50 text-orange-700'
-          : 'bg-red-50 text-red-700';
+// The band chain moved to `scoreBasis.heatBand`, which checks for a score FIRST. The
+// version that lived here took a bare `number` and compared it four times: a null answered
+// `false` to every comparison and fell out of the chain onto the red arm, so one dead
+// judge painted a cell of the fleet heatmap as the worst result on the page.
+const heatClass = (score: number | null | undefined) => HEAT_BAND_CLASS[heatBand(score)];
 
 export default function EvaluationLanding() {
   const navigate = useNavigate();
@@ -95,7 +102,7 @@ export default function EvaluationLanding() {
                 color: 'transparent',
               }}
             >
-              Evaluation
+              Evaluations
             </h1>
             <DemoBadge show={demo} />
           </div>
@@ -168,9 +175,26 @@ export default function EvaluationLanding() {
                       <td className="py-1 pr-3 font-medium text-slate-700 whitespace-nowrap">{app.name}</td>
                       {EVALUATORS.filter((e) => heatRows.some((r) => r.results.some((x) => x.id === e.id))).map((e) => {
                         const r = results.find((x) => x.id === e.id);
+                        // THREE cells, because there are three facts, and the first two
+                        // used to be one: the evaluator was not in this run's suite; the
+                        // evaluator ran and every judge call failed; the evaluator
+                        // produced a number. `Math.round(null)` is 0, so the middle case
+                        // printed a bold `0` in the red band.
+                        if (!r) {
+                          return (
+                            <td key={e.id} className="px-1 py-1">
+                              <div
+                                title={`${e.name}: not part of this run's suite`}
+                                className="rounded-md text-center text-slate-300 py-1.5"
+                              >
+                                &ndash;
+                              </div>
+                            </td>
+                          );
+                        }
                         return (
                           <td key={e.id} className="px-1 py-1">
-                            {r ? (
+                            {hasScore(r.score) ? (
                               <div
                                 title={`${e.name}: ${r.score}% (threshold ${r.threshold}%)`}
                                 className={`rounded-md text-center font-bold tabular-nums py-1.5 ${heatClass(r.score)}`}
@@ -178,7 +202,12 @@ export default function EvaluationLanding() {
                                 {Math.round(r.score)}
                               </div>
                             ) : (
-                              <div className="rounded-md text-center text-slate-300 py-1.5">—</div>
+                              <div
+                                title={`${e.name}: not measured. Every judge call for this evaluator failed, so it has no score. This is not a low score and not a finding.`}
+                                className={`rounded-md text-center py-1.5 text-[9px] font-bold uppercase tracking-wide ${heatClass(r.score)}`}
+                              >
+                                no score
+                              </div>
                             )}
                           </td>
                         );
@@ -196,7 +225,11 @@ export default function EvaluationLanding() {
 }
 
 function AppCard({ app, onClick }: { app: EvaluatedApp; onClick: () => void }) {
-  const trend = app.history.filter((h) => h.status === 'completed').reverse().map((h) => ({ v: h.overallScore }));
+  // `v` keeps its `null` so the sparkline BREAKS at a run that scored nothing. A 0 would
+  // draw a plunge to the floor of the series, which is a measured collapse.
+  const trendPoints = completedRunTrend(app.history);
+  const trend = trendPoints.map((p) => ({ v: p.score }));
+  const plottable = measuredPointCount(trendPoints);
 
   return (
     <div
@@ -250,17 +283,32 @@ function AppCard({ app, onClick }: { app: EvaluatedApp; onClick: () => void }) {
         <>
           <div className="mt-3 flex items-end justify-between gap-3">
             <div>
-              <div className="text-3xl font-bold text-slate-900 tabular-nums">{app.lastRun.overallScore.toFixed(1)}%</div>
+              <div
+                className={
+                  app.lastRun.overallScore === null
+                    ? 'text-base font-semibold text-slate-400'
+                    : 'text-3xl font-bold text-slate-900 tabular-nums'
+                }
+              >
+                {overallScoreText(app.lastRun.overallScore)}
+              </div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mt-0.5">
-                {app.lastRun.evaluatorsPassed}/{app.lastRun.evaluatorsTotal} passing · hard gates{' '}
-                {app.lastRun.hardGatesPassed}/{app.lastRun.hardGatesTotal}
+                {evaluatorCountText(
+                  app.lastRun.evaluatorsPassed,
+                  app.lastRun.evaluatorsTotal,
+                  runEvaluatorTriple(app.lastRun),
+                )}{' '}
+                · hard gates{' '}
+                {hardGateHeadline(app.lastRun.hardGatesPassed, app.lastRun.hardGatesTotal, hardGateTriple(app.lastRun))}
               </div>
             </div>
-            {trend.length > 1 && (
+            {/* Gate on plottable points, not rows: two unmeasured runs render an empty
+                box, which reads as a rendering bug rather than as "nothing measured". */}
+            {plottable > 1 && (
               <div className="w-24 h-10">
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={trend}>
-                    <Line type="monotone" dataKey="v" stroke="#6366f1" strokeWidth={2} dot={false} isAnimationActive={false} />
+                    <Line type="monotone" dataKey="v" stroke="#6366f1" strokeWidth={2} dot={false} connectNulls={false} isAnimationActive={false} />
                   </LineChart>
                 </ResponsiveContainer>
               </div>

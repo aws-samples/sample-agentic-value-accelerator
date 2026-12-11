@@ -14,6 +14,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_posture import ConfigCompliance, ConfigRuleDetail, FailingRule
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ class GovernPostureService:
 
     def _config_client(self):
         if self._config is None:
-            self._config = boto3.client("config", region_name=self.region)
+            self._config = aws_clients.client("config", self.region)
         return self._config
 
     def get_config_compliance(self) -> ConfigCompliance:

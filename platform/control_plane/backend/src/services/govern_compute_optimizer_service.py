@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 from core.config import settings
 from core.security_utils import mask_account_id
 from core.ttl_cache import get_or_load
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +149,7 @@ class GovernComputeOptimizerService:
         self.region = region or settings.GOVERN_AWS_REGION
 
     def _client(self):
-        return boto3.client("compute-optimizer", region_name=self.region)
+        return aws_clients.client("compute-optimizer", self.region)
 
     def get_summary(self) -> ComputeOptimizerSummaryResponse:
         result, cached_at = get_or_load(

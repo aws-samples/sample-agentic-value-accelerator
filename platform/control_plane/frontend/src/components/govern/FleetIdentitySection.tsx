@@ -58,6 +58,8 @@ export default function FleetIdentitySection() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
+  // Closed by default — see the comment on the disclosure in the body below.
+  const [listOpen, setListOpen] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -162,7 +164,27 @@ export default function FleetIdentitySection() {
           </div>
         )}
 
-        {!loading && !error && identities.length > 0 && (
+        {/* THE LIST IS A DISCLOSURE, CLOSED BY DEFAULT, as of 2026-11-12.
+            It rendered 12 of 34 identity rows — a name and a creation date each —
+            unconditionally, high on the fleet Overview. Measured by driving the page: it
+            was the second card down and contributed several hundred px before posture or
+            any control. A list of machine-identity names answers no governance question on
+            its own; the governance content of this card is the COUNTS in the header and the
+            scoping note above (that resource permissions come from each agent's IAM
+            execution role, not the identity), and both of those stay visible when closed.
+            Nothing is removed — the rows are one click away, and `Show all` still expands
+            the remainder once open. */}
+        {!loading && !error && identities.length > 0 && !listOpen && (
+          <button
+            onClick={() => setListOpen(true)}
+            className="w-full flex items-center justify-center gap-1.5 py-2 text-[11px] font-medium text-slate-500 hover:text-slate-700 rounded-lg border border-slate-200 border-dashed hover:border-slate-300"
+          >
+            <Icon name="chevron-down" className="w-3.5 h-3.5" />
+            Show the {uniqueCount > 0 && uniqueCount !== total ? `${uniqueCount} unique` : total} identit{(uniqueCount > 0 && uniqueCount !== total ? uniqueCount : total) === 1 ? 'y' : 'ies'}
+          </button>
+        )}
+
+        {!loading && !error && identities.length > 0 && listOpen && (
           <>
             <ul className="divide-y divide-slate-100/80 rounded-lg border border-slate-100 overflow-hidden">
               {visibleGroups.map((group) => (

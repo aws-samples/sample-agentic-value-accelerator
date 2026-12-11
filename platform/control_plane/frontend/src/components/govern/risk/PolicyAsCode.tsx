@@ -1,24 +1,111 @@
 /**
- * PolicyAsCode — Governance policies enforced at deployment time
+ * PolicyAsCode — policy engines this platform can describe, and the one it can measure.
  *
- * Supports multiple policy engines:
- * - HashiCorp Sentinel (Terraform)
- * - Open Policy Agent (OPA/Rego)
- * - AWS Cedar (Cedar)
- * - Checkov (IaC scanning)
- * - Custom AVA policies
+ * ## ONE of the five engines has a backend. Four do not.
  *
- * Integrates with CI/CD to enforce governance gates before agents deploy.
+ * The engine roster below used to be five equal-looking pills over one undifferentiated
+ * list of hand-written policy text — Rego, Sentinel, Checkov, AVA rules AND a literal
+ * Cedar policy (`permit (principal in Agent::"customer-service", ...)`) that existed
+ * nowhere in AWS. Meanwhile `governVerifiedPermissionsApi.stores()` was fully written in
+ * `api/client.ts`, read the account's real Amazon Verified Permissions estate, and had
+ * ZERO consumers. So the only engine with a real, readable substrate was the one being
+ * illustrated with invented source code.
+ *
+ * The Cedar engine now renders `GET /govern/verified-permissions/stores`:
+ * store roster, policy population, the permit/forbid effect split, schema presence and
+ * identity-source count. The invented Cedar policy text is deleted rather than re-badged
+ * — a Demo pill over fabricated Cedar does not make it a reference design, it makes it a
+ * plausible-looking policy a reader may go looking for.
+ *
+ * Sentinel / OPA / Checkov / AVA Native keep their seeded policies because they are
+ * genuine, useful reference designs — but they are labelled as such individually, next to
+ * the engine and next to the list, so no engine inherits Cedar's Live badge by sitting in
+ * the same grid.
+ *
+ * ## WHAT THE CEDAR PANEL MUST NEVER SAY
+ *
+ * The endpoint reports a policy POPULATION: how many stores exist, how many policies they
+ * hold, each policy's declared Cedar effect, whether a schema is published, how many
+ * identity sources are attached. It reports NOTHING about evaluation — not one
+ * `IsAuthorized` call, not one decision, not one request path. So this panel states
+ * counts and nothing else: no "enforced", no "active", no violation count, no pass/fail.
+ * If the payload is silent about enforcement, the UI is silent about enforcement.
+ *
+ * ## TWO CEDAR SURFACES, AND ONLY ONE IS THIS PANEL'S — CORRECTED 2026-10-23
+ *
+ * This comment used to continue: "On this deployment the Cedar layer is in fact on no
+ * request path at all." That is now false AS WRITTEN, because it says "the Cedar layer"
+ * when this deployment has two unrelated ones:
+ *
+ *   1. Amazon Verified Permissions — what THIS panel renders. Still on no request path.
+ *      AVA makes ZERO `IsAuthorized` calls repo-wide, and `IsAuthorized` is the AVP API,
+ *      so for this panel's own subject the old sentence was and remains correct. Keep
+ *      stating counts and nothing else.
+ *   2. The AgentCore policy engine (`bedrock-agentcore`) — a DIFFERENT AWS service, now
+ *      rendered by `AgentCorePolicyEnginePanel` further down this file as its OWN card.
+ *      It IS attached: `GET /api/v1/policies/engines` returns `PolicyEngine_P1-y_2qsnuwtp`,
+ *      status `ACTIVE`, on gateway `ai-trust-platform-gateway-nb15y905zj`,
+ *      `mode: ENFORCE`, 2 policies — with real decisions in CloudWatch over the trailing
+ *      60 days (`AuthorizeAction` 1 allow / 5 deny, `PartiallyAuthorizeActions` 8 allow /
+ *      16 deny).
+ *
+ * Two symmetric mistakes to avoid. Do NOT borrow surface 2's enforcement to badge
+ * surface 1 — they share a policy language and nothing else. And do NOT describe
+ * surface 2 as "Cedar enforces" either, because that is the same misstatement pointing
+ * the other way: 24 decisions in 60 days, on exactly TWO days, both coinciding with
+ * AVA's own attach work, so no production traffic traverses it; the gateway's
+ * `authorizerType` is NONE; and every one of those decisions was made by AWS inside the
+ * gateway, not by AVA. Observer, not enforcer. `AgentCoreNonEnforcementCaveats` renders
+ * all three of those facts on screen; they are the reason that panel is safe to show.
+ *
+ * (The decision counts above came from a direct CloudWatch read, not from an AVA
+ * endpoint. That is STILL true and is the one thing surface 2's new route does NOT fix:
+ * `GET /govern/agentcore/policy-engines` reports the engine roster, the policy population
+ * and each policy's `enforcementMode`, and deliberately carries no decision count — so a
+ * reader cannot mistake the inventory for an enforcement record.)
+ *
+ * ## THE PARTIAL READ IS NOT A ZERO
+ *
+ * `ListPolicyStores` succeeding only makes the store ROSTER real. The backend fans out
+ * `ListPolicies` / `GetSchema` / `ListIdentitySources` per store, and when any of those is
+ * denied it sets `live: false` and `source: 'verifiedpermissions-partial'` precisely
+ * because `total_policies` is a non-Optional int it would otherwise have to publish as 0.
+ * "We could not read the policies" and "there are no policies" are different claims. This
+ * component therefore reads `source` and `live` BEFORE any count reaches the DOM, and the
+ * partial branch withholds every count instead of painting the defaults.
+ *
+ * `GetPolicyStore` is handled differently on purpose: it only fills Optional fields
+ * (cedar version, validation mode, deletion protection), so a failure there leaves them
+ * honestly unknown and keeps `live: true`. Those three render NOT_MEASURED when null —
+ * never "none", never "off".
  */
 
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon, type IconName } from '../icons';
-import { MockDataBadge } from '../DataSourceIndicator';
+import { LiveDataBadge, MockDataBadge, PendingDataBadge } from '../DataSourceIndicator';
+import { MiniStatCard } from '../StatCard';
+import { NOT_MEASURED, NotMeasuredChip } from '../KpiProvenance';
+import LiveHeader from '../LiveHeader';
+// Pure, jsdom-free and unit-tested. The nullable sums are what stop a REFUSED policy read
+// from rendering as an engine that holds no policies. See the module header.
+import { numOrNull, tallyEnforcement } from './agentCorePolicyEngineDerive';
+import {
+  governAgentCoreApi,
+  governVerifiedPermissionsApi,
+  type AwsPolicyEnginesListResponse,
+  type AwsVerifiedPermissionsStoresResponse,
+} from '../../../api/client';
 
 interface PolicyRule {
   id: string;
   name: string;
-  engine: 'sentinel' | 'opa' | 'cedar' | 'checkov' | 'ava';
+  /**
+   * No `'cedar'` member, on purpose. `MOCK_POLICIES` is the SEEDED set, and Cedar is the
+   * one engine with a live AWS read — so a hand-written Cedar rule in this list is a
+   * fabricated row about a real, inspectable AWS resource. Dropping the member makes that
+   * a compile error rather than a review catch.
+   */
+  engine: 'sentinel' | 'opa' | 'checkov' | 'ava';
   category: 'risk' | 'compliance' | 'security' | 'cost' | 'data';
   severity: 'advisory' | 'soft-mandatory' | 'hard-mandatory';
   description: string;
@@ -40,14 +127,42 @@ interface PolicyExecution {
   remediation?: string;
 }
 
-const POLICY_ENGINES: { id: string; name: string; icon: IconName; color: string; description: string }[] = [
-  { id: 'sentinel', name: 'HashiCorp Sentinel', icon: 'building-office', color: '#7B42BC', description: 'Terraform policy enforcement' },
-  { id: 'opa', name: 'Open Policy Agent', icon: 'document-text', color: '#566366', description: 'Rego-based policy decisions' },
-  { id: 'cedar', name: 'AWS Cedar', icon: 'cube', color: '#FF9900', description: 'Fine-grained authorization' },
-  { id: 'checkov', name: 'Checkov', icon: 'check-circle', color: '#5C4EE5', description: 'IaC security scanning' },
-  { id: 'ava', name: 'AVA Native', icon: 'cpu-chip', color: '#4F46E5', description: 'Built-in governance rules' },
+interface PolicyEngine {
+  id: string;
+  name: string;
+  icon: IconName;
+  color: string;
+  description: string;
+  /**
+   * The AWS read that backs this engine, or `null` when nothing in this build can see it.
+   * Drives the per-engine badge: exactly one engine may wear a Live pill, and it wears it
+   * because of this field rather than because of where it sits in the row.
+   */
+  backing: string | null;
+}
+
+const POLICY_ENGINES: PolicyEngine[] = [
+  { id: 'sentinel', name: 'HashiCorp Sentinel', icon: 'building-office', color: '#7B42BC', description: 'Terraform policy enforcement', backing: null },
+  { id: 'opa', name: 'Open Policy Agent', icon: 'document-text', color: '#566366', description: 'Rego-based policy decisions', backing: null },
+  { id: 'cedar', name: 'AWS Cedar', icon: 'cube', color: '#FF9900', description: 'Amazon Verified Permissions policy stores', backing: 'verifiedpermissions:ListPolicyStores + ListPolicies' },
+  { id: 'checkov', name: 'Checkov', icon: 'check-circle', color: '#5C4EE5', description: 'IaC security scanning', backing: null },
+  { id: 'ava', name: 'AVA Native', icon: 'cpu-chip', color: '#4F46E5', description: 'Built-in governance rules', backing: null },
 ];
 
+/** The one engine that is read from AWS. Everything else in the roster is a design. */
+const LIVE_ENGINE_ID = 'cedar';
+
+/**
+ * Reference policy designs for the four engines with no backend in this build.
+ *
+ * Deliberately contains NO `engine: 'cedar'` entry. It used to hold `pol-003`
+ * "PII Data Access Guard" — a literal `permit (principal in Agent::"customer-service",
+ * ...)` / `forbid (...)` pair that was never in any policy store on this account. Cedar
+ * is the one engine AVA can actually read, so showing it invented source code was the
+ * single most misleading row on the screen: a reader could reasonably go hunting in
+ * Verified Permissions for a policy that does not exist. The Cedar panel above now reads
+ * the real store instead, and `MOCK_POLICIES` stays the seeded set only.
+ */
 const MOCK_POLICIES: PolicyRule[] = [
   {
     id: 'pol-001',
@@ -115,35 +230,6 @@ violation[result] if {
     "remediation": "Request approval via the Human Oversight tab in Agent Registry"
   }
 }`,
-  },
-  {
-    id: 'pol-003',
-    name: 'PII Data Access Guard',
-    engine: 'cedar',
-    category: 'data',
-    severity: 'hard-mandatory',
-    description: 'Enforce data classification access controls for PII',
-    status: 'active',
-    violations: 0,
-    code: `// AWS Cedar Policy
-permit (
-  principal in Agent::"customer-service",
-  action in [Action::"read"],
-  resource in DataSource::"customer-db"
-) when {
-  resource.classification in ["internal", "public"] ||
-  (resource.classification == "confidential" &&
-   principal.clearanceLevel >= 3)
-};
-
-forbid (
-  principal,
-  action in [Action::"read", Action::"write"],
-  resource
-) when {
-  resource.contains_pii == true &&
-  !principal.pii_certified
-};`,
   },
   {
     id: 'pol-004',
@@ -1053,7 +1139,13 @@ const MOCK_EXECUTIONS: PolicyExecution[] = [
   { id: 'exec-003', policyId: 'pol-007', policyName: 'Tool Permission Boundaries', agentId: 'agent-004', agentName: 'Fraud Detection Agent', result: 'fail', timestamp: '2026-06-15T09:15:00Z', details: 'Tool "account_blocker" requires human-in-the-loop controls', remediation: 'Enable human oversight for critical tools' },
   { id: 'exec-004', policyId: 'pol-008', policyName: 'MCP Server Allowlist', agentId: 'agent-005', agentName: 'Integration Agent', result: 'fail', timestamp: '2026-06-14T16:30:00Z', details: 'MCP server "mcp-custom-api" not in approved allowlist', remediation: 'Submit MCP server for security review' },
   { id: 'exec-005', policyId: 'pol-001', policyName: 'Agent Risk Threshold', agentId: 'agent-002', agentName: 'Trading Compliance Agent', result: 'pass', timestamp: '2026-06-12T14:15:00Z', details: 'Risk score 68 within acceptable range', remediation: undefined },
-  { id: 'exec-006', policyId: 'pol-003', policyName: 'PII Data Access Guard', agentId: 'agent-001', agentName: 'Customer Service Agent', result: 'pass', timestamp: '2026-06-12T09:30:00Z', details: 'Agent has required PII certification', remediation: undefined },
+  // exec-006 is deleted, not re-badged. It read: pol-003 "PII Data Access Guard" (Cedar),
+  // Customer Service Agent, result PASS, "Agent has required PII certification". That is a
+  // fabricated Cedar AUTHORIZATION DECISION — the precise claim the Verified Permissions
+  // payload makes no statement about, on a layer that is on no request path in this
+  // deployment. An invented pass for a real authZ engine is the worst row on the page: it
+  // reads as evidence a control fired. The four surviving engines have no AWS substrate, so
+  // their illustrative executions remain illustrative; Cedar's could be mistaken for proof.
   { id: 'exec-007', policyId: 'pol-010', policyName: 'Chain Depth & Cascade Risk', agentId: 'agent-006', agentName: 'Multi-Agent Orchestrator', result: 'warn', timestamp: '2026-06-13T11:45:00Z', details: 'Chain depth 4 exceeds production maximum 3', remediation: 'Reduce chain depth or add human-in-the-loop gates' },
   { id: 'exec-008', policyId: 'pol-011', policyName: 'Human Oversight Requirements', agentId: 'agent-007', agentName: 'Credit Decision Agent', result: 'pass', timestamp: '2026-06-16T08:00:00Z', details: 'Human oversight configured with real-time review', remediation: undefined },
   { id: 'exec-009', policyId: 'pol-012', policyName: 'Network Egress Controls', agentId: 'agent-008', agentName: 'External API Agent', result: 'fail', timestamp: '2026-06-16T14:22:00Z', details: 'Domain "api.untrusted-service.com" not in approved list', remediation: 'Submit domain for security review' },
@@ -1073,6 +1165,1006 @@ const RESULT_STYLES = {
   fail: { bg: '#fee2e2', text: '#991b1b', icon: 'x-mark' },
   warn: { bg: '#fef3c7', text: '#92400e', icon: 'exclamation-triangle' },
 } as const;
+
+// ────────────────────────────────────────────────────────────────────────────────
+// AWS Cedar — Amazon Verified Permissions (the one live engine)
+// ────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Fetch the account's Verified Permissions policy stores.
+ *
+ * Local to this file rather than added to a shared hooks module, following the
+ * `useAwsHealthEvents` precedent in `operations/HealthEvents.tsx`: the panel is meant to
+ * be mountable anywhere in Govern, so it takes no `DataSourceProvider` context dependency.
+ *
+ * `live` comes from the PAYLOAD's own `live` key and defaults to FALSE when absent. A
+ * resolved promise is not evidence of live data — this endpoint returns HTTP 200 with
+ * `live: false` for both the partial-read and the unreachable cases.
+ */
+function useVerifiedPermissionsStores() {
+  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<AwsVerifiedPermissionsStoresResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  const refetch = useCallback(() => {
+    setLoading(true);
+    setError(null);
+    governVerifiedPermissionsApi
+      .stores()
+      .then((result) => {
+        if (!mountedRef.current) return;
+        setData(result);
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        setData(null);
+        setError(err instanceof Error ? err.message : 'Unknown error');
+      })
+      .finally(() => {
+        if (mountedRef.current) setLoading(false);
+      });
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    refetch();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [refetch]);
+
+  return { loading, data, error, live: Boolean(data?.live), refetch };
+}
+
+/** Card chrome shared by every branch, so the panel reads identically in all five states. */
+function CedarShell({ children, right }: { children: React.ReactNode; right?: React.ReactNode }) {
+  return (
+    <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
+      <div className="flex items-start justify-between gap-3 mb-3">
+        <div className="flex items-center gap-2.5">
+          <div className="p-1.5 rounded-lg bg-amber-50 border border-amber-100">
+            <Icon name="cube" className="w-4 h-4 text-amber-600" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">AWS Cedar &middot; Amazon Verified Permissions</h3>
+            <p className="text-xs text-slate-500">
+              The account's real Cedar policy stores — store roster, policy population and
+              effect split, read from AWS.
+            </p>
+          </div>
+        </div>
+        {right}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/**
+ * The standing scope limit, rendered in EVERY populated branch rather than once at the top
+ * of the page. This panel sits in a screen whose other four engines are described as
+ * "enforced at deployment time via CI/CD", so the distinction has to travel with the card.
+ */
+function NotAnEnforcementClaim() {
+  return (
+    <div className="mt-4 flex items-start gap-2 text-[11px] text-slate-500 border-t border-slate-200/70 pt-3">
+      <Icon name="information-circle" className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-400" />
+      <span>
+        This is a policy <strong className="font-semibold">population</strong>, not an
+        enforcement record. The endpoint lists stores, policies and their declared Cedar
+        effect; it makes no <code className="text-[10px] bg-slate-100 px-1 py-0.5 rounded">IsAuthorized</code>{' '}
+        call and returns no decisions, no request paths and no violation counts. Nothing
+        here says these policies are evaluated on any request.{' '}
+        <span className="inline-flex align-middle">
+          <NotMeasuredChip title="Decisions, allow/deny rates and enforcement coverage are absent from this payload. They are not zero and not missing values AVA failed to collect — the endpoint does not report them." />
+        </span>
+      </span>
+    </div>
+  );
+}
+
+function CedarPolicyStorePanel() {
+  const { loading, data, error, live, refetch } = useVerifiedPermissionsStores();
+
+  // ── 1. Loading ──────────────────────────────────────────────────────────────
+  if (loading && !data) {
+    return (
+      <CedarShell>
+        <div className="animate-pulse space-y-3">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+            {[0, 1, 2, 3, 4].map((i) => <div key={i} className="h-16 bg-slate-200 rounded-lg" />)}
+          </div>
+          <div className="h-20 bg-slate-200 rounded-lg" />
+        </div>
+      </CedarShell>
+    );
+  }
+
+  // ── 2. AVA's own call did not complete ──────────────────────────────────────
+  // Kept distinct from the AWS-side degrades below: this is a transport failure and must
+  // not borrow copy that blames IAM or the region.
+  if (error || !data) {
+    return (
+      <CedarShell right={<LiveDataBadge source="Amazon Verified Permissions" live={false} />}>
+        <div className="flex items-start gap-3 p-4 rounded-lg bg-slate-50 border border-slate-200">
+          <Icon name="exclamation-triangle" className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
+          <div className="text-xs text-slate-600 space-y-1">
+            <p className="font-medium text-slate-700">The Cedar policy stores could not be read.</p>
+            <p className="text-slate-500">
+              <code className="text-[10px] bg-slate-100 px-1 py-0.5 rounded">GET /govern/verified-permissions/stores</code>{' '}
+              did not return a result{error ? `: ${error}` : '.'}
+            </p>
+            <p className="text-slate-500">
+              No store or policy count is shown, because none was measured. This is a failed
+              read, not an empty account.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={refetch}
+          className="mt-3 inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors"
+        >
+          <Icon name="arrow-path" className="w-3 h-3" />
+          Retry
+        </button>
+      </CedarShell>
+    );
+  }
+
+  // ── 3. PARTIAL READ — `source` is tested before any count ───────────────────
+  // The store roster is real; at least one per-store ListPolicies / GetSchema /
+  // ListIdentitySources was refused. The payload still carries total_policies: 0 and
+  // schema_present: false as model defaults, so rendering the tiles here would publish
+  // "0 policies" for stores whose policies AVA was never allowed to count.
+  if (data.source === 'verifiedpermissions-partial') {
+    return (
+      <CedarShell right={<LiveDataBadge source="Amazon Verified Permissions (partial read)" live={false} />}>
+        <div className="flex items-start gap-3 p-4 rounded-lg bg-amber-50/70 border border-amber-200">
+          <Icon name="lock-closed" className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+          <div className="text-xs space-y-1.5">
+            <p className="font-medium text-amber-900">
+              {data.total_stores.toLocaleString()} Cedar policy store
+              {data.total_stores === 1 ? '' : 's'} found, but the per-store reads did not all
+              complete.
+            </p>
+            <p className="text-amber-800/80">
+              <code className="text-[10px] bg-amber-100/70 px-1 py-0.5 rounded">ListPolicyStores</code>{' '}
+              answered, so the roster above is measured. A per-store{' '}
+              <code className="text-[10px] bg-amber-100/70 px-1 py-0.5 rounded">ListPolicies</code>,{' '}
+              <code className="text-[10px] bg-amber-100/70 px-1 py-0.5 rounded">GetSchema</code> or{' '}
+              <code className="text-[10px] bg-amber-100/70 px-1 py-0.5 rounded">ListIdentitySources</code>{' '}
+              was refused, so the policy, permit/forbid, schema and identity-source counts
+              are withheld entirely rather than shown as the zeros the response defaults to.
+            </p>
+            {data.note && <p className="text-amber-700/70 text-[11px]">{data.note}</p>}
+          </div>
+        </div>
+        {data.stores.length > 0 && (
+          <div className="mt-3">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold mb-1.5">
+              Stores found (identifiers only — no counts were measured)
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {data.stores.map((s) => (
+                <code key={s.policy_store_id} className="text-[10px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-mono">
+                  {s.policy_store_id}
+                </code>
+              ))}
+            </div>
+          </div>
+        )}
+        <NotAnEnforcementClaim />
+      </CedarShell>
+    );
+  }
+
+  // ── 4. Any other non-live answer ('unavailable-fallback', or a payload that simply
+  //       does not claim liveness). Also silent about counts.
+  if (!live) {
+    return (
+      <CedarShell right={<LiveDataBadge source="Amazon Verified Permissions" live={false} />}>
+        <div className="flex items-start gap-3 p-4 rounded-lg bg-slate-50 border border-slate-200">
+          <Icon name="no-symbol" className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
+          <div className="text-xs text-slate-600 space-y-1">
+            <p className="font-medium text-slate-700">
+              Amazon Verified Permissions did not answer for this account.
+            </p>
+            <p className="text-slate-500">
+              The payload reported{' '}
+              <code className="text-[10px] bg-slate-100 px-1 py-0.5 rounded">source: {data.source || 'unknown'}</code>{' '}
+              and did not claim live data, so its counts are withheld rather than rendered as
+              zeros.
+            </p>
+            {data.note && <p className="text-slate-500 text-[11px]">{data.note}</p>}
+          </div>
+        </div>
+        <NotAnEnforcementClaim />
+      </CedarShell>
+    );
+  }
+
+  // ── 5. Live and complete. Only now may a number be rendered. ────────────────
+  const stores = data.stores ?? [];
+  const totalPolicies = data.total_policies;
+  // Cedar's only effects are Permit and Forbid, but the backend counts them by matching the
+  // string, so anything it did not recognise is neither. Derive the remainder instead of
+  // assuming permit + forbid == total; a silent gap would otherwise disappear.
+  const otherEffect = Math.max(0, totalPolicies - data.total_permit - data.total_forbid);
+  const permitPct = totalPolicies > 0 ? (data.total_permit / totalPolicies) * 100 : 0;
+  const forbidPct = totalPolicies > 0 ? (data.total_forbid / totalPolicies) * 100 : 0;
+  const otherPct = totalPolicies > 0 ? (otherEffect / totalPolicies) * 100 : 0;
+
+  return (
+    <CedarShell
+      right={
+        <div className="flex items-center gap-2">
+          <LiveDataBadge
+            source={data.source}
+            live={live}
+            detail="Real Amazon Verified Permissions policy stores — store roster, policy population and Cedar effect split."
+          />
+          <button
+            type="button"
+            onClick={refetch}
+            className="p-1 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded transition-colors"
+            title="Re-read Amazon Verified Permissions"
+          >
+            <Icon name="arrow-path" className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      }
+    >
+      <LiveHeader
+        live={live}
+        label="Live · Amazon Verified Permissions"
+        caption="GET /govern/verified-permissions/stores · ListPolicyStores + ListPolicies + GetSchema + ListIdentitySources"
+      />
+
+      {stores.length === 0 ? (
+        /* A live, measured zero — stated as a measurement, with the call named, rather than
+           an empty grid the reader has to interpret.
+
+           THIS PROSE IS HONEST HERE, AND THE IDENTICAL SENTENCE IN THE AGENTCORE PANEL
+           BELOW WAS NOT — the difference is the `if (!live) return …` arm above, which
+           takes every non-live payload before this branch can be reached, so
+           `stores.length === 0` here really does mean a successful read of an empty roster.
+           The AgentCore panel had no such arm and tested only the length, so it asserted
+           that `ListPolicyEngines` "answered" on reads where it returned an error.
+           Checked 2026-11-20; do not delete the early return above without moving this
+           claim behind an explicit liveness test. Pinned at both ends by
+           tests/test_live_gate_posture_and_attribution.test.ts. */
+        <div className="flex items-start gap-3 p-4 rounded-lg bg-slate-50 border border-slate-200">
+          <Icon name="check-badge" className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
+          <div className="text-xs text-slate-600 space-y-1">
+            <p className="font-medium text-slate-700">No Cedar policy stores exist in this region.</p>
+            <p className="text-slate-500">
+              <code className="text-[10px] bg-slate-100 px-1 py-0.5 rounded">ListPolicyStores</code>{' '}
+              answered and returned an empty roster, so this is a measured zero rather than a
+              missing read. It will populate when a Verified Permissions policy store is
+              created in the governed region.
+            </p>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Literal grid classes — StatCardGrid interpolates `grid-cols-${n}`, which
+              Tailwind never emits, so it ships an unstyled grid. */}
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+            <MiniStatCard
+              label="Policy stores"
+              value={data.total_stores.toLocaleString()}
+              variant="default"
+              title="Verified Permissions policy stores returned by ListPolicyStores for the governed region."
+              sub="governed region"
+            />
+            <MiniStatCard
+              label="Policies"
+              value={totalPolicies.toLocaleString()}
+              variant="default"
+              title="Static + template-linked policies summed across every store. A count of what EXISTS — not of anything evaluated."
+              sub="static + template-linked"
+            />
+            <MiniStatCard
+              label="Permit"
+              value={data.total_permit.toLocaleString()}
+              // Not 'success'. A permit is not good news and a forbid is not bad news —
+              // which effect is correct depends entirely on the policy. Colouring the
+              // split would grade it.
+              variant="default"
+              title="Policies whose declared Cedar effect is Permit. Neither good nor bad on its own."
+              sub={totalPolicies > 0 ? `${permitPct.toFixed(0)}% of policies` : undefined}
+            />
+            <MiniStatCard
+              label="Forbid"
+              value={data.total_forbid.toLocaleString()}
+              variant="default"
+              title="Policies whose declared Cedar effect is Forbid. In Cedar a Forbid always overrides a Permit — but only when the policy is evaluated, which this payload does not report."
+              sub={totalPolicies > 0 ? `${forbidPct.toFixed(0)}% of policies` : undefined}
+            />
+            <MiniStatCard
+              label="Stores with schema"
+              value={`${data.stores_with_schema.toLocaleString()} / ${data.total_stores.toLocaleString()}`}
+              variant="default"
+              title="Stores with a published Cedar schema (GetSchema returned one). A store can hold policies without a schema; the schema is what makes validation possible."
+              sub="GetSchema"
+            />
+          </div>
+
+          {/* Effect split. A proportion meter, not a chart: two measured parts of one
+              total read better as a single bar than as a two-category plot. */}
+          {totalPolicies > 0 && (
+            <div className="mt-5">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <h4 className="text-xs font-semibold text-slate-700">Declared Cedar effect</h4>
+                <span className="text-[10px] text-slate-400">
+                  {data.total_permit.toLocaleString()} permit &middot; {data.total_forbid.toLocaleString()} forbid
+                  {otherEffect > 0 ? ` · ${otherEffect.toLocaleString()} unrecognised` : ''}
+                </span>
+              </div>
+              <div className="flex h-2.5 w-full rounded-full overflow-hidden bg-slate-100">
+                <div
+                  className="h-full bg-sky-400"
+                  style={{ width: `${permitPct}%` }}
+                  title={`${data.total_permit.toLocaleString()} Permit policies (${permitPct.toFixed(1)}%)`}
+                />
+                <div
+                  className="h-full bg-indigo-500"
+                  style={{ width: `${forbidPct}%` }}
+                  title={`${data.total_forbid.toLocaleString()} Forbid policies (${forbidPct.toFixed(1)}%)`}
+                />
+                {otherEffect > 0 && (
+                  <div
+                    className="h-full bg-slate-300"
+                    style={{ width: `${otherPct}%` }}
+                    title={`${otherEffect.toLocaleString()} policies whose effect string was not Permit or Forbid`}
+                  />
+                )}
+              </div>
+              <div className="flex items-center gap-3 mt-1.5 text-[10px] text-slate-500">
+                <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-sky-400" />Permit</span>
+                <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-indigo-500" />Forbid</span>
+                {otherEffect > 0 && (
+                  <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-slate-300" />Effect not recognised</span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Per-store detail. Policy-store identifiers only — the backend masks the ARN to
+              its resource tail, so no account id is ever in this table. */}
+          <div className="mt-5 overflow-x-auto -mx-1">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-left text-[10px] uppercase tracking-wider text-slate-400 border-b border-slate-200">
+                  <th scope="col" className="px-2 py-1.5 font-semibold">Policy store</th>
+                  <th scope="col" className="px-2 py-1.5 font-semibold text-right">Policies</th>
+                  <th scope="col" className="px-2 py-1.5 font-semibold text-right">Permit</th>
+                  <th scope="col" className="px-2 py-1.5 font-semibold text-right">Forbid</th>
+                  <th scope="col" className="px-2 py-1.5 font-semibold">Schema</th>
+                  <th scope="col" className="px-2 py-1.5 font-semibold text-right">Identity sources</th>
+                  <th scope="col" className="px-2 py-1.5 font-semibold">Cedar</th>
+                  <th scope="col" className="px-2 py-1.5 font-semibold">Validation</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {stores.map((s) => (
+                  <tr key={s.policy_store_id} className="hover:bg-slate-50/70">
+                    <td className="px-2 py-1.5 font-mono text-[10px] text-slate-700 whitespace-nowrap">
+                      {s.policy_store_id}
+                    </td>
+                    <td className="px-2 py-1.5 text-right tabular-nums font-medium text-slate-800">
+                      {s.total_policies.toLocaleString()}
+                    </td>
+                    <td className="px-2 py-1.5 text-right tabular-nums text-slate-600">
+                      {s.permit_count.toLocaleString()}
+                    </td>
+                    <td className="px-2 py-1.5 text-right tabular-nums text-slate-600">
+                      {s.forbid_count.toLocaleString()}
+                    </td>
+                    <td className="px-2 py-1.5 whitespace-nowrap">
+                      {s.schema_present ? (
+                        <span
+                          className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border bg-slate-50 text-slate-600 border-slate-200"
+                          title={
+                            s.schema_namespaces.length > 0
+                              ? `Namespaces: ${s.schema_namespaces.join(', ')}`
+                              : 'A schema is published but GetSchema reported no namespaces.'
+                          }
+                        >
+                          <Icon name="check" className="w-2.5 h-2.5" />
+                          {s.schema_namespaces.length > 0 ? s.schema_namespaces.join(', ') : 'published'}
+                        </span>
+                      ) : (
+                        /* A measured absence, not a failed read: GetSchema returning
+                           ResourceNotFoundException IS the answer "no schema attached", and
+                           the backend keeps live=true for exactly that case. */
+                        <span className="text-[10px] text-slate-400" title="GetSchema returned ResourceNotFoundException — the store exists with no schema attached. A measured absence, not an unread field.">
+                          none attached
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-2 py-1.5 text-right tabular-nums text-slate-600">
+                      {/* A measured zero. Rendered as 0 with its meaning on hover, never as
+                          an em dash — ListIdentitySources answered. */}
+                      <span
+                        className={s.identity_source_count === 0 ? 'text-slate-400' : ''}
+                        title={
+                          s.identity_source_count === 0
+                            ? 'ListIdentitySources answered with an empty list: no Cognito or OIDC token provider is attached to this store. A measured zero, not an unread field.'
+                            : 'Cognito / OIDC token providers attached to this store.'
+                        }
+                      >
+                        {s.identity_source_count.toLocaleString()}
+                      </span>
+                    </td>
+                    {/* cedar_version and validation_mode come from GetPolicyStore, which is
+                        Optional-only enrichment: a failure there keeps live=true and leaves
+                        these honestly unknown. NOT_MEASURED, never "off" or "v0". */}
+                    <td className="px-2 py-1.5 whitespace-nowrap text-slate-600">
+                      {s.cedar_version ?? (
+                        <span className="text-slate-400" title="GetPolicyStore did not report a Cedar version for this store. Unknown, not absent.">{NOT_MEASURED}</span>
+                      )}
+                    </td>
+                    <td className="px-2 py-1.5 whitespace-nowrap text-slate-600">
+                      {s.validation_mode ?? (
+                        <span className="text-slate-400" title="GetPolicyStore did not report a validation mode for this store. Unknown, not absent.">{NOT_MEASURED}</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {data.total_identity_sources === 0 && (
+            <p className="mt-3 text-[11px] text-slate-500 flex items-start gap-1.5">
+              <Icon name="information-circle" className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-400" />
+              <span>
+                No identity sources are attached to any store — a measured zero from{' '}
+                <code className="text-[10px] bg-slate-100 px-1 py-0.5 rounded">ListIdentitySources</code>.
+                Without one, a caller has to supply principal and entity attributes on every
+                authorization request rather than having them read from a Cognito or OIDC token.
+              </span>
+            </p>
+          )}
+
+          {data.note && (
+            <p className="mt-2 text-[11px] text-slate-500 flex items-start gap-1.5">
+              <Icon name="information-circle" className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-400" />
+              {data.note}
+            </p>
+          )}
+        </>
+      )}
+
+      <NotAnEnforcementClaim />
+    </CedarShell>
+  );
+}
+
+// ───────────────────────────────────────────────────────────────────────────────
+// SURFACE 2: the AgentCore policy engine. A DIFFERENT AWS SERVICE.
+// ───────────────────────────────────────────────────────────────────────────────
+//
+// Read the "TWO CEDAR SURFACES" section of this file's header before touching anything
+// below. The panel above renders Amazon Verified Permissions; this one renders
+// `bedrock-agentcore`'s policy engine. They share the Cedar policy language and NOTHING
+// else — not an API, not a resource, not a request path. The two symmetric mistakes the
+// header names are both still mistakes:
+//
+//   * Do NOT borrow this panel's enforcement modes to badge the Verified Permissions panel.
+//   * Do NOT describe THIS surface as "Cedar enforces our traffic" either. That is the same
+//     misstatement pointing the other way, and `AgentCoreNonEnforcementCaveats` below is
+//     what keeps it off the screen. Those caveats are load-bearing, not decoration: delete
+//     one and this panel starts implying something nothing measured.
+//
+// Why it is wired here at all. `GET /govern/agentcore/policy-engines` had ZERO call sites
+// in the frontend — the route's name collides with AVA's own `/api/v1/policies/engines`,
+// which IS consumed, which is plausibly why the orphan went unnoticed. The header comment
+// in this very file documented the AgentCore engine's state and said there was no route
+// reporting it. There is now, and it reports the thing that actually matters: the engine
+// held 2 policies at `enforcementMode: ACTIVE` and the old payload carried engine-level
+// fields only, so any surface reading it could have said "1 engine, ACTIVE" and nothing
+// about enforcement at all.
+
+/**
+ * The AgentCore policy-engine fields this panel reads, declared locally.
+ *
+ * `AwsPolicyEngine` / `AwsPolicyEnginesListResponse` in `api/client.ts` predate the
+ * `ListPolicySummaries` fold-in; that file is contended, so the canonical declaration is
+ * handed over separately. Every field here is OPTIONAL and that is not laziness: this
+ * bundle is built on the host and the backend ships in its own container image, so the
+ * frontend being the newer of the two is the normal case. `undefined` means "this backend
+ * does not report it" and renders as unknown — never as zero, and never as "not enforcing".
+ */
+type AgentCorePolicySummaryFields = {
+  policy_id?: string;
+  name?: string;
+  status?: string | null;
+  enforcement_mode?: string | null;
+};
+type AgentCoreEngineFields = {
+  policies?: AgentCorePolicySummaryFields[];
+  policies_read?: boolean;
+  policy_count?: number | null;
+  enforcing_policy_count?: number | null;
+  log_only_policy_count?: number | null;
+  unknown_mode_policy_count?: number | null;
+  policies_truncated?: boolean;
+};
+type AgentCorePolicyEnginesFields = {
+  total_policies?: number | null;
+  total_enforcing_policies?: number | null;
+  engines_with_unread_policies?: number;
+};
+
+// `Omit` on `policy_engines` rather than an intersection: intersecting an array property
+// yields `A[] & (A & B)[]`, and element access then resolves against the first member, so
+// the widened fields stay invisible. Omitting and re-declaring is the only spelling that
+// actually widens the element type.
+type AgentCoreEngine = AwsPolicyEnginesListResponse['policy_engines'][number] & AgentCoreEngineFields;
+type AgentCoreEnginesResponse = Omit<AwsPolicyEnginesListResponse, 'policy_engines'>
+  & AgentCorePolicyEnginesFields
+  & { policy_engines: AgentCoreEngine[] };
+
+/**
+ * What the engine roster actually says. THREE states, and two of them used to render the
+ * same sentence.
+ *
+ * ════════════════════════════════════════════════════════════════════════════════════════
+ * THE DEFECT: THE PANEL RENDERED PROSE THAT DENIED THE EXACT CONDITION THAT HELD
+ * ════════════════════════════════════════════════════════════════════════════════════════
+ *
+ * The empty-roster arm read, verbatim:
+ *
+ *   "`ListPolicyEngines` answered and returned an empty roster, so this is a measured zero
+ *    rather than a missing read."
+ *
+ * …and it was reached on `engines.length === 0` alone, with `live` consulted nowhere. Both
+ * degrade paths in `backend/src/services/govern_agentcore_service.py` return exactly
+ * `policy_engines=[], total=0, live=False, source="unavailable"` — `:4478` on a paged list
+ * failure and `:4637` on `ClientError` / `BotoCoreError` (both re-grepped 2026-11-20; grep
+ * the construction rather than trusting these coordinates, they drift). So on an AccessDenied,
+ * a throttle or a timeout this surface asserted, in the affirmative, that the call it had
+ * NOT made had answered.
+ *
+ * That is worse than a wrong number. A number under a bad badge can at least be doubted;
+ * this is a sentence constructed to pre-empt the doubt, and it names the API as the source
+ * of its own confidence.
+ *
+ * AND THE ACTIONABLE REASON WAS SUPPRESSED PRECISELY WHEN IT MATTERED. `data.note` — which
+ * on the paged-list path is `denial_note(...)` and carries the AWS ERROR CODE — rendered
+ * only inside the `engines.length > 0` branch, so the one text that says which grant to
+ * fix was unreachable from the only state where it is needed.
+ *
+ * Exported as a predicate because this repo's record is that a source assertion gets
+ * satisfied by the comment describing the line; a gate can drive this instead of grepping
+ * the two paragraphs apart.
+ */
+export type PolicyRosterState = 'unread' | 'measured-empty' | 'populated';
+
+export function policyRosterState(
+  data: { live?: boolean; policy_engines?: unknown[] | null } | null | undefined,
+): PolicyRosterState {
+  if (!data) return 'unread';
+  // ORDER MATTERS, AND THIS IS NOT THE OBVIOUS ORDER. A roster with rows in it is
+  // `populated` EVEN IF `live` is false, deliberately: those rows exist, each one already
+  // carries its own per-engine unknowns, and the panel's badge and header are already gated
+  // on `live`. Testing `live` first would have suppressed a readable roster to fix a
+  // problem that only exists when the list is empty — an over-correction that destroys
+  // real data, which is the mirror of the defect being fixed.
+  if ((data.policy_engines?.length ?? 0) > 0) return 'populated';
+  // Empty. Now `live` decides which of two completely different facts this is, and it is
+  // `!== true` rather than a falsy check: a payload that OMITS the flag has made no claim
+  // of a successful read, and "no claim" must never be upgraded into one.
+  return data.live === true ? 'measured-empty' : 'unread';
+}
+
+function useAgentCorePolicyEngines() {
+  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<AgentCoreEnginesResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  const refetch = useCallback(() => {
+    setLoading(true);
+    setError(null);
+    governAgentCoreApi
+      .policyEngines()
+      .then((result) => {
+        if (!mountedRef.current) return;
+        setData(result as AgentCoreEnginesResponse);
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        setData(null);
+        setError(err instanceof Error ? err.message : 'Unknown error');
+      })
+      .finally(() => {
+        if (mountedRef.current) setLoading(false);
+      });
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    refetch();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [refetch]);
+
+  return { loading, data, error, live: Boolean(data?.live), refetch };
+}
+
+/** Card chrome. Deliberately a different icon and colour from CedarShell: two services. */
+function AgentCoreShell({ children, right }: { children: React.ReactNode; right?: React.ReactNode }) {
+  return (
+    <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
+      <div className="flex items-start justify-between gap-3 mb-3">
+        <div className="flex items-center gap-2.5">
+          <div className="p-1.5 rounded-lg bg-slate-100 border border-slate-200">
+            <Icon name="lock-closed" className="w-4 h-4 text-slate-600" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              AgentCore Policy Engine <span className="font-normal text-slate-400">· bedrock-agentcore</span>
+            </h3>
+            <p className="text-xs text-slate-500">
+              A <strong className="font-semibold">different AWS service</strong> from the
+              Verified Permissions panel above. Engine roster, policy population and each
+              policy's declared enforcement mode, read from AWS.
+            </p>
+          </div>
+        </div>
+        {right}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/**
+ * The caveats that stop this panel from reading as "Cedar enforces our traffic".
+ *
+ * Every clause is a measured fact, and each one closes a different inference:
+ *
+ *   - 24 decisions in 60 days, on exactly two days, both coinciding with AVA's own attach
+ *     work → the engine is attached, and no production traffic traverses it. Without this,
+ *     "2 policies ACTIVE" invites the reader to assume a stream of enforced requests.
+ *   - The gateway's `authorizerType` is NONE → nothing authenticates the caller before the
+ *     policy engine is consulted, so an ACTIVE policy is not an access-control boundary.
+ *   - AVA makes ZERO `IsAuthorized` calls repo-wide → the enforcement is AWS's, inside the
+ *     gateway. AVA is a pure observer and cannot claim the decision as its own control.
+ *
+ * The decision counts came from a direct CloudWatch read, NOT from an AVA endpoint, and
+ * they are stated as of their measurement date rather than live — which is why they sit in
+ * prose under a NotMeasuredChip and not in a MiniStatCard where they would look fresh.
+ */
+function AgentCoreNonEnforcementCaveats() {
+  return (
+    <div className="mt-4 space-y-2 border-t border-slate-200/70 pt-3">
+      <div className="flex items-start gap-2 text-[11px] text-slate-500">
+        <Icon name="information-circle" className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-400" />
+        <span>
+          An <code className="text-[10px] bg-slate-100 px-1 py-0.5 rounded">enforcementMode</code>{' '}
+          of <strong className="font-semibold">ACTIVE</strong> means a policy is{' '}
+          <strong className="font-semibold">capable</strong> of returning a deny. It is not
+          evidence that any request was evaluated. This payload carries{' '}
+          <strong className="font-semibold">no decision count</strong>.{' '}
+          <span className="inline-flex align-middle">
+            <NotMeasuredChip title="Decisions, allow/deny rates and enforcement coverage are absent from GET /govern/agentcore/policy-engines. They are not zero and not values AVA failed to collect — no AVA route reports them." />
+          </span>
+        </span>
+      </div>
+      <div className="flex items-start gap-2 text-[11px] text-slate-500">
+        <Icon name="exclamation-triangle" className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-500" />
+        <span>
+          <strong className="font-semibold text-slate-600">No production traffic traverses this engine.</strong>{' '}
+          A direct CloudWatch read (not an AVA endpoint — there is no route for it) found{' '}
+          <strong className="font-semibold">24 decisions in 60 days, on exactly two days</strong>,
+          both coinciding with AVA's own attach work. The gateway's{' '}
+          <code className="text-[10px] bg-slate-100 px-1 py-0.5 rounded">authorizerType</code>{' '}
+          is <strong className="font-semibold">NONE</strong>, so nothing authenticates a
+          caller before the engine is consulted.
+        </span>
+      </div>
+      <div className="flex items-start gap-2 text-[11px] text-slate-500">
+        <Icon name="eye" className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-400" />
+        <span>
+          <strong className="font-semibold text-slate-600">AVA is an observer, not the enforcer.</strong>{' '}
+          AVA makes <strong className="font-semibold">zero</strong>{' '}
+          <code className="text-[10px] bg-slate-100 px-1 py-0.5 rounded">IsAuthorized</code>{' '}
+          calls anywhere in the repository. Every decision this engine has made was made by
+          AWS inside the gateway. Nothing here is AVA enforcing AVA's traffic.
+        </span>
+      </div>
+      <div className="flex items-start gap-2 text-[11px] text-slate-500">
+        <Icon name="cube" className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-400" />
+        <span>
+          Not the same service as the Verified Permissions panel above. They share the Cedar
+          policy language and nothing else — neither panel's posture may be read onto the
+          other.
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function AgentCorePolicyEnginePanel() {
+  const { loading, data, error, live, refetch } = useAgentCorePolicyEngines();
+
+  // ── 1. In flight. `loading && !data`, never bare `loading`, so a refetch does not blank
+  //       a populated panel back to skeletons. ──
+  if (loading && !data) {
+    return (
+      <AgentCoreShell right={<PendingDataBadge />}>
+        <div className="animate-pulse space-y-3">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            {[0, 1, 2, 3].map((i) => <div key={i} className="h-16 bg-slate-200 rounded-lg" />)}
+          </div>
+          <div className="h-16 bg-slate-200 rounded-lg" />
+        </div>
+      </AgentCoreShell>
+    );
+  }
+
+  // ── 2. The read did not complete. NOT an empty estate. ──
+  if (error || !data) {
+    return (
+      <AgentCoreShell right={<LiveDataBadge source="AgentCore policy engines" live={false} />}>
+        <div className="flex items-start gap-3 p-4 rounded-lg bg-slate-50 border border-slate-200">
+          <Icon name="exclamation-triangle" className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
+          <div className="text-xs text-slate-600 space-y-1">
+            <p className="font-medium text-slate-700">The AgentCore policy engines could not be read.</p>
+            <p className="text-slate-500">
+              Nothing is known about the engine roster or its policies — this is an absent
+              read, not an account without policy engines.
+              {error ? <> Transport error: <span className="font-mono text-[10px]">{error}</span></> : null}
+            </p>
+          </div>
+        </div>
+      </AgentCoreShell>
+    );
+  }
+
+  const engines = data.policy_engines ?? [];
+  // `live` is read HERE, not just by the badge. An empty roster means two opposite things
+  // depending on it, and the panel used to render only one of them. See `policyRosterState`.
+  const rosterState = policyRosterState(data);
+  // Response-level totals when the backend publishes them; otherwise re-derived from the
+  // per-engine rows, which is the arm an older backend container lands on. Both paths keep
+  // null for "unread" rather than collapsing to 0 — see agentCorePolicyEngineDerive.
+  const tally = tallyEnforcement(engines);
+  const totalPolicies = numOrNull(data.total_policies) ?? tally.policies;
+  const totalEnforcing = numOrNull(data.total_enforcing_policies) ?? tally.enforcing;
+  const totalLogOnly = tally.logOnly;
+  const unread = numOrNull(data.engines_with_unread_policies)
+    ?? (tally.engines - tally.enginesRead);
+  // The backend may be older than this bundle: then there is no policy population at all,
+  // only the engine roster. Said out loud rather than rendered as zero policies.
+  const reportsPolicies = totalPolicies !== null || engines.some(e => e.policies_read === true);
+
+  return (
+    <AgentCoreShell
+      right={
+        <div className="flex items-center gap-1.5">
+          <LiveDataBadge
+            source={data.source}
+            live={live}
+            detail="AgentCore policy engines and their Cedar policies, with each policy's declared enforcement mode. Inventory only — no decisions."
+          />
+          <button
+            type="button"
+            onClick={refetch}
+            className="p-1 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded transition-colors"
+            title="Re-read AgentCore policy engines"
+          >
+            <Icon name="arrow-path" className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      }
+    >
+      <LiveHeader
+        live={live}
+        label="Live · AgentCore policy engines"
+        caption="GET /govern/agentcore/policy-engines · ListPolicyEngines + ListPolicySummaries"
+      />
+
+      {/* ── THE ROSTER COULD NOT BE READ. NOT an account without policy engines. ──
+          SPLIT OUT 2026-11-20. This case used to fall into the measured-zero arm below and
+          render, affirmatively, that `ListPolicyEngines` "answered and returned an empty
+          roster" — on a read where it answered with an error. See `policyRosterState` for
+          the two service lines that produce `live: False` with an empty list, and for why
+          this is the sharpest instance of the defect class on this surface: the sentence
+          was built to foreclose exactly the doubt that was warranted.
+
+          The server's OWN note is rendered here, verbatim and first, because on the paged
+          -list path it is `denial_note(...)` and carries the AWS error code — the only
+          actionable text in the whole payload, and it was previously reachable only from
+          the branch where engines EXIST. */}
+      {rosterState === 'unread' ? (
+        <div className="flex items-start gap-3 p-4 rounded-lg bg-amber-50 border border-amber-200">
+          <Icon name="exclamation-triangle" className="w-4 h-4 text-amber-500 mt-0.5 shrink-0" />
+          <div className="text-xs space-y-1">
+            <p className="font-medium text-amber-900">
+              The AgentCore policy engine roster could not be read.
+            </p>
+            {data.note && <p className="text-amber-800 font-mono text-[10px] break-words">{data.note}</p>}
+            <p className="text-amber-800">
+              This response reports{' '}
+              <code className="text-[10px] bg-amber-100 px-1 py-0.5 rounded">live: false</code>{' '}
+              with an empty engine list, which is a FAILED READ and not a measured zero. It
+              is <strong className="font-semibold">not</strong> a finding that this account
+              has no policy engine, and not a finding that nothing is enforced — nothing was
+              looked at.
+            </p>
+          </div>
+        </div>
+      ) : rosterState === 'measured-empty' ? (
+        <div className="flex items-start gap-3 p-4 rounded-lg bg-slate-50 border border-slate-200">
+          <Icon name="check-badge" className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
+          <div className="text-xs text-slate-600 space-y-1">
+            <p className="font-medium text-slate-700">No AgentCore policy engine exists in the governed region.</p>
+            <p className="text-slate-500">
+              <code className="text-[10px] bg-slate-100 px-1 py-0.5 rounded">ListPolicyEngines</code>{' '}
+              answered and returned an empty roster, so this is a measured zero rather than a
+              missing read.
+            </p>
+            {/* The note also renders on the MEASURED arm now. It was only ever rendered
+                where engines exist, so a caveat about a genuinely empty roster was dropped
+                too — the same "a note that reaches the payload and not the screen" defect,
+                in its less dangerous direction. */}
+            {data.note && <p className="text-slate-400 font-mono text-[10px] break-words">{data.note}</p>}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* No emerald anywhere in this grid. "2 policies ACTIVE" is not good news or bad
+              news — whether an ACTIVE deny policy is correct depends entirely on the policy,
+              and colouring it would grade an inventory. Zero and unknown are slate. */}
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <MiniStatCard
+              label="Policy engines"
+              value={data.total.toLocaleString()}
+              variant="default"
+              title="AgentCore policy engines returned by ListPolicyEngines for the governed region."
+              sub="governed region"
+            />
+            <MiniStatCard
+              label="Policies"
+              value={totalPolicies === null ? NOT_MEASURED : totalPolicies.toLocaleString()}
+              variant="default"
+              title={
+                totalPolicies === null
+                  ? 'ListPolicySummaries did not answer for any engine, or this backend does not report a policy population. Unknown — not zero.'
+                  : 'Policies summed across the engines whose ListPolicySummaries read answered. A count of what EXISTS.'
+              }
+              sub={reportsPolicies ? 'ListPolicySummaries' : 'not reported by this backend'}
+            />
+            <MiniStatCard
+              label="Mode ACTIVE"
+              value={totalEnforcing === null ? NOT_MEASURED : totalEnforcing.toLocaleString()}
+              variant="default"
+              title="Policies at enforcementMode ACTIVE — capable of returning a deny to the caller. NOT a count of requests denied, evaluated, or even attempted."
+              sub="capable of denying"
+            />
+            <MiniStatCard
+              label="Mode LOG_ONLY"
+              value={totalLogOnly === null ? NOT_MEASURED : totalLogOnly.toLocaleString()}
+              variant="default"
+              title="Policies at enforcementMode LOG_ONLY: the decision is recorded and the request proceeds. These deny nothing by design."
+              sub="decision logged, request proceeds"
+            />
+          </div>
+
+          {unread > 0 && (
+            <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+              <Icon name="exclamation-triangle" className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-500" />
+              <span>
+                Policies were not read for <strong className="font-semibold">{unread}</strong> of{' '}
+                <strong className="font-semibold">{engines.length}</strong> engine(s), so the
+                policy totals above are <strong className="font-semibold">floors</strong>. Those
+                engines report their policy counts as unknown, not as zero.
+              </span>
+            </div>
+          )}
+
+          {/* Engine roster. Status and enforcement are shown in SEPARATE columns because
+              they are separate axes: a policy can be `status: ACTIVE` (the resource exists)
+              and `enforcementMode: LOG_ONLY` (it denies nothing), and collapsing the two
+              into one "active" word is how an inventory starts reading as a control. */}
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-left text-[10px] uppercase tracking-wide text-slate-400 border-b border-slate-200">
+                  <th className="py-2 pr-3 font-medium">Engine</th>
+                  <th className="py-2 pr-3 font-medium">Resource status</th>
+                  <th className="py-2 pr-3 font-medium">Policies</th>
+                  <th className="py-2 pr-3 font-medium">Enforcement modes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {engines.map((e) => {
+                  const read = e.policies_read === true;
+                  const count = numOrNull(e.policy_count);
+                  const enforcing = numOrNull(e.enforcing_policy_count);
+                  const logOnly = numOrNull(e.log_only_policy_count);
+                  const unknownMode = numOrNull(e.unknown_mode_policy_count);
+                  return (
+                    <tr key={e.policy_engine_id || e.name} className="border-b border-slate-100 last:border-0 align-top">
+                      <td className="py-2 pr-3">
+                        <div className="font-medium text-slate-800">{e.name}</div>
+                        <div className="font-mono text-[10px] text-slate-400 break-all">{e.policy_engine_id}</div>
+                      </td>
+                      <td className="py-2 pr-3">
+                        {/* Slate, not emerald. This is a lifecycle state, not a verdict. */}
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-semibold bg-slate-100 border-slate-200 text-slate-600">
+                          {e.status}
+                        </span>
+                        <div className="text-[10px] text-slate-400 mt-1">resource lifecycle, not enforcement</div>
+                      </td>
+                      <td className="py-2 pr-3 text-slate-700">
+                        {count === null ? (
+                          <span
+                            className="text-slate-400 cursor-help"
+                            title="ListPolicySummaries was not reached or was refused for this engine. Unknown — not zero, which would say the engine holds no policies."
+                          >
+                            {NOT_MEASURED} unknown
+                          </span>
+                        ) : (
+                          <>
+                            {e.policies_truncated === true ? '≥' : ''}{count}
+                            {e.policies_truncated === true && (
+                              <span className="ml-1 text-[10px] text-amber-700">(floor)</span>
+                            )}
+                          </>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {!read ? (
+                          <span className="text-slate-400">{NOT_MEASURED} unread</span>
+                        ) : (
+                          <div className="space-y-0.5 text-[11px]">
+                            <div className="text-slate-700">
+                              <span className="font-semibold">{enforcing ?? NOT_MEASURED}</span> ACTIVE
+                              <span className="text-slate-400"> · can return a deny</span>
+                            </div>
+                            <div className="text-slate-700">
+                              <span className="font-semibold">{logOnly ?? NOT_MEASURED}</span> LOG_ONLY
+                              <span className="text-slate-400"> · denies nothing</span>
+                            </div>
+                            {unknownMode !== null && unknownMode > 0 && (
+                              <div
+                                className="text-slate-500 cursor-help"
+                                title="AWS did not report an enforcementMode for these policies. Held out of both sides of the split rather than folded into either."
+                              >
+                                <span className="font-semibold">{unknownMode}</span> mode not reported
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {data.note && (
+            <div className="mt-3 text-[11px] text-slate-500 font-mono opacity-80 break-words">
+              Server note: {data.note}
+            </div>
+          )}
+        </>
+      )}
+
+      <AgentCoreNonEnforcementCaveats />
+    </AgentCoreShell>
+  );
+}
 
 export default function PolicyAsCode() {
   const [selectedEngine, setSelectedEngine] = useState<string | 'all'>('all');
@@ -1098,11 +2190,12 @@ export default function PolicyAsCode() {
         <div>
           <div className="flex items-center gap-2">
             <h2 className="text-lg font-semibold text-slate-900">Policy as Code</h2>
-            {/* Stats and policy list below are summed from mock MOCK_POLICIES, not the
-                live policiesApi feed — disclose as Demo data. */}
-            <MockDataBadge integration="policiesApi (api/client.ts)" />
           </div>
-          <p className="text-sm text-slate-500">Governance policies enforced at deployment time via CI/CD integration</p>
+          <p className="text-sm text-slate-500">
+            Policy engines this platform can describe. One of the five — AWS Cedar — is read
+            from AWS; the other four are reference designs with no backend in this build, and
+            each is labelled individually.
+          </p>
         </div>
         <button
           type="button"
@@ -1116,53 +2209,99 @@ export default function PolicyAsCode() {
         </button>
       </div>
 
-      {/* Stats */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-          <div className="text-2xl font-bold text-slate-900">{stats.total}</div>
-          <div className="text-xs text-slate-500">Total Policies</div>
+      {/* Stats — the SEEDED set only.
+          These four tiles sum MOCK_POLICIES, which no longer contains any Cedar entry. They
+          are scoped and badged as the reference-design set so the real Cedar counts in the
+          panel below can never be read as part of the same total: 15 seeded designs and 49
+          real Verified Permissions policies are different populations and must not add up.
+          "Active" and "Total Violations" are attributes of the seeded fixtures, not
+          measurements — which is exactly why they stay behind a Demo badge. */}
+      <div>
+        <div className="flex items-center gap-2 mb-2">
+          <h3 className="text-xs font-semibold text-slate-700 uppercase tracking-wide">Reference policy designs</h3>
+          <MockDataBadge integration="No backend for Sentinel / OPA / Checkov / AVA Native in this build — these are seeded designs" />
+          <span className="text-[10px] text-slate-400">Sentinel &middot; OPA &middot; Checkov &middot; AVA Native &mdash; excludes Cedar</span>
         </div>
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-          <div className="text-2xl font-bold text-emerald-600">{stats.active}</div>
-          <div className="text-xs text-slate-500">Active</div>
-        </div>
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-          <div className="text-2xl font-bold text-red-600">{stats.violations}</div>
-          <div className="text-xs text-slate-500">Total Violations</div>
-        </div>
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4">
-          <div className="text-2xl font-bold text-amber-600">{stats.hardMandatory}</div>
-          <div className="text-xs text-slate-500">Hard Mandatory</div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="text-2xl font-bold text-slate-900">{stats.total}</div>
+            <div className="text-xs text-slate-500">Seeded policy designs</div>
+          </div>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            {/* Slate, not emerald. "Active" is a field on a fixture, not an observed state
+                of a running engine, so it must not be coloured as a healthy measurement. */}
+            <div className="text-2xl font-bold text-slate-900">{stats.active}</div>
+            <div className="text-xs text-slate-500">Marked active in the fixture</div>
+          </div>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="text-2xl font-bold text-slate-900">{stats.violations}</div>
+            <div className="text-xs text-slate-500">Illustrative violations</div>
+          </div>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-4">
+            <div className="text-2xl font-bold text-slate-900">{stats.hardMandatory}</div>
+            <div className="text-xs text-slate-500">Hard mandatory (design intent)</div>
+          </div>
         </div>
       </div>
 
-      {/* Engine Filters */}
-      <div className="flex flex-wrap gap-2">
-        <button
-          onClick={() => setSelectedEngine('all')}
-          className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
-            selectedEngine === 'all'
-              ? 'bg-slate-900 text-white'
-              : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
-          }`}
-        >
-          All Engines
-        </button>
-        {POLICY_ENGINES.map(engine => (
+      {/* Engine Filters — each pill carries its own provenance marker, so the one engine
+          with an AWS read is distinguishable from the four without one at a glance rather
+          than by reading the list underneath. */}
+      <div>
+        <div className="flex flex-wrap gap-2">
           <button
-            key={engine.id}
-            onClick={() => setSelectedEngine(engine.id)}
-            className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all flex items-center gap-1.5 ${
-              selectedEngine === engine.id
-                ? 'text-white'
+            onClick={() => setSelectedEngine('all')}
+            className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
+              selectedEngine === 'all'
+                ? 'bg-slate-900 text-white'
                 : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
             }`}
-            style={selectedEngine === engine.id ? { backgroundColor: engine.color } : {}}
           >
-            <Icon name={engine.icon} className="w-4 h-4" />
-            {engine.name}
+            All Engines
           </button>
-        ))}
+          {POLICY_ENGINES.map(engine => {
+            const isLiveEngine = engine.id === LIVE_ENGINE_ID;
+            const selected = selectedEngine === engine.id;
+            return (
+              <button
+                key={engine.id}
+                onClick={() => setSelectedEngine(engine.id)}
+                title={
+                  engine.backing
+                    ? `${engine.description} — read from AWS via ${engine.backing}.`
+                    : `${engine.description} — reference design only. Nothing in this build reads a ${engine.name} engine, so its policies below are illustrative.`
+                }
+                className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all flex items-center gap-1.5 ${
+                  selected
+                    ? 'text-white'
+                    : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+                style={selected ? { backgroundColor: engine.color } : {}}
+              >
+                <Icon name={engine.icon} className="w-4 h-4" />
+                {engine.name}
+                <span
+                  className={`text-[9px] px-1 py-0.5 rounded font-semibold ${
+                    selected
+                      ? 'bg-white/25 text-white'
+                      : isLiveEngine
+                        ? 'bg-emerald-50 text-emerald-600 border border-emerald-200'
+                        : 'bg-amber-50 text-amber-600 border border-dashed border-amber-300'
+                  }`}
+                >
+                  {isLiveEngine ? 'AWS' : 'Demo'}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <p className="mt-2 text-[11px] text-slate-500">
+          AWS Cedar reads this account's Amazon Verified Permissions policy stores.
+          HashiCorp Sentinel, Open Policy Agent, Checkov and AVA Native have no engine, no
+          evaluation endpoint and no stored policies in this build &mdash; their entries are
+          design references, which is why they are badged separately rather than sharing a
+          page-level status.
+        </p>
       </div>
 
       {/* Tabs */}
@@ -1185,9 +2324,44 @@ export default function PolicyAsCode() {
       </div>
 
       {activeTab === 'policies' && (
+        <div className="space-y-6">
+        {/* AWS Cedar — the live engine. Rendered above the seeded list, and the ONLY thing
+            rendered when the Cedar filter is selected: there are no seeded Cedar policies
+            to fall back to, by design. */}
+        {(selectedEngine === 'all' || selectedEngine === LIVE_ENGINE_ID) && <CedarPolicyStorePanel />}
+
+        {/* The SECOND Cedar surface, and a different AWS service. Rendered under the same
+            filter because a reader who selects "Cedar" is asking about Cedar in this
+            account and both of these are it — but as its own card with its own badge and
+            its own caveats, never merged into the panel above. See
+            AgentCorePolicyEnginePanel's own comment block. */}
+        {(selectedEngine === 'all' || selectedEngine === LIVE_ENGINE_ID) && <AgentCorePolicyEnginePanel />}
+
+        {selectedEngine === LIVE_ENGINE_ID ? (
+          <p className="text-[11px] text-slate-500 flex items-start gap-1.5">
+            <Icon name="information-circle" className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-400" />
+            <span>
+              There is no seeded Cedar policy list. Cedar is the one engine AVA can read, so
+              its entry is the real store above rather than hand-written policy text.
+            </span>
+          </p>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Policy List */}
+          {/* Policy List — seeded reference designs for the four engines with no backend. */}
           <div className="space-y-3">
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs font-semibold text-slate-700 uppercase tracking-wide">
+                {selectedEngine === 'all'
+                  ? 'Reference designs · Sentinel, OPA, Checkov, AVA Native'
+                  : `Reference designs · ${POLICY_ENGINES.find(e => e.id === selectedEngine)?.name ?? selectedEngine}`}
+              </h3>
+              <MockDataBadge integration="No policy-evaluation endpoint exists for these engines in this build" />
+            </div>
+            {filteredPolicies.length === 0 && (
+              <p className="text-xs text-slate-500 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                No seeded designs for this engine.
+              </p>
+            )}
             {filteredPolicies.map(policy => {
               const engine = POLICY_ENGINES.find(e => e.id === policy.engine);
               const severity = SEVERITY_STYLES[policy.severity];
@@ -1215,15 +2389,19 @@ export default function PolicyAsCode() {
                   </div>
                   <p className="text-sm text-slate-500 mb-3">{policy.description}</p>
                   <div className="flex items-center gap-3 text-xs">
-                    <span className={`px-2 py-0.5 rounded ${
-                      policy.status === 'active' ? 'bg-emerald-100 text-emerald-700' :
-                      policy.status === 'testing' ? 'bg-amber-100 text-amber-700' :
-                      'bg-slate-100 text-slate-600'
-                    }`}>
+                    {/* Slate, never emerald. `status` is a field on a seeded fixture; no
+                        engine was queried, so colouring it green would read as a measured
+                        healthy state for a policy nothing evaluates. */}
+                    <span
+                      className="px-2 py-0.5 rounded bg-slate-100 text-slate-600"
+                      title="Design status recorded in the fixture. Nothing in this build queries a running engine for this policy's state."
+                    >
                       {policy.status}
                     </span>
                     {policy.violations > 0 && (
-                      <span className="text-red-600">{policy.violations} violations</span>
+                      <span className="text-slate-500" title="Illustrative violation count from the seeded design. Not a measurement.">
+                        {policy.violations} illustrative violations
+                      </span>
                     )}
                     {policy.lastTriggered && (
                       <span className="text-slate-400">Last: {policy.lastTriggered}</span>
@@ -1234,12 +2412,16 @@ export default function PolicyAsCode() {
             })}
           </div>
 
-          {/* Policy Detail / Code View */}
+          {/* Policy Detail / Code View — a reference design, always. The live Cedar engine
+              has no entry here; its real store is the panel above. */}
           {selectedPolicy && (
-            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 overflow-hidden">
+            <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
               <div className="p-4 border-b border-slate-200/60">
                 <div className="flex items-center justify-between mb-2">
-                  <h3 className="font-semibold text-slate-900">{selectedPolicy.name}</h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-semibold text-slate-900">{selectedPolicy.name}</h3>
+                    <MockDataBadge integration="Reference policy design — this source is not deployed to any engine" />
+                  </div>
                   <span
                     className="text-xs px-2 py-1 rounded-full font-medium"
                     style={{
@@ -1280,10 +2462,21 @@ export default function PolicyAsCode() {
             </div>
           )}
         </div>
+        )}
+        </div>
       )}
 
       {activeTab === 'executions' && (
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 overflow-hidden">
+        <div className="space-y-3">
+        {/* Every row below is a seeded evaluation of a seeded policy. There is no Cedar row:
+            the live engine reports a policy population and no decisions at all, so an
+            execution record for it would be fabricated evidence that a control fired. */}
+        <div className="flex items-center gap-2">
+          <h3 className="text-xs font-semibold text-slate-700 uppercase tracking-wide">Illustrative evaluations</h3>
+          <MockDataBadge integration="No policy-evaluation endpoint exists in this build — POST /policy/evaluate is a design in the Integration tab" />
+          <span className="text-[10px] text-slate-400">reference-design engines only &mdash; Cedar reports no decisions</span>
+        </div>
+        <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full">
               <thead>
@@ -1332,15 +2525,21 @@ export default function PolicyAsCode() {
             </table>
           </div>
         </div>
+        </div>
       )}
 
       {activeTab === 'integration' && (
         <div className="space-y-6">
           {/* CI/CD Integration Guide */}
-          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-6">
-            <h3 className="font-semibold text-slate-900 mb-4">CI/CD Pipeline Integration</h3>
+          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-6">
+            <div className="flex items-center gap-2 mb-4">
+              <h3 className="font-semibold text-slate-900">CI/CD Pipeline Integration</h3>
+              <MockDataBadge integration="Proposed design — ava-platform/policy-action and POST /api/v1/policy/evaluate do not exist in this build" />
+            </div>
             <p className="text-sm text-slate-600 mb-4">
-              Integrate AVA policy checks into your deployment pipeline to enforce governance gates before agents reach production.
+              A proposed design for integrating AVA policy checks into a deployment pipeline.
+              The action and the evaluate endpoint below are not implemented &mdash; no policy
+              gate runs in any pipeline today.
             </p>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">

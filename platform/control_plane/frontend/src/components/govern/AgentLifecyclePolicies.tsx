@@ -535,8 +535,24 @@ export default function AgentLifecyclePolicies() {
       badge={<MockDataBadge />}
     >
       <div className="space-y-6">
-        {/* Summary Stats */}
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+        {/* Summary Stats.
+         *
+         * Four tiles, not five. A "Compliant / agents in good standing" tile used to
+         * sit at the end, counting `MOCK_AGENTS.filter(a => a.status === 'active')`.
+         * Two problems, and the page's Demo badge only excuses the first:
+         *
+         *   1. The number was off the sample fleet, where the authoritative fleet
+         *      reports `compliant: 0` of 38 — so it asserted good standing for agents
+         *      that have none.
+         *   2. It counted the wrong thing regardless of source. `status === 'active'`
+         *      means the agent is running; "compliant" and "in good standing" are
+         *      governance verdicts, and nothing in this component computes one. A
+         *      correctly-sourced version of that tile would still have been wrong.
+         *
+         * The four remaining tiles are all statements about the policies and sample
+         * fleet this page defines, which the Demo badge does cover. Reinstate a
+         * compliance tile only against a real per-agent compliance verdict. */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
             <div className="flex items-center gap-2 mb-2">
               <Icon name="clipboard-document-list" className="w-4 h-4 text-slate-500" strokeWidth={2} />
@@ -568,16 +584,6 @@ export default function AgentLifecyclePolicies() {
             </div>
             <div className="text-2xl font-bold text-rose-600">{stats.agentsAtRisk}</div>
             <div className="text-xs text-slate-500">agents need attention</div>
-          </div>
-          <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 shadow-sm">
-            <div className="flex items-center gap-2 mb-2">
-              <Icon name="check-circle" className="w-4 h-4 text-emerald-500" strokeWidth={2} />
-              <span className="text-[10px] font-semibold text-slate-500 uppercase">Compliant</span>
-            </div>
-            <div className="text-2xl font-bold text-emerald-600">
-              {MOCK_AGENTS.filter(a => a.status === 'active').length}
-            </div>
-            <div className="text-xs text-slate-500">agents in good standing</div>
           </div>
         </div>
 
@@ -674,11 +680,19 @@ export default function AgentLifecyclePolicies() {
                       </div>
                     </div>
 
-                    {policy.lastTriggered && (
-                      <div className="mt-3 text-[10px] text-slate-400">
-                        Last triggered: {formatDate(policy.lastTriggered)}
-                      </div>
-                    )}
+                    {/* "Last triggered: Aug 7, 2026" used to render here from
+                        `policy.lastTriggered`. No policy on this page has an
+                        enforcement path — there is no scheduler, no evaluation run,
+                        and no audit record of one — so every date was an execution
+                        that never happened. A specific past timestamp is the single
+                        strongest "this is wired up" signal a policy card can emit,
+                        which is why the Demo badge does not cover it: the reader
+                        takes it as evidence the automation ran, not as a sample.
+                        `lastTriggered` is retained on the type for whenever a real
+                        run record exists to fill it. */}
+                    <div className="mt-3 text-[10px] text-slate-400">
+                      Never run — no enforcement scheduler is wired to this policy
+                    </div>
                   </button>
                 );
               })}

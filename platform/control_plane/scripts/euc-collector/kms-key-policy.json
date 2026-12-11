@@ -1,0 +1,35 @@
+{
+  "Version": "2012-10-17",
+  "Id": "ava-govern-euc-digest-key",
+  "Statement": [
+    {
+      "Sid": "KeyAdministrationStaysWithTheAccountOtherwiseTheKeyIsUnmanageable",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::111122223333:root"
+      },
+      "Action": "kms:*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "CloudWatchLogsMayEncryptAndDecryptThisOneLogGroupOnly",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "logs.us-east-1.amazonaws.com"
+      },
+      "Action": [
+        "kms:Encrypt",
+        "kms:Decrypt",
+        "kms:ReEncrypt*",
+        "kms:GenerateDataKey*",
+        "kms:Describe*"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "ArnEquals": {
+          "kms:EncryptionContext:aws:logs:arn": "arn:aws:logs:us-east-1:111122223333:log-group:/ava/govern/euc/agent-digest"
+        }
+      }
+    }
+  ]
+}

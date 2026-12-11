@@ -1,5 +1,17 @@
 """
 Unit tests for TemplateValidator service
+
+STRUCTURE REQUIREMENTS ARE KIND-DEPENDENT NOW, so the three structure cases below changed
+with them. `validate_structure` used to demand `src/`, `iac/`, `template.json`,
+`README.md`, `requirements.txt` and `Dockerfile` of every template, which returned
+valid=false for all 32 templates the product ships; it now derives the requirement from
+the template's own `includes` and `tier`, reports `README.md` as a warning rather than an
+error, and no longer mentions `requirements.txt` at all (no shipped template has one).
+
+The catalog-wide gate for that, including the per-kind assertions and the shapes that must
+still fail, is `tests/test_shipped_templates_pass_structure_validation.py`. What stays
+here is the unit-level behaviour: the metadata/semantic passes, parameter validation, and
+the declared-path checks, which are kind-independent.
 """
 
 import pytest
@@ -62,22 +74,22 @@ class TestTemplateValidator:
         """Create temporary template directory"""
         temp_dir = tempfile.mkdtemp()
 
-        # Create template.json
-        with open(Path(temp_dir) / "template.json", "w") as f:
+        # encoding is explicit on every write: the default is the locale codec, cp1252 on
+        # Windows, and this repo has had real corruption from relying on it.
+        with open(Path(temp_dir) / "template.json", "w", encoding="utf-8") as f:
             json.dump(valid_metadata, f)
 
-        # Create required files
-        (Path(temp_dir) / "README.md").write_text("# Test Template")
-        (Path(temp_dir) / "Dockerfile").write_text("FROM python:3.11")
-        (Path(temp_dir) / "requirements.txt").write_text("fastapi==0.109.0")
+        (Path(temp_dir) / "README.md").write_text("# Test Template", encoding="utf-8")
+        (Path(temp_dir) / "Dockerfile").write_text("FROM python:3.11", encoding="utf-8")
 
-        # Create required directories
+        # The directories this metadata DECLARES, in frameworks[].path and
+        # deployment_patterns[].path. They are created because the manifest names them,
+        # not because every template must have them.
         (Path(temp_dir) / "src" / "langraph").mkdir(parents=True)
         (Path(temp_dir) / "iac" / "terraform").mkdir(parents=True)
 
-        # Add some files
-        (Path(temp_dir) / "src" / "langraph" / "agent.py").write_text("# Agent code")
-        (Path(temp_dir) / "iac" / "terraform" / "main.tf").write_text("# Terraform")
+        (Path(temp_dir) / "src" / "langraph" / "agent.py").write_text("# Agent code", encoding="utf-8")
+        (Path(temp_dir) / "iac" / "terraform" / "main.tf").write_text("# Terraform", encoding="utf-8")
 
         yield temp_dir
 
@@ -154,25 +166,74 @@ class TestTemplateValidator:
         assert result.valid is True
         assert len(result.errors) == 0
 
-    def test_validate_structure_missing_directory(self, validator, temp_template_dir, valid_metadata):
-        """Test structure validation fails for missing directory"""
+    def test_validate_structure_missing_declared_directory(self, validator, temp_template_dir, valid_metadata):
+        """A directory the manifest NAMES must exist.
+
+        This replaces a test that removed `src/` and expected "required directory
+        missing: src/". `src/` is not required of every template — 17 of the 32 shipped
+        templates do not have one — but this manifest declares `frameworks[0].path =
+        "src/langraph"`, and a declared path that resolves to nothing is a real defect
+        regardless of kind.
+        """
         shutil.rmtree(Path(temp_template_dir) / "src")
 
         metadata = TemplateMetadata(**valid_metadata)
         result = validator.validate_structure(Path(temp_template_dir), metadata)
 
         assert result.valid is False
-        assert any("src" in error.lower() for error in result.errors)
+        assert any("src/langraph" in error for error in result.errors), result.errors
 
-    def test_validate_structure_missing_file(self, validator, temp_template_dir, valid_metadata):
-        """Test structure validation fails for missing required file"""
+    def test_validate_structure_missing_readme_warns_and_stays_valid(self, validator, temp_template_dir, valid_metadata):
+        """A missing README is a documentation gap, not a structural one.
+
+        It used to be an error, which is one of the reasons all 32 shipped templates were
+        invalid; 30 of them carry a README and the two that do not (`foundation-stack`,
+        `merchant-onboarding`) are still deliverable and deployable. It is reported, and
+        it does not invalidate the template.
+        """
         (Path(temp_template_dir) / "README.md").unlink()
 
         metadata = TemplateMetadata(**valid_metadata)
         result = validator.validate_structure(Path(temp_template_dir), metadata)
 
+        assert result.valid is True, result.errors
+        assert any("README.md" in warning for warning in result.warnings), result.warnings
+
+    def test_validate_structure_missing_manifest_is_still_an_error(self, validator, temp_template_dir, valid_metadata):
+        """The one universal requirement. A directory with no template.json is not a
+        defective template; it is not a template."""
+        (Path(temp_template_dir) / "template.json").unlink()
+
+        metadata = TemplateMetadata(**valid_metadata)
+        result = validator.validate_structure(Path(temp_template_dir), metadata)
+
         assert result.valid is False
-        assert any("readme" in error.lower() for error in result.errors)
+        assert any("template.json" in error for error in result.errors), result.errors
+
+    def test_validate_structure_does_not_require_requirements_txt(self, validator, temp_template_dir, valid_metadata):
+        """No shipped template has one, and the fixture above no longer creates one. A
+        requirement that nothing satisfies is a bug in the requirement."""
+        assert not (Path(temp_template_dir) / "requirements.txt").exists()
+
+        metadata = TemplateMetadata(**valid_metadata)
+        result = validator.validate_structure(Path(temp_template_dir), metadata)
+
+        assert result.valid is True, result.errors
+        assert not any("requirements" in error.lower() for error in result.errors)
+
+    def test_validate_structure_reports_an_undeclared_kind_as_unchecked(self, validator, temp_template_dir, valid_metadata):
+        """This fixture's metadata is the reference-implementation generation: it declares
+        no `includes` and no `tier`. Those requirements are neither passed nor failed, and
+        `unchecked` is where that is said."""
+        metadata = TemplateMetadata(**valid_metadata)
+        assert metadata.tier is None
+        assert metadata.includes == {}
+
+        result = validator.validate_structure(Path(temp_template_dir), metadata)
+
+        assert result.valid is True, result.errors
+        assert any("`includes`" in item for item in result.unchecked), result.unchecked
+        assert any("`tier`" in item for item in result.unchecked), result.unchecked
 
     def test_validate_structure_missing_framework_path(self, validator, temp_template_dir, valid_metadata):
         """Test structure validation fails for missing framework path"""

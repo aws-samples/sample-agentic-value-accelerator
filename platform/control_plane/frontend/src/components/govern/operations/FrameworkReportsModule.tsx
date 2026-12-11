@@ -15,10 +15,39 @@ import { useState, useMemo, useEffect } from 'react';
 import { Icon } from '../icons';
 import StatCard from '../StatCard';
 import { MockDataBadge, LiveDataBadge } from '../DataSourceIndicator';
-import CoreBadge from '../CoreBadge';
 import Drawer from '../Drawer';
 import { exportToPDF, exportToWord, exportToExcel, exportToJSON, FORMAT_CAPABILITIES } from './reportExport';
 import { useFrameworkCompliance } from './useReportsLiveData';
+// The ONE source of truth for what is known about SR 26-2, imported rather than
+// re-stated so this header cannot drift back into asserting a title, an authoring
+// agency or a date the Federal Reserve letter does not carry.
+import {
+  SR26_AI_SCOPE_IS_INFERENCE,
+  SR26_ATTACHMENT_URL,
+  SR26_VERIFIED_ISSUED,
+  SR26_VERIFIED_TITLE,
+} from '../sr26Provenance';
+// The ONE source of truth for the CRI FS AI RMF. Imported rather than re-stated so this
+// module cannot drift back into asserting a date, a title or an issuing body CRI does not
+// publish — it held an unsourced date AND the wrong organisation name until 2026-10-23.
+import {
+  CRI_FS_AI_RMF_DATE_LABEL,
+  CRI_FS_AI_RMF_ISSUER,
+  CRI_FS_AI_RMF_SOURCE_URL,
+  CRI_FS_AI_RMF_VERIFIED_PUBLISHED,
+} from '../criFsAiRmfProvenance';
+// Same rule for the two instruments this module used to disagree with another surface
+// about: the EU AI Act's Article 113 dates, and ISO's publication date.
+//
+// This comment said "five Article 113 dates" until 2026-10-26. There are EIGHT. Reg. (EU)
+// 2026/1744 replaced point (a), split point (c) into two dates keyed on which Annex the
+// system is classified under, and added a point (d), taking EU_AI_ACT_APPLICATION_SCHEME
+// from five rows to eight (measured 2026-10-26 by loading the module: 8). The rendered
+// value here was never wrong — this module imports the scheme rather than restating it,
+// which is exactly why the digits stayed right while the prose rotted. Do not hardcode a
+// count in this comment again; read it off EU_AI_ACT_APPLICATION_SCHEME.length.
+import { EU_AI_ACT_DATE_LABEL, EU_AI_ACT_GENERAL_APPLICATION, EU_AI_ACT_SOURCE_URL } from '../euAiActProvenance';
+import { ISO_42001_DATE_LABEL, ISO_42001_PUBLISHED, ISO_42001_SOURCE_URL } from '../iso42001Provenance';
 
 // ============================================================================
 // Types
@@ -80,6 +109,42 @@ interface Framework {
   fullName: string;
   description: string;
   effectiveDate: string;
+  /**
+   * What `effectiveDate` actually IS for this instrument. Defaults to 'Effective'.
+   *
+   * Needed because SR 26-2 publishes NO effective or compliance date — only its
+   * 17 April 2026 issuance — while the EU AI Act genuinely has one (2026-08-02). The
+   * shared `Effective:` label therefore re-asserted, in one word, the very claim that
+   * was just removed from the data: it relabelled an issuance as an effective date.
+   * Per-framework rather than global so no instrument that really does have an
+   * effective date loses the right word for it.
+   */
+  dateLabel?: string;
+  /**
+   * The PRIMARY source for this instrument, so a reader can check any claim on the card.
+   *
+   * ADDED 2026-10-24. Before this field existed, this module shipped no source URL for
+   * ANY of its five frameworks — so nothing it asserted (a title, a date, a requirement
+   * id, a section heading) was checkable without leaving the product and searching. That
+   * is the condition under which every date defect already fixed in this file survived as
+   * long as it did.
+   *
+   * Required, not optional, precisely so a sixth framework cannot be added without one.
+   *
+   * Each URL was fetched before being committed to. `MRMFrameworkExplorer` had TWO dead
+   * `documentationUrl`s (OSFI's, and an OWASP slug that needed the year glued on), so a
+   * plausible-looking URL is not evidence. Two traps found while checking these:
+   *   - `https://www.iso.org/standard/42001.html` returns HTTP 200 and is a DIFFERENT
+   *     standard — ISO 12164-4:2008, withdrawn, about hollow taper interfaces. The number
+   *     in an iso.org/standard path is a catalogue record id, not a designation. The
+   *     correct URL omits `.html`. A link checker cannot catch this.
+   *   - EUR-Lex sits behind an AWS WAF JavaScript challenge, so `curl` gets HTTP 202 and
+   *     an empty body while a real browser gets HTTP 200 and the authentic text. A
+   *     non-200 from a scripted check is not proof a link is dead.
+   */
+  sourceUrl: string;
+  /** What `sourceUrl` IS, when it is not simply the instrument's own text. */
+  sourceLabel?: string;
   version: string;
   regulatoryBody: string;
   jurisdiction: string;
@@ -110,14 +175,46 @@ interface GeneratedReport {
 
 const MOCK_FRAMEWORKS: Framework[] = [
   {
-    id: 'sr-26-2',
+    // `sr26-2`, matching COMPLIANCE_CENTER_FRAMEWORKS (mockData.ts:2186) and the derived
+    // backend catalog. This was `'sr-26-2'` - the same one-hyphen drift that dead-ended
+    // three deep-dive links through ComplianceCenter's FRAMEWORK_DEEP_DIVE_MAP (see the
+    // note at ComplianceCenter.tsx:3072). Nothing joins on it today, which is exactly why
+    // it is worth fixing now: a latent id mismatch is invisible until the first join, and
+    // then it fails silently as a key miss rather than loudly as an error.
+    id: 'sr26-2',
     code: 'SR 26-2',
-    name: 'OCC Model Risk Management',
-    fullName: 'Supervisory Letter SR 26-2: Third-Party AI Model Risk Management',
-    description: 'Federal Reserve guidance on managing risks associated with third-party AI/ML models used in banking operations, extending SR 11-7 to AI-specific considerations.',
-    effectiveDate: '2026-01-01',
+    // Every field in this header was wrong, and all of it is now verified against the
+    // Federal Reserve letter via ../sr26Provenance:
+    //   - `name`/`fullName` said "OCC Model Risk Management" and "Third-Party AI Model
+    //     Risk Management". The real title is "Revised Guidance on Model Risk
+    //     Management" and there is no third-party-AI instrument of this number.
+    //   - `regulatoryBody` named the OCC ALONE. The letter is INTERAGENCY — Federal
+    //     Reserve Board, OCC and FDIC, "collectively the agencies" in its own words.
+    //   - `description` asserted AI/ML scope and that the letter "extends SR 11-7 to
+    //     AI-specific considerations". It has no AI-specific considerations to extend to —
+    //     footnote 3 of the attached guidance places generative and agentic AI expressly
+    //     OUTSIDE scope — and it does not extend SR 11-7: it SUPERSEDES and replaces it,
+    //     along with SR 21-8. (This comment used to say the letter "does not mention AI or
+    //     ML anywhere", which was read off the cover note and is false of the attachment.)
+    //   - `effectiveDate` said 2026-01-01, four months BEFORE the letter was issued.
+    //     No effective or compliance date is published; only the issuance is.
+    name: `SR 26-2 ${SR26_VERIFIED_TITLE}`,
+    fullName: `Supervisory Letter SR 26-2: ${SR26_VERIFIED_TITLE}`,
+    description:
+      'Interagency supervisory guidance on model risk management, superseding SR 11-7 '
+      + '(2011) and SR 21-8 (2021). ' + SR26_AI_SCOPE_IS_INFERENCE,
+    effectiveDate: SR26_VERIFIED_ISSUED,
+    // Not "Effective". The letter publishes no effective or compliance date, so the
+    // default label would relabel the issuance as one — the same claim the data fix
+    // above removed, reinstated by a hardcoded word in the renderer.
+    dateLabel: 'Issued',
+    // The ATTACHMENT, not the landing page. `sr2602.htm` is only a cover note; the
+    // guidance itself is the 12-page PDF attachment, and reading the cover page alone is
+    // what produced an earlier wrong conclusion about this letter's AI scope.
+    sourceUrl: SR26_ATTACHMENT_URL,
+    sourceLabel: 'SR 26-2 attachment (the guidance itself, not the cover note)',
     version: '1.0',
-    regulatoryBody: 'Office of the Comptroller of the Currency (OCC)',
+    regulatoryBody: 'Federal Reserve Board, OCC and FDIC (interagency)',
     jurisdiction: 'United States',
     applicability: ['Federally supervised banks', 'Financial holding companies', 'Savings associations'],
     overallScore: 82,
@@ -132,7 +229,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
         requirements: [
           {
             id: 'sr-26-2-1.1',
-            article: '1.1',
+            article: '§VI Roles and Responsibilities',
             title: 'Board Oversight',
             description: 'The board of directors must approve the AI model risk management framework and receive regular reports on model risk exposure.',
             category: 'Governance',
@@ -167,7 +264,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
           },
           {
             id: 'sr-26-2-1.2',
-            article: '1.2',
+            article: '§VI',
             title: 'Model Risk Management Policy',
             description: 'Banks must maintain a comprehensive policy addressing AI model development, validation, implementation, and ongoing monitoring.',
             category: 'Governance',
@@ -190,7 +287,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
           },
           {
             id: 'sr-26-2-1.3',
-            article: '1.3',
+            article: '§VI Model Inventory',
             title: 'Model Inventory',
             description: 'Maintain a complete inventory of all AI models including third-party models, with risk tiering and ownership assignment.',
             category: 'Governance',
@@ -221,7 +318,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
         requirements: [
           {
             id: 'sr-26-2-2.1',
-            article: '2.1',
+            article: '§V Components of Model Validation',
             title: 'Pre-Deployment Validation',
             description: 'All AI models must undergo independent validation before production deployment, including conceptual soundness review and outcome analysis.',
             category: 'Validation',
@@ -245,7 +342,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
           },
           {
             id: 'sr-26-2-2.2',
-            article: '2.2',
+            article: '§V Ongoing Model Monitoring',
             title: 'Ongoing Monitoring',
             description: 'Continuous monitoring of model performance, including drift detection, bias monitoring, and outcome tracking.',
             category: 'Validation',
@@ -278,13 +375,18 @@ const MOCK_FRAMEWORKS: Framework[] = [
               },
             ],
             gapDescription: 'Drift detection thresholds not calibrated by risk tier. Bias monitoring incomplete for high-risk underwriting agent.',
-            remediationGuidance: '1. Complete bias analysis for underwriting agent by 2026-08-30. 2. Calibrate drift thresholds per SR 26-2 Appendix B guidance.',
+            // This guidance used to point the reader at an appendix of SR 26-2 for drift
+            // thresholds. SR 26-2 has no appendices — see ../sr26Provenance.ts
+            // `SR26_NO_APPENDICES` — so the pointer is replaced with the real section.
+            // The dead reference is named only here, in code, and not in the rendered
+            // string: a caveated bad citation still anchors whoever reads the panel.
+            remediationGuidance: '1. Complete bias analysis for underwriting agent by 2026-08-30. 2. Calibrate drift thresholds against the ongoing-monitoring expectations in SR 26-2 §V.',
             dueDate: '2026-09-15',
             owner: 'Model Risk Management',
           },
           {
             id: 'sr-26-2-2.3',
-            article: '2.3',
+            article: '§V Ongoing Model Monitoring',
             title: 'Annual Revalidation',
             description: 'High-risk and critical models must be revalidated annually. Medium-risk models every 18 months.',
             category: 'Validation',
@@ -315,7 +417,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
         requirements: [
           {
             id: 'sr-26-2-3.1',
-            article: '3.1',
+            article: '§IV Model Use',
             title: 'Input/Output Controls',
             description: 'Implement controls to prevent harmful inputs and outputs, including prompt injection defense and content filtering.',
             category: 'Controls',
@@ -350,7 +452,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
           },
           {
             id: 'sr-26-2-3.2',
-            article: '3.2',
+            article: '§IV Model Development',
             title: 'Data Controls',
             description: 'Protect sensitive data used in model training and inference, including PII masking and data classification.',
             category: 'Controls',
@@ -374,7 +476,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
           },
           {
             id: 'sr-26-2-3.3',
-            article: '3.3',
+            article: '§IV Model Use',
             title: 'Human Oversight',
             description: 'Ensure appropriate human oversight for high-risk decisions, including escalation paths and approval workflows.',
             category: 'Controls',
@@ -406,7 +508,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
         requirements: [
           {
             id: 'sr-26-2-4.1',
-            article: '4.1',
+            article: '§VII',
             title: 'Vendor Due Diligence',
             description: 'Conduct thorough due diligence on third-party AI model providers, including security assessments and contractual protections.',
             category: 'Third-Party',
@@ -430,7 +532,7 @@ const MOCK_FRAMEWORKS: Framework[] = [
           },
           {
             id: 'sr-26-2-4.2',
-            article: '4.2',
+            article: '§VII',
             title: 'Concentration Risk',
             description: 'Assess and manage concentration risk from reliance on single AI model providers.',
             category: 'Third-Party',
@@ -461,7 +563,14 @@ const MOCK_FRAMEWORKS: Framework[] = [
     name: 'AI Risk Management Framework',
     fullName: 'NIST AI Risk Management Framework 1.0',
     description: 'Voluntary framework to help organizations design, develop, deploy, and use AI systems in ways that are safe, secure, and trustworthy.',
+    // The RELEASE date of AI RMF 1.0. NIST AI RMF is voluntary — this entry's own
+    // `description` says "Voluntary framework" in its first word — so it has no effective,
+    // compliance or enforcement date, and the default 'Effective' label contradicted the
+    // description one line below it.
     effectiveDate: '2023-01-26',
+    dateLabel: 'AI RMF 1.0 released',
+    sourceUrl: 'https://nvlpubs.nist.gov/nistpubs/ai/NIST.AI.100-1.pdf',
+    sourceLabel: 'NIST AI 100-1, AI RMF 1.0 (the publication itself)',
     version: '1.0',
     regulatoryBody: 'National Institute of Standards and Technology',
     jurisdiction: 'United States',
@@ -650,7 +759,16 @@ const MOCK_FRAMEWORKS: Framework[] = [
     name: 'European AI Regulation',
     fullName: 'Regulation (EU) 2024/1689 - Artificial Intelligence Act',
     description: 'First comprehensive AI law establishing requirements for high-risk AI systems operating in the European Union.',
-    effectiveDate: '2026-08-02',
+    // The GENERAL application date (Art. 113, second paragraph), not "the" effective
+    // date — the Regulation has five dates and `MRMFrameworkExplorer` carried a different
+    // one of them under the same word. Full scheme in ../euAiActProvenance.ts.
+    effectiveDate: EU_AI_ACT_GENERAL_APPLICATION,
+    dateLabel: EU_AI_ACT_DATE_LABEL,
+    // EUR-Lex, the EU's own Official Journal service. NOT artificialintelligenceact.eu,
+    // which `MRMFrameworkExplorer` linked under the words "Official Documentation" and
+    // which is maintained by the Future of Life Institute, an independent non-profit.
+    sourceUrl: EU_AI_ACT_SOURCE_URL,
+    sourceLabel: 'EUR-Lex, authentic text (OJ L, 2024/1689, 12.7.2024)',
     version: '2024/1689',
     regulatoryBody: 'European Commission',
     jurisdiction: 'European Union',
@@ -821,9 +939,24 @@ const MOCK_FRAMEWORKS: Framework[] = [
     name: 'AI Management System',
     fullName: 'ISO/IEC 42001:2023 - Artificial Intelligence Management System',
     description: 'International standard specifying requirements for establishing, implementing, maintaining and improving an AI management system.',
-    effectiveDate: '2023-12-18',
+    // THIS DATE WAS ALREADY RIGHT and is deliberately unchanged: 2023-12-18 is ISO's own
+    // publication date, verified from ISO's Online Browsing Platform metadata
+    // (`publicationDate: "2023-12-18"`) and independently from the co-publisher IEC.
+    // `governanceAssessmentFramework` carried 2023-12-01 for the same standard, and THAT
+    // was the placeholder. Only the LABEL was wrong here: ISO/IEC 42001 is a voluntary
+    // standard with no effective date, so the default 'Effective' relabelled a
+    // publication date as a deadline. See ../iso42001Provenance.ts, which also records why
+    // the ISO catalogue page's month-only display must not be used to round this off.
+    effectiveDate: ISO_42001_PUBLISHED,
+    dateLabel: ISO_42001_DATE_LABEL,
+    // No `.html` — see the note on `sourceUrl` in the Framework interface. With the
+    // suffix this resolves, at HTTP 200, to a withdrawn machine-tool standard.
+    sourceUrl: ISO_42001_SOURCE_URL,
+    sourceLabel: 'ISO catalogue record (the standard itself is paywalled)',
     version: '2023',
-    regulatoryBody: 'International Organization for Standardization',
+    // ISO/IEC 42001 is a JOINT deliverable. Naming ISO alone understated the authorship,
+    // the same defect class as SR 26-2's `regulatoryBody` having named the OCC alone.
+    regulatoryBody: 'ISO and IEC (joint deliverable, committee ISO/IEC JTC 1/SC 42)',
     jurisdiction: 'International',
     applicability: ['Organizations developing AI', 'Organizations deploying AI', 'Organizations seeking certification'],
     overallScore: 71,
@@ -929,14 +1062,41 @@ const MOCK_FRAMEWORKS: Framework[] = [
     ],
   },
   {
-    id: 'cri-fs-ai',
+    // FACT-CHECKED 2026-10-23 against CRI; full record in ../criFsAiRmfProvenance.ts.
+    // This entry got the ORGANISATION'S NAME wrong, which is what produced the rest of it.
+    // "Cloud Risk Institute" does not exist. The body is the CYBER Risk Institute, and the
+    // one-letter slip propagated: `fullName` inherited "Cloud", and `description` invented
+    // a cloud-hosting emphasis ("addressing cloud-hosted AI systems") that the framework
+    // does not have. This was the only surface in the app still saying "Cloud";
+    // MRMFrameworkExplorer and mockData both say "Cyber".
+    //
+    // Three further defects:
+    //   - `effectiveDate: '2025-06-01'` was the FIFTH incompatible CRI date in the product,
+    //     after MRMFrameworkExplorer's '2026-02-01', governanceAssessmentFramework's
+    //     '2024-01-01' and two unsourced timeline entries. It is also the second-worst
+    //     after '2024-01-01': it predates the framework's 12 February 2026 launch by eight
+    //     months. Re-pointed at the verified launch date, under an explicit 'Published'
+    //     label — CRI publishes no effective date at all, so the field's default label was
+    //     the claim that needed removing as much as the digits were.
+    //   - `fullName` called it a "Risk Profile". CRI's instrument is the "Financial Services
+    //     AI Risk Management Framework (FS AI RMF)". "Profile" is a DIFFERENT CRI product
+    //     (the CRI Profile, currently v2.2, a cyber-security instrument), so this name
+    //     merged two real but distinct publications into one.
+    //   - `version: '1.0'` is right but only INFERRABLE: CRI's prose states no version and
+    //     it is evidenced solely by the published artifact filenames. Labelled as inferred.
+    // `cri-fs-ai-rmf`, matching COMPLIANCE_CENTER_FRAMEWORKS (mockData.ts:2799). Was
+    // `'cri-fs-ai'`. Same reasoning as the SR 26-2 id above.
+    id: 'cri-fs-ai-rmf',
     code: 'CRI FS AI',
-    name: 'Financial Services AI Profile',
-    fullName: 'Cloud Risk Institute Financial Services AI Risk Profile v1.0',
-    description: 'Industry-specific AI risk management profile for financial services, addressing cloud-hosted AI systems, third-party model risk, and FSI regulatory alignment.',
-    effectiveDate: '2025-06-01',
-    version: '1.0',
-    regulatoryBody: 'Cloud Risk Institute',
+    name: 'Financial Services AI Risk Management Framework',
+    fullName: 'Cyber Risk Institute Financial Services AI Risk Management Framework (FS AI RMF)',
+    description: 'Industry-developed AI risk management framework for financial services, covering governance, model risk, third-party risk and FSI regulatory alignment. CRI publishes 230 Control Objectives and states it is structurally aligned with the NIST AI RMF. Voluntary guidance from a standards development organization — it carries no effective or compliance date.',
+    effectiveDate: CRI_FS_AI_RMF_VERIFIED_PUBLISHED,
+    dateLabel: CRI_FS_AI_RMF_DATE_LABEL,
+    sourceUrl: CRI_FS_AI_RMF_SOURCE_URL,
+    sourceLabel: 'Cyber Risk Institute AI risk management page',
+    version: '1.0 (inferred from CRI’s artifact filenames; not stated in CRI’s prose)',
+    regulatoryBody: CRI_FS_AI_RMF_ISSUER,
     jurisdiction: 'Global (FSI Focus)',
     applicability: ['Banks and credit unions', 'Insurance companies', 'Asset managers', 'Payment processors', 'FinTech providers'],
     overallScore: 76,
@@ -1795,7 +1955,22 @@ function FrameworkDetailView({
           <div className="flex items-center gap-4 mt-2 text-xs text-slate-500">
             <span>{framework.regulatoryBody}</span>
             <span>{framework.jurisdiction}</span>
-            <span>Effective: {framework.effectiveDate}</span>
+            <span>{framework.dateLabel ?? 'Effective'}: {framework.effectiveDate}</span>
+            {/*
+              The primary source, so every claim on this card is checkable without
+              leaving the product. Before `sourceUrl` existed this module shipped no
+              source for any of its five frameworks.
+            */}
+            <a
+              href={framework.sourceUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={framework.sourceLabel ?? 'Primary source'}
+              className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-800 hover:underline"
+            >
+              <Icon name="arrow-top-right-on-square" className="w-3 h-3" />
+              {framework.sourceLabel ?? 'Primary source'}
+            </a>
           </div>
         </div>
         <button
@@ -2142,8 +2317,8 @@ export default function FrameworkReportsModule() {
           ? Math.round((totalPass / totalApplicable) * 100)
           : null;
     // Carried so the tile can name its own denominator. "Avg Compliance 70%" sitting beside
-    // "Total Controls 318" invited the reader to assume 70% of 318, when the rate excludes
-    // every not-started control.
+    // "Total Controls 826" invited the reader to assume 70% of 826, when the rate excludes
+    // every not-started control - and 802 of those 826 have never been assessed.
     const notAssessed = totalControls - totalApplicable;
     return { frameworkCount, totalControls, totalGaps, compliancePct, totalApplicable, notAssessed };
   }, [liveFrameworks, posture]);
@@ -2198,7 +2373,6 @@ export default function FrameworkReportsModule() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <CoreBadge pillar="show" compact />
           {isComplianceLive ? (
             <LiveDataBadge
               source="Compliance Posture API"

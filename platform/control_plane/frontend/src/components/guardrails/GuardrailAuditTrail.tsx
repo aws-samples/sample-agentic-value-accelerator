@@ -385,8 +385,17 @@ export default function GuardrailAuditTrail() {
           </svg>
           <div>
             <h4 className="text-sm font-semibold text-blue-800">Audit Log Retention</h4>
+            {/*
+              Previously: "retained for 7 years per SR 26-2 and SOX requirements". SR 26-2 sets
+              NO retention period — the letter carries no retention, capital, AI-specific or
+              agent-specific clause, and no clause text from it is transcribed anywhere in this
+              product (verified against the Federal Reserve letter; see ../govern/sr26Provenance).
+              The 7 years is therefore attributed to the SOX audit-record period and to AVA's own
+              policy, never to the supervisory letter.
+            */}
             <p className="text-xs text-blue-700 mt-1">
-              All guardrail changes are retained for 7 years per SR 26-2 and SOX requirements.
+              All guardrail changes are retained for 7 years, matching the SOX audit-record retention
+              period. SR 26-2 sets no retention period of its own.
               Logs are immutable and cryptographically signed. For compliance exports, use the Export Log button above.
             </p>
           </div>

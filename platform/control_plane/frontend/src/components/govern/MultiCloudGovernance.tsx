@@ -43,6 +43,8 @@ import { rowButtonProps } from './a11y';
 import { useAgentRegistry } from './useAgentRegistry';
 import { useAwsConnected } from './useAwsConnected';
 import { connectivityState } from './providerConnectivity';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 
 type ViewTab = 'dashboard' | 'inventory' | 'registry' | 'providers' | 'analytics' | 'policies';
 type RegistrySubTab = 'tools' | 'mcp' | 'permissions' | 'human-oversight' | 'a2a';
@@ -398,6 +400,43 @@ function multicloudConnectorBadge(conn: MultiCloudConnectorStatus | undefined) {
   return pill('bg-slate-100 text-slate-600', 'bg-slate-400', 'Not Connected', conn?.detail);
 }
 
+/**
+ * Header pill for the Connector Configuration panel: a COUNT of the six providers.
+ *
+ * This used to be `{multicloudStatus?.live && <Live pill/>}`, and the backend's `live` was
+ * `any(connector.connected)` over six independent providers - so one working connector
+ * badged the whole panel Live while five rejected or unconfigured ones stayed invisible in
+ * the header. The backend now counts instead (`counts`/`note`); this renders the count, which
+ * is the only form that can distinguish 1 of 6 from 6 of 6.
+ *
+ * Emerald only when at least one provider actually returned data. "0 of 6" is slate: not
+ * green, because nothing is live, and not rose, because an unconfigured connector is idle
+ * rather than broken - each provider's own verdict is on its card badge. The backend's note
+ * becomes the tooltip, so the rejected/unconfigured split is one hover away.
+ */
+function connectorFleetPill(status: MultiCloudConnectorsResponse | null) {
+  if (!status) return null;
+  // `counts` is absent only against an older backend build. Counting the rows already in
+  // hand is the same measurement, not a derived number.
+  const total = status.counts?.total ?? status.connectors?.length ?? 0;
+  const connected =
+    status.counts?.connected ?? status.connectors?.filter(c => c.connected).length ?? 0;
+  const live = connected > 0;
+  return (
+    <span
+      className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs font-medium ${
+        live ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'
+      }`}
+      title={status.note ?? undefined}
+    >
+      <span
+        className={`w-1.5 h-1.5 rounded-full ${live ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}`}
+      />
+      {connected} of {total} connected
+    </span>
+  );
+}
+
 type ConfigureProvider = 'azure' | 'gcp' | 'servicenow' | 'salesforce' | 'copilot_studio' | null;
 
 export default function MultiCloudGovernance() {
@@ -434,6 +473,56 @@ export default function MultiCloudGovernance() {
   const [multicloudStatus, setMulticloudStatus] = useState<MultiCloudConnectorsResponse | null>(null);
   const [multicloudCosts, setMulticloudCosts] = useState<MultiCloudAllCosts | null>(null);
   const [multicloudAgents, setMulticloudAgents] = useState<MultiCloudAllAgents | null>(null);
+
+  /**
+   * TWO LEVELS ON ONE PANEL, MIRRORING THE SERVER — gated per control, not per panel.
+   *
+   * Read out of `backend/src/api/routes/multicloud.py`, not inferred:
+   *
+   *   - every `POST /configure/<provider>` and `DELETE /configure/<provider>` carries
+   *     `Depends(require_admin)`, so storing or removing a connector credential is ADMIN.
+   *     TWELVE of them exist (six providers x two verbs, counted 2026-11-12); this panel
+   *     reaches TEN, because `pega` has configure and delete endpoints and no client
+   *     method or call site anywhere in the frontend. Both numbers are stated because "the
+   *     module's endpoints" and "the ones this screen can reach" are different sets and
+   *     quoting one as the other is how a count goes wrong;
+   *   - `POST /test-connection/{provider}` carries `require_role(Role.OPERATOR)`, so
+   *     testing a credential an admin already stored is OPERATOR.
+   *
+   * THE TWO DEPENDENCIES LOOK DIFFERENT AND MEAN THE SAME THING for admin.
+   * `require_admin` lives in `core/security.py` and checks Cognito GROUP membership;
+   * `require_role` in `core/rbac.py` compares an IntEnum level. They agree because
+   * `ADMIN_GROUP === 'admin'` is the group `rbac.py` maps to `Role.ADMIN`, and
+   * `backend/tests/test_govern_rbac_write_coverage.py::test_the_two_admin_checks_agree`
+   * asserts that rather than assuming it. So ADMIN is the right UI level here even though
+   * the decorator is not the one the rest of Govern uses.
+   *
+   * COLLAPSING THESE TO ONE LEVEL WOULD BE WRONG IN BOTH DIRECTIONS: gating the test at
+   * ADMIN would refuse an operator an act the server permits, and gating the saves at
+   * OPERATOR would offer an operator a write the server will 403. `roleGate` is called
+   * once per distinct level and the results reused, rather than once per control.
+   *
+   * THE FIVE "CONFIGURE <PROVIDER>" BUTTONS ARE DELIBERATELY NOT GATED. They set local
+   * state and reach no endpoint, and the modal they open holds acts at BOTH levels — so
+   * disabling them at ADMIN would lock an operator out of a test the server permits, and
+   * disabling them at OPERATOR would put the words "testing a stored credential" on a
+   * button labelled "Configure Azure". A disabled control explained by the wrong reason is
+   * the failure mode this whole change exists to remove, so the modal states the truth
+   * per control instead: a viewer sees both notices on arrival, an operator sees only the
+   * admin one, and neither has typed a credential into a form first.
+   *
+   * `roleRead ? roleLevel : null` keeps UNKNOWN distinct from read-only: a failed identity
+   * read must not tell an admin they lack a role they hold. IT IS WRITTEN OUT TWICE RATHER
+   * THAN HOISTED INTO AN `effectiveLevel` CONST, which is what it was first. The repo's
+   * detector for this rule reads the FIRST ARGUMENT of each `roleGate(` call
+   * (`roleGateFirstArgs` in `test_govern_rbac_ui_gating.test.ts`), so a hoisted name later
+   * mutated to `roleLevel ?? ROLE.VIEWER` would pass that gate while silently telling
+   * every admin with a failed identity read that they are read-only. Two short identical
+   * expressions beat one abstraction that hides the thing being asserted.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const adminGate = roleGate(roleRead ? roleLevel : null, 'ADMIN', 'Storing or removing a connector credential');
+  const testGate = roleGate(roleRead ? roleLevel : null, 'OPERATOR', 'Testing a stored connector credential');
 
   const refreshConnectorData = () => {
     multicloudApi.status().then(setMulticloudStatus).catch(() => setMulticloudStatus(null));
@@ -1632,12 +1721,7 @@ export default function MultiCloudGovernance() {
                   Connect cloud providers and SaaS platforms to pull live cost and agent data. Credentials are securely stored in AWS Secrets Manager.
                 </div>
               </div>
-              {multicloudStatus?.live && (
-                <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-emerald-100 text-emerald-700 text-xs font-medium">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  Live
-                </span>
-              )}
+              {connectorFleetPill(multicloudStatus)}
             </div>
             {/* Cloud Service Providers */}
             <div className="text-xs font-semibold text-slate-500 uppercase tracking-wide mt-2 mb-2">Cloud Service Providers</div>
@@ -1667,7 +1751,12 @@ export default function MultiCloudGovernance() {
                     </div>
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-slate-600">Agents</span>
-                      <span className="font-semibold text-slate-900">{multicloudAgents?.azure?.total || 0}</span>
+                      {/* Gated on the AGENTS inventory's own `live`, not on the cost read
+                          that opens this block. `|| 0` printed a bold 0 beside the Azure
+                          Cost Management LiveDataBadge whenever the agents call rejected or
+                          came back non-live — one payload's liveness borrowed for another's
+                          number. A measured 0 still renders 0. */}
+                      <span className="font-semibold text-slate-900">{multicloudAgents?.azure?.live ? multicloudAgents.azure.total : '—'}</span>
                     </div>
                   </div>
                 ) : (
@@ -1708,7 +1797,7 @@ export default function MultiCloudGovernance() {
                     </div>
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-slate-600">Agents</span>
-                      <span className="font-semibold text-slate-900">{multicloudAgents?.gcp?.total || 0}</span>
+                      <span className="font-semibold text-slate-900">{multicloudAgents?.gcp?.live ? multicloudAgents.gcp.total : '—'}</span>
                     </div>
                   </div>
                 ) : (
@@ -1750,7 +1839,7 @@ export default function MultiCloudGovernance() {
                     </div>
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-slate-600">Agents</span>
-                      <span className="font-semibold text-slate-900">{multicloudAgents?.servicenow?.total || 0}</span>
+                      <span className="font-semibold text-slate-900">{multicloudAgents?.servicenow?.live ? multicloudAgents.servicenow.total : '—'}</span>
                     </div>
                     <div className="text-[9px] text-slate-400 italic">License cost is user-entered, not live billing telemetry.</div>
                   </div>
@@ -1789,7 +1878,7 @@ export default function MultiCloudGovernance() {
                     </div>
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-slate-600">Agents</span>
-                      <span className="font-semibold text-slate-900">{multicloudAgents?.salesforce?.total || 0}</span>
+                      <span className="font-semibold text-slate-900">{multicloudAgents?.salesforce?.live ? multicloudAgents.salesforce.total : '—'}</span>
                     </div>
                     <div className="text-[9px] text-slate-400 italic">License cost is user-entered, not live billing telemetry.</div>
                   </div>
@@ -1828,7 +1917,7 @@ export default function MultiCloudGovernance() {
                     </div>
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-slate-600">Agents</span>
-                      <span className="font-semibold text-slate-900">{multicloudAgents?.copilot_studio?.total || 0}</span>
+                      <span className="font-semibold text-slate-900">{multicloudAgents?.copilot_studio?.live ? multicloudAgents.copilot_studio.total : '—'}</span>
                     </div>
                     <div className="text-[9px] text-slate-400 italic">Capacity cost is user-entered, not live billing telemetry.</div>
                   </div>
@@ -2382,6 +2471,19 @@ export default function MultiCloudGovernance() {
                 </div>
               )}
 
+              {/* WHY SAVE AND REMOVE ARE DEAD, ABOVE THE FORM RATHER THAN IN A TOOLTIP ON
+                  THE FOOTER. A `title=` is the reason a user finds AFTER filling in a
+                  client secret; this is the sentence that stops them starting. Rendered
+                  only when it applies, so an admin sees nothing here. A `div`, not a
+                  `<p>`: rendered paragraphs are capped per file by
+                  src/tests/test_model_prose_density.test.ts. */}
+              {adminGate.reason && (
+                <div className="p-3 rounded-lg border border-amber-200 bg-amber-50/70 text-[12px] text-amber-900 flex items-start gap-2">
+                  <Icon name="lock-closed" className="w-4 h-4 mt-0.5 shrink-0" />
+                  <span>{adminGate.reason}</span>
+                </div>
+              )}
+
               {/* Azure Form */}
               {configureModal === 'azure' && (
                 <>
@@ -2657,18 +2759,33 @@ export default function MultiCloudGovernance() {
               </div>
             )}
 
+            {/* THE OPERATOR NOTICE IS ITS OWN SENTENCE, next to the one control it
+                explains. A viewer sees it below the admin notice above — two refusals,
+                because there genuinely are two, at two different levels. An operator sees
+                only the admin one. A `div`, not a `<p>`: rendered paragraphs are capped
+                per file by src/tests/test_model_prose_density.test.ts. */}
+            {testGate.reason && (
+              <div className="mx-6 mb-4 p-3 rounded-lg border border-amber-200 bg-amber-50/70 text-[12px] text-amber-900 flex items-start gap-2">
+                <Icon name="lock-closed" className="w-4 h-4 mt-0.5 shrink-0" />
+                <span>{testGate.reason}</span>
+              </div>
+            )}
+
             <div className="px-6 py-4 border-t border-slate-200 flex items-center justify-between">
               <button
                 onClick={() => handleDeleteConfig(configureModal)}
-                className="text-sm text-rose-600 hover:text-rose-700 font-medium"
+                disabled={!adminGate.allowed}
+                title={adminGate.reason ?? undefined}
+                className="text-sm text-rose-600 hover:text-rose-700 font-medium disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Remove Connector
               </button>
               <div className="flex gap-3">
                 <button
                   onClick={handleTestConnection}
-                  disabled={testingConnection}
-                  className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-50"
+                  disabled={testingConnection || !testGate.allowed}
+                  title={testGate.reason ?? undefined}
+                  className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {testingConnection ? 'Testing...' : 'Test Connection'}
                 </button>
@@ -2680,7 +2797,8 @@ export default function MultiCloudGovernance() {
                 </button>
                 <button
                   onClick={handleSaveConfig}
-                  disabled={configSaving}
+                  disabled={configSaving || !adminGate.allowed}
+                  title={adminGate.reason ?? undefined}
                   className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {configSaving ? 'Saving...' : 'Save Configuration'}

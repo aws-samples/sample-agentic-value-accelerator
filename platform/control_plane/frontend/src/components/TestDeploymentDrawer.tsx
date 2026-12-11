@@ -233,7 +233,18 @@ export default function TestDeploymentDrawer({ deployment, useCase, onClose }: P
   }, [clearCliPolling, clearCustomPolling]);
 
   const outputs = deployment.outputs || {};
-  const runtimeArn = outputs.agentcore_runtime_arn || outputs.runtime_arn || '<RUNTIME_ARN>';
+  // The API masks ARN-bearing output keys down to their resource tail, because a full ARN
+  // carries the AWS account id and this map is published to every VIEWER. So what arrives
+  // here is `<runtime-name>-<id>`, which `aws bedrock-agentcore invoke-agent-runtime
+  // --agent-runtime-arn` will reject. Pasting it would fail at the CLI with a validation
+  // error that reads like a broken command rather than a withheld value, so the snippets
+  // below show the placeholder and the operator substitutes the real ARN.
+  //
+  // `startsWith('arn:')` is the test because that prefix is exactly what the mask removes.
+  // The server-side Run buttons in this drawer are unaffected: POST /deployments/{id}/test
+  // and /run-script read the ARN off the internal record, which is never masked.
+  const maskedRuntimeArn = outputs.agentcore_runtime_arn || outputs.runtime_arn || '';
+  const runtimeArn = maskedRuntimeArn.startsWith('arn:') ? maskedRuntimeArn : '<RUNTIME_ARN>';
   const region = deployment.aws_region || 'us-east-1';
   const { field: entityField, entities: testEntities } = getTestEntityInfo(useCase);
   const useCaseName = useCase?.use_case_name || deployment.template_id.replace('foundry-', '');
@@ -416,12 +427,13 @@ bash ${scriptPath}`;
           const result = await deploymentsApi.getTestResult(deployment.deployment_id, testId);
           if (result.status === 'completed') {
             cleanupScriptPolling();
-            setScriptResponse({ success: result.success ?? false, output: result.output || result.response || result.error || '', exit_code: result.exit_code ?? (result.success ? 0 : 1), duration_ms: result.duration_ms ?? 0 });
+            setScriptResponse({ success: result.success ?? false, output: result.output || result.response || result.error || '', exit_code: result.exit_code ?? (result.success ? 0 : 1), duration_ms: result.duration_ms ?? null });
             setScriptExpanded(true);
             setScriptRunning(false);
           } else if (result.output) {
-            // Show partial output while still running
-            setScriptResponse({ success: true, output: result.output, exit_code: 0, duration_ms: 0 });
+            // Show partial output while still running. `duration_ms: null` because nothing
+            // has timed the run yet — a literal 0 rendered "(0ms)" mid-flight.
+            setScriptResponse({ success: true, output: result.output, exit_code: 0, duration_ms: null });
             setScriptExpanded(true);
           }
         } catch {

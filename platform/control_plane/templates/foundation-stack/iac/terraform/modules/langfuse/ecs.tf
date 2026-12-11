@@ -11,7 +11,7 @@ resource "aws_ecs_task_definition" "langfuse_worker" {
   container_definitions = jsonencode([
     {
       name  = "langfuse"
-      image = "${aws_ecr_repository.images["langfuse-worker"].repository_url}:${var.langfuse_version}"
+      image = local.image_refs["langfuse-worker"]
       portMappings = [
         {
           containerPort = 3000
@@ -232,10 +232,10 @@ resource "aws_ecs_task_definition" "langfuse_worker" {
         }
       ]
     }
-  ],
+    ],
   )
   runtime_platform {
-    cpu_architecture        = "X86_64"
+    cpu_architecture = "X86_64"
   }
   depends_on = [time_sleep.wait_30_seconds, null_resource.push_images]
   tags = {
@@ -258,7 +258,7 @@ resource "aws_ecs_task_definition" "langfuse" {
   container_definitions = jsonencode([
     {
       name  = "langfuse"
-      image = "${aws_ecr_repository.images["langfuse"].repository_url}:${var.langfuse_version}"
+      image = local.image_refs["langfuse"]
       portMappings = [
         {
           containerPort = 3000
@@ -355,7 +355,7 @@ resource "aws_ecs_task_definition" "langfuse" {
           name  = "LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES"
           value = "true"
         },
-                {
+        {
           name  = "LANGFUSE_READ_FROM_CLICKHOUSE_ONLY"
           value = "true"
         },
@@ -467,10 +467,10 @@ resource "aws_ecs_task_definition" "langfuse" {
       #   startPeriod = 60
       # }
     }
-  ],
+    ],
   )
   runtime_platform {
-    cpu_architecture        = "X86_64"
+    cpu_architecture = "X86_64"
   }
   depends_on = [aws_ecs_task_definition.langfuse_worker, null_resource.push_images]
   tags = {
@@ -498,7 +498,7 @@ resource "aws_ecs_task_definition" "clickhouse" {
   container_definitions = jsonencode([
     {
       name  = "clickhouse"
-      image = "${aws_ecr_repository.images["clickhouse"].repository_url}:${var.clickhouse_version}"
+      image = local.image_refs["clickhouse"]
       portMappings = [
         {
           containerPort = 8123
@@ -548,7 +548,7 @@ resource "aws_ecs_task_definition" "clickhouse" {
         }
       ]
     }
-  ]
+    ]
   )
 
   volume {
@@ -589,6 +589,14 @@ resource "aws_ecs_service" "langfuse" {
     container_port   = 3000
   }
 
+  # Without this the ALB starts health checking the moment the task registers,
+  # so a 30s interval and an unhealthy threshold of 2 kill it ~70s in. A v4 web
+  # task needs longer than that: on first boot it runs the Postgres and
+  # ClickHouse migrations before it serves /api/public/health. The grace period
+  # only delays killing an *unhealthy* task, so a generous value costs nothing
+  # once the service is up.
+  health_check_grace_period_seconds = 900
+
   service_registries {
     registry_arn = aws_service_discovery_service.langfuse.arn
   }
@@ -609,6 +617,14 @@ resource "aws_ecs_service" "clickhouse" {
   task_definition = aws_ecs_task_definition.clickhouse.arn
   desired_count   = var.clickhouse_desired_count
   launch_type     = "FARGATE"
+
+  # ClickHouse is a single task that holds an exclusive lock on the EFS data
+  # directory. With the ECS defaults (100% minimum healthy, 200% maximum) a
+  # task definition change starts the replacement before the old task stops,
+  # and the newcomer crash-loops on the lock while the old one never drains.
+  # Stop-then-start instead: ~45s of lost trace writes, the EFS data survives.
+  deployment_minimum_healthy_percent = 0
+  deployment_maximum_percent         = 100
 
   network_configuration {
     security_groups = [aws_security_group.ecs_tasks.id]

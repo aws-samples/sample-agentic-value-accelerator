@@ -73,14 +73,29 @@ class BootstrapEngine:
         selected_pattern = self._select_deployment_pattern(template, deployment_pattern_id)
 
         # 4. Add standard parameters
+        #
+        # TWO NAMESPACES, ONE VALUE. Parameter DEFINITIONS are lower_snake by
+        # convention — 150 of the 157 shipped definitions are, and
+        # schemas/template_metadata_schema.json accepts either case
+        # (^[A-Za-z][A-Za-z0-9_]*$, widened from ^[a-z][a-z0-9_]*$ because 7 shipped
+        # definitions are UPPER_SNAKE: MODEL_ID / AWS_REGION / LOG_LEVEL /
+        # APPROVAL_TABLE_NAME) — while substitution PLACEHOLDERS are UPPER_SNAKE,
+        # because SubstitutionService matches `${([A-Z_]+)}`. This dict is the
+        # definition-side one, so the standard project name goes in under the name
+        # a template actually declares. Injecting it as "PROJECT_NAME" instead made
+        # every template that declares a required `project_name` parameter
+        # un-bootstrappable: validation looked for `project_name`, found only
+        # `PROJECT_NAME`, and raised "Required parameter missing: project_name".
         all_parameters = {
-            "PROJECT_NAME": project_name,
+            "project_name": project_name,
             **parameters
         }
 
         # 5. Validate parameters
+        # exclude_none so an undeclared constraint stays ABSENT in the dict the
+        # validator reads, instead of arriving as a present key holding None.
         validation_result = self.validator.validate_parameters(
-            [p.dict() for p in template.metadata.parameters],
+            [p.model_dump(exclude_none=True) for p in template.metadata.parameters],
             all_parameters
         )
         if not validation_result.valid:
@@ -95,10 +110,14 @@ class BootstrapEngine:
 
         logger.info(f"Loaded {len(template_files)} files from template")
 
-        # 7. Substitute parameters
+        # 7. Substitute parameters. Cross from the definition namespace into the
+        # placeholder namespace here, and only here.
+        substitution_variables = {
+            str(name).upper(): value for name, value in all_parameters.items()
+        }
         processed_files = self.substitution_service.substitute_variables(
             template_files,
-            all_parameters
+            substitution_variables
         )
 
         logger.info(f"Substituted parameters in {len(processed_files)} files")
@@ -230,8 +249,13 @@ class BootstrapEngine:
 
         for file_path in template_path.rglob("*"):
             if file_path.is_file():
+                # as_posix(), not str(): with the host separator these keys were
+                # `src\langraph\agent.py` on Windows, so neither the "src/" nor the
+                # "iac/" prefix test below ever matched and both filters silently
+                # passed every file through. The key is also the ZIP entry name,
+                # which is forward-slash separated by specification.
                 relative_path = file_path.relative_to(template_path)
-                relative_str = str(relative_path)
+                relative_str = relative_path.as_posix()
 
                 # Skip template.json
                 if relative_str == "template.json":
@@ -239,7 +263,9 @@ class BootstrapEngine:
 
                 # Filter framework files
                 if relative_str.startswith("src/"):
-                    if framework:
+                    # A framework with no declared path cannot name a subtree to keep,
+                    # so nothing is filtered out rather than everything.
+                    if framework and framework.path:
                         # Only include selected framework's files
                         framework_dir = framework.path
                         if not relative_str.startswith(framework_dir + "/"):
@@ -252,7 +278,7 @@ class BootstrapEngine:
 
                 # Filter IaC files
                 if relative_str.startswith("iac/"):
-                    if deployment_pattern:
+                    if deployment_pattern and deployment_pattern.path:
                         # Only include selected pattern's files
                         pattern_dir = deployment_pattern.path
                         if not relative_str.startswith(pattern_dir + "/"):

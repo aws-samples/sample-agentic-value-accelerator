@@ -6,7 +6,15 @@
 # No SSH key, no public IP — access only via SSM.
 #
 # Usage:
-#   aws ssm start-session --target <instance_id> --profile <your-profile> --region us-east-2
+#   Corrected 2026-12-08: this example said --region us-east-2. The bastion is a
+#   CONTROL-PLANE (tier 1) resource, and this root's aws_region defaults to us-east-1
+#   (infrastructure/variables.tf:4, environments/dev/variables.tf:59 - read 2026-12-08);
+#   the deployed control plane reads us-east-1 - measured 2026-12-07 from task definition
+#   ava-cp-dev-110193-task:28 (all 4 running tasks on that revision set
+#   AWS_REGION=us-east-1); not independently re-verified here. us-east-2 is the
+#   local-compose region only. Substitute var.aws_region if you changed it.
+#
+#   aws ssm start-session --target <instance_id> --profile <your-profile> --region us-east-1
 # =============================================================================
 
 data "aws_ami" "amazon_linux_2023" {

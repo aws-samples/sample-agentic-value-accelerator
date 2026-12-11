@@ -92,9 +92,39 @@ export default function LiveRuntimeSafety() {
         <>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
             <StatCard label="Invocations" value={data!.total_calls.toLocaleString()} sub={`${data!.window_days}d · all calls`} />
-            <StatCard label="Generation calls" value={data!.completion_calls.toLocaleString()} variant="info" sub="produced a stop reason" />
-            <StatCard label="Guardrail intervened" value={data!.guardrail_intervened.toLocaleString()} variant="success" sub={`${data!.intervention_rate_pct}% of generations`} />
-            <StatCard label="Tokens in / out" value={`${compact(data!.input_tokens)} / ${compact(data!.output_tokens)}`} variant="muted" sub="over the window" />
+            {/* Same `!= null` rule as the token cards below. These two are derived from
+                `stopReason`, which lives in the invocation record's output body and is
+                absent whenever invocation logging has text data delivery off — so the
+                read succeeds, `total_calls` is real, and these would otherwise show a
+                confident "0 intervened / 0% of generations" in SUCCESS green. An
+                unmeasured safety control is never rendered as a pass. */}
+            <StatCard label="Generation calls" value={data!.completion_calls != null ? data!.completion_calls.toLocaleString() : '—'} variant="info" sub={data!.completion_calls != null ? 'produced a stop reason' : 'not measured — no stopReason in these records'} />
+            <StatCard
+              label="Guardrail intervened"
+              value={data!.guardrail_intervened != null ? data!.guardrail_intervened.toLocaleString() : '—'}
+              variant={data!.guardrail_intervened != null ? 'success' : 'muted'}
+              sub={
+                data!.intervention_rate_pct != null
+                  ? `${data!.intervention_rate_pct}% of generations`
+                  : 'not measured — content bodies are not logged'
+              }
+            />
+            {/* `!= null`, never truthiness. Logs Insights omits the `sum()` column
+                from the row entirely when no record in the window carried the field
+                — an embedding-only log group — so null is UNMEASURED. A measured 0
+                is real (guardrail-blocked calls consume no tokens) and still shows
+                as "0". Each leg is independent: one can be measured and the other
+                not, so they are formatted separately rather than as a pair. */}
+            <StatCard
+              label="Tokens in / out"
+              value={`${data!.input_tokens != null ? compact(data!.input_tokens) : '—'} / ${data!.output_tokens != null ? compact(data!.output_tokens) : '—'}`}
+              variant="muted"
+              sub={
+                data!.input_tokens == null || data!.output_tokens == null
+                  ? 'over the window · a dash means the log records carried no such count'
+                  : 'over the window'
+              }
+            />
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -172,13 +202,17 @@ export default function LiveRuntimeSafety() {
                 </thead>
                 <tbody>
                   {data!.by_model.map((m, i) => {
-                    const rate = m.calls > 0 ? Math.round((m.guardrail_intervened / m.calls) * 100) : 0;
+                    // `calls` survives content delivery being off; the intervention
+                    // column does not, so a row can be half-measured.
+                    const rate = m.guardrail_intervened != null && m.calls > 0
+                      ? Math.round((m.guardrail_intervened / m.calls) * 100)
+                      : null;
                     return (
                       <tr key={`${m.model_id}-${i}`} className={i > 0 ? 'border-t border-slate-100' : ''}>
                         <td className="py-1.5 pr-2 font-medium text-slate-800 max-w-[280px] truncate" title={m.model_id}>{m.model_id}</td>
                         <td className="py-1.5 text-right tabular-nums text-slate-600">{m.calls.toLocaleString()}</td>
-                        <td className="py-1.5 text-right tabular-nums text-slate-600">{m.guardrail_intervened.toLocaleString()}</td>
-                        <td className={`py-1.5 text-right tabular-nums font-semibold ${rate >= 50 ? 'text-rose-600' : rate > 0 ? 'text-amber-600' : 'text-slate-400'}`}>{rate}%</td>
+                        <td className="py-1.5 text-right tabular-nums text-slate-600">{m.guardrail_intervened != null ? m.guardrail_intervened.toLocaleString() : '—'}</td>
+                        <td className={`py-1.5 text-right tabular-nums font-semibold ${rate == null ? 'text-slate-400' : rate >= 50 ? 'text-rose-600' : rate > 0 ? 'text-amber-600' : 'text-slate-400'}`}>{rate != null ? `${rate}%` : '—'}</td>
                       </tr>
                     );
                   })}

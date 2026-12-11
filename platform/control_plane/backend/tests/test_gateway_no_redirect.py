@@ -191,7 +191,7 @@ def _instance(endpoint: str) -> "routes.GatewayInstance":
 
 
 def _patch_instance(monkeypatch, endpoint: str) -> None:
-    async def fake_get_instance(gateway_id):
+    def fake_get_instance(gateway_id):
         return _instance(endpoint)
 
     monkeypatch.setattr(routes, "_get_instance_by_id", fake_get_instance)
@@ -206,13 +206,26 @@ def test_playground_refuses_the_redirect_and_leaks_no_target(monkeypatch):
                 model="m", messages=[{"role": "user", "content": "hi"}]
             )
             with pytest.raises(HTTPException) as excinfo:
-                asyncio.run(routes.playground("g", req))
+                routes.playground("g", req, _anon_request())
 
     assert attacker.received == []
     # Reason only. The host and the resolved address stay in the logs: echoing them
     # would turn the refusal into the port scan it just prevented.
     assert excinfo.value.detail == "Gateway request failed: too_many_redirects"
     assert "127.0.0.1" not in str(excinfo.value.detail)
+
+
+def _anon_request():
+    """A minimal Request for the playground proxy's attribution lookup.
+
+    `playground` resolves the end user from the VERIFIED token so LiteLLM can attribute
+    spend per person. These tests are about redirect refusal and error relaying, not about
+    attribution, so an unauthenticated Request is right: `authenticated_principal` returns
+    None and the proxy omits `user` entirely rather than sending an empty one.
+    """
+    from starlette.requests import Request as _StarletteRequest
+
+    return _StarletteRequest({"type": "http", "headers": [], "method": "POST", "path": "/"})
 
 
 def test_playground_relays_a_normal_completion(monkeypatch):
@@ -222,7 +235,7 @@ def test_playground_relays_a_normal_completion(monkeypatch):
         req = routes.PlaygroundRequest(
             model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=42
         )
-        out = asyncio.run(routes.playground("g", req))
+        out = routes.playground("g", req, _anon_request())
 
     assert out == answer
     sent = gateway.received[0]
@@ -249,7 +262,7 @@ def test_playground_still_relays_the_gateway_error_body(monkeypatch):
             model="nope", messages=[{"role": "user", "content": "hi"}]
         )
         with pytest.raises(HTTPException) as excinfo:
-            asyncio.run(routes.playground("g", req))
+            routes.playground("g", req, _anon_request())
 
     assert excinfo.value.status_code == 502
     assert excinfo.value.detail == "Gateway request failed: model not found"
@@ -268,7 +281,7 @@ def test_playground_bounds_a_non_json_error_body(monkeypatch):
             model="m", messages=[{"role": "user", "content": "hi"}]
         )
         with pytest.raises(HTTPException) as excinfo:
-            asyncio.run(routes.playground("g", req))
+            routes.playground("g", req, _anon_request())
 
     relayed = excinfo.value.detail.removeprefix("Gateway request failed: ")
     assert len(relayed) == routes._ERROR_SNIPPET_CHARS
@@ -281,7 +294,7 @@ def test_create_virtual_key_refuses_the_redirect(monkeypatch):
             _patch_instance(monkeypatch, gateway.url)
             req = routes.VirtualKeyCreate(name="my-key")
             with pytest.raises(HTTPException) as excinfo:
-                asyncio.run(routes.create_virtual_key("g", req))
+                routes.create_virtual_key("g", req)
 
     assert attacker.received == []
     assert excinfo.value.detail == "LiteLLM /key/generate failed: too_many_redirects"
@@ -291,7 +304,7 @@ def test_create_virtual_key_still_mints_on_200(monkeypatch):
     with _serving(_json_ok({"key": "vk-minted", "key_alias": "my-key"})) as gateway:
         _patch_instance(monkeypatch, gateway.url)
         req = routes.VirtualKeyCreate(name="my-key", budget_duration="30d")
-        out = asyncio.run(routes.create_virtual_key("g", req))
+        out = routes.create_virtual_key("g", req)
 
     assert out == {"key": "vk-minted", "key_alias": "my-key"}
     sent = gateway.received[0]
@@ -308,7 +321,7 @@ def test_list_virtual_keys_returns_empty_when_the_gateway_redirects(monkeypatch)
     with _serving(_json_ok(["some-key-hash"])) as attacker:
         with _serving(_redirect_to(f"{attacker.url}/key/list")) as gateway:
             _patch_instance(monkeypatch, gateway.url)
-            assert asyncio.run(routes.list_virtual_keys("g")) == []
+            assert routes.list_virtual_keys("g") == []
 
     assert attacker.received == []
 
@@ -317,7 +330,7 @@ def test_list_models_reads_a_normal_200(monkeypatch):
     payload = {"data": [{"id": "Claude Haiku 4.5"}, {"id": "us.amazon.nova-pro-v1:0"}]}
     with _serving(_json_ok(payload)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
-        out = asyncio.run(routes.list_models("g"))
+        out = routes.list_models("g")
 
     # Display alias kept, raw inference-profile id dropped by _filter_display_models.
     assert [m["id"] for m in out] == ["Claude Haiku 4.5"]
@@ -352,13 +365,13 @@ def test_get_config_does_not_echo_the_boto3_error(monkeypatch):
         region="us-east-1", environment="dev", config_parameter_name=parameter,
     )
 
-    async def fake_get_instance(gateway_id):
+    def fake_get_instance(gateway_id):
         return inst
 
     monkeypatch.setattr(routes, "_get_instance_by_id", fake_get_instance)
 
     with pytest.raises(HTTPException) as excinfo:
-        asyncio.run(routes.get_config("g"))
+        routes.get_config("g")
 
     assert excinfo.value.status_code == 500
     assert excinfo.value.detail == "Config read from SSM failed"
@@ -369,7 +382,7 @@ def test_get_config_does_not_echo_the_boto3_error(monkeypatch):
 def test_health_probe_reports_ok_on_200(monkeypatch):
     with _serving(_json_ok({"status": "healthy"})) as gateway:
         monkeypatch.setenv("LLM_GATEWAY_ENDPOINT", gateway.url)
-        out = asyncio.run(routes.health())
+        out = routes.health()
 
     assert out["deployed"] is True
     assert out["status"] == "ok"
@@ -381,7 +394,7 @@ def test_health_probe_reports_degraded_when_the_gateway_redirects(monkeypatch):
     with _serving(_json_ok({"status": "healthy"})) as attacker:
         with _serving(_redirect_to(f"{attacker.url}/health")) as gateway:
             monkeypatch.setenv("LLM_GATEWAY_ENDPOINT", gateway.url)
-            out = asyncio.run(routes.health())
+            out = routes.health()
 
     assert out["status"] == "degraded"
     assert attacker.received == []
@@ -549,7 +562,7 @@ def test_get_spend_reads_a_body_over_safe_fetch_default_instead_of_reporting_zer
 
     with _serving(lambda h: (200, {"Content-Type": "application/json"}, body)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
-        out = asyncio.run(routes.get_spend("g", days=30))
+        out = routes.get_spend("g", days=30)
 
     assert out["total_usd"] == 42.5
     assert out["by_model"] == [{"model": "Claude Haiku 4.5", "spend": 42.5}]
@@ -590,7 +603,7 @@ def test_get_config_reads_an_admin_body_over_the_safe_fetch_default(monkeypatch)
 
     with _serving(lambda h: (200, {"Content-Type": "application/json"}, body)) as gateway:
         _patch_instance(monkeypatch, gateway.url)
-        out = asyncio.run(routes.get_config("g"))
+        out = routes.get_config("g")
 
     assert out["config_yaml"] == config_yaml
     # The first attempt succeeded, so the route did not walk the rest of the
@@ -620,3 +633,76 @@ def test_a_truncated_admin_body_is_an_error_not_a_short_answer():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_the_playground_attributes_spend_to_the_authenticated_person(monkeypatch):
+    """Every request through this proxy reaches Bedrock as ONE shared ECS task role.
+
+    Measured on the reference account 2026-11-23: that single role accounted for 58 of
+    ~90 logged Bedrock calls, so the invocation log cannot tell one AVA user's AI usage
+    from another's no matter how good the caller attribution is -- the information is gone
+    before the call leaves. LiteLLM already records per-end-user spend and
+    `GET /{gateway_id}/audit` already reads `end_user`; the field was simply never sent.
+
+    `user` is the OpenAI-compatible spelling, which LiteLLM maps to `end_user`.
+    """
+    from starlette.requests import Request as _StarletteRequest
+
+    answer = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
+
+    # An authenticated caller. `authenticated_principal` prefers the verified token's
+    # email claim; in dev-auth mode it falls back to the header, which is what this
+    # exercises without standing up a JWT.
+    monkeypatch.setattr(routes.settings, "USE_DEV_AUTH", True, raising=False)
+    authed = _StarletteRequest({
+        "type": "http", "method": "POST", "path": "/",
+        "headers": [(b"x-user-email", b"engineer@example.com")],
+    })
+
+    with _serving(_json_ok(answer)) as gateway:
+        _patch_instance(monkeypatch, gateway.url)
+        req = routes.PlaygroundRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5
+        )
+        routes.playground("g", req, authed)
+
+    body = json.loads(gateway.received[0]["body"])
+    sent = body.get("user") or ""
+    assert "engineer@example.com" in sent, (
+        f"the person who asked must be attributed, got {sent!r}. Without this every "
+        "user's spend collapses into the gateway's own task role."
+    )
+    # AND THE UNVERIFIED MARKER MUST TRAVEL WITH IT, which is why this is a containment
+    # check rather than equality. `authenticated_principal` annotates a dev-auth identity
+    # as "(dev-auth, unverified)" because the header is not honoured for authorization in
+    # production, so attribution resting on it is weaker than attribution from a verified
+    # token. Stripping that suffix before sending would merge unverified spend into the
+    # same LiteLLM end-user bucket as the same person's verified spend, making a guess
+    # indistinguishable from a measurement in a cost report. In production the claim comes
+    # from the JWT and the value is the bare email.
+    assert "unverified" in sent, (
+        f"a dev-auth attribution must stay marked as unverified in the spend log: {sent!r}"
+    )
+
+
+def test_an_unauthenticated_playground_call_omits_user_rather_than_sending_an_empty_one(
+    monkeypatch,
+):
+    """An empty `user` would create a nameless end-user bucket that LOOKS like a person.
+
+    LiteLLM groups spend by the string it is given, so `""` becomes a row in the per-user
+    report indistinguishable from a real one with a blank name. Omitting the key leaves
+    the spend unattributed, which is the honest state.
+    """
+    answer = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
+    with _serving(_json_ok(answer)) as gateway:
+        _patch_instance(monkeypatch, gateway.url)
+        req = routes.PlaygroundRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=5
+        )
+        routes.playground("g", req, _anon_request())
+
+    body = json.loads(gateway.received[0]["body"])
+    assert "user" not in body, (
+        f"an unattributable call must omit the key, not send a blank: {body.get('user')!r}"
+    )

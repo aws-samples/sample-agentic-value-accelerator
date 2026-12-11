@@ -17,7 +17,16 @@ set -euo pipefail
 
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-west-2}}"
 USER_EMAIL="${1:-alice@demo.com}"
-PASSWORD="${PASSWORD:-${DEMO_ADMIN_PASSWORD:-DemoPassword2026}}"
+PASSWORD="${PASSWORD:-${DEMO_ADMIN_PASSWORD:-}}"
+if [ -z "$PASSWORD" ]; then
+  # This script authenticates an existing user, so it cannot invent a password. The deploy
+  # generates one per environment and records it in the gitignored creds file; read it from
+  # there rather than restoring a hardcoded default here.
+  echo "ERROR: PASSWORD is not set. The deploy no longer uses a fixed demo password." >&2
+  echo "       Get it from .demo-creds-<env> (written by deploy.sh), then:" >&2
+  echo "         PASSWORD=... $0 ${USER_EMAIL:-someone@demo.com}" >&2
+  exit 2
+fi
 
 # Resolve the env suffix the same way deploy.sh / cleanup.sh do: explicit DEMO_ENV, else .demo-env.
 DEMO_ENV="${DEMO_ENV:-}"

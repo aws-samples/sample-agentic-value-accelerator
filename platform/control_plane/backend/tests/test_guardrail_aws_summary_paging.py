@@ -67,12 +67,17 @@ def svc(monkeypatch):
     s = GuardrailService.__new__(GuardrailService)
     s.bedrock_client = _bedrock()
     s.list_templates = lambda auto_sync=True: []
-    monkeypatch.setattr(route, "_svc", s)
+    # The store ANSWERED. Every assertion in this file is about the Bedrock listing, so
+    # the template-store side has to be the readable case or the route withholds the
+    # comparison for a reason this file is not testing. The unreadable case is
+    # tests/test_guardrail_store_absence_is_not_a_zero.py.
+    s._store_error = None
+    monkeypatch.setattr(route, "get_service", lambda: s)
     return s
 
 
 def _call():
-    return asyncio.run(route.get_aws_guardrails_summary(_=None))
+    return route.get_aws_guardrails_summary(_=None)
 
 
 def _stub(client, pages, error=None):

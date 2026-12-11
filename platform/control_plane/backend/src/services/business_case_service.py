@@ -19,6 +19,7 @@ from models.business_case import (
     BusinessCaseUpdate,
     compute,
 )
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -58,15 +59,17 @@ class BusinessCaseService:
     SK_LATEST = "LATEST"
     NAME_SK = "REF"
 
-    def __init__(self, table_name: str, region: str = "us-east-1"):
+    def __init__(self, table_name: str, region: str | None = None):
+        from core import region_config
+        region = region or region_config.control_region()
         self.table_name = table_name
         self.region = region
-        self._dynamodb = boto3.resource("dynamodb", region_name=region)
+        self._dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self._dynamodb.Table(table_name)
 
     def _to_item(self, bc: BusinessCase) -> dict:
         body = bc.model_dump(mode="json")
-        return _to_ddb({
+        item = _to_ddb({
             "pk": f"{self.PK_PREFIX}{bc.business_case_id}",
             "sk": self.SK_LATEST,
             "business_case_id": bc.business_case_id,
@@ -77,6 +80,17 @@ class BusinessCaseService:
             "updated_at": body["updated_at"],
             "data": json.dumps(body),
         })
+        # Sparse scope promotion. Set AFTER the dict literal and only when populated,
+        # because `_to_ddb` passes None straight through and boto3 would serialise a
+        # DynamoDB NULL - which, once a GSI is keyed on this attribute, makes DynamoDB
+        # reject the whole PutItem and turns a routine save into a 500. Omission is the
+        # only shape that is correct both before and after that index exists, and it is
+        # also the honest one: an absent attribute says "not attributed", where "" or NULL
+        # would be a fabricated join key. The authoritative copy is inside `data`; this is
+        # a write-only duplicate for the index, never read back by `_from_item`.
+        if bc.scope_use_case_id:
+            item["scope_use_case_id"] = bc.scope_use_case_id
+        return item
 
     def _from_item(self, item: dict) -> BusinessCase:
         return BusinessCase.model_validate(_from_ddb(json.loads(item["data"])))
@@ -101,7 +115,16 @@ class BusinessCaseService:
     # --- CRUD --------------------------------------------------------------
 
     def create(self, req: BusinessCaseCreate, created_by: Optional[str] = None) -> BusinessCase:
-        bc = BusinessCase(**req.model_dump(exclude_none=False), created_by=created_by)
+        # exclude_none=True, deliberately. BusinessCaseCreate declares its nested models
+        # Optional[...] = None while BusinessCase declares them non-Optional with defaults, so
+        # forwarding an explicit None OVERRODE each default and raised
+        # `ValidationError: model_type` for benefits, costs, inputs, risk_scores and
+        # risk_weights. The route surfaced that as a bare 500, which meant POST
+        # /business-cases rejected the minimal body its own OpenAPI schema advertises.
+        # Nothing is lost by dropping the Nones: on CREATE there is no prior value to clear,
+        # and `name` is the only required field on BusinessCase and is required here too, so
+        # it can never be dropped. The update path below already does this.
+        bc = BusinessCase(**req.model_dump(exclude_none=True), created_by=created_by)
         self._claim_name(bc.name, bc.business_case_id)
         try:
             bc.computed = compute(bc)

@@ -46,7 +46,7 @@ COPY applications/fsi_foundry/foundations/src/requirements/requirements_strands.
 RUN pip install --upgrade pip && \
     pip install --no-cache-dir -r requirements/requirements.txt && \
     pip install --no-cache-dir -r requirements/requirements_agentcore.txt && \
-    pip install --no-cache-dir aws-opentelemetry-distro>=0.10.1
+    pip install --no-cache-dir 'aws-opentelemetry-distro>=0.18.0'
 
 # Install framework-specific requirements
 RUN if [ "$FRAMEWORK" = "strands" ]; then \

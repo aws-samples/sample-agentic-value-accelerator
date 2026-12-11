@@ -695,6 +695,45 @@ Resources:
   # When enabled, CloudFront sits in front of the ALB and sends a secret
   # header (X-Origin-Verify) that the FastAPI app validates. The ALB SG
   # is updated post-deploy to only allow traffic from CloudFront IPs.
+  # No-cache policy that INCLUDES cookies in the cache key. This is the key
+  # fix for the "empty dashboard / Sync Failed 401" bug: the managed
+  # CachingDisabled policy forwards no cookies, and CloudFront strips the
+  # origin's Set-Cookie header whenever the cache policy doesn't forward
+  # cookies. That silently dropped the `ava_session` cookie set on the AVA
+  # SSO 302 handoff, so every /api/* call arrived unauthenticated (401).
+  # Including cookies here makes CloudFront preserve Set-Cookie. TTL 0 keeps
+  # the dashboard fully dynamic (nothing is actually cached). Query strings
+  # are forwarded so the `?ava_token=` handoff still reaches the origin, and
+  # the whitelisted headers are the ones the FastAPI app reads.
+  DashboardCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Condition: UseCloudFront
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${AWS::StackName}-dashboard-nocache-cookies'
+        Comment: No caching; forward cookies + query strings so Set-Cookie (ava_session) survives
+        # MaxTTL must be >0: CloudFront classifies an all-zero-TTL policy as
+        # "caching disabled" and REJECTS CookieBehavior/HeaderBehavior on it
+        # (CreateCachePolicy fails). MaxTTL:1 keeps caching effectively off
+        # (DefaultTTL 0 + the origin's Cache-Control on dynamic responses)
+        # while allowing cookie/header forwarding so Set-Cookie survives.
+        DefaultTTL: 0
+        MinTTL: 0
+        MaxTTL: 1
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: false
+          EnableAcceptEncodingBrotli: false
+          CookiesConfig:
+            CookieBehavior: all
+          QueryStringsConfig:
+            QueryStringBehavior: all
+          HeadersConfig:
+            HeaderBehavior: whitelist
+            Headers:
+              - Accept
+              - Authorization
+              - User-Agent
+
   CloudFrontDistribution:
     Type: AWS::CloudFront::Distribution
     Condition: UseCloudFront
@@ -708,8 +747,12 @@ Resources:
           ViewerProtocolPolicy: redirect-to-https
           AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           CachedMethods: [GET, HEAD]
-          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad  # CachingDisabled
-          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # AllViewerExceptHostHeader
+          # Custom no-cache policy (defined above) that forwards cookies so
+          # CloudFront preserves the ava_session Set-Cookie header. It also
+          # forwards all query strings and the headers the app reads, so the
+          # separate AllViewerExceptHostHeader origin-request policy is no
+          # longer needed (and dropping it avoids any cookie-overlap conflict).
+          CachePolicyId: !Ref DashboardCachePolicy
           Compress: true
         Origins:
           - Id: dashboard-alb

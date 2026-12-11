@@ -33,6 +33,44 @@ import {
 import { Icon } from './icons';
 import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
 
+/**
+ * May the FINDINGS be rendered — the bucket counts, the record count, and the
+ * "no AI calls observed" line?
+ *
+ * EXTENDING THIS PANEL'S OWN REASONING ONE AXIS. Its docblock above, and the comment above
+ * the coverage block, already state the rule for the COVERAGE axis: "zero findings from
+ * zero visibility and zero findings from full visibility are the same number." The same
+ * sentence is true of the READ axis and the panel did not apply it there — `data.live` was
+ * spent entirely on the badge at the top of the card, and every count below rendered off
+ * `data` being non-null.
+ *
+ * WHAT THAT PRODUCED, read out of the service on 2026-11-20
+ * (`govern_developer_ai_service.py`: `live=calls.live or endpoint.managed_hosts is not
+ * None`): `live: false` means NEITHER CloudTrail NOR SSM answered, and the response is
+ * still well-typed — `records: []`, every bucket `{}`, `total_records: 0`,
+ * `coding_tool_count: 0`, `needs_attention_count: 0`, `calls_observed: 0`. So the card
+ * printed "Observed callers (0) · 0 identified coding tools · 0 needing attention · 0
+ * calls" and the sentence "No AI calls observed in the last 7 days." beside a Demo badge.
+ *
+ * That last string is the sharpest instance in this file, because it is not a number that
+ * a reader has to interpret — it is a flat factual assertion about the estate, and on a
+ * failed read it is simply false. The panel exists to stop "0 public API" reading as
+ * "nobody bypassed Bedrock"; a failed read made it say so in words.
+ *
+ * COVERAGE IS DELIBERATELY NOT GATED ON THIS. Each `CoverageRatio` is already three-state
+ * (`pct === null` renders "—", never 0%) and carries its own note, and the EC2/VPC reads
+ * behind the DNS and endpoint ratios can succeed while CloudTrail and SSM both fail — so
+ * suppressing coverage would discard a real measurement, and it is the measurement that
+ * explains the absence of findings.
+ *
+ * Exported as a pure predicate so a gate drives logic instead of scanning JSX.
+ */
+export function provenanceFindingsAreMeasured(
+  data: Pick<AiToolProvenanceResponse, 'live'> | null,
+): boolean {
+  return data !== null && data.live === true;
+}
+
 /** Display metadata per call path. `unknown` is neutral, NOT a warning — it is unmeasured. */
 const CALL_PATH_META: Record<CallPath, { label: string; chip: string; hint: string }> = {
   bedrock: {
@@ -272,6 +310,7 @@ export default function AiToolProvenancePanel({ days = 7 }: { days?: number }) {
   }, [days]);
 
   const coverage = data?.coverage ?? null;
+  const findingsMeasured = provenanceFindingsAreMeasured(data);
 
   return (
     <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
@@ -339,42 +378,77 @@ export default function AiToolProvenancePanel({ days = 7 }: { days?: number }) {
             </div>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-4">
-            <BucketRow title="Call path" counts={data.by_call_path} meta={CALL_PATH_META} />
-            <BucketRow title="Install source" counts={data.by_install_provenance} meta={INSTALL_META} />
-            <BucketRow title="Caller type" counts={data.by_tool_class} meta={TOOL_CLASS_META} />
-          </div>
+          {/* EVERY FINDING BELOW IS GATED ON `findingsMeasured`, NOT ON `data` BEING
+              PRESENT. See `provenanceFindingsAreMeasured` for what the degrade shape is and
+              why the coverage block above is deliberately exempt. */}
+          {findingsMeasured ? (
+            <>
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-4">
+                <BucketRow title="Call path" counts={data.by_call_path} meta={CALL_PATH_META} />
+                <BucketRow title="Install source" counts={data.by_install_provenance} meta={INSTALL_META} />
+                <BucketRow title="Caller type" counts={data.by_tool_class} meta={TOOL_CLASS_META} />
+              </div>
 
-          <div className="bg-slate-50 rounded-lg border border-slate-200 overflow-hidden">
-            <div className="px-4 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
-              <span className="text-xs font-semibold text-slate-700">
-                Observed callers ({data.total_records})
-              </span>
-              <span className="text-[10px] text-slate-500">
-                {data.coding_tool_count} identified coding tool{data.coding_tool_count === 1 ? '' : 's'} ·{' '}
-                {data.needs_attention_count} needing attention · {data.calls_observed} calls
-              </span>
-            </div>
-            <div className="divide-y divide-slate-200 max-h-96 overflow-y-auto">
-              {data.records.length > 0 ? (
-                data.records.map((rec, i) => <ProvenanceRow key={i} rec={rec} />)
-              ) : (
-                // Never render this as an all-clear. With no DNS logging, the tools that
-                // matter most would not appear here at all.
-                <div className="px-4 py-6 text-center text-[12px] text-slate-500">
-                  No AI calls observed in the last {data.window_days} days.
-                  {coverage && coverage.dns.covered === 0 && (
-                    <span className="block mt-1 text-amber-700">
-                      This is not an all-clear: with no DNS query logging, a tool calling a vendor
-                      API would produce no record here.
-                    </span>
+              <div className="bg-slate-50 rounded-lg border border-slate-200 overflow-hidden">
+                <div className="px-4 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
+                  <span className="text-xs font-semibold text-slate-700">
+                    Observed callers ({data.total_records})
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    {data.coding_tool_count} identified coding tool{data.coding_tool_count === 1 ? '' : 's'} ·{' '}
+                    {data.needs_attention_count} needing attention · {data.calls_observed} calls
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-200 max-h-96 overflow-y-auto">
+                  {data.records.length > 0 ? (
+                    data.records.map((rec, i) => <ProvenanceRow key={i} rec={rec} />)
+                  ) : (
+                    // Never render this as an all-clear. With no DNS logging, the tools that
+                    // matter most would not appear here at all. This arm is now reachable
+                    // ONLY on a successful read, so the sentence is a true statement about
+                    // the window rather than a description of an outage.
+                    <div className="px-4 py-6 text-center text-[12px] text-slate-500">
+                      No AI calls observed in the last {data.window_days} days.
+                      {coverage && coverage.dns.covered === 0 && (
+                        <span className="block mt-1 text-amber-700">
+                          This is not an all-clear: with no DNS query logging, a tool calling a vendor
+                          API would produce no record here.
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
+              </div>
+            </>
+          ) : (
+            /* THE SERVER'S OWN NOTE, VERBATIM. `_provenance_note` names which signal was
+               unavailable ("endpoint inventory unavailable, so no install could be
+               classified", "no DNS query logging on N VPCs…"), which is the thing a reader
+               needs and which no paraphrase here could keep current. The counts are not
+               restated anywhere in this arm — not even as "0 so far" — because every one of
+               them is a quantity nobody measured. */
+            <div className="rounded-lg border border-amber-200 bg-amber-50/60 px-4 py-3">
+              <div className="flex items-center gap-2 mb-1.5">
+                <Icon name="exclamation-triangle" className="w-3.5 h-3.5 text-amber-700" />
+                <span className="text-[11px] font-semibold text-amber-900 uppercase tracking-wide">
+                  Callers not measured
+                </span>
+              </div>
+              <p className="text-[11px] text-amber-900/90 leading-snug">
+                Neither CloudTrail nor the endpoint inventory answered, so no caller, call
+                path or install source was determined. This is not an absence of AI calls:
+                the counts, the bucket breakdown and the observed-caller list are withheld
+                rather than shown as zero.
+              </p>
+              {data.note && (
+                <p className="text-[11px] text-amber-900/80 leading-snug mt-1.5">
+                  <span className="font-semibold">Source:</span> {data.source} — {data.note}
+                </p>
               )}
             </div>
-          </div>
+          )}
 
-          {data.note && (
+          {findingsMeasured && data.note && (
             <p className="text-[11px] text-slate-500 mt-3 leading-snug">
               <span className="font-semibold text-slate-600">Source:</span> {data.source} — {data.note}
             </p>

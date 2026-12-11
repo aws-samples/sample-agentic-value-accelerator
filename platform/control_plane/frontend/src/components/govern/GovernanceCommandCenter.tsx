@@ -4,38 +4,48 @@
  * Organized into Executive Zones (top-down priority):
  * 1. HEALTH ZONE: Live AWS tiles + AI Quality Monitor ("is everything okay?")
  * 2. RISK ZONE: Security posture, Compliance frameworks, Vendor governance
- * 3. OPERATIONS ZONE: Fleet/Agents, Guardrails, Deployments
+ * 3. AI OPS ZONE: run state — fleet health, alarms, incidents, on-call, SLA
  * 4. COST ZONE: FinOps, BU Budgets, Cost by Model
  * 5. ACTIVITY ZONE: Recent activity, Quick actions, Platform map (collapsible)
  */
 
-import { useState, useEffect } from 'react';
-import { useGovernanceAggregator } from './useGovernanceAggregator';
+import { useState, useEffect, useMemo } from 'react';
+import { useGovernanceAggregator, compliancePercentage } from './useGovernanceAggregator';
 import {
-  governCommandCenterApi, governAuditApi, multicloudApi,
+  governCommandCenterApi, governAuditApi,
   governCostApi, governPostureApi, governModelsApi, governRiskPostureApi, governTrailApi, governEvalsApi, governSecurityApi,
-  governInvocationSafetyApi, governDeveloperAiApi, governAgentCoreApi, complianceApi,
+  governInvocationSafetyApi, governDeveloperAiApi, governAgentCoreApi, complianceApi, governAuditManagerApi,
+  type AuditManagerAssessmentsResponse,
   type CompliancePosture,
   type AwsCostModelBreakdown, type AwsConfigCompliance, type AwsModelMetricsResponse,
   type AwsRiskPostureResponse, type AwsAiCallersResponse, type AwsEvaluationJobsResponse,
   type AwsSecurityPostureResponse, type AwsInvocationSafetyResponse,
   type AwsBudgetsResponse, type AwsCostAnomalies, type GovernAuditEvent,
   type PolicyEvaluationResult, type AwsAgentRuntimeMetricsResponse,
-  type MultiCloudAllAgents, type MultiCloudAgentInventory,
 } from '../../api/client';
 import type { ActivityFeedItem } from './useGovernanceAggregator';
 import { useGuardrailMetrics } from './useGuardrailMetrics';
-import { useLiveKPIs } from './useLiveKPIs';
-import { computeLayerReadiness } from './TrustStack3Layer';
 import LiveHeader from './LiveHeader';
 import { usePollingKey } from './usePollingKey';
 import { Icon, type IconName } from './icons';
-import { MiniStatCard } from './StatCard';
 import ScorecardStrip from './metrics/ScorecardStrip';
-import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
+import AiOpsZone from './AiOpsZone';
+import GovernanceEvidenceStrip from './GovernanceEvidenceStrip';
+import { LiveDataBadge, MockDataBadge, ProvenanceBadge } from './DataSourceIndicator';
 import { RegionCoverageBadge, FloorCountBadge } from './RegionCoverageBadge';
+import { NOT_MEASURED } from './KpiProvenance';
 import AIQualityMonitor from './AIQualityMonitor';
 import { useDataSources } from './DataSourceContext';
+import { activityFeedArm, securityFindingsGrid } from './governanceSourceLiveness';
+
+/** Tile colours for the Security Findings grid, keyed by severity. */
+const SEVERITY_TILE_STYLE: Record<'Critical' | 'High' | 'Medium' | 'Low', { box: string; text: string }> = {
+  Critical: { box: 'bg-rose-50 border-rose-200/60', text: 'text-rose-700' },
+  High: { box: 'bg-amber-50 border-amber-200/60', text: 'text-amber-700' },
+  Medium: { box: 'bg-blue-50 border-blue-200/60', text: 'text-blue-700' },
+  Low: { box: 'bg-slate-100 border-slate-200/60', text: 'text-slate-700' },
+};
+import { COMMAND_CENTER_COST_MONTHS, deriveCostWindowDays } from './useAwsCost';
 
 // ─────────────────────────── Platform Integration Data ───────────────────────────
 interface PlatformModule {
@@ -171,10 +181,9 @@ export default function GovernanceCommandCenter() {
   const [platformExpanded, setPlatformExpanded] = useState(false);
   const [activityExpanded, setActivityExpanded] = useState(true);
 
-  const {
-    kpis: liveKpis,
-    liveFlags,
-  } = useLiveKPIs(60_000);
+  // `useLiveKPIs` was destructured here for `liveKpis`/`liveFlags`, both of which were
+  // only read by the deleted External Agents cells. The hook is not called at all now —
+  // one fewer polling source on a page that already mounts several.
 
   const [liveCost, setLiveCost] = useState<AwsCostModelBreakdown | null>(null);
   const [liveConfig, setLiveConfig] = useState<AwsConfigCompliance | null>(null);
@@ -186,11 +195,20 @@ export default function GovernanceCommandCenter() {
   const [liveInvSafety, setLiveInvSafety] = useState<AwsInvocationSafetyResponse | null>(null);
   const [liveBudgets, setLiveBudgets] = useState<AwsBudgetsResponse | null>(null);
   const [liveAnomalies, setLiveAnomalies] = useState<AwsCostAnomalies | null>(null);
-  const [liveAuditEvents, setLiveAuditEvents] = useState<GovernAuditEvent[] | null>(null);
-  const [liveMcAgents, setLiveMcAgents] = useState<MultiCloudAllAgents | null>(null);
+  // Governance audit log read. `null` = NOT ANSWERED YET (the page renders without a
+  // blocking spinner, so this is the state of the FIRST paint, not a failure);
+  // `'error'` = the request itself failed; an array = answered, possibly empty.
+  // These three were collapsed onto `null`, which is why the fallback arm below could
+  // not tell "still loading" from "audit log is down".
+  const [liveAuditEvents, setLiveAuditEvents] = useState<GovernAuditEvent[] | 'error' | null>(null);
   const [livePolicyEval, setLivePolicyEval] = useState<PolicyEvaluationResult | null>(null);
   const [liveObservability, setLiveObservability] = useState<AwsAgentRuntimeMetricsResponse | null>(null);
   const [livePosture, setLivePosture] = useState<CompliancePosture | null>(null);
+  // AWS Audit Manager read. `null` = not answered yet; `'error'` = the request itself failed
+  // (network/5xx), which is NOT the same as the backend answering `live:false`.
+  const [auditMgr, setAuditMgr] = useState<AuditManagerAssessmentsResponse | 'error' | null>(null);
+  // Control-set total across the first few assessments; null until measured.
+  const [auditMgrControlSets, setAuditMgrControlSets] = useState<number | null>(null);
   const pollKey = usePollingKey(60_000);
   const { updateSource } = useDataSources();
 
@@ -270,7 +288,13 @@ export default function GovernanceCommandCenter() {
 
         setTimeout(() => {
           if (cancelled) return;
-          governCostApi.byModel(3).then(d => { if (!cancelled) setLiveCost(d); }).catch(() => {});
+          // One window for every cost figure on this page (see COMMAND_CENTER_COST_MONTHS).
+          // The literal `3` here happened to match the backend aggregator above it, but it
+          // was a coincidence maintained in three files with three different values - the
+          // page shipped `byModel(3)` here against `byModel(12)` in useLiveKPIs and
+          // useLiveMetrics, so two tiles on one screen disagreed by roughly 4x, both badged
+          // Live. The constant is the agreement; the card below labels the period.
+          governCostApi.byModel(COMMAND_CENTER_COST_MONTHS).then(d => { if (!cancelled) setLiveCost(d); }).catch(() => {});
           governCostApi.budgets().then(d => { if (!cancelled) setLiveBudgets(d); }).catch(() => {});
           governCostApi.anomalies(60).then(d => { if (!cancelled) setLiveAnomalies(d); }).catch(() => {});
           governAgentCoreApi.agentMetrics(7).then(d => { if (!cancelled) setLiveObservability(d); }).catch(() => {});
@@ -286,50 +310,100 @@ export default function GovernanceCommandCenter() {
     let cancelled = false;
     governAuditApi.list()
       .then(events => { if (!cancelled) setLiveAuditEvents(events); })
-      .catch(() => { /* keep mock activityFeed */ });
-    multicloudApi.allAgents()
-      .then(data => { if (!cancelled) setLiveMcAgents(data); })
-      .catch(() => { /* keep mock external-agent literals */ });
+      .catch(() => { if (!cancelled) setLiveAuditEvents('error'); });
     // LIVE compliance posture — per-framework coverage for the Compliance card bars.
     complianceApi.getPosture()
       .then(p => { if (!cancelled) setLivePosture(p); })
-      .catch(() => { /* keep mock COMPLIANCE_FRAMEWORKS bars */ });
+      .catch(() => { /* keep seeded COMPLIANCE_FRAMEWORKS bars — and they are labelled seeded below */ });
+    // AWS Audit Manager — the GRC mapping the Compliance card used to NAME without ever
+    // calling. Three outcomes are kept distinct: live (maybe empty), backend-reported
+    // not-readable (live:false + note), and request failure ('error').
+    governAuditManagerApi.assessments()
+      .then(r => {
+        if (cancelled) return;
+        setAuditMgr(r);
+        if (r.live && r.assessments.length > 0) {
+          const subset = r.assessments.slice(0, 5);
+          Promise.all(subset.map(a => governAuditManagerApi.controlSets(a.id)))
+            .then(cs => {
+              // Only a count when EVERY read was live; a partial sum would be a derived number.
+              if (!cancelled && cs.every(c => c.live)) setAuditMgrControlSets(cs.reduce((n, c) => n + c.count, 0));
+            })
+            .catch(() => { /* leave control-set count unmeasured (rendered as an em dash) */ });
+        }
+      })
+      .catch(() => { if (!cancelled) setAuditMgr('error'); });
     return () => { cancelled = true; };
   }, [pollKey]);
 
   const aggResult = useGovernanceAggregator();
   const {
     error: aggError,
-    summary: rawSummary,
+    loading: aggLoading,
+    summary,
     activityFeed,
     complianceFrameworks,
     complianceAssurance,
     costByModel,
+    sourceLiveness,
     refresh: refreshAggregator,
   } = aggResult;
 
-  // Default summary for progressive loading (avoids null checks everywhere)
-  const summary = rawSummary ?? {
-    controlsImplemented: 0,
-    controlsTotal: 1,
-    frameworksNeedingAttention: [],
-    totalUseCases: 0,
-    totalAgents: 0,
-    deploymentsActive: 0,
-    deploymentsPending: 0,
-    deploymentsFailed: 0,
-    deployedUseCases: 0,
-    agentsWithPolicies: 0,
-    monthlySpend: 0,
-    costAnomalies: 0,
-    criticalIncidents: 0,
-  };
+  // Recent Activity card provenance. Four arms, one of them live — see `activityFeedArm`
+  // for why the un-gated PulseDot + conditional LiveDataBadge pairing was wrong.
+  const activityFallback = useMemo(() => activityFeed.slice(0, 5), [activityFeed]);
+  const activityArm = useMemo(
+    () => activityFeedArm(liveAuditEvents, activityFallback),
+    [liveAuditEvents, activityFallback],
+  );
+  const activityRows = useMemo<ActivityFeedItem[]>(() => {
+    if (activityArm.kind === 'audit-log' && Array.isArray(liveAuditEvents)) {
+      return liveAuditEvents.slice(0, 5).map(e => ({
+        id: e.id,
+        ts: e.ts,
+        type: 'config' as const,
+        module: (e.category === 'guardrail' ? 'secure' : e.category === 'deployment' ? 'operate' : 'govern') as ActivityFeedItem['module'],
+        severity: e.severity,
+        title: e.summary,
+        description: e.action,
+      }));
+    }
+    if (activityArm.kind === 'platform-records') return activityFallback;
+    return [];
+  }, [activityArm.kind, liveAuditEvents, activityFallback]);
+
+  // The `rawSummary ?? { …zeros… }` fallback that used to sit here was DELETED, not
+  // rewritten. `GovernanceSummary` is non-nullable on the aggregator's result type, so
+  // the branch could never execute — including the `criticalIncidents: null` honesty fix
+  // that landed inside it. A degraded path that cannot run reads to the next maintainer
+  // as a handled case, which is worse than no branch at all.
+  //
+  // Cold-load and per-source failure are handled where they are actually visible: the
+  // consuming tiles read `aggLoading` and render an em dash rather than a zero.
+  //
+  // The residual this comment used to end on — "the aggregator uses `Promise.allSettled`
+  // and copies only fulfilled values, so a single rejected source still yields an empty
+  // array with `aggError` null. Closing that needs per-source status in the aggregator
+  // itself." — IS NOW CLOSED. `aggResult.sourceLiveness` reports the outcome of all
+  // nineteen calls, keyed by source id, with the real axios error text on rejection and
+  // each payload's own `live` flag kept separate from its transport outcome. See
+  // `governanceSourceLiveness.ts`.
+  //
+  // `aggError` is still the wrong channel for a partial outage and deliberately stays
+  // unreachable for one: the guard below REPLACES the whole dashboard, so routing one
+  // rejected source through it would blank eighteen healthy surfaces to report one
+  // failure. The notice rendered from `sourceLiveness` is non-blocking instead.
 
   const {
     error: guardrailError,
+    loading: guardrailsLoading,
+    bedrockLive: guardrailsBedrockLive,
     activeCount: guardrailsActive,
-    draftCount: guardrailsDraft,
     failedCount: guardrailsFailed,
+    // The counts are null rather than 0 when the store behind them could not be read, and
+    // this note is the backend's own sentence saying which table and which region. Passed
+    // through so the tile's tooltip states the measured reason instead of guessing one.
+    templateStore: guardrailTemplateStore,
     refresh: refreshGuardrails,
   } = useGuardrailMetrics();
 
@@ -348,10 +422,18 @@ export default function GovernanceCommandCenter() {
     );
   }
 
-  const effectiveGuardrailsActive = guardrailError ? 0 : guardrailsActive;
-  const effectiveGuardrailsDraft = guardrailError ? 0 : guardrailsDraft;
-  const effectiveGuardrailsFailed = guardrailError ? 0 : guardrailsFailed;
-  const compliancePct = Math.round((summary.controlsImplemented / summary.controlsTotal) * 100);
+  // The `effectiveGuardrails*` consts that were here are GONE, not relocated. They read
+  // `guardrailError ? 0 : count`, which coerced a failed guardrail API into three zeros
+  // and painted them success-green, warning-amber and danger-rose — a clean bill of
+  // health manufactured by an outage, indistinguishable from an account that genuinely
+  // has no guardrails. AiOpsZone takes the raw counts plus `error` and `loading` and
+  // renders an em dash instead, so unknown is never drawn as zero.
+  //
+  // `compliancePct` MOVED, it was not deleted: see `compliancePublishable` further down.
+  // It used to be derived here, unconditionally, as
+  // `Math.round((summary.controlsImplemented / summary.controlsTotal) * 100)`, and it had
+  // to move because it cannot be computed before the liveness of the payload it divides is
+  // known — `complianceCountsLive` is not in scope yet at this point in the component.
 
   // Compliance card bars — LIVE from complianceApi.getPosture(), mock
   // COMPLIANCE_FRAMEWORKS fallback. A successful posture with at least one framework is
@@ -364,78 +446,168 @@ export default function GovernanceCommandCenter() {
   // framework that has barely been looked at. client.ts states the contract on the field:
   // "Never render this without assessed_count beside it; for true coverage use
   // assessed_pct." The pass rate moves into the row tooltip where it keeps its denominator.
-  const complianceLive = !!livePosture && livePosture.frameworks.length > 0;
-  const frameworkBars: { name: string; pct: number; status: 'on-track' | 'attention'; title?: string }[] = complianceLive
+  // TWO INDEPENDENT READS OF THE SAME ENDPOINT, and this card renders BOTH.
+  //
+  // The framework bars come from `livePosture` — this component's own
+  // `complianceApi.getPosture()` state. The control counts on the footer line
+  // (`summary.controlsImplemented` / `controlsTotal`) come from the AGGREGATOR's separate
+  // read of that same endpoint. One can succeed while the other rejects, and until now a
+  // single `complianceLive` derived from `livePosture` badged the whole card: the
+  // aggregator's read could fail, its counts fall back to the non-empty
+  // COMPLIANCE_FRAMEWORKS mock, and those invented numbers render under a green
+  // LiveDataBadge on the strength of a DIFFERENT payload's success. That is exactly the
+  // "never borrow one payload's liveness for another payload" rule, and the fact that
+  // both payloads come from the same URL makes it harder to see, not less wrong.
+  //
+  // So the two are gated separately, each on its own source, and the card-level badge
+  // requires both — because it sits above both.
+  // GATED ON THE PAYLOAD'S OWN `live`, NOT ON PROMISE FULFILMENT.
+  //
+  // `/govern/compliance/posture` had no live/source/note until 2026-11-02 and FAILS OPEN:
+  // when the attestation table is unreachable the service falls back to a class-level
+  // in-memory dict, which is EMPTY on a fresh process, so every count computes to 0 and
+  // `frameworks.length` is still 15. This card then rendered "0 of 826 controls assessed,
+  // 0%" with every bar slate, under a Compliance posture Live badge — a measured claim
+  // that nothing is assessed, made when nothing was read.
+  //
+  // The route now publishes the triple from `attestation_store_is_persistent()`. Read
+  // structurally rather than through the `CompliancePosture` interface because that
+  // interface lives in `api/client.ts`, which is outside this change; `!== false` so a
+  // backend that has not been rebuilt yet (the container has no source mount) keeps the
+  // prior behaviour instead of blanking the card on a missing field.
+  const postureStoreLive = (livePosture as { live?: boolean } | null)?.live !== false;
+  const postureNote = (livePosture as { note?: string | null } | null)?.note ?? null;
+  const complianceBarsLive = !!livePosture && livePosture.frameworks.length > 0 && postureStoreLive;
+  const complianceCountsLive =
+    sourceLiveness.sources.compliancePosture.measured && !!complianceAssurance;
+  const complianceLive = complianceBarsLive && complianceCountsLive;
+  /** The aggregator posture read's OWN reason for withholding, verbatim, never paraphrased.
+   *  `payloadNote` is the server's `_STORE_UNREACHABLE_NOTE` — it is the sentence that ends
+   *  "Do not render any percentage derived from these counts." It was always `null` until
+   *  the aggregator started passing a triple extractor to `readSource('compliancePosture')`;
+   *  `error` covers the rejected-transport case, which carries no note at all. */
+  const complianceCountsNote =
+    sourceLiveness.sources.compliancePosture.payloadNote
+    ?? sourceLiveness.sources.compliancePosture.error
+    ?? null;
+  // ── THE CONTROL COUNTS AND THEIR PERCENTAGE ──
+  //
+  // WHAT WAS WRONG. `compliancePct` was `Math.round((controlsImplemented / controlsTotal)
+  // * 100)`, derived at the top of the component and rendered unconditionally at the foot
+  // of this card, while `complianceLive` was computed six lines above with real care and
+  // then SPENT ENTIRELY ON THE BADGE. On a store-unreachable posture read the aggregator
+  // published `total_pass: 0` against a static `total_controls: 826`, so the card rendered
+  // "0/826 controls" and a bold "0%" beside a Demo badge. A badge qualifies provenance; it
+  // does not stop 0% reading as total control failure on an executive dashboard — which is
+  // the strongest possible claim this card can make, made from no measurement at all.
+  //
+  // `null`, never 0, and never NaN: with the fix to `posture` in the aggregator a dead read
+  // falls back to COMPLIANCE_FRAMEWORKS, whose `total` is the count of controls carrying an
+  // ASSESSED seeded status — and every catalog status is now `'not-started'`, so
+  // `controlsTotal` is 0 on that arm and the old expression was `Math.round(0 / 0 * 100)`,
+  // i.e. the literal string "NaN%". The no-denominator arm is therefore explicit and comes
+  // FIRST, before any arithmetic.
+  // DERIVED BY A PURE EXPORTED FUNCTION, not inline, so a gate can drive the rule in both
+  // directions (including the measured-zero case, which must still publish) instead of
+  // grepping this JSX. See `compliancePercentage`.
+  const compliancePct = compliancePercentage(
+    complianceCountsLive,
+    summary.controlsImplemented,
+    summary.controlsTotal,
+  );
+  const compliancePublishable = compliancePct !== null;
+  // THREE BAR STATES, NEVER TWO, ON BOTH ARMS.
+  //
+  // `'not-assessed'` is the third, and it is rendered slate rather than amber. Both arms
+  // used to collapse onto `pct >= 80 ? 'on-track' : 'attention'`, which has no way to say
+  // "no denominator": a framework with 0 of N controls assessed scores 0, fails the >=80
+  // test and paints AMBER — a measured finding of non-compliance, manufactured from an
+  // absence of data, on the executive dashboard. The tooltip below already said the
+  // opposite in words ("not assessed is not the same as failing") while the colour said
+  // "attention", and the colour is what gets read.
+  //
+  // Live, that is 13 of 15 frameworks today (measured: 50 of 826 controls assessed, and
+  // 11 frameworks hold no attestation at all). Seeded, it is all 15, since every catalog
+  // status is now `'not-started'`. So this is the dominant case on both arms, not an edge.
+  const frameworkBars: {
+    name: string;
+    pct: number | null;
+    status: 'on-track' | 'attention' | 'not-assessed';
+    title?: string;
+  }[] = complianceBarsLive
     ? livePosture!.frameworks.map(f => {
         const assessed = f.assessed_count ?? 0;
-        const pct = Math.round(f.assessed_pct ?? (f.total_controls > 0 ? (assessed / f.total_controls) * 100 : 0));
+        // `null`, not 0, when nothing was assessed: there is no coverage figure for a
+        // framework nobody looked at. The bar renders no fill at all rather than a 0%
+        // fill, which is what distinguishes it from a measured 0.
+        const pct =
+          assessed > 0
+            ? Math.round(f.assessed_pct ?? (f.total_controls > 0 ? (assessed / f.total_controls) * 100 : 0))
+            : null;
         return {
           name: f.framework_name,
           pct,
-          status: (pct >= 80 ? 'on-track' : 'attention') as 'on-track' | 'attention',
+          status: (pct === null ? 'not-assessed' : pct >= 80 ? 'on-track' : 'attention') as
+            | 'on-track'
+            | 'attention'
+            | 'not-assessed',
           title: assessed > 0
             ? `${assessed} of ${f.total_controls} controls assessed (${pct}%). ${Math.round(f.coverage_pct)}% of those assessed pass. The other ${f.total_controls - assessed} were never looked at, which is not the same as failing.`
             : `0 of ${f.total_controls} controls assessed. Nothing has been attested for this framework — not assessed is not the same as failing.`,
         };
       })
+    // `f.total` is the count of controls whose seeded status is not `not-started`, so a
+    // framework with nothing assessed has total 0 and this arm divided by zero. Unguarded,
+    // `Math.round(0/0)` is NaN, which renders as the literal text "NaN%" and as
+    // `width: NaN%` on the bar. It became reachable when aws-rai-lens's 35 seeded statuses
+    // were corrected to `not-started`, and it is now reachable for EVERY framework: all
+    // 826 catalog statuses are `'not-started'`, so `f.total` is 0 for all fifteen and this
+    // whole arm is the no-denominator case.
+    //
+    // `null` rather than the 0 this used to substitute, for the reason given on the live
+    // arm above: 0 is a measured verdict and this is the absence of one. `f.status` is
+    // `'not-assessed'` for the same rows (COMPLIANCE_FRAMEWORKS derives it from the same
+    // `total === 0`), so the colour and the number agree.
     : complianceFrameworks.map(f => ({
         name: f.name,
-        pct: Math.round((f.covered / f.total) * 100),
+        pct: f.total > 0 ? Math.round((f.covered / f.total) * 100) : null,
         status: f.status,
+        title: f.total > 0
+          ? `${f.covered} of ${f.total} assessed controls carry a 'pass' status in the seeded control catalog. Checklist completeness, not a measurement.`
+          : 'No control in this framework carries an assessed status in the seeded catalog, so there is nothing to score. Not assessed is not the same as failing.',
       }));
 
   const secLive = liveSecurity?.live ? liveSecurity : null;
   const riskCrit = secLive ? secLive.critical : (liveRisk?.live ? liveRisk.critical : null);
-  // Same nullable shape as riskCrit, and it exists so the Security Findings grid below can
-  // render Critical and High the way Medium and Low already did. Those four tiles sit in one
-  // grid-cols-4 and disagreed about what an unmeasured severity looks like: Medium/Low went
-  // through riskBySeverity() -> null -> a grey "—", while Critical/High re-derived the count
-  // inline as `secLive?.critical ?? liveRisk?.critical ?? 0` and printed a bold coloured 0.
-  // So an account with no Security Hub access read "0 Critical · 0 High · — Medium · — Low",
-  // where the two dashes actively imply the two zeros WERE measured. Worse than a plain
-  // fabricated number, and on the executive view. riskCrit was already correct and already
-  // rendered as "—" by the KPI tile at the top of this same component - the grid simply did
-  // not use it.
-  const riskHigh = secLive ? secLive.high : (liveRisk?.live ? liveRisk.high : null);
-  const riskSub = secLive
-    ? `critical · ${secLive.high} high · ${secLive.total_findings} findings (${secLive.sources_live} AWS security services)`
-    : (liveRisk?.live ? `critical · ${liveRisk.high} high (Security Hub)` : 'Security Hub unavailable');
+  // riskCrit/riskHigh keep the nullable shape for the KPI tile at the top of this
+  // component. HISTORY, kept because the fix is easy to undo: the Security Findings grid
+  // used to re-derive these inline as `secLive?.critical ?? liveRisk?.critical ?? 0` and
+  // print a bold coloured 0, while Medium/Low resolved to a grey "—". An account with no
+  // Security Hub access read "0 Critical · 0 High · — Medium · — Low", where the two
+  // dashes actively imply the two zeros WERE measured. The grid no longer derives
+  // anything itself: every tile comes from `securityFindingsGrid`, which returns `null`
+  // for an unsupplied severity and names the producer of every value it does return.
+  // `riskHigh` was deleted with the hand-rolled grid: `securityFindingsGrid` returns the
+  // High tile with its producer attached, and nothing else read the bare number.
+  // Per-tile provenance for the Security Findings grid. Two disjoint payloads fill that
+  // grid and they used to share one badge and one floor flag — see `securityFindingsGrid`
+  // for exactly what was attributed to the wrong service. `riskSub` is that helper's
+  // headline, which now carries BOTH the denominator (`sources_live of sources_total`) and
+  // the backend's note; it previously dropped both.
+  const findingsGrid = securityFindingsGrid(secLive, liveRisk?.live ? liveRisk : null);
+  const riskSub = findingsGrid.headline;
   const riskLive = !!secLive || !!liveRisk?.live;
-  // Security Hub risk posture reports a full severity breakdown (CRITICAL..LOW);
-  // read MEDIUM/LOW from it when live, else leave the "—" placeholder.
-  const riskBySeverity = (sev: string): number | null =>
-    liveRisk?.live ? (liveRisk.by_severity.find(s => s.severity === sev)?.count ?? 0) : null;
-  const mediumFindings = riskBySeverity('MEDIUM');
-  const lowFindings = riskBySeverity('LOW');
-  // External Agents: the card badge is Live when ANY multi-cloud/SaaS connector
-  // reports live. Under a Live card each provider tile must show its own real
-  // total, or "—" when that connector is not live — never a fabricated literal.
-  // Only when the whole card is Mock-badged (no connector live) do the
-  // illustrative literals show, disclosed by the MockDataBadge.
-  const mcInventories = liveMcAgents
-    ? [liveMcAgents.azure, liveMcAgents.gcp, liveMcAgents.salesforce, liveMcAgents.copilot_studio, liveMcAgents.servicenow]
-    : [];
-  const multicloudAgentsLive = mcInventories.some(p => p.live);
-  // Real external-agent total: sum of the connectors that actually reported live.
-  // `useLiveKPIs.externalAgents` has no multi-cloud source of its own, so it must not be
-  // rendered here — it would print an unsourced constant under a Live badge.
-  const mcLiveConnectors = mcInventories.filter(p => p.live);
-  const externalAgentsTotal = mcLiveConnectors.reduce((sum, p) => sum + p.total, 0);
-  const mcAgentCell = (inv: MultiCloudAgentInventory | undefined, illustrative: number): number | '—' =>
-    multicloudAgentsLive ? (inv?.live ? inv.total : '—') : illustrative;
-  const awsAgentCell: number | '—' = multicloudAgentsLive ? (liveFlags.agents ? liveKpis.bedrockAgents : '—') : 12;
-  const azureAgentsCell = mcAgentCell(liveMcAgents?.azure, 8);
-  const gcpAgentsCell = mcAgentCell(liveMcAgents?.gcp, 5);
-  const salesforceAgentsCell = mcAgentCell(liveMcAgents?.salesforce, 8);
-  const copilotAgentsCell = mcAgentCell(liveMcAgents?.copilot_studio, 12);
-  // ServiceNow is the fifth connector in MultiCloudAllAgents and the only one not broken
-  // out into its own tile. That tile used to render a literal "+3 / more", implying three
-  // further providers that do not exist in the payload at all — a fabricated count on the
-  // Live path AND the Mock path. There is no illustrative literal for ServiceNow anywhere
-  // in the codebase and one is deliberately NOT invented here: this cell shows the real
-  // total when the connector is live and "—" otherwise, in every state. Do not "complete
-  // the set" by giving it a number.
-  const servicenowAgentsCell: number | '—' = liveMcAgents?.servicenow.live ? liveMcAgents.servicenow.total : '—';
+  // The External Agents card and its seven per-provider cells were REMOVED from this
+  // zone along with the card itself. `/govern/agents` already owns the connector matrix
+  // and has room for per-connector provenance, and the connector census pill on
+  // `/govern/multicloud` reports "n of 6 connected" honestly.
+  //
+  // One of those cells was actively wrong and is worth recording so it is not recreated:
+  // `awsAgentCell` read `multicloudAgentsLive ? (liveFlags.agents ? bedrockAgents : '—') : 12`,
+  // so whenever no multi-cloud connector was live — the normal state, 0 of 6 connected — it
+  // printed the literal 12, DISCARDING a live measured Bedrock count the component already
+  // held. A measured number must never be replaced by an illustrative literal because a
+  // different provider is unconfigured.
   const runtimeInv = liveRuntime?.live ? liveRuntime.total_invocations : null;
   const runtimeErr = liveRuntime?.live ? liveRuntime.fleet_error_rate_pct : 0;
   const unrecognizedCallers = liveCallers?.live ? liveCallers.unrecognized : null;
@@ -482,8 +654,58 @@ export default function GovernanceCommandCenter() {
     ? `${healthSources.join(' · ')} · ${healthSources.length} of 5 sources answering`
     : 'No source answered — connect Security Hub, CloudWatch, CloudTrail, or Bedrock invocation logging';
 
+  // Period label for the Cost by Model tile. Taken from the response's OWN period when it
+  // is live, because `months=3` ends at the first of NEXT month and therefore spans a
+  // partial current month — "3 months" and the actual day count are not the same claim.
+  // The non-live branch of that tile shows `summary.monthlySpend`, a single illustrative
+  // MONTH, so it gets its own label rather than inheriting this one; the two totals were
+  // previously rendered under one unlabelled "Total" and read as the same period.
+  const liveCostWindowDays = liveCost?.live
+    ? deriveCostWindowDays(liveCost.period_start, liveCost.period_end)
+    : null;
+  const costWindowLabel = liveCostWindowDays
+    ? `trailing ${liveCostWindowDays}d`
+    : `trailing ${COMMAND_CENTER_COST_MONTHS} calendar months`;
+
   return (
     <div className="space-y-6">
+      {/* PARTIAL-OUTAGE NOTICE — non-blocking, by design.
+          `aggError` above replaces the entire dashboard, which is the right response to a
+          total failure and the wrong one to a single dead source out of nineteen. This
+          notice names the sources that did not answer, quotes the real axios message for
+          each, and prints measured-over-attempted so the reader can size the gap. It is
+          slate rather than rose because a partial outage is a caveat on the numbers below,
+          not an alarm — and it is suppressed entirely while sources are still in flight,
+          so a cold load does not flash an outage. */}
+      {sourceLiveness.failed.length > 0 && (
+        <div className="px-4 py-3 rounded-lg border border-slate-200 bg-slate-50" data-testid="agg-source-outage">
+          <div className="flex items-start gap-2">
+            <Icon name="exclamation-circle" className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-800">
+                {sourceLiveness.census.measured} of {sourceLiveness.census.total} governance
+                sources measured
+              </div>
+              <ul className="mt-1 space-y-0.5">
+                {sourceLiveness.failed.map(s => (
+                  <li key={s.id} className="text-[11px] text-slate-600">
+                    <span className="font-medium text-slate-700">{s.label}</span>
+                    <span className="text-slate-400"> · {s.endpoint}</span>
+                    {s.error && <span className="text-amber-700"> — {s.error}</span>}
+                  </li>
+                ))}
+              </ul>
+              {sourceLiveness.fabricating.length > 0 && (
+                <div className="mt-1.5 text-[11px] text-amber-700 leading-snug">
+                  Figures from {sourceLiveness.fabricating.map(s => s.label).join(', ')} fall
+                  back to hardcoded values and are not measurements.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Policy Violation Alert Banner */}
       {hasPolicyAlerts && (
         <a
@@ -567,10 +789,19 @@ export default function GovernanceCommandCenter() {
             </a>
             <a href="/govern/models?tab=operations" className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 p-4 hover:shadow-md hover:border-slate-300 transition-all">
               <div className="flex items-center gap-1.5 mb-1">
-                <span className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Fleet Runtime</span>
+                {/* Scoped deliberately. This is Bedrock MODEL metrics
+                    (AwsModelMetricsResponse); the AI Ops zone renders AgentCore RUNTIME
+                    metrics from the AWS/Bedrock-AgentCore namespace. Two different
+                    invocation totals and two different error figures on one page, so each
+                    names its own scope — unlabelled, a reader reconciles them by assuming
+                    one is broken. */}
+                <span className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">Bedrock model invocations</span>
                 {liveRuntime?.live && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" title="Live" />}
               </div>
-              <div className={`text-2xl font-bold tabular-nums ${runtimeErr > 2 ? 'text-rose-600' : 'text-slate-900'}`}>
+              {/* `runtimeErr` is null when no error series answered. `null > 2` is false
+                  in JS, so the old expression quietly took the healthy branch for an
+                  unmeasured fleet. Neutral unless genuinely measured above threshold. */}
+              <div className={`text-2xl font-bold tabular-nums ${runtimeErr !== null && runtimeErr > 2 ? 'text-rose-600' : 'text-slate-900'}`}>
                 {runtimeInv === null ? '—' : compact(runtimeInv)}
               </div>
               <div className="text-[11px] text-slate-400 mt-0.5">
@@ -599,13 +830,63 @@ export default function GovernanceCommandCenter() {
               </div>
               <div className="text-[11px] text-slate-400 mt-0.5">
                 {liveInvSafety?.live
-                  ? `${liveInvSafety.intervention_rate_pct}% intervention rate · ${evalsDone ?? 0} evals`
+                  // `evalsDone` is a DIFFERENT payload (liveEvals) from the one gating this
+                  // line (liveInvSafety). `?? 0` printed "0 evals" whenever the evaluation
+                  // read was the thing that did not answer — borrowing invocation-safety's
+                  // liveness for a count nobody measured, beside this tile's live dot.
+                  //
+                  // AND `intervention_rate_pct` NEEDS THE SAME GUARD, which it did not have:
+                  // observed on the live demo 2026-11-24 rendering the literal string
+                  // "null% intervention rate · 3 evals" under this tile's live dot. The
+                  // field is correctly typed `number | null` and its doc comment in
+                  // client.ts says it "must NEVER be rendered as 0% from a null — that is
+                  // an affirmative safety claim". TYPESCRIPT CANNOT CATCH THIS: `${x}` where
+                  // x is `number | null` is legal and stringifies to "null", so the honest
+                  // type bought nothing at the interpolation site. The identical fix already
+                  // existed in models/ModelRuntimeView.tsx with a comment describing this
+                  // exact string; this site never received it.
+                  //
+                  // "not measured" rather than 0%, deliberately: a guardrail intervention
+                  // rate of 0% asserts that nothing was blocked, and the whole reason the
+                  // field is null is that content-body logging is off so nobody knows.
+                  ? `${
+                      liveInvSafety.intervention_rate_pct == null
+                        ? 'intervention rate not measured'
+                        : `${liveInvSafety.intervention_rate_pct}% intervention rate`
+                    } · ${evalsDone === null ? '—' : evalsDone} evals`
                   : 'Invocation logs unavailable'}
               </div>
             </a>
           </div>
         </div>
 
+      </section>
+
+      {/* ═══════════════════════════════════════════════════════════════════════════════
+          ZONE 1c: EVIDENCE — "is the governance doing anything?"
+
+          THREE CARDS, NO ZONE HEADER, DELIBERATELY. This page was reported as too long
+          twice on the day this was added, so the row carries one 11px label instead of a
+          ~50px ZoneHeader, and each card links to the surface that owns its detail rather
+          than reproducing a table that already exists there.
+
+          It answers the one question the five zones do not: health, risk, ops, cost and
+          activity all describe the ESTATE. These three describe the CONTROLS — whose
+          spend got attributed, which enforcement actions actually ran, and whether any
+          model was evaluated. `eval_jobs` is handed down because the aggregator above
+          already fetched it; the other two reads are the component's own and are deferred
+          off this page's arrival burst.
+          ═══════════════════════════════════════════════════════════════════════════════ */}
+      <section className="space-y-2">
+        <div className="flex items-baseline gap-2">
+          <span className="text-[11px] font-semibold text-slate-700 uppercase tracking-wide">
+            Governance evidence
+          </span>
+          <span className="text-[10px] text-slate-400">
+            what the controls actually did — each card opens the surface that owns the detail
+          </span>
+        </div>
+        <GovernanceEvidenceStrip evals={liveEvals} />
       </section>
 
       {/* ═══════════════════════════════════════════════════════════════════════════════
@@ -641,13 +922,24 @@ export default function GovernanceCommandCenter() {
               <div className="flex items-center gap-2">
                 <Icon name="document-check" className="w-4 h-4 text-indigo-600" />
                 <span className="text-sm font-semibold text-slate-800">Compliance</span>
-                {summary.frameworksNeedingAttention.length > 0 && (
-                  /* This badge and the bars below it now measure the same quantity —
-                     assessed coverage under 80% — so the count always matches the number of
-                     amber bars. The aggregator previously selected on coverage_pct (pass
-                     rate over ASSESSED controls), which meant a framework could sit at 13%
-                     on its bar and still not be counted here because the two controls it
-                     had assessed both passed. */
+                {complianceCountsLive && summary.frameworksNeedingAttention.length > 0 && (
+                  /* GATED ON LIVENESS, NOT JUST ON LENGTH. This is a derived
+                     RECOMMENDATION — an amber attention flag naming frameworks — and it
+                     came off the same posture payload as the counts below. With the old
+                     `frameworks.length > 0` liveness test in the aggregator, a
+                     store-unreachable read gave every framework `assessed_pct: 0`, every
+                     one satisfied `pct < 80`, and this badge read "15 need attention":
+                     a fleet-wide compliance alarm manufactured by an outage. The
+                     aggregator now falls to the seeded arm in that state, which happens to
+                     name no framework today — this gate is what stops that from being a
+                     coincidence the seeded catalog could revoke.
+
+                     This badge and the bars below it measure the same quantity — assessed
+                     coverage under 80% — so the count always matches the number of amber
+                     bars. The aggregator previously selected on coverage_pct (pass rate
+                     over ASSESSED controls), which meant a framework could sit at 13% on
+                     its bar and still not be counted here because the two controls it had
+                     assessed both passed. */
                   <span
                     className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-medium"
                     title={complianceAssurance
@@ -659,55 +951,179 @@ export default function GovernanceCommandCenter() {
                 )}
                 {complianceLive
                   ? <LiveDataBadge source="Compliance posture" detail="Live per-framework coverage from complianceApi.getPosture()" />
-                  : <MockDataBadge integration="Compliance framework control mapping (GRC / Audit Manager)" />}
+                  : <MockDataBadge integration="Seeded per-framework status (derived from the control catalog). The live posture read failed or returned no frameworks; these bars are NOT a measurement and NOT an Audit Manager mapping." />}
               </div>
               <a href="/govern/compliance" className="text-[10px] text-blue-600 hover:text-blue-800 font-medium">View →</a>
             </div>
             <div className="space-y-2">
+              {/* `fw.pct === null` means no control in this framework was assessed, so
+                  there is no bar to draw and no number to print.
+
+                  Width 0 AND no colour, rather than a 0-width amber fill: an empty track
+                  reads as "nothing measured", while any coloured sliver reads as a
+                  measured low score. The three statuses map to three distinct paints
+                  (emerald / amber / nothing) so the colour can never assert more than the
+                  number does. `${null}%` would have printed the literal string "null%" in
+                  both the width and the label. */}
               {frameworkBars.slice(0, 4).map((fw, i) => (
                 <div key={i} className="flex items-center gap-2" title={fw.title}>
                   <div className="w-20 text-[10px] text-slate-700 truncate font-medium">{fw.name}</div>
                   <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                    <div className="h-full rounded-full" style={{ width: `${fw.pct}%`, background: fw.status === 'on-track' ? '#10b981' : '#f59e0b' }} />
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: fw.pct === null ? '0%' : `${fw.pct}%`,
+                        background: fw.status === 'on-track' ? '#10b981' : fw.status === 'attention' ? '#f59e0b' : 'transparent',
+                      }}
+                    />
                   </div>
-                  <div className="w-8 text-right text-[10px] font-semibold text-slate-600">{fw.pct}%</div>
+                  <div className="w-8 text-right text-[10px] font-semibold text-slate-600">
+                    {fw.pct === null ? '—' : `${fw.pct}%`}
+                  </div>
                 </div>
               ))}
             </div>
+            {/* THE STORE-UNREACHABLE ARM IS FIRST AND SEPARATE. "The attestation store
+                could not be read" and "nothing is attested" are different facts, and the
+                second notice is the one that used to be shown for both — so an outage
+                read as a complete, measured programme assessment of zero. */}
+            {!!livePosture && !postureStoreLive && (
+              <p className="mt-2 text-[10px] text-rose-700 leading-snug">
+                NOT ASSESSED — the attestation store could not be read, so these bars and
+                counts are the absence of a measurement, not a measurement of zero.
+                {postureNote ? ` ${postureNote}` : ''}
+              </p>
+            )}
+            {!complianceBarsLive && postureStoreLive && (
+              <p className="mt-2 text-[10px] text-amber-700 leading-snug">
+                Seeded status. Bars are derived from the control catalog, not measured, and are not an Audit Manager mapping.
+              </p>
+            )}
+            {/* The bars and the counts have separate sources (see complianceBarsLive /
+                complianceCountsLive above), so they get separate notices. This one fires
+                when the bars are measured but the counts are not — the case that used to
+                publish the COMPLIANCE_FRAMEWORKS mock under a green Live badge. */}
+            {complianceBarsLive && !complianceCountsLive && (
+              <p className="mt-2 text-[10px] text-amber-700 leading-snug">
+                The bars above are measured, but the control counts below are not: the
+                aggregator&rsquo;s posture read did not answer
+                {/* THE SERVER'S OWN NOTE, VERBATIM, NOT A PARAPHRASE. `error` only exists
+                    on a rejected transport; a fulfilled-but-degraded read carries its
+                    reason in `payloadNote` instead, and that arm printed nothing at all
+                    until the aggregator began extracting the triple. The note is the one
+                    that names the in-memory fallback and says a 0 here is the absence of a
+                    read. */}
+                {complianceCountsNote ? ` — ${complianceCountsNote}` : ''}
+                , so they fall back to the seeded control catalog. Treat them as
+                illustrative, not as an estate measurement.
+              </p>
+            )}
+            {/* AWS Audit Manager — the real GRC source this card previously only named. Three
+                honest states: live with assessments (counts under a Live badge), live and
+                empty (a real answer: none configured), and not readable (the backend's own
+                `note` is shown verbatim — it names the missing permission). A not-readable
+                source is never rendered as 0, and the catalog numbers below are a separate
+                measurement from this block. */}
+            <div className="mt-3 pt-2 border-t border-slate-200/60" data-testid="audit-manager-status">
+              <div className="flex items-center gap-1.5 mb-1">
+                <span className="text-[10px] font-semibold text-slate-700">Audit Manager</span>
+                {auditMgr && auditMgr !== 'error' && auditMgr.live
+                  ? <LiveDataBadge source="AWS Audit Manager" detail="Live from auditmanager:ListAssessments" />
+                  : auditMgr === null
+                    ? <span className="text-[9px] text-slate-400">checking…</span>
+                    : <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">Not readable</span>}
+              </div>
+              {auditMgr && auditMgr !== 'error' && auditMgr.live && auditMgr.assessments.length > 0 && (
+                <p className="text-[10px] text-slate-600">
+                  {auditMgr.count} assessment{auditMgr.count === 1 ? '' : 's'} · {auditMgrControlSets === null ? '—' : auditMgrControlSets} control sets
+                  {auditMgr.assessments.length > 5 ? ' (first 5 assessments)' : ''}
+                </p>
+              )}
+              {auditMgr && auditMgr !== 'error' && auditMgr.live && auditMgr.assessments.length === 0 && (
+                <p className="text-[10px] text-slate-600">Readable, and no Audit Manager assessments are configured.</p>
+              )}
+              {auditMgr && auditMgr !== 'error' && !auditMgr.live && (
+                <p className="text-[10px] text-amber-700 leading-snug">
+                  {auditMgr.note || 'Audit Manager could not be read.'}
+                </p>
+              )}
+              {auditMgr === 'error' && (
+                <p className="text-[10px] text-amber-700 leading-snug">Audit Manager request failed; its state is unknown.</p>
+              )}
+            </div>
+            {/* GATED ON `complianceCountsLive`, WHICH WAS ALREADY COMPUTED AND ONLY SPENT
+                ON THE BADGE. Both halves of this row are derived from the aggregator's
+                posture read: the ratio is `total_pass / total_controls` and the percentage
+                is that ratio rounded. Neither is publishable when the read did not answer,
+                and "0/826 · 0%" is the most damaging thing this card can say — a measured
+                finding that no control in the estate is compliant.
+                COLOUR AND TITLE ARE WITHHELD WITH THE NUMBER. `text-slate-800` bold reads
+                as a verdict; the degrade arm is slate-400 and the `title` is replaced by
+                the server's own note instead of a sentence asserting what the figure means. */}
             <div className="mt-3 pt-2 border-t border-slate-200/60 flex items-center justify-between">
-              <span className="text-[10px] text-slate-500">{summary.controlsImplemented}/{summary.controlsTotal} controls</span>
               <span
-                className="text-xs font-bold text-slate-800"
-                title={`Controls with a passing attestation as a share of all ${summary.controlsTotal} controls across every mapped framework.`}
+                className="text-[10px] text-slate-500"
+                title={compliancePublishable
+                  ? 'Control catalog count (measured separately from Audit Manager)'
+                  : complianceCountsNote
+                    ?? 'The compliance posture read did not answer, so no control count was measured.'}
               >
-                {compliancePct}%
+                {compliancePublishable
+                  ? `${summary.controlsImplemented}/${summary.controlsTotal} controls`
+                  : `${NOT_MEASURED} controls assessed — posture not read`}
+              </span>
+              <span
+                className={`text-xs font-bold ${compliancePublishable ? 'text-slate-800' : 'text-slate-400 font-normal'}`}
+                title={compliancePublishable
+                  ? `Controls with a passing attestation as a share of all ${summary.controlsTotal} controls across every mapped framework.`
+                  : complianceCountsNote
+                    ?? 'No percentage is derived from counts that were never read. This is not a finding of 0%.'}
+              >
+                {compliancePct === null ? NOT_MEASURED : `${compliancePct}%`}
               </span>
             </div>
             {/* The one disclosure this card owes an executive: those passing controls were
-                FOUND, not TESTED. Every assessed control is an automated existence probe —
-                the probe asks whether the AWS resource a control depends on is present and
-                then marks the control pass. Without this line, "24/281 controls · 9%" under
-                a Live badge reads as 24 controls verified working, and the four framework
-                bars above read as measured programme coverage. Numbers come from the same
-                getPosture() payload as the counts they qualify (aggregator
+                mostly FOUND, not TESTED. Nearly every assessed control is an automated
+                existence probe — the probe asks whether the AWS resource a control depends
+                on is present and then marks the control pass. The guardrail probe is now
+                the single exception: it joins real per-agent attachment and refuses to
+                pass while any agent is unprotected or unreadable. It is still not an
+                efficacy test, so the disclosure stands; it just no longer claims that
+                EVERY probe is existence-only. Without this line, "24/826 controls · 3%"
+                under a Live badge reads as 24 controls verified working, and the four
+                framework bars above read as measured programme coverage. Numbers come from
+                the same getPosture() payload as the counts they qualify (aggregator
                 complianceAssurance), so they can never drift apart; the block is absent
-                entirely on the mock path, because the mock has no notion of "assessed". */}
-            {complianceAssurance && (
+                entirely on the mock path, because the mock has no notion of "assessed".
+
+                GATED ON `complianceCountsLive` AS WELL AS ON THE OBJECT. `!!complianceAssurance`
+                was NOT a liveness test: the aggregator built the object from any posture
+                response with a non-empty framework list, so a store-unreachable read
+                produced `{assessedControls: 0, totalControls: 826, assessedPct: 0}` and
+                this line rendered "0 of 826 controls assessed (0%) · 0 set automatically"
+                as a measured finding. The aggregator now returns null in that state, and
+                `complianceCountsLive` is the independent second statement of the same fact
+                — it reads the census outcome for this source rather than the object the
+                census is about, so the two cannot both be satisfied by one bad payload. */}
+            {complianceCountsLive && complianceAssurance && (
               <div
                 className="mt-2 flex items-start gap-1.5"
                 title={
                   `An existence probe asks whether the AWS resource a control depends on is present, then marks the control pass. ` +
                   `Two CloudTrail trails existing is enough to pass NIST AI RMF MANAGE 3.1 — nothing checks what those trails cover, ` +
                   `whether they are retained, or whether anyone reads them. Read a passing control as "the prerequisite exists", never as ` +
-                  `"this control was tested and works". ${complianceAssurance.autoDetectedControls} of the ${complianceAssurance.assessedControls} assessed controls were set this way rather than by human attestation. ` +
+                  `"this control was tested and works". The guardrail probe is the one exception: it joins real per-agent attachment across ` +
+                  `the fleet and will not pass while any agent is unprotected or its attachment unreadable — still not an efficacy test, ` +
+                  `because a guardrail passed per request at invocation time leaves no trace on the agent resource. ` +
+                  `${complianceAssurance.autoDetectedControls} of the ${complianceAssurance.assessedControls} assessed controls were set automatically rather than by human attestation. ` +
                   `The other ${complianceAssurance.notAssessedControls} of ${complianceAssurance.totalControls} controls are not assessed, which is not the same as failing.`
                 }
               >
                 <Icon name="information-circle" className="w-3.5 h-3.5 text-slate-400 flex-shrink-0 mt-px" />
                 <span className="text-[10px] text-slate-500 leading-snug">
                   {complianceAssurance.assessedControls} of {complianceAssurance.totalControls} controls assessed
-                  {' '}({complianceAssurance.assessedPct}%) · {complianceAssurance.autoDetectedControls} set by automated
-                  {' '}existence probes, not efficacy tests
+                  {' '}({complianceAssurance.assessedPct}%) · {complianceAssurance.autoDetectedControls} set automatically,
+                  {' '}mostly by existence probes — not efficacy tests
                 </span>
               </div>
             )}
@@ -719,33 +1135,59 @@ export default function GovernanceCommandCenter() {
               <div className="flex items-center gap-2">
                 <Icon name="exclamation-triangle" className="w-4 h-4 text-rose-600" />
                 <span className="text-sm font-semibold text-slate-800">Security Findings</span>
-                {riskLive && <LiveDataBadge source="AWS Security Hub" detail="Live risk posture from AWS security services" />}
-                {/* When the Security Hub scan hit its limit, every severity tile below is
-                    a floor. That matters most here: "0 Critical" out of a truncated scan
-                    is not "no critical findings", and this is the executive view. */}
-                <FloorCountBadge truncated={liveRisk?.truncated} scanned={liveRisk?.scanned} noun="findings" />
-                <RegionCoverageBadge regions={liveRisk?.regions} noun="Finding counts" />
+                {/* TWO badges, because two disjoint payloads fill the grid below and the
+                    single `Live (AWS Security Hub)` badge that used to sit here named a
+                    service that produced none of Critical/High. Each badge is derived from
+                    its OWN payload's `live`, and each floor flag is attached only to the
+                    tiles that payload produced. See `securityFindingsGrid`. */}
+                {findingsGrid.aggregateLive && (
+                  <LiveDataBadge
+                    source="AWS security services"
+                    detail={`Critical and High from GuardDuty, Macie, Inspector, Access Analyzer and Detective. ${findingsGrid.headline}`}
+                  />
+                )}
+                {findingsGrid.aggregateFloor && (
+                  <FloorCountBadge truncated scanned={null} noun="aggregate findings" />
+                )}
+                {findingsGrid.hubLive && (
+                  <LiveDataBadge source="AWS Security Hub" detail="Medium and Low from the Security Hub finding severities" />
+                )}
+                {findingsGrid.hubFloor && (
+                  <FloorCountBadge truncated={liveRisk?.truncated} scanned={liveRisk?.scanned} noun="Security Hub findings" />
+                )}
+                {!riskLive && <MockDataBadge integration="AWS Security Hub / GuardDuty / Macie / Inspector" />}
+                <RegionCoverageBadge regions={liveRisk?.regions} noun="Security Hub finding counts" />
               </div>
               <a href="/govern/risk" className="text-[10px] text-blue-600 hover:text-blue-800 font-medium">View →</a>
             </div>
-            <div className="grid grid-cols-4 gap-2 mb-3">
-              <div className="text-center p-2 rounded-lg bg-rose-50 border border-rose-200/60" title={riskCrit != null ? 'Critical-severity findings (AWS security services)' : 'Security Hub risk posture unavailable'}>
-                <div className={`text-lg font-bold ${riskCrit != null ? 'text-rose-700' : 'text-slate-300'}`}>{riskCrit != null ? riskCrit : '—'}</div>
-                <div className="text-[9px] text-slate-600 font-medium">Critical</div>
-              </div>
-              <div className="text-center p-2 rounded-lg bg-amber-50 border border-amber-200/60" title={riskHigh != null ? 'High-severity findings (AWS security services)' : 'Security Hub risk posture unavailable'}>
-                <div className={`text-lg font-bold ${riskHigh != null ? 'text-amber-700' : 'text-slate-300'}`}>{riskHigh != null ? riskHigh : '—'}</div>
-                <div className="text-[9px] text-slate-600 font-medium">High</div>
-              </div>
-              <div className="text-center p-2 rounded-lg bg-blue-50 border border-blue-200/60" title={mediumFindings != null ? 'Medium-severity findings (AWS Security Hub)' : 'Security Hub risk posture unavailable'}>
-                <div className={`text-lg font-bold ${mediumFindings != null ? 'text-blue-700' : 'text-slate-300'}`}>{mediumFindings != null ? mediumFindings : '—'}</div>
-                <div className="text-[9px] text-slate-600 font-medium">Medium</div>
-              </div>
-              <div className="text-center p-2 rounded-lg bg-slate-100 border border-slate-200/60" title={lowFindings != null ? 'Low-severity findings (AWS Security Hub)' : 'Security Hub risk posture unavailable'}>
-                <div className={`text-lg font-bold ${lowFindings != null ? 'text-slate-700' : 'text-slate-300'}`}>{lowFindings != null ? lowFindings : '—'}</div>
-                <div className="text-[9px] text-slate-600 font-medium">Low</div>
-              </div>
+            <div className="grid grid-cols-4 gap-2 mb-1">
+              {findingsGrid.tiles.map(tile => (
+                <div
+                  key={tile.severity}
+                  className={`text-center p-2 rounded-lg border ${SEVERITY_TILE_STYLE[tile.severity].box}`}
+                  title={
+                    tile.value == null
+                      ? `${tile.severity}-severity findings NOT ASSESSED — no security service supplied this count. This is not zero findings.`
+                      : `${tile.value} ${tile.severity}-severity findings from ${tile.producerLabel}.` +
+                        (tile.floor ? ' That source capped its scan, so this is a floor, not a total.' : '')
+                  }
+                >
+                  <div className={`text-lg font-bold ${tile.value != null ? SEVERITY_TILE_STYLE[tile.severity].text : 'text-slate-300'}`}>
+                    {tile.value != null ? tile.value : '—'}
+                    {tile.floor && <span className="text-[9px] font-semibold text-amber-600 align-super">+</span>}
+                  </div>
+                  <div className="text-[9px] text-slate-600 font-medium">{tile.severity}</div>
+                  {/* Names the producer ON the tile. Without this the grid reads as one
+                      measurement from one service, which it is not. */}
+                  <div className="text-[8px] text-slate-400 truncate">
+                    {tile.producer === 'aws-security-services' ? 'AWS sec. services' : tile.producer === 'security-hub' ? 'Security Hub' : 'not assessed'}
+                  </div>
+                </div>
+              ))}
             </div>
+            {findingsGrid.aggregateNote && (
+              <div className="text-[9px] text-amber-700 leading-snug mb-2">{findingsGrid.aggregateNote}</div>
+            )}
             {liveConfig?.live && (
               <div className="flex items-center gap-2 pt-2 border-t border-slate-200/60">
                 <span className="w-2 h-2 rounded-full bg-emerald-500" />
@@ -794,223 +1236,27 @@ export default function GovernanceCommandCenter() {
       </section>
 
       {/* ═══════════════════════════════════════════════════════════════════════════════
-          ZONE 3: OPERATIONS — Fleet, Agents, Guardrails, Deployments
+          ZONE 3: AI OPS — run state: fleet health, alarms, incidents, on-call, SLA
           ═══════════════════════════════════════════════════════════════════════════════ */}
       <section className="space-y-4">
         <ZoneHeader
           icon="cpu-chip"
-          title="Operations"
-          description="Fleet inventory, guardrails, and deployment status"
+          title="AI Ops"
+          description="Run state: fleet health, firing alarms, open incidents, on-call coverage, and SLA targets"
           color="bg-blue-500"
         />
-
-        {/* Compact Activity Bar */}
-        <div className="bg-white/80 backdrop-blur-sm rounded-xl p-3 shadow-sm border border-slate-200/60">
-          <div className="flex items-center gap-1 bg-slate-50 rounded-lg px-2 py-1.5 border border-slate-200/60">
-            <a href="/use-cases" className="flex items-center gap-1.5 px-2.5 py-1 rounded-md hover:bg-white hover:shadow-sm transition-all border border-transparent hover:border-slate-200">
-              <Icon name="clipboard-list" className="w-4 h-4 text-indigo-500" />
-              <span className="text-slate-800 font-semibold text-sm">{summary.totalUseCases}</span>
-              <span className="text-slate-500 text-[10px]">Use Cases</span>
-            </a>
-            <div className="w-px h-5 bg-slate-200" />
-            <a href="/aaas" className="flex items-center gap-1.5 px-2.5 py-1 rounded-md hover:bg-white hover:shadow-sm transition-all border border-transparent hover:border-slate-200">
-              <Icon name="cpu-chip" className="w-4 h-4 text-sky-500" />
-              <span className="text-slate-800 font-semibold text-sm">{summary.totalAgents}</span>
-              <span className="text-slate-500 text-[10px]">AVA Agents</span>
-            </a>
-            <div className="w-px h-5 bg-slate-200" />
-            <a href="/govern/agents" className="flex items-center gap-1.5 px-2.5 py-1 rounded-md hover:bg-white hover:shadow-sm transition-all border border-transparent hover:border-slate-200">
-              <Icon name="globe-alt" className="w-4 h-4 text-cyan-500" />
-              {/* Honesty gate: only the summed live connector inventories are shown; otherwise a Mock badge. */}
-              {multicloudAgentsLive
-                ? <span className="text-slate-800 font-semibold text-sm">{externalAgentsTotal}</span>
-                : <MockDataBadge integration="Multi-cloud/SaaS agent inventory" />}
-              <span className="text-slate-500 text-[10px]">External</span>
-            </a>
-            <div className="w-px h-5 bg-slate-200" />
-            <a href="/secure/guardrails" className="flex items-center gap-1.5 px-2.5 py-1 rounded-md hover:bg-white hover:shadow-sm transition-all border border-transparent hover:border-slate-200">
-              <Icon name="shield-check" className="w-4 h-4 text-emerald-500" />
-              <span className="text-slate-800 font-semibold text-sm">{effectiveGuardrailsActive}</span>
-              <span className="text-slate-500 text-[10px]">Guardrails</span>
-            </a>
-            <div className="w-px h-5 bg-slate-200" />
-            <a href="/deployments" className="flex items-center gap-1.5 px-2.5 py-1 rounded-md hover:bg-white hover:shadow-sm transition-all border border-transparent hover:border-slate-200">
-              <Icon name="rocket-launch" className="w-4 h-4 text-blue-500" />
-              <span className="text-slate-800 font-semibold text-sm">{summary.deploymentsActive}</span>
-              <span className="text-slate-500 text-[10px]">Deployments</span>
-            </a>
-            {summary.criticalIncidents > 0 && (
-              <>
-                <div className="w-px h-5 bg-slate-200" />
-                <div className="flex items-center gap-1.5 px-2.5 py-1 bg-rose-50 border border-rose-200 rounded-md">
-                  <Icon name="exclamation-triangle" className="w-4 h-4 text-rose-500" />
-                  <span className="text-rose-700 font-semibold text-sm">{summary.criticalIncidents}</span>
-                  <span className="text-rose-500 text-[10px]">Critical</span>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-3 gap-4">
-          {/* Guardrails & Deployments */}
-          <div className="bg-white/80 rounded-xl border border-slate-200/60 p-4 shadow-sm">
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
-                <Icon name="shield-check" className="w-4 h-4 text-emerald-600" />
-                <span className="text-sm font-semibold text-slate-800">Guardrails</span>
-              </div>
-              <a href="/secure/guardrails" className="text-[10px] text-blue-600 hover:text-blue-800">View →</a>
-            </div>
-            <div className="grid grid-cols-3 gap-2 mb-3">
-              <MiniStatCard label="Active" value={effectiveGuardrailsActive} variant="success" />
-              <MiniStatCard label="Draft" value={effectiveGuardrailsDraft} variant="warning" />
-              <MiniStatCard label="Failed" value={effectiveGuardrailsFailed} variant="danger" />
-            </div>
-            <div className="pt-2 border-t border-slate-200/60">
-              <div className="text-[9px] text-slate-500 uppercase tracking-wide mb-2 font-medium">Deployments</div>
-              <div className="grid grid-cols-3 gap-2">
-                <MiniStatCard label="Active" value={summary.deploymentsActive} variant="info" />
-                <MiniStatCard label="Pending" value={summary.deploymentsPending} variant="muted" />
-                <MiniStatCard label="Failed" value={summary.deploymentsFailed} variant="danger" />
-              </div>
-            </div>
-          </div>
-
-          {/* External Agents */}
-          <div className="bg-white/80 rounded-xl border border-slate-200/60 p-4 shadow-sm">
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
-                <Icon name="globe-alt" className="w-4 h-4 text-blue-600" />
-                <span className="text-sm font-semibold text-slate-800">External Agents</span>
-                {multicloudAgentsLive
-                  ? <LiveDataBadge source="Multi-cloud connectors" detail="Live agent inventory from configured cloud/SaaS connectors" />
-                  : <MockDataBadge integration="Multi-cloud/SaaS agent inventory" />}
-              </div>
-              <a href="/govern/agents" className="text-[10px] text-blue-600 hover:text-blue-800 font-medium">View →</a>
-            </div>
-            <div className="grid grid-cols-3 gap-2 mb-2">
-              <div className="p-2 rounded-lg bg-orange-50 border border-orange-200/60 text-center">
-                <div className={`text-lg font-bold ${awsAgentCell === '—' ? 'text-slate-300' : 'text-slate-900'}`}>{awsAgentCell}</div>
-                <div className="text-[9px] text-orange-700 font-semibold">AWS</div>
-              </div>
-              <div className="p-2 rounded-lg bg-blue-50 border border-blue-200/60 text-center">
-                <div className={`text-lg font-bold ${azureAgentsCell === '—' ? 'text-slate-300' : 'text-slate-900'}`}>{azureAgentsCell}</div>
-                <div className="text-[9px] text-blue-700 font-semibold">Azure</div>
-              </div>
-              <div className="p-2 rounded-lg bg-indigo-50 border border-indigo-200/60 text-center">
-                <div className={`text-lg font-bold ${gcpAgentsCell === '—' ? 'text-slate-300' : 'text-slate-900'}`}>{gcpAgentsCell}</div>
-                <div className="text-[9px] text-indigo-700 font-semibold">GCP</div>
-              </div>
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              <div className="p-2 rounded-lg bg-cyan-50 border border-cyan-200/60 text-center">
-                <div className={`text-lg font-bold ${salesforceAgentsCell === '—' ? 'text-slate-300' : 'text-slate-900'}`}>{salesforceAgentsCell}</div>
-                <div className="text-[9px] text-cyan-700 font-semibold">Salesforce</div>
-              </div>
-              <div className="p-2 rounded-lg bg-purple-50 border border-purple-200/60 text-center">
-                <div className={`text-lg font-bold ${copilotAgentsCell === '—' ? 'text-slate-300' : 'text-slate-900'}`}>{copilotAgentsCell}</div>
-                <div className="text-[9px] text-purple-700 font-semibold">Copilot</div>
-              </div>
-              <div className="p-2 rounded-lg bg-slate-50 border border-slate-200/60 text-center" title={servicenowAgentsCell === '—' ? (liveMcAgents?.servicenow.note ?? 'ServiceNow connector not connected') : 'Live ServiceNow AI Agent Studio inventory'}>
-                <div className={`text-lg font-bold ${servicenowAgentsCell === '—' ? 'text-slate-300' : 'text-slate-900'}`}>{servicenowAgentsCell}</div>
-                <div className="text-[9px] text-slate-500 font-semibold">ServiceNow</div>
-              </div>
-            </div>
-            <div className="flex items-center justify-between text-[10px] pt-2 mt-2 border-t border-slate-200/60">
-              {/* Total = sum of live connector inventories. The old "% governed" here rendered
-                  `liveKpis.governedPct`, which measures AWS resource-tag coverage and says nothing
-                  about external agents — replaced with the connector count, which is real. */}
-              <span className="text-slate-600">Total: <span className="font-bold">{multicloudAgentsLive ? externalAgentsTotal : '—'}</span></span>
-              <span className="text-slate-600">{multicloudAgentsLive ? `${mcLiveConnectors.length} of ${mcInventories.length} connectors live` : 'No connector live'}</span>
-            </div>
-          </div>
-
-          {/* Trust Stack */}
-          <div className="bg-gradient-to-r from-violet-50/80 via-emerald-50/50 to-blue-50/80 rounded-xl border border-slate-200/60 p-4 shadow-sm">
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
-                <Icon name="squares-2x2" className="w-4 h-4 text-violet-600" />
-                <span className="text-sm font-semibold text-slate-800">Trust Stack</span>
-                <div className="flex gap-0.5">
-                  {[{ l: 'L1', c: '#8b5cf6' }, { l: 'L2', c: '#10b981' }, { l: 'L3', c: '#3b82f6' }].map((x) => (
-                    <span key={x.l} className="text-[7px] font-bold px-1 py-0.5 rounded" style={{ background: `${x.c}15`, color: x.c }}>{x.l}</span>
-                  ))}
-                </div>
-              </div>
-              <a href="/govern/trust-stack" className="text-[10px] text-blue-600 hover:text-blue-800 font-medium">View →</a>
-            </div>
-            {(() => {
-              // Single source of truth: grade the 3 Trust Stack layers with the SAME
-              // computeLayerReadiness() the dedicated /govern/trust-stack page uses, so
-              // Foundation/Production/Scale % no longer diverge between the two surfaces.
-              const readiness = computeLayerReadiness(aggResult);
-              const foundationPct = readiness[1].score;
-              const productionPct = readiness[2].score;
-              const scalePct = readiness[3].score;
-              return (
-                <div className="grid grid-cols-3 gap-2">
-                  <div className="text-center p-2 bg-white/60 rounded-lg">
-                    <div className="text-xl font-bold text-violet-700">{foundationPct}%</div>
-                    <div className="text-[9px] text-slate-600 font-medium">Foundation</div>
-                    <div className="h-1 bg-violet-100 rounded-full mt-1 overflow-hidden"><div className="h-full bg-violet-500 rounded-full" style={{ width: `${foundationPct}%` }} /></div>
-                  </div>
-                  <div className="text-center p-2 bg-white/60 rounded-lg">
-                    <div className="text-xl font-bold text-emerald-700">{productionPct}%</div>
-                    <div className="text-[9px] text-slate-600 font-medium">Production</div>
-                    <div className="h-1 bg-emerald-100 rounded-full mt-1 overflow-hidden"><div className="h-full bg-emerald-500 rounded-full" style={{ width: `${productionPct}%` }} /></div>
-                  </div>
-                  <div className="text-center p-2 bg-white/60 rounded-lg">
-                    <div className="text-xl font-bold text-blue-700">{scalePct}%</div>
-                    <div className="text-[9px] text-slate-600 font-medium">Scale</div>
-                    <div className="h-1 bg-blue-100 rounded-full mt-1 overflow-hidden"><div className="h-full bg-blue-500 rounded-full" style={{ width: `${scalePct}%` }} /></div>
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-        </div>
-
-        {/* Runtime Observability - Compact widget for Command Center */}
-        {liveObservability && liveObservability.by_agent.length > 0 && (
-          <div className="bg-white/80 rounded-xl border border-slate-200/60 p-4 shadow-sm">
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
-                <Icon name="chart-bar" className="w-4 h-4 text-indigo-600" />
-                <span className="text-sm font-semibold text-slate-800">Runtime Observability</span>
-                {liveObservability.live && <LiveDataBadge source="CloudWatch" detail="Live AgentCore runtime metrics from CloudWatch" />}
-              </div>
-              <a href="/govern/fleet/observability" className="text-[10px] text-blue-600 hover:text-blue-800">Full Dashboard →</a>
-            </div>
-            <div className="grid grid-cols-5 gap-3">
-              <MiniStatCard
-                label="Invocations"
-                value={liveObservability.by_agent.reduce((sum, a) => sum + a.invocations, 0).toLocaleString()}
-                variant="info"
-              />
-              <MiniStatCard
-                label="Active Agents"
-                value={liveObservability.by_agent.filter(a => a.invocations > 0).length}
-                variant="success"
-              />
-              <MiniStatCard
-                label="Avg Latency"
-                value={`${Math.round(liveObservability.by_agent.reduce((sum, a) => sum + a.avg_latency_ms, 0) / Math.max(liveObservability.by_agent.length, 1))}ms`}
-                variant="warning"
-              />
-              <MiniStatCard
-                label="Errors (7d)"
-                value={liveObservability.by_agent.reduce((sum, a) => sum + a.errors, 0)}
-                variant={liveObservability.by_agent.reduce((sum, a) => sum + a.errors, 0) > 0 ? 'danger' : 'muted'}
-              />
-              <MiniStatCard
-                label="Sessions"
-                value={liveObservability.by_agent.reduce((sum, a) => sum + a.sessions, 0)}
-                variant="muted"
-              />
-            </div>
-          </div>
-        )}
+        <AiOpsZone
+          liveObservability={liveObservability}
+          guardrailsActive={guardrailsActive}
+          guardrailsFailed={guardrailsFailed}
+          guardrailsNote={guardrailTemplateStore.note}
+          guardrailsError={guardrailError}
+          guardrailsLoading={guardrailsLoading}
+          guardrailsBedrockLive={guardrailsBedrockLive}
+          deploymentsActive={summary.deploymentsActive}
+          deploymentsFailed={summary.deploymentsFailed}
+          aggLoading={aggLoading}
+        />
       </section>
 
       {/* ═══════════════════════════════════════════════════════════════════════════════
@@ -1032,7 +1278,7 @@ export default function GovernanceCommandCenter() {
                 <Icon name="currency-dollar" className="w-4 h-4 text-emerald-600" />
                 <span className="text-sm font-semibold text-slate-800">Cost by Model</span>
                 {liveCost?.live && liveCost.by_model.length > 0
-                  ? <LiveDataBadge source="Cost Explorer" detail="Live cost by model from AWS Cost Explorer (GetCostAndUsage)" />
+                  ? <LiveDataBadge source="Cost Explorer" detail={`Live cost by model from AWS Cost Explorer (GetCostAndUsage), ${costWindowLabel}`} />
                   : <MockDataBadge integration="Cost Explorer (GetCostAndUsage grouped by model)" />}
               </div>
               <a href="/govern/finops" className="text-[10px] text-blue-600 hover:text-blue-800">FinOps →</a>
@@ -1058,7 +1304,13 @@ export default function GovernanceCommandCenter() {
               })()}
             </div>
             <div className="mt-3 pt-2 border-t border-slate-200/60 flex items-center justify-between">
-              <span className="text-[10px] text-slate-500">Total</span>
+              {/* The period is part of the number. An unlabelled "Total" let a multi-month
+                  Cost Explorer figure read as a monthly one, and let it sit beside a
+                  differently-windowed total elsewhere on the page with nothing to tell
+                  them apart. */}
+              <span className="text-[10px] text-slate-500">
+                Total · {liveCost?.live ? costWindowLabel : 'one month (illustrative)'}
+              </span>
               <span className="text-sm font-bold text-slate-800">
                 ${liveCost?.live ? (liveCost.total / 1000).toFixed(1) : (summary.monthlySpend / 1000).toFixed(0)}k
               </span>
@@ -1112,12 +1364,44 @@ export default function GovernanceCommandCenter() {
                 </div>
               </div>
             )}
-            {(liveAnomalies?.live ? liveAnomalies.anomalies.length : summary.costAnomalies) > 0 && (
+            {/* THE `summary.costAnomalies` FALLBACK ARM IS GONE, NOT RELOCATED.
+                It read `liveAnomalies?.live ? <real count> : summary.costAnomalies`, and
+                `summary.costAnomalies` falls back to `ANOMALY_ALERTS.length` — three
+                INVENTED alerts ("Customer Service spend +38% in 2h", "Claude Opus usage up
+                22% w/w", "Fraud Detection at 92% of budget") — whenever the aggregator's
+                command-center read fails or its anomalies sub-payload reports not-live.
+                Those three then rendered "3 anomalies detected" with an amber pulse dot
+                INSIDE a card whose header badge is gated on `budgetsLive`, i.e. on a
+                completely different payload (AWS Budgets). A healthy Budgets read
+                therefore put a green LiveDataBadge above a fabricated alarm count, and
+                the only tell was the absence of a small "(live)" suffix.
+                A fabricated alarm is worse than a fabricated metric: it asks someone to
+                act. The chip is now rendered ONLY from the measured anomalies payload. */}
+            {liveAnomalies?.live && liveAnomalies.anomalies.length > 0 && (
               <div className="mt-3 pt-2 border-t border-slate-200/60 flex items-center gap-2">
                 <PulseDot color="#f59e0b" size="sm" />
                 <span className="text-[10px] text-amber-600 font-medium">
-                  {liveAnomalies?.live ? liveAnomalies.anomalies.length : summary.costAnomalies} anomalies detected
-                  {liveAnomalies?.live && <span className="ml-1 text-emerald-600">(live)</span>}
+                  {liveAnomalies.anomalies.length} anomalies detected
+                  <span className="ml-1 text-emerald-600">(live)</span>
+                </span>
+              </div>
+            )}
+            {/* A measured zero is a real finding and says so with its denominator. */}
+            {liveAnomalies?.live && liveAnomalies.anomalies.length === 0 && (
+              <div className="mt-3 pt-2 border-t border-slate-200/60 flex items-center gap-2">
+                <Icon name="check-circle" className="w-3.5 h-3.5 text-emerald-600" />
+                <span className="text-[10px] text-slate-600">
+                  Cost Explorer reported no anomalies in the window.
+                </span>
+              </div>
+            )}
+            {/* Unmeasured: an em dash, never a zero and never the mock three. */}
+            {!liveAnomalies?.live && (
+              <div className="mt-3 pt-2 border-t border-slate-200/60 flex items-center gap-2">
+                <Icon name="minus-circle" className="w-3.5 h-3.5 text-slate-400" />
+                <span className="text-[10px] text-slate-500">
+                  Anomaly detection not measured &mdash;{' '}
+                  {liveAnomalies?.note ?? 'the Cost Explorer anomaly read did not report live detection.'}
                 </span>
               </div>
             )}
@@ -1164,34 +1448,52 @@ export default function GovernanceCommandCenter() {
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-slate-700 uppercase tracking-wide">Recent Activity</span>
-                    <PulseDot color="#10b981" size="sm" />
-                    {liveAuditEvents && liveAuditEvents.length > 0 && (
-                      <LiveDataBadge source="Audit Log" detail="Live audit events" />
-                    )}
+                    {/* The pulse is gated on the SAME condition as the badge. It used to be
+                        unconditional, so a cold first paint pulsed emerald over the
+                        fallback arm. See `activityFeedArm`. */}
+                    {activityArm.live && <PulseDot color="#10b981" size="sm" />}
+                    <ProvenanceBadge
+                      loading={activityArm.loading}
+                      live={activityArm.live}
+                      source={activityArm.source}
+                      detail="Live audit events"
+                    />
+                    {activityArm.anySeededRow && <MockDataBadge integration="Guardrail validation runs are seeded (MOCK_VALIDATION_SUMMARY)" />}
                   </div>
                   <a href="/govern/audit" className="text-[10px] text-blue-600 hover:text-blue-700 font-medium">
                     Audit Log →
                   </a>
                 </div>
                 <div className="space-y-1.5 max-h-[140px] overflow-y-auto">
-                  {(liveAuditEvents && liveAuditEvents.length > 0
-                    ? liveAuditEvents.slice(0, 5).map(e => ({
-                        id: e.id,
-                        ts: e.ts,
-                        module: (e.category === 'guardrail' ? 'secure' : e.category === 'deployment' ? 'operate' : 'govern') as ActivityFeedItem['module'],
-                        severity: e.severity,
-                        title: e.summary,
-                        description: e.action,
-                      }))
-                    : activityFeed.slice(0, 5)
-                  ).map((item) => (
+                  {activityArm.kind === 'reading' && (
+                    <div className="text-[10px] text-slate-500 p-1.5">Reading the governance audit log…</div>
+                  )}
+                  {activityArm.kind === 'empty' && (
+                    <div className="text-[10px] text-slate-500 p-1.5">
+                      {liveAuditEvents === 'error'
+                        ? 'The governance audit log could not be read. NOT ASSESSED — this is not an empty log.'
+                        : 'No activity recorded.'}
+                    </div>
+                  )}
+                  {activityArm.kind === 'platform-records' && (
+                    <div className="text-[9px] text-amber-700 bg-amber-50/70 border border-amber-200/60 rounded px-1.5 py-1">
+                      {liveAuditEvents === 'error'
+                        ? 'The governance audit log could not be read.'
+                        : 'The governance audit log returned no events.'}{' '}
+                      Showing AVA control-plane records instead.
+                    </div>
+                  )}
+                  {activityRows.map((item) => (
                     <div key={item.id} className="flex items-start gap-2 p-1.5 rounded-lg bg-slate-50/80 border border-slate-200/40 hover:border-slate-300 transition-colors">
                       <div className="flex items-center gap-1 flex-shrink-0 mt-0.5">
                         <ModuleBadge module={item.module} />
                         <SeverityBadge severity={item.severity} />
                       </div>
                       <div className="flex-1 min-w-0">
-                        <div className="text-[10px] text-slate-800 font-medium truncate">{item.title}</div>
+                        <div className="text-[10px] text-slate-800 font-medium truncate">
+                          {item.seeded && <span className="text-amber-600 font-semibold">[demo] </span>}
+                          {item.title}
+                        </div>
                         <div className="text-[9px] text-slate-500 truncate">{item.description}</div>
                       </div>
                       <span className="text-[8px] text-slate-400 flex-shrink-0">{item.ts}</span>

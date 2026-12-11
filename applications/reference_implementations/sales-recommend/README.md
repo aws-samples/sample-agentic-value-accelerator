@@ -38,7 +38,7 @@ See [docs/architecture.md](docs/architecture.md) for the full Mermaid diagrams a
 | UI | Next.js 14, React 18, Tailwind CSS, TypeScript |
 | Infra | Terraform, ECS Fargate, CloudFront, AgentCore |
 | Auth | CloudFront Function (Basic Auth), SSM Parameter Store |
-| Observability | Langfuse v3 (optional), CloudWatch |
+| Observability | Langfuse v4 server / v3 SDK (optional), CloudWatch |
 
 ## Prerequisites
 

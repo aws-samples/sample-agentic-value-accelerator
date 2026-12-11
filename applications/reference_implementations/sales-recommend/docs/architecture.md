@@ -33,7 +33,7 @@ graph LR
     KB --> AOSS[(OpenSearch Serverless<br/>vector index)]
 
     subgraph Observability
-        AC -.-> LF[Langfuse v3]
+        AC -.-> LF[Langfuse v4]
         ECS -.-> CW[CloudWatch Logs]
     end
 

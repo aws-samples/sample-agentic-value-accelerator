@@ -1,5 +1,5 @@
 /**
- * RagSecurityControls — Security checklist for RAG implementations
+ * RagSecurityControls — Security SELF-ASSESSMENT checklist for RAG implementations
  *
  * OWASP LLM08 aligned security controls for vector/embedding security:
  * - Vector store access controls
@@ -10,10 +10,31 @@
  * - Data poisoning monitoring
  * - Chunk size limits
  * - Metadata security
+ *
+ * NOTHING HERE IS MEASURED, AND AN UNANSWERED CHECKLIST IS NOT A FAILING ONE
+ * -------------------------------------------------------------------------
+ * These eight controls are a questionnaire. No AWS call backs any of them, and
+ * the answers live in component state only — there is no persistence and no
+ * backend. The sole caller (`DataGovernanceLanding`) passes no `controlStates`,
+ * so on every mount the answer set is EMPTY.
+ *
+ * This component used to render that empty set as a measurement: `checked = 0`
+ * forced `status = 'non-compliant'`, and the page unconditionally showed
+ * "Critical Controls Missing · 0 of 8 controls implemented · 0%" over a rose
+ * progress bar — a failing assessment of the reader's environment produced
+ * without assessing anything, and with no badge disclaiming it.
+ *
+ * So "not assessed" is now its own state, distinct from "assessed and scored
+ * zero": with no answers there is NO percentage, NO progress bar, and no
+ * compliance verdict — and un-ticked critical rows stay neutral, because a
+ * control nobody has answered for is not a reported gap. A percentage appears
+ * only once at least one control has actually been answered, and even then it is
+ * labelled self-reported.
  */
 
 import { useState, useMemo } from 'react';
 import { Link } from 'react-router-dom';
+import { MockDataBadge } from '../DataSourceIndicator';
 import { Icon, type IconName } from '../icons';
 
 interface SecurityControl {
@@ -109,7 +130,8 @@ const CATEGORY_INFO: Record<string, { label: string; color: string; bgColor: str
   monitoring: { label: 'Monitoring', color: 'text-blue-700', bgColor: 'bg-blue-50' },
 };
 
-type ComplianceStatus = 'compliant' | 'partial' | 'non-compliant';
+/** `not-assessed` is deliberately a first-class state, not a synonym for 0%. */
+type ComplianceStatus = 'not-assessed' | 'compliant' | 'partial' | 'non-compliant';
 
 interface RagSecurityControlsProps {
   /** Optional: pre-set control states from external source */
@@ -134,8 +156,15 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
     }));
   };
 
-  // Calculate compliance metrics
+  // Calculate self-reported checklist metrics.
+  //
+  // `assessed` is the gate for every number below: an empty answer set yields no
+  // percentage at all (null), never 0%. Answering a control "no" is not
+  // expressible in this UI, so "answered" means "ticked at least one box".
   const metrics = useMemo(() => {
+    const answeredCount = Object.keys(controlStates).length;
+    const assessed = answeredCount > 0;
+
     const checked = RAG_SECURITY_CONTROLS.filter(c => controlStates[c.id]);
     const critical = RAG_SECURITY_CONTROLS.filter(c => c.critical);
     const criticalChecked = critical.filter(c => controlStates[c.id]);
@@ -146,7 +175,9 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
     const criticalCheckedCount = criticalChecked.length;
 
     let status: ComplianceStatus;
-    if (checkedCount === total) {
+    if (!assessed) {
+      status = 'not-assessed';
+    } else if (checkedCount === total) {
       status = 'compliant';
     } else if (criticalCheckedCount < criticalCount) {
       status = 'non-compliant';
@@ -155,32 +186,43 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
     }
 
     return {
+      assessed,
       total,
       checked: checkedCount,
       critical: criticalCount,
       criticalChecked: criticalCheckedCount,
-      percentage: Math.round((checkedCount / total) * 100),
+      /** null until something has been answered — absent, not zero. */
+      percentage: assessed ? Math.round((checkedCount / total) * 100) : null,
       status,
     };
   }, [controlStates]);
 
   const statusConfig: Record<ComplianceStatus, { label: string; color: string; bgColor: string; borderColor: string; icon: IconName }> = {
+    'not-assessed': {
+      label: 'Not Assessed',
+      color: 'text-slate-600',
+      bgColor: 'bg-slate-50',
+      borderColor: 'border-slate-200',
+      icon: 'clipboard-document-check',
+    },
     compliant: {
-      label: 'Compliant',
+      // "Self-reported" everywhere: these verdicts come from the reader's own
+      // ticks, not from a scan, so none of them may read as a measured finding.
+      label: 'All Controls Self-Reported',
       color: 'text-emerald-700',
       bgColor: 'bg-emerald-50',
       borderColor: 'border-emerald-200',
       icon: 'check-circle',
     },
     partial: {
-      label: 'Partial Compliance',
+      label: 'Partial — Self-Reported',
       color: 'text-amber-700',
       bgColor: 'bg-amber-50',
       borderColor: 'border-amber-200',
       icon: 'exclamation-triangle',
     },
     'non-compliant': {
-      label: 'Critical Controls Missing',
+      label: 'Critical Controls Unticked',
       color: 'text-rose-700',
       bgColor: 'bg-rose-50',
       borderColor: 'border-rose-200',
@@ -189,6 +231,10 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
   };
 
   const currentStatus = statusConfig[metrics.status];
+
+  /** An un-ticked control is only a reported gap once the reader has started
+   *  answering. Before that, red rows would be a verdict on an empty form. */
+  const untickedIsReportedGap = metrics.assessed;
 
   // Group controls by category
   const groupedControls = useMemo(() => {
@@ -212,8 +258,11 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
               <Icon name="shield-exclamation" className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h3 className="text-sm font-semibold text-slate-900">RAG Security Controls</h3>
-              <p className="text-[11px] text-slate-500">OWASP LLM08 aligned checklist for vector/embedding security</p>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">RAG Security Controls</h3>
+                <MockDataBadge integration="RAG security self-assessment — not persisted, no backend" />
+              </div>
+              <p className="text-[11px] text-slate-500">OWASP LLM08 aligned self-assessment for vector/embedding security</p>
             </div>
           </div>
           <div className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border ${currentStatus.bgColor} ${currentStatus.borderColor}`}>
@@ -223,32 +272,50 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
         </div>
       </div>
 
-      {/* Progress Bar */}
+      {/* Progress — rendered ONLY once at least one control has been answered.
+          With an empty form there is no percentage and no bar, because there is
+          nothing to be a percentage OF. */}
       <div className="px-5 py-3 bg-slate-50/50 border-b border-slate-100">
-        <div className="flex items-center justify-between mb-2">
-          <div className="flex items-center gap-4">
-            <span className="text-xs text-slate-600">
-              <span className="font-semibold text-slate-900">{metrics.checked}</span> of {metrics.total} controls implemented
-            </span>
-            <span className="text-xs text-slate-400">|</span>
-            <span className="text-xs text-slate-600">
-              <span className={`font-semibold ${metrics.criticalChecked === metrics.critical ? 'text-emerald-600' : 'text-rose-600'}`}>
-                {metrics.criticalChecked}
-              </span> of {metrics.critical} critical controls
-            </span>
+        {metrics.assessed && metrics.percentage != null ? (
+          <>
+            <div className="flex items-center justify-between mb-2">
+              <div className="flex items-center gap-4">
+                <span className="text-xs text-slate-600">
+                  <span className="font-semibold text-slate-900">{metrics.checked}</span> of {metrics.total} controls ticked
+                </span>
+                <span className="text-xs text-slate-400">|</span>
+                <span className="text-xs text-slate-600">
+                  <span className={`font-semibold ${metrics.criticalChecked === metrics.critical ? 'text-emerald-600' : 'text-rose-600'}`}>
+                    {metrics.criticalChecked}
+                  </span> of {metrics.critical} critical controls
+                </span>
+                <span className="text-[10px] text-slate-400">self-reported</span>
+              </div>
+              <span className={`text-sm font-bold ${metrics.percentage === 100 ? 'text-emerald-600' : metrics.percentage >= 50 ? 'text-amber-600' : 'text-rose-600'}`}>
+                {metrics.percentage}%
+              </span>
+            </div>
+            <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
+              <div
+                className={`h-full transition-all duration-300 rounded-full ${
+                  metrics.percentage === 100 ? 'bg-emerald-500' : metrics.percentage >= 50 ? 'bg-amber-500' : 'bg-rose-500'
+                }`}
+                style={{ width: `${metrics.percentage}%` }}
+              />
+            </div>
+          </>
+        ) : (
+          <div className="flex items-start gap-2">
+            <Icon name="information-circle" className="w-4 h-4 text-slate-400 flex-shrink-0 mt-0.5" />
+            <p className="text-xs text-slate-600">
+              <span className="font-medium text-slate-700">Not assessed.</span>{' '}
+              No control has been answered, so this panel shows no score and no percentage — an empty
+              checklist is not a failing one. Tick the controls below that your environment actually
+              implements ({metrics.total} controls, {metrics.critical} of them critical). Nothing here is
+              read from AWS.
+            </p>
           </div>
-          <span className={`text-sm font-bold ${metrics.percentage === 100 ? 'text-emerald-600' : metrics.percentage >= 50 ? 'text-amber-600' : 'text-rose-600'}`}>
-            {metrics.percentage}%
-          </span>
-        </div>
-        <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
-          <div
-            className={`h-full transition-all duration-300 rounded-full ${
-              metrics.percentage === 100 ? 'bg-emerald-500' : metrics.percentage >= 50 ? 'bg-amber-500' : 'bg-rose-500'
-            }`}
-            style={{ width: `${metrics.percentage}%` }}
-          />
-        </div>
+        )}
       </div>
 
       {/* Controls Checklist */}
@@ -272,7 +339,7 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
                         className={`flex items-start gap-3 p-3 rounded-lg border transition-all ${
                           isChecked
                             ? 'bg-emerald-50/50 border-emerald-200'
-                            : control.critical
+                            : untickedIsReportedGap && control.critical
                             ? 'bg-rose-50/30 border-rose-200/60'
                             : 'bg-slate-50/50 border-slate-200/60'
                         } ${!readOnly && !externalStates ? 'cursor-pointer hover:shadow-sm' : ''}`}
@@ -283,7 +350,7 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
                           className={`flex-shrink-0 w-5 h-5 rounded border-2 flex items-center justify-center mt-0.5 transition-colors ${
                             isChecked
                               ? 'bg-emerald-500 border-emerald-500'
-                              : control.critical
+                              : untickedIsReportedGap && control.critical
                               ? 'border-rose-300 bg-white'
                               : 'border-slate-300 bg-white'
                           }`}
@@ -294,12 +361,14 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
                         {/* Icon */}
                         <div
                           className={`flex-shrink-0 w-8 h-8 rounded-lg flex items-center justify-center ${
-                            isChecked ? 'bg-emerald-100' : control.critical ? 'bg-rose-100' : 'bg-slate-100'
+                            isChecked ? 'bg-emerald-100' : untickedIsReportedGap && control.critical ? 'bg-rose-100' : 'bg-slate-100'
                           }`}
                         >
                           <Icon
                             name={control.icon}
-                            className={`w-4 h-4 ${isChecked ? 'text-emerald-600' : control.critical ? 'text-rose-600' : 'text-slate-500'}`}
+                            className={`w-4 h-4 ${
+                              isChecked ? 'text-emerald-600' : untickedIsReportedGap && control.critical ? 'text-rose-600' : 'text-slate-500'
+                            }`}
                           />
                         </div>
 
@@ -310,7 +379,18 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
                               {control.name}
                             </span>
                             {control.critical && !isChecked && (
-                              <span className="text-[9px] px-1.5 py-0.5 bg-rose-100 text-rose-700 rounded font-bold uppercase">
+                              // Rose = a gap the reader has reported. Amber = the control is
+                              // merely classified critical and nobody has answered yet.
+                              <span
+                                className={`text-[9px] px-1.5 py-0.5 rounded font-bold uppercase ${
+                                  untickedIsReportedGap ? 'bg-rose-100 text-rose-700' : 'bg-amber-50 text-amber-700'
+                                }`}
+                                title={
+                                  untickedIsReportedGap
+                                    ? 'Critical control, not ticked in this self-assessment'
+                                    : 'Classified critical by OWASP LLM08 — not yet assessed'
+                                }
+                              >
                                 Critical
                               </span>
                             )}
@@ -350,6 +430,14 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
           </Link>
         </div>
 
+        {/* The toggles write to component state and nowhere else. Say so, so nobody
+            treats this panel as an audit record. */}
+        <p className="mt-3 text-[11px] text-slate-500">
+          These answers are a self-assessment held in this browser tab only. They are not saved, not
+          submitted anywhere, and no AWS API is called to verify any of them — reloading the page
+          clears the checklist.
+        </p>
+
         {/* OWASP Reference */}
         <div className="mt-3 p-3 bg-indigo-50 border border-indigo-200 rounded-lg">
           <div className="flex items-start gap-2">
@@ -361,7 +449,7 @@ export default function RagSecurityControls({ controlStates: externalStates, rea
                 data poisoning, and information leakage through similarity searches.
               </p>
               <a
-                href="https://genai.owasp.org/llmrisk/llm08-vector-and-embedding-weaknesses/"
+                href="https://genai.owasp.org/llmrisk/llm082025-vector-and-embedding-weaknesses/"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 mt-1.5 text-[11px] text-indigo-600 hover:text-indigo-800 font-medium"

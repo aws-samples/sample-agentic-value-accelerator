@@ -1,5 +1,83 @@
 # Govern Branch — Pre-Merge Security Analysis
 
+> ## STATUS HEADER — added 2026-10-26
+>
+> **What this doc is a snapshot of, and when.** Two stacked point-in-time security reviews,
+> newest first:
+>
+> - the **2026-09-02** "pre-release gate (policy round)" — the AgentCore Policy and A2A-Trust
+>   surfaces touched by the region split, plus the seeded-data GET paths;
+> - the **2026-08-31** original — a diff-scoped review of two backend cost/safety services and
+>   the frontend files in that branch.
+>
+> Last commit touching this file: `8f9d1689`, **2026-09-02**. **This is a branch-delta review,
+> not a module security posture.** Its scope rule — "MUST-FIX = defects in touched files only"
+> — means a clean verdict here says nothing about any untouched file. For whole-platform
+> coverage use the `platform-security-review` skill; for leak coverage, `leak-scan`.
+>
+> ### The one MUST-FIX is FIXED
+>
+> - **Create-policy response returned the full `policyArn` (real account id) unmasked.**
+>   `backend/src/services/policy_service.py:485-493` now wraps the status-history message:
+>   `mask_account_id(f"Deployed to AgentCore (ARN: {agentcore_arn})")` at `:491`, with the
+>   rationale in a comment at `:489-490`, and `mask_account_id` imported at `:13`. Line drifted
+>   from `:258` to `:491`.
+>
+> ### Accepted warning #1 is STILL OPEN — and it is the one row to action from this file
+>
+> - **`AgentIdentity.role_arn` is still returned unmasked by `GET /govern/a2a-trust/identities`
+>   (VIEWER).** `backend/src/models/govern_a2a_trust.py:47` is unchanged
+>   (`role_arn: Optional[str] = None`); `services/govern_a2a_trust_service.py:170-176`
+>   `list_identities()` returns `AgentIdentity.model_validate(...)` straight from DynamoDB with
+>   no masking (grep for `mask` in that file: no match); the route
+>   `api/routes/govern_a2a_trust.py:102-104` returns it unmodified (grep for `mask`: no match).
+>   The 2026-09-02 mitigation still holds — nothing in-repo populates the field, and
+>   `api/client.ts:2536-2537` records it as "Null on every seeded row measured so far" — so
+>   there is no exposure *today*. **The latency matters more now than it did then**, because
+>   the identities data is no longer invisible: a "Registered Identities" UI surface shipped
+>   (`A2AGovernance.tsx:499`, table at `:818-1030`), which is exactly the condition under which
+>   a populated `role_arn` would reach a VIEWER's screen. Mask on read.
+>
+> ### Verifications that still hold, re-checked 2026-10-26
+>
+> - **#2 — `PutModelInvocationLoggingConfiguration` is still NOT called from app code.** Only
+>   two hits platform-wide: a prose comment at
+>   `backend/src/services/govern_developer_ai_service.py:515`, and this document's own lines
+>   103-105. **This is load-bearing for a different reason now:** Bedrock prompt/completion
+>   capture was turned off on 2026-10-24, and since no code path calls this API, that change
+>   was made out of band (console or CLI), not through this codebase. It is therefore not
+>   reproducible from source and not covered by any test.
+> - **Accepted warning #2 — `USE_DEV_AUTH=true`.** Still set, but at
+>   `docker-compose.yaml:213`, **not line 68** as written below. The hard disable still works:
+>   `backend/src/core/rbac.py:18-29` `_is_dev_auth_allowed()` returns `False` whenever
+>   `settings.ENVIRONMENT.lower() == "production"` (`:23-28`) regardless of the flag, and logs
+>   a warning (`:25-27`). Consumers at `rbac.py:286`, `:307`, `:405`.
+>
+> ### Corrected
+>
+> - **Task verification #6's two examples have diverged.** The "synthetic `sha256:` mock
+>   hashes in `operations/ReportsCenter.tsx`" are **gone** — `:39-43` renamed `IntegrityStatus`
+>   to `EvidenceReviewStatus`, and `:76-88` renamed `integrityHash` to `recordRef` and
+>   `hashVerifiedAt` to `catalogedAt`, with an explicit "DO NOT RE-LABEL THIS AS A HASH" note.
+>   The only `sha256:` strings left in that file are inside those comments (`:41`, `:79`). The
+>   `123456789012` placeholder in `FleetOverview.tsx` **is still there** (`:466`, `:517`,
+>   `:568`, `:624`, all `arn:aws:iam::123456789012:role/...`) and is correct — that is the AWS
+>   documentation example account, which is the sanctioned form.
+> - **Task verification #1's leak scan was true on 2026-09-02 and has NOT been re-run here.**
+>   Do not quote "zero matches anywhere in the working tree" as current. Run
+>   `scripts/scan-staged-secrets.sh --worktree`, and note it does **not** cover untracked
+>   files.
+> - **Every line citation in this document has drifted.** `policy_service.py:258-264` → `:485-493`;
+>   `docker-compose.yaml:68` → `:213`; `govern_a2a_trust.py:47-105` → `GET /identities` at
+>   `:102-104`.
+>
+> ### Scope gap worth naming
+>
+> Nothing in this file examines the honesty doctrine as a *security* property, but it is one:
+> a fabricated number rendered under a Live badge is a misrepresentation to an auditor. A
+> previously measured defect of exactly that shape — a random number labelled as a SHA-256
+> hash in `AuditIncidents.tsx` — would have passed every check in this document.
+
 ---
 
 ## Pre-release gate (policy round) — 2026-09-02
@@ -16,7 +94,7 @@ Scope reviewed:
 
 Findings, most-severe first.
 
-#### [MUST-FIX] Create-policy response returns the full `policyArn` (real account id) unmasked
+#### [MUST-FIX] Create-policy response returns the full `policyArn` (real account id) unmasked — **FIXED, verified 2026-10-26 (`policy_service.py:491` applies `mask_account_id`)**
 - `PolicyService.create_policy` appends a `StatusHistoryEntry` whose `message` is
   `f"Deployed to AgentCore (ARN: {agentcore_arn})"` (`policy_service.py:258-264`). `agentcore_arn` is
   `response["policyArn"]` from `create_policy` — a full ARN
@@ -40,7 +118,10 @@ Findings, most-severe first.
    (`models/govern_a2a_trust.py:47`; `service.list_identities`). It defaults `None` and no in-repo
    seed populates it, so no account id is exposed today. Latent: if an OPERATOR ever upserts an
    identity with a real role ARN, a VIEWER would see the account id. Recommend masking on read.
-2. **`USE_DEV_AUTH=true`** in `docker-compose.yaml:68` — expected for the local demo. Accepted:
+   **— STILL OPEN as of 2026-10-26, and now higher priority: a "Registered Identities" UI
+   surface has since shipped, so a populated `role_arn` would reach a VIEWER's screen. See the
+   status header.**
+2. **`USE_DEV_AUTH=true`** in `docker-compose.yaml:68` *(now `:213`)* — expected for the local demo. Accepted:
    `rbac.py::_is_dev_auth_allowed()` hard-disables the bypass whenever `ENVIRONMENT=production`, even
    if the flag is set, so it cannot weaken a prod deploy.
 3. **`create_policy` accepts raw `cedar_code` and `rules_to_cedar` interpolates `rule.target`/

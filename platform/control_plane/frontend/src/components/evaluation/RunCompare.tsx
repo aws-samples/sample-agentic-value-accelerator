@@ -5,10 +5,25 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChevronDown, Swords } from 'lucide-react';
-import type { Category, EvalRun, PairwiseResult } from './types';
+import type { Category, EvalRun, PairwiseBattle, PairwiseResult } from './types';
 import { CATEGORY_LABELS } from './types';
 import { evaluationApi, openReport } from './api';
-import { DemoBadge, GateChip, VerdictBadge } from './ScoreCard';
+import { DemoBadge, EvidenceChip, GateChip, VerdictBadge } from './ScoreCard';
+import {
+  NOT_MEASURED,
+  SCORE_TONE_CLASS,
+  hardGateHeadline,
+  hardGateTriple,
+  hasScore,
+  overallScoreText,
+  pairwiseLean,
+  pairwiseRowTriple,
+  pairwiseTally,
+  scoreDelta,
+  scoreTone,
+  unmeasuredNote,
+  winnerState,
+} from './scoreBasis';
 
 const CATEGORY_ORDER: Category[] = ['accuracy', 'safety', 'compliance', 'quality', 'performance'];
 
@@ -17,7 +32,19 @@ function avg(nums: number[]): number | null {
   return vals.length ? vals.reduce((s, n) => s + n, 0) / vals.length : null;
 }
 
-function Delta({ value, digits = 1, invert = false }: { value: number; digits?: number; invert?: boolean }) {
+/**
+ * `value === null` means the two runs are NOT COMPARABLE on this row, because one of them
+ * has no score. It renders as neutral words, not as a number.
+ *
+ * The old prop was a bare `number` and every caller passed `b - a` straight in. With a
+ * null score that is arithmetic on null: `null - 93.1` is `-93.1`, so a failed judge call
+ * published a confident full-scale regression, and `93.1 - null` published a full-scale
+ * improvement. Both are fabrications, and they point in opposite directions.
+ */
+function Delta({ value, digits = 1, invert = false }: { value: number | null; digits?: number; invert?: boolean }) {
+  if (value === null) {
+    return <span className="text-[10px] font-semibold text-slate-400" title="One of the two runs has no score for this row, so there is no delta to report.">no delta</span>;
+  }
   const good = invert ? value < 0 : value > 0;
   const cls = value === 0 ? 'text-slate-400' : good ? 'text-emerald-600' : 'text-red-600';
   return (
@@ -43,8 +70,9 @@ function RunHeader({ run, label }: { run: EvalRun; label: string }) {
         {new Date(run.startedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
       </p>
       <p className="text-xs text-slate-600 mt-2 tabular-nums">
-        Overall <span className="font-bold">{run.overallScore.toFixed(1)}%</span> · Hard gates{' '}
-        <span className="font-bold">{run.hardGatesPassed}/{run.hardGatesTotal}</span>
+        Overall <span className={`font-bold ${run.overallScore === null ? 'text-slate-400' : ''}`}>{overallScoreText(run.overallScore)}</span> · Hard gates{' '}
+        <span className="font-bold">{hardGateHeadline(run.hardGatesPassed, run.hardGatesTotal, hardGateTriple(run))}</span>
+        {unmeasuredNote(hardGateTriple(run)) && <span className="text-slate-400"> ({unmeasuredNote(hardGateTriple(run))})</span>}
         {latency !== null && <> · avg {(latency / 1000).toFixed(1)}s</>}
         {cost !== null && <> · ~${cost.toFixed(3)}/decision</>}
       </p>
@@ -127,8 +155,8 @@ export default function RunCompare() {
         </div>
         <p className="text-sm text-slate-500 mb-3">
           Baseline vs candidate — change one thing, re-run the same suite, read the deltas. Overall:{' '}
-          {runA.overallScore.toFixed(1)}% → {runB.overallScore.toFixed(1)}%{' '}
-          <Delta value={runB.overallScore - runA.overallScore} />
+          {overallScoreText(runA.overallScore)} → {overallScoreText(runB.overallScore)}{' '}
+          <Delta value={scoreDelta(runA.overallScore, runB.overallScore)} />
         </p>
         {runA.suiteName !== runB.suiteName && (
           <div className="mb-4 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-800">
@@ -161,20 +189,50 @@ export default function RunCompare() {
                 .map(([id, m]) => {
                   const a = scoreOf(runA, id);
                   const b = scoreOf(runB, id);
+                  // `a ? a.score.toFixed(1) : '—'` tested for the ROW, not for a score.
+                  // A row that exists with `score: null` therefore called `.toFixed` on
+                  // null and THREW, taking the whole comparison down. Three states per
+                  // cell: absent from the run, present with no score, measured.
+                  const cell = (r: typeof a) => {
+                    if (!r) {
+                      return (
+                        <span className="text-sm font-bold tabular-nums text-right text-slate-300" title="Not part of this run's suite">
+                          &ndash;
+                        </span>
+                      );
+                    }
+                    if (!hasScore(r.score)) {
+                      return (
+                        <span
+                          className="text-[10px] font-semibold text-right text-slate-400"
+                          title="Every judge call for this evaluator failed on this run, so it has no score. Not a low score and not a finding."
+                        >
+                          {NOT_MEASURED}
+                        </span>
+                      );
+                    }
+                    return (
+                      <span className={`text-sm font-bold tabular-nums text-right ${SCORE_TONE_CLASS[scoreTone(r)].text}`}>
+                        {r.score.toFixed(1)}%
+                      </span>
+                    );
+                  };
                   return (
                     <div key={id} className="grid grid-cols-[1fr_5rem_5rem_4rem] gap-2 items-center py-1.5">
                       <span className="flex items-center gap-2 min-w-0">
                         <span className="text-sm text-slate-800 truncate">{m.name}</span>
                         <GateChip gate={m.gate} />
                       </span>
-                      <span className={`text-sm font-bold tabular-nums text-right ${a ? (a.passed ? 'text-slate-700' : 'text-red-600') : 'text-slate-300'}`}>
-                        {a ? `${a.score.toFixed(1)}%` : '—'}
-                      </span>
-                      <span className={`text-sm font-bold tabular-nums text-right ${b ? (b.passed ? 'text-slate-700' : 'text-red-600') : 'text-slate-300'}`}>
-                        {b ? `${b.score.toFixed(1)}%` : '—'}
-                      </span>
+                      {cell(a)}
+                      {cell(b)}
                       <span className="text-right">
-                        {a && b ? <Delta value={b.score - a.score} /> : <span className="text-xs text-slate-300">—</span>}
+                        {a && b ? (
+                          <Delta value={scoreDelta(a.score, b.score)} />
+                        ) : (
+                          <span className="text-xs text-slate-300" title="This evaluator is not in both runs">
+                            &ndash;
+                          </span>
+                        )}
                       </span>
                     </div>
                   );
@@ -226,16 +284,26 @@ export default function RunCompare() {
   );
 }
 
-function WinnerChip({ winner }: { winner: 'A' | 'B' | 'tie' }) {
+/**
+ * FOUR states. The chip used to take a bare `'A' | 'B' | 'tie'` and its class chain ended
+ * on the tie arm, so an undecided battle — one the judge never gave a parseable answer
+ * for — was rendered as the letters "TIE", a finding. `undecided` is dashed slate, the
+ * house styling for an absence, and it is not amber or red either: nothing was observed
+ * in any direction.
+ */
+function WinnerChip({ winner }: { winner: PairwiseBattle['winner'] }) {
+  const state = winnerState(winner);
   const cls =
-    winner === 'A'
+    state === 'A'
       ? 'bg-sky-50 text-sky-700 border-sky-200'
-      : winner === 'B'
+      : state === 'B'
         ? 'bg-violet-50 text-violet-700 border-violet-200'
-        : 'bg-slate-50 text-slate-500 border-slate-200';
+        : state === 'tie'
+          ? 'bg-slate-50 text-slate-500 border-slate-200'
+          : 'bg-slate-50 text-slate-400 border-dashed border-slate-300';
   return (
     <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border tabular-nums ${cls}`}>
-      {winner === 'tie' ? 'TIE' : winner}
+      {state === 'tie' ? 'TIE' : state === 'undecided' ? 'UNDECIDED' : state}
     </span>
   );
 }
@@ -297,6 +365,11 @@ function PairwisePanel({ runA, runB }: { runA: EvalRun; runB: EvalRun }) {
                 dimension's score delta above as run-to-run noise, not improvement.
               </li>
               <li>
+                <span className="font-semibold">UNDECIDED</span> is not a tie. It means the judge returned no
+                parseable winner for that battle, so it is excluded from the win/tie split entirely. A tie says
+                the answers are equally good; undecided says nobody read them.
+              </li>
+              <li>
                 Scores answer “does it clear the bar?” (gates); head-to-head answers “which variant is better?”
                 (adoption). Use both: gates can block a candidate that still wins every battle.
               </li>
@@ -315,33 +388,68 @@ function PairwisePanel({ runA, runB }: { runA: EvalRun; runB: EvalRun }) {
         )}
       </div>
       {error && <p className="text-sm text-red-600 mt-3">{error}</p>}
-      {result && (
-        <>
+      {result && <PairwiseReadout result={result} />}
+    </div>
+  );
+}
+
+/**
+ * The readout, split out of `PairwisePanel` so the three-bucket tally can be derived once
+ * in a statement rather than recomputed inside JSX expressions.
+ */
+function PairwiseReadout({ result }: { result: PairwiseResult }) {
+  const tally = pairwiseTally(result);
+  return (
+    <div>
+          {/* `tally.A + tally.B + tally.tie` is `decided`, NOT what was attempted: the
+              three counters cover decided battles only. The old code summed them into a
+              variable called `total`, so every undecided battle vanished from its own
+              denominator and "3 of 3 tied" was printed over 9 attempts. */}
           <p className="text-sm text-slate-700 mt-3 font-semibold tabular-nums">
-            Baseline wins {result.tally.A} · Candidate wins {result.tally.B} · ties {result.tally.tie}
+            Baseline wins {tally.A} · Candidate wins {tally.B} · ties {tally.tie}
+            {tally.undecided > 0 && (
+              <span className="font-normal text-slate-500"> · undecided {tally.undecided}</span>
+            )}
             <span className="text-xs text-slate-400 font-normal ml-2">
-              ({result.caseCount} case{result.caseCount === 1 ? '' : 's'} × {result.byEvaluator.length} dimensions,
-              order-swapped)
+              ({result.caseCount} case{result.caseCount === 1 ? '' : 's'} × {result.byEvaluator.length} dimensions
+              = {tally.total} battle{tally.total === 1 ? '' : 's'} attempted, {tally.decided} decided, order-swapped)
             </span>
           </p>
           {(() => {
             // Name the dimensions and quantify the evidence — "regresses on 1
             // dimension" reads very differently when it is 1 of 14 comparisons
             // on a 2-case suite vs 10 of 14 on a 50-case one.
-            const dims = (es: typeof result.byEvaluator, key: 'aWins' | 'bWins', other: 'aWins' | 'bWins') =>
-              es.filter((e) => e[key] > e[other]);
-            const improved = dims(result.byEvaluator, 'bWins', 'aWins');
-            const regressed = dims(result.byEvaluator, 'aWins', 'bWins');
-            const total = result.tally.A + result.tally.B + result.tally.tie;
+            //
+            // `pairwiseLean` is used instead of a bare `aWins > bWins` comparison because
+            // a dimension on which NOTHING resolved answers `false` to both and would
+            // fall into neither `improved` nor `regressed` — reading as parity, i.e. "no
+            // change", which is a finding. It is reported separately below.
+            const improved = result.byEvaluator.filter((e) => pairwiseLean(e, result.battles) === 'B');
+            const regressed = result.byEvaluator.filter((e) => pairwiseLean(e, result.battles) === 'A');
+            const unresolved = result.byEvaluator.filter(
+              (e) => pairwiseRowTriple(e, result.battles).measured === 0,
+            );
             const name = (e: (typeof result.byEvaluator)[number], wins: number) =>
               `${e.evaluatorName} (${wins} of ${result.caseCount} case${result.caseCount === 1 ? '' : 's'})`;
-            const tieNote = `${result.tally.tie} of ${total} comparisons tied — on tied dimensions the score deltas above are noise, not improvement.`;
+            // Three buckets, so an undecided battle cannot hide inside the tie count.
+            const tieNote =
+              `${tally.tie} of ${tally.decided} decided comparisons tied` +
+              (tally.undecided > 0 ? `, and ${tally.undecided} of ${tally.total} were never decided` : '') +
+              `. On tied dimensions the score deltas above are noise, not improvement.`;
+            const undecidedNote = unresolved.length
+              ? ` No battle resolved at all on ${unresolved.map((e) => e.evaluatorName).join(', ')}, so those dimensions are unmeasured here rather than unchanged.`
+              : '';
             const weak = result.caseCount < 5 ? ' With this few cases that is weak evidence — read those answers side-by-side below, or re-run with repeats, before deciding.' : '';
             const reading = regressed.length
-              ? `The judge preferred the BASELINE on ${regressed.map((e) => name(e, e.aWins)).join(', ')}.${weak} ${tieNote}`
+              ? `The judge preferred the BASELINE on ${regressed.map((e) => name(e, e.aWins)).join(', ')}.${weak} ${tieNote}${undecidedNote}`
               : improved.length
-                ? `The judge preferred the CANDIDATE on ${improved.map((e) => name(e, e.bWins)).join(', ')} and the baseline nowhere.${weak} ${tieNote}`
-                : `All ${total} comparisons tied — the variants are indistinguishable on quality. Decide on the score gates (e.g. safety), cost, and latency instead. ${tieNote}`;
+                ? `The judge preferred the CANDIDATE on ${improved.map((e) => name(e, e.bWins)).join(', ')} and the baseline nowhere.${weak} ${tieNote}${undecidedNote}`
+                : tally.decided === 0
+                  // The fall-through arm may NOT be the reassuring one. Nothing resolved,
+                  // so "the variants are indistinguishable" is unsupported: the battle
+                  // did not happen.
+                  ? `None of the ${tally.total} battles was decided, so this comparison says nothing about either variant. The judge returned no parseable winner; re-run the head-to-head.${undecidedNote}`
+                  : `All ${tally.decided} decided comparisons tied — on those dimensions the variants are indistinguishable on quality. Decide on the score gates (e.g. safety), cost, and latency instead. ${tieNote}${undecidedNote}`;
             const cls = regressed.length
               ? 'bg-amber-50 border-amber-200 text-amber-800'
               : improved.length
@@ -354,9 +462,22 @@ function PairwisePanel({ runA, runB }: { runA: EvalRun; runB: EvalRun }) {
             );
           })()}
           <div className="mt-3 space-y-1.5">
-            {result.byEvaluator.map((e) => (
-              <div key={e.evaluatorId} className="flex items-center gap-3 bg-slate-50 rounded-lg px-3 py-2 border border-slate-200/70">
-                <span className="text-xs text-slate-700 font-medium flex-1 truncate">{e.evaluatorName}</span>
+            {result.byEvaluator.map((e) => {
+              const rowTriple = pairwiseRowTriple(e, result.battles);
+              return (
+              <div
+                key={e.evaluatorId}
+                className={`flex items-center gap-3 rounded-lg px-3 py-2 border ${rowTriple.measured === 0 ? 'bg-slate-50 border-dashed border-slate-300' : 'bg-slate-50 border-slate-200/70'}`}
+              >
+                <span className="text-xs text-slate-700 font-medium flex-1 min-w-0 truncate">
+                  {e.evaluatorName}
+                  {rowTriple.unmeasured > 0 && (
+                    <span className="block text-[10px] font-normal text-slate-400 truncate">
+                      {rowTriple.measured} of {rowTriple.total} battles decided · {rowTriple.unmeasured} undecided
+                    </span>
+                  )}
+                </span>
+                <EvidenceChip evidenceType={e.evidenceType} />
                 <span className="text-xs tabular-nums text-sky-700 font-bold w-14 text-right">A {e.aWins}</span>
                 <span className="text-xs tabular-nums text-slate-400 w-14 text-right">tie {e.ties}</span>
                 <span className="text-xs tabular-nums text-violet-700 font-bold w-14 text-right">B {e.bWins}</span>
@@ -370,10 +491,9 @@ function PairwisePanel({ runA, runB }: { runA: EvalRun; runB: EvalRun }) {
                     ))}
                 </span>
               </div>
-            ))}
+              );
+            })}
           </div>
-        </>
-      )}
     </div>
   );
 }

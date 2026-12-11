@@ -14,6 +14,15 @@ import GovernPageLayout from './GovernPageLayout';
 import { MockDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 import { COMPLIANCE_CENTER_FRAMEWORKS, type ComplianceFramework } from './mockData';
+import { checklistCompletenessPct } from './controlBasis';
+import { NOT_MEASURED } from './KpiProvenance';
+import {
+  ATLAS_AVA_DEFINED_CATEGORY,
+  ATLAS_PUBLISHED_TACTIC_COUNT,
+  ATLAS_TACTICS_NOT_COVERED,
+  ATLAS_VERIFIED_VERSION,
+  AVA_MAPPED_TACTIC_COUNT,
+} from './mitreAtlasProvenance';
 
 // -------------------------------- ATLAS Tactic Metadata --------------------------------
 // MITRE ATLAS tactics follow the adversary lifecycle for AI systems
@@ -27,13 +36,18 @@ interface AtlasTactic {
   caseStudies?: string[];
 }
 
+// Tactic ids/names and every technique id/name below are verbatim from the primary
+// source: MITRE ATLAS v6, collection 2026.09 (see ATLAS_TACTIC_IDS_VERIFIED_AGAINST in
+// mitreAtlasProvenance). ATLAS ids are NOT contiguous and AML.TA0000/AML.TA0001 sort
+// before Reconnaissance - do not "tidy" them into a sequence. The techniques listed per
+// tactic are the ones ATLAS's own case studies most often attribute to that tactic.
 const ATLAS_TACTICS: AtlasTactic[] = [
   {
     id: 'AML.TA0002',
     name: 'Reconnaissance',
     shortName: 'Recon',
     description: 'Gathering information about target AI systems, their capabilities, training data, and deployment environment.',
-    techniques: ['AML.T0016 Discover ML Artifacts', 'AML.T0002 Active Scanning', 'AML.T0014 Search for Victim\'s Model Information'],
+    techniques: ['AML.T0000 Search Open Technical Databases', 'AML.T0006 Active Scanning', 'AML.T0095 Search Open Websites/Domains'],
     owaspOverlap: ['LLM07'],
     caseStudies: ['Microsoft Tay fingerprinting (2016)'],
   },
@@ -42,7 +56,7 @@ const ATLAS_TACTICS: AtlasTactic[] = [
     name: 'Resource Development',
     shortName: 'Resource Dev',
     description: 'Preparing adversarial resources including poisoned training data, adversarial examples, and attack infrastructure.',
-    techniques: ['AML.T0019 Develop Adversarial Examples', 'AML.T0020 Poison Training Data', 'AML.T0018 Backdoor ML Model'],
+    techniques: ['AML.T0017 Develop Capabilities', 'AML.T0002 Acquire Public AI Artifacts', 'AML.T0115 Publish Poisoned AI Artifacts'],
     owaspOverlap: ['LLM03', 'LLM04'],
     caseStudies: ['ImageNet backdoor study (2018)', 'NLP trigger phrase injection'],
   },
@@ -51,7 +65,7 @@ const ATLAS_TACTICS: AtlasTactic[] = [
     name: 'Initial Access',
     shortName: 'Initial Access',
     description: 'Gaining access to AI systems through prompts, APIs, supply chain, or social engineering vectors.',
-    techniques: ['AML.T0051 LLM Prompt Injection', 'AML.T0049 LLM Plugin Compromise', 'AML.T0047 ML Supply Chain Compromise'],
+    techniques: ['AML.T0010 AI Supply Chain Compromise', 'AML.T0093 Prompt Infiltration via Public-Facing Application', 'AML.T0012 Valid Accounts'],
     owaspOverlap: ['LLM01', 'LLM03'],
     caseStudies: ['ChatGPT plugin exploitation', 'Indirect prompt injection via emails'],
   },
@@ -60,7 +74,7 @@ const ATLAS_TACTICS: AtlasTactic[] = [
     name: 'AI Model Access',
     shortName: 'Model Access',
     description: 'Establishing persistent access to AI models through API abuse, inference endpoints, or model theft.',
-    techniques: ['AML.T0024 Exfiltration via ML Inference API', 'AML.T0044 Full ML Model Access', 'AML.T0053 LLM API Abuse'],
+    techniques: ['AML.T0040 AI Model Inference API Access', 'AML.T0044 Full AI Model Access', 'AML.T0047 AI-Enabled Product or Service'],
     owaspOverlap: ['LLM10'],
     caseStudies: ['GPT-2 replication via API querying'],
   },
@@ -69,16 +83,23 @@ const ATLAS_TACTICS: AtlasTactic[] = [
     name: 'Execution',
     shortName: 'Execution',
     description: 'Running adversarial payloads through model inference, tool execution, or code generation.',
-    techniques: ['AML.T0043 Command Injection via Prompt', 'AML.T0050 LLM Generated Malware', 'AML.T0048 Autonomous Agent Execution'],
+    techniques: ['AML.T0051 LLM Prompt Injection', 'AML.T0011 User Execution', 'AML.T0053 AI Agent Tool Invocation'],
     owaspOverlap: ['LLM05', 'LLM06'],
     caseStudies: ['Agent tool chain exploitation', 'Code interpreter sandbox escapes'],
+  },
+  {
+    id: 'AML.TA0006',
+    name: 'Persistence',
+    shortName: 'Persistence',
+    description: 'Maintaining a foothold via modified AI artifacts such as poisoned training data, a manipulated model, or agent memory.',
+    techniques: ['AML.T0080 AI Agent Context Poisoning', 'AML.T0020 Training Data Poisoning', 'AML.T0070 RAG Poisoning'],
   },
   {
     id: 'AML.TA0007',
     name: 'Defense Evasion',
     shortName: 'Def Evasion',
     description: 'Bypassing safety guardrails, content filters, and detection mechanisms through jailbreaks and evasion techniques.',
-    techniques: ['AML.T0054 LLM Jailbreak', 'AML.T0040 Evade ML Model', 'AML.T0055 Prompt Obfuscation'],
+    techniques: ['AML.T0054 LLM Jailbreak', 'AML.T0068 LLM Prompt Obfuscation', 'AML.T0015 Evade AI Model'],
     owaspOverlap: ['LLM01'],
     caseStudies: ['DAN jailbreak variants', 'Multi-language guardrail evasion'],
   },
@@ -87,16 +108,23 @@ const ATLAS_TACTICS: AtlasTactic[] = [
     name: 'Discovery',
     shortName: 'Discovery',
     description: 'Extracting information about model internals, system prompts, training data, and capabilities.',
-    techniques: ['AML.T0056 Extract LLM System Prompt', 'AML.T0057 Discover Model Capabilities', 'AML.T0041 ML Model Inference API Access'],
+    techniques: ['AML.T0069 Discover LLM System Information', 'AML.T0084 Discover AI Agent Configuration', 'AML.T0007 Discover AI Artifacts'],
     owaspOverlap: ['LLM02', 'LLM07'],
     caseStudies: ['System prompt extraction attacks', 'Training data membership inference'],
   },
   {
+    id: 'AML.TA0009',
+    name: 'Collection',
+    shortName: 'Collection',
+    description: 'Gathering AI artifacts and related information - model files, datasets, registries, object stores - ahead of exfiltration.',
+    techniques: ['AML.T0085 Data from AI Services', 'AML.T0037 Data from Local System', 'AML.T0035 AI Artifact Collection'],
+  },
+  {
     id: 'AML.TA0001',
-    name: 'AI Attack Staging',
-    shortName: 'Staging',
-    description: 'Preparing and staging adversarial inputs for model manipulation, including crafted prompts and perturbations.',
-    techniques: ['AML.T0022 Craft Adversarial Data', 'AML.T0052 Inject Data into RAG', 'AML.T0021 Stage Backdoor Trigger'],
+    name: 'AI Attack Adaptation',
+    shortName: 'Adaptation',
+    description: 'Turning reusable capabilities and target knowledge into attack-ready outputs: crafted prompts, adversarial data, proxy models. ATLAS renamed this tactic from "AI Attack Staging" on 2026-08-31; the id is unchanged.',
+    techniques: ['AML.T0065 LLM Prompt Crafting', 'AML.T0043 Craft Adversarial Data', 'AML.T0005 Create Proxy AI Model'],
     owaspOverlap: ['LLM04', 'LLM08'],
     caseStudies: ['RAG poisoning via public documents', 'Vector database injection'],
   },
@@ -105,7 +133,7 @@ const ATLAS_TACTICS: AtlasTactic[] = [
     name: 'Exfiltration',
     shortName: 'Exfil',
     description: 'Extracting sensitive data including training data, model weights, PII, and proprietary information.',
-    techniques: ['AML.T0025 Extract ML Model', 'AML.T0024 Exfiltration via ML Inference API', 'AML.T0037 Data Reconstruction'],
+    techniques: ['AML.T0025 Exfiltration via Cyber Means', 'AML.T0024 Exfiltration via AI Inference API', 'AML.T0086 Exfiltration via AI Agent Tool Invocation'],
     owaspOverlap: ['LLM02'],
     caseStudies: ['Model extraction via query access', 'Training data extraction attacks'],
   },
@@ -114,22 +142,25 @@ const ATLAS_TACTICS: AtlasTactic[] = [
     name: 'Impact',
     shortName: 'Impact',
     description: 'Achieving adversary objectives including model corruption, service disruption, misinformation, and reputational damage.',
-    techniques: ['AML.T0031 Erode ML Model Integrity', 'AML.T0029 Denial of ML Service', 'AML.T0058 LLM-Generated Misinformation'],
+    techniques: ['AML.T0048 External Harms', 'AML.T0031 Erode AI Model Integrity', 'AML.T0029 Denial of AI Service'],
     owaspOverlap: ['LLM09', 'LLM10'],
     caseStudies: ['Tay Twitter manipulation', 'Election misinformation via AI'],
   },
 ];
 
-// Tactic flow order for the matrix visualization
+// Tactic flow order for the matrix visualization. Covers the 12 ATLAS tactics AVA maps
+// controls to; the four in ATLAS_TACTICS_NOT_COVERED are deliberately absent.
 const TACTIC_FLOW_ORDER = [
   'AML.TA0002', // Reconnaissance
   'AML.TA0003', // Resource Development
   'AML.TA0004', // Initial Access
   'AML.TA0000', // AI Model Access
   'AML.TA0005', // Execution
+  'AML.TA0006', // Persistence
   'AML.TA0007', // Defense Evasion
   'AML.TA0008', // Discovery
-  'AML.TA0001', // AI Attack Staging
+  'AML.TA0009', // Collection
+  'AML.TA0001', // AI Attack Adaptation
   'AML.TA0010', // Exfiltration
   'AML.TA0011', // Impact
 ];
@@ -195,7 +226,11 @@ export default function MitreAtlasView({ embedded = false, onNavigateToProgram }
 
   // Compute overall posture
   const posture = useMemo(() => {
-    if (!atlasFramework) return { score: 0, passed: 0, inProgress: 0, gaps: 0, total: 0 };
+    // A missing catalog entry has measured nothing either, so this path gets the same
+    // null rather than a 0 that would be indistinguishable from a real total failure.
+    if (!atlasFramework) {
+      return { score: null as number | null, passed: 0, inProgress: 0, gaps: 0, total: 0, applicable: 0 };
+    }
     const controls = atlasFramework.categories.flatMap(c => c.controls);
     const total = controls.length;
     const passed = controls.filter(c => c.status === 'pass').length;
@@ -203,8 +238,13 @@ export default function MitreAtlasView({ embedded = false, onNavigateToProgram }
     const gaps = controls.filter(c => c.status === 'fail').length;
     // Match the Compliance Center hub denominator: applicable = total − not-started.
     const applicable = controls.filter(c => c.status !== 'not-started').length;
-    const score = applicable > 0 ? Math.round((passed / applicable) * 100) : 0;
-    return { score, passed, inProgress, gaps, total };
+    // NULLABLE, and the null is load-bearing. The old `: 0` arm published "Defense
+    // Posture 0%" against an adversarial-threat framework — a claim that every assessed
+    // ATLAS control was breached — when in fact the denominator is empty because none of
+    // them has been assessed. Unassessed defences are an unknown posture, not a defeated
+    // one. Routed through the shared helper so the 0/0 arm matches the hub exactly.
+    const score = checklistCompletenessPct(passed, total, total - applicable);
+    return { score, passed, inProgress, gaps, total, applicable };
   }, [atlasFramework]);
 
   // Get controls for a specific tactic
@@ -287,10 +327,31 @@ export default function MitreAtlasView({ embedded = false, onNavigateToProgram }
 
       {/* Overall Security Posture Stats */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+        {/* The `=== null` arm MUST be evaluated before either comparison. `null >= 80`
+            and `null >= 60` are both false, so a null would fall through to `danger` and
+            paint an unmeasured posture in the rose reserved for a breached one. A real
+            measured 0 still prints `0%` and still takes `danger` — that distinction is
+            the entire point of the nullable type. */}
         <StatCard
           label="Defense Posture"
-          value={`${posture.score}%`}
-          variant={posture.score >= 80 ? 'success' : posture.score >= 60 ? 'warning' : 'danger'}
+          value={
+            posture.score === null
+              ? (
+                <span
+                  className="text-slate-400"
+                  title={`0 of ${posture.total} controls assessed — nothing to score. Not assessed is not the same as failing.`}
+                >
+                  {NOT_MEASURED}
+                </span>
+              )
+              : `${posture.score}%`
+          }
+          variant={
+            posture.score === null ? 'muted' :
+            posture.score >= 80 ? 'success' :
+            posture.score >= 60 ? 'warning' :
+            'danger'
+          }
           sub="ATLAS coverage"
         />
         <StatCard label="Controls" value={posture.total} />
@@ -319,17 +380,26 @@ export default function MitreAtlasView({ embedded = false, onNavigateToProgram }
               const status = tacticStatuses[tacticId];
               if (!tactic) return null;
 
-              const statusColor = status?.status === 'pass' ? 'bg-emerald-500' :
-                                  status?.status === 'in-progress' ? 'bg-amber-500' :
-                                  status?.status === 'not-started' ? 'bg-slate-300' :
+              // `status` is undefined when no catalog category carries this tactic id.
+              // That is NOT a gap — it is an unmapped tactic, and it used to render as a
+              // rose "gap" reading 0/0, a failing verdict no control had measured. The
+              // mis-keyed tactic ids made that fire for real: AI Model Access matched
+              // nothing. Unmapped is now its own neutral state.
+              const unmapped = !status;
+              const statusColor = unmapped ? 'bg-slate-200' :
+                                  status.status === 'pass' ? 'bg-emerald-500' :
+                                  status.status === 'in-progress' ? 'bg-amber-500' :
+                                  status.status === 'not-started' ? 'bg-slate-300' :
                                   'bg-rose-500';
-              const borderColor = status?.status === 'pass' ? 'border-emerald-300' :
-                                  status?.status === 'in-progress' ? 'border-amber-300' :
-                                  status?.status === 'not-started' ? 'border-slate-200' :
+              const borderColor = unmapped ? 'border-slate-200 border-dashed' :
+                                  status.status === 'pass' ? 'border-emerald-300' :
+                                  status.status === 'in-progress' ? 'border-amber-300' :
+                                  status.status === 'not-started' ? 'border-slate-200' :
                                   'border-rose-300';
-              const bgColor = status?.status === 'pass' ? 'bg-emerald-50' :
-                              status?.status === 'in-progress' ? 'bg-amber-50' :
-                              status?.status === 'not-started' ? 'bg-slate-50' :
+              const bgColor = unmapped ? 'bg-white' :
+                              status.status === 'pass' ? 'bg-emerald-50' :
+                              status.status === 'in-progress' ? 'bg-amber-50' :
+                              status.status === 'not-started' ? 'bg-slate-50' :
                               'bg-rose-50';
 
               return (
@@ -342,7 +412,9 @@ export default function MitreAtlasView({ embedded = false, onNavigateToProgram }
                     <div className="text-[9px] font-semibold text-slate-700 truncate">{tactic.shortName}</div>
                     <div className="text-[8px] text-slate-500 mt-0.5">{tactic.id}</div>
                     <div className="text-[8px] text-slate-400 mt-0.5">
-                      {status?.passed || 0}/{status?.controls || 0}
+                      {/* `??` not `||`: a measured 0 passed must render as 0, and an
+                          absent join must not borrow a zero it never measured. */}
+                      {unmapped ? 'not mapped' : `${status.passed ?? 0}/${status.controls ?? 0}`}
                     </div>
                   </button>
                   {idx < TACTIC_FLOW_ORDER.length - 1 && (
@@ -441,6 +513,30 @@ export default function MitreAtlasView({ embedded = false, onNavigateToProgram }
         </div>
       </div>
 
+      {/* Tactic coverage provenance — what is mapped, what is not, and whose it is */}
+      <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm p-5">
+        <div className="text-sm font-semibold text-slate-900 mb-2">Tactic Coverage and Provenance</div>
+        <div className="text-[11px] text-slate-600">
+          Tactic and technique ids are keyed to <strong>MITRE ATLAS {ATLAS_VERIFIED_VERSION}</strong>.
+          ATLAS publishes <strong>{ATLAS_PUBLISHED_TACTIC_COUNT}</strong> tactics; the matrix above maps
+          controls to <strong>{AVA_MAPPED_TACTIC_COUNT}</strong> of them.
+        </div>
+        <div className="text-[11px] text-slate-600 mt-2">
+          No controls are mapped to these {ATLAS_TACTICS_NOT_COVERED.length} published tactics:
+        </div>
+        <div className="flex flex-wrap gap-1.5 mt-1.5">
+          {ATLAS_TACTICS_NOT_COVERED.map(t => (
+            <span
+              key={t.id}
+              className="text-[10px] px-2 py-0.5 rounded border border-dashed border-slate-300 bg-slate-50 text-slate-500"
+            >
+              {t.id} {t.name}
+            </span>
+          ))}
+        </div>
+        <div className="text-[10px] text-slate-500 mt-3 leading-relaxed">{ATLAS_AVA_DEFINED_CATEGORY}</div>
+      </div>
+
       {/* Per-Tactic Control Coverage Table */}
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
         <div className="px-5 py-3 border-b border-slate-100">
@@ -455,9 +551,10 @@ export default function MitreAtlasView({ embedded = false, onNavigateToProgram }
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-3">
                     <div className={`w-2 h-2 rounded-full ${
-                      status?.status === 'pass' ? 'bg-emerald-500' :
-                      status?.status === 'in-progress' ? 'bg-amber-500' :
-                      status?.status === 'not-started' ? 'bg-slate-300' :
+                      !status ? 'bg-slate-200' :
+                      status.status === 'pass' ? 'bg-emerald-500' :
+                      status.status === 'in-progress' ? 'bg-amber-500' :
+                      status.status === 'not-started' ? 'bg-slate-300' :
                       'bg-rose-500'
                     }`} />
                     <div>
@@ -485,12 +582,13 @@ export default function MitreAtlasView({ embedded = false, onNavigateToProgram }
                       </div>
                     )}
                     <span className={`text-[9px] px-2 py-1 rounded ${
-                      status?.status === 'pass' ? 'bg-emerald-100 text-emerald-700' :
-                      status?.status === 'in-progress' ? 'bg-amber-100 text-amber-700' :
-                      status?.status === 'not-started' ? 'bg-slate-100 text-slate-500' :
+                      !status ? 'bg-slate-50 text-slate-400 border border-dashed border-slate-200' :
+                      status.status === 'pass' ? 'bg-emerald-100 text-emerald-700' :
+                      status.status === 'in-progress' ? 'bg-amber-100 text-amber-700' :
+                      status.status === 'not-started' ? 'bg-slate-100 text-slate-500' :
                       'bg-rose-100 text-rose-700'
                     }`}>
-                      {status?.passed || 0}/{status?.controls || 0} controls
+                      {!status ? 'no controls mapped' : `${status.passed ?? 0}/${status.controls ?? 0} controls`}
                     </span>
                   </div>
                 </div>

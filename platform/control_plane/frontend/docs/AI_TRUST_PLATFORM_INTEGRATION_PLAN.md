@@ -6,6 +6,70 @@
 
 ---
 
+## Status 2026-10-26: this is a FIVE-MONTH-OLD PLAN. Do not read it as current state.
+
+Every "AVA Current State" figure, percentage and status marker below describes AVA as it
+was on **2026-05-26**. Measured against the working tree on 2026-10-26, most of it is
+wrong, and wrong in AVA's favour — the capabilities largely landed. The plan is kept
+because the feature inventory and the BlueprintJS→Tailwind mapping are still useful
+reference; the roadmap and the scorecards are not.
+
+**What shipped (capability landed, URL shape did not).**
+
+| Plan item | 2026-10-26 reality |
+|---|---|
+| Explainability — *"Not Started"* | **Shipped.** `components/govern/ModelExplainability.tsx` renders SHAP/LIME/Anchor attribution, ECOA/Reg-B adverse-action notices, counterfactuals and drift drivers. Reached at `/govern/models?tab=explainability`, **not** `/govern/explainability`. |
+| Fair Lending / Bias — *"Not Started"* | **Shipped.** `components/govern/BiasFairness.tsx` (disparate impact, four-fifths, equalized odds, proxy/redlining, intersectional grid) plus `compliance/UnfairDiscriminationTesting.tsx` for the NAIC bulletin. |
+| Model Registry — *"Mock data, no live Bedrock"* | **Live.** `backend/src/api/routes/govern_models.py` exposes `/catalog`, `/runtime-metrics`, `/inference-profiles`, `/prompt-routers`, `/continuity` over real `list_foundation_models` / `list_inference_profiles` / `list_prompt_routers` calls with multi-region fan-out. |
+| Audit Trail — *"Mock events"* | **Live, two sources.** `govern_trail.py` reads real CloudTrail via `LookupEvents` (paged, with an honest `cloudtrail-partial` degrade); `govern_audit.py` is an append-only DynamoDB event log. Plus `govern_audit_posture.py` and `govern_audit_manager.py`. |
+| Compliance — *"Framework list only, no tracking"* | **Tracking exists.** Attestations persist to `fsi-control-plane-govern-compliance` (declared in `infrastructure/environments/dev/main.tf`, PITR on); `govern_compliance_service.py` is ~3,400 lines; `PUT /frameworks/{fw}/controls/{c}` writes an attestation. |
+| Incident Management | **Shipped** as AI Ops. Full CRUD at `/api/v1/govern/operations/incidents` including `PATCH`. |
+
+**What did NOT ship.**
+
+- **Nothing in AVA computes an explanation.** The 48 backend `explainab*` hits are not an
+  engine — the only live one is `GET /govern/sagemaker/clarify-jobs`, which *lists*
+  SageMaker Clarify job metadata. `\bSHAP\b` and `\bLIME\b` return **0** hits across all
+  backend `.py`. The explainability and fair-lending surfaces are frontend-only, and
+  `BiasFairness.tsx`'s own docstring states the honest split (LLM-native numbers live from
+  Bedrock evals; tabular fairness illustrative, shaped for a drop-in Clarify wiring).
+- **No risk-assessment CRUD.** `/api/risk/assessment` and `/api/risk/portfolio` have no
+  counterpart; the UI reads `ASSESSMENTS` from `risk/riskData.ts`.
+- **The `/aaas/*`, `/eval/*` and `/fsi-foundry/*` namespaces do not exist.** Those
+  capabilities live at `/registry`, `/memory`, `/secure/identity`, `/secure/policy`,
+  `/operate/evaluation`, `/applications/fsi-foundry`.
+- **44 of the 49 routes this plan names are absent.** Only `/govern`, `/govern/risk`,
+  `/govern/models`, `/govern/compliance` and `/govern/audit` exist as written. The rest
+  became `?tab=` sub-tabs or modals on those five. Treat the File-to-Route Mapping table
+  below as a statement of *intent*, not of routing.
+- **Zero of the 16 "Backend Required" endpoints exist at their stated path.** AVA's prefix
+  is `/api/v1`, and every router carries its own. Most have a real counterpart under
+  `/api/v1/govern/...`; `explain*`, `fairlending*` and `risk/*` have none at all.
+
+**Figures that are now wrong (measured 2026-10-26).**
+
+| Plan says | Measured | Method |
+|---|---|---|
+| React 18 | **React 19.2.4** | `package.json` + installed `node_modules/react/package.json`. Also Tailwind 4.2.1, Vite 8, react-router-dom 7.13.1, recharts 3.8.1. |
+| AVA ~45,000 LOC | **373,792** across 652 files | `find frontend/src -name '*.ts' -o -name '*.tsx' \| xargs wc -l` summed per batch. Beware: a naive `\| tail -1` keeps only the last xargs batch and undercounts badly. |
+| AVA 40+ pages | **117 components on 164 routes** | `<Route path=` count in `App.tsx`, the only router in the tree; 164 = 147 components + 17 `<Navigate>` redirects. |
+| AVA data "Mostly mock" | **Roughly even** | 417 `<LiveDataBadge>` vs 401 `<MockDataBadge>` in `components/govern/**` (`.ts`/`.tsx` only). But 26 sites pass `live={false}`, which renders AS a MockDataBadge, so the honest split is nearer 391/427. A **rough proxy**: it counts honesty annotations, not live bytes. |
+| FSI Foundry 34 use cases | **35** | `len(json['use_cases'])` in `applications/fsi_foundry/data/registry/offerings.json`. **34 was correct on this plan's date** — `R07` was appended in `c8a41bb8` on 2026-09-08. Four live frontend strings still say 34 and are now wrong (`TrustStack3Layer.tsx:597,606`, `Documentation.tsx:3746,14972`). |
+| Frontier Agents 2/3 | **2 of 2 catalogued** | `aaas/frontier_agents.json` holds exactly `aws-devops` and `aws-security`, both `Available`. There is **no Kiro record**, so the denominator of 3 is not in the data. |
+| Trust Stack 75% / 85% / 45% / 68% | **These numbers exist nowhere in the codebase** | The layer scores are now **computed, not hardcoded**: `TrustStack3Layer.tsx` `gradeLayer()` averages only `dimensions.filter(d => d.measured)` and returns `number \| null`. Its own comment records that three baseline constants (`L1_BASELINE=80, L2_BASELINE=85, L3_BASELINE=65`) were **deliberately deleted**, because averaging baselines had produced a false 87% headline. Do not reintroduce a target percentage from the Success Metrics table below — that is the exact defect that was removed. |
+
+**Unverified, and marked so deliberately.** Every claim in this document about the **AI
+Trust Platform side** — 95+ pages, ~95,500 LOC, BlueprintJS 5, Python/Flask, its
+`/api/explain` endpoints, the entire Appendix page index — is unverifiable from this repo.
+That codebase is not here; `grep` finds no BlueprintJS and none of the appendix's `.js`
+files. Treat the left-hand column of every table as a 2026-05-26 assertion by the plan's
+author, not as a measurement.
+
+**Phase attribution is also unverifiable.** Nothing in the repo records which commit
+satisfied which phase, so this header says what exists, not that "Phase 1 completed".
+
+---
+
 ## Executive Summary
 
 The AI Trust Platform has **95+ pages** of governance, explainability, and compliance features built on React + BlueprintJS. AVA has a modern React + Tailwind frontend with strong FSI Foundry (34 use cases) but gaps in governance tooling (Layer 3 at 45% completion).
@@ -43,7 +107,7 @@ The AI Trust Platform has **95+ pages** of governance, explainability, and compl
 ### Layer 2: Build a Path to Production — 85%
 | Feature | Status | Notes |
 |---------|--------|-------|
-| FSI Foundry | ✓ Implemented | 34 use cases, deployable |
+| FSI Foundry | ✓ Implemented | 35 use cases, deployable |
 | Deployment Patterns | ✓ Implemented | EC2, Step Functions, AgentCore |
 | Agent Frameworks | ✓ Implemented | LangGraph, Strands, CrewAI, LlamaIndex |
 | Custom Agent Builder | ◐ UI Only | Deployment not wired |

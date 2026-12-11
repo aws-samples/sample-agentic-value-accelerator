@@ -244,6 +244,17 @@ interface MiniStatCardProps {
   value: ReactNode;
   variant?: StatCardVariant;
   className?: string;
+  /**
+   * Native tooltip. Added so a tile can state the BASIS of its number — the
+   * denominator, the window, or the threshold behind its colour. A colour that judges a
+   * value without saying what it was judged against is not explainable.
+   */
+  title?: string;
+  /**
+   * Optional second line under the label, for a denominator or a qualifier. Keeps an
+   * unmeasured tile from being a bare em dash with no explanation.
+   */
+  sub?: ReactNode;
 }
 
 export function MiniStatCard({
@@ -251,13 +262,19 @@ export function MiniStatCard({
   value,
   variant = 'default',
   className = '',
+  title,
+  sub,
 }: MiniStatCardProps) {
   const v = variantStyles[variant];
 
   return (
-    <div className={`p-2 rounded-lg ${v.bg} border ${v.border} text-center ${className}`}>
+    <div
+      className={`p-2 rounded-lg ${v.bg} border ${v.border} text-center ${className}`}
+      title={title}
+    >
       <div className={`text-lg font-bold ${v.value}`}>{value}</div>
       <div className="text-[9px] text-slate-500">{label}</div>
+      {sub && <div className="text-[9px] text-slate-400 mt-0.5 leading-tight">{sub}</div>}
     </div>
   );
 }

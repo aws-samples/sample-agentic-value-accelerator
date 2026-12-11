@@ -13,7 +13,7 @@ tags. Shapes mirror the frontend FinOps mock so it is a drop-in replacement.
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -358,7 +358,16 @@ class AgentCostAttribution(BaseModel):
 
     agent_id: str
     agent_name: Optional[str] = None
-    bedrock_cost: float = Field(0.0, description="Bedrock token spend via inference profile or tag")
+    bedrock_cost: float = Field(
+        0.0,
+        description=(
+            "Bedrock token spend for this agent. ATTRIBUTED when cost_allocation_tag is "
+            "set - Cost Explorer grouped the real spend by that tag. ALLOCATED when it is "
+            "null: the fleet's total Bedrock spend split pro-rata by invocation count, "
+            "which is a defensible share of a real bill but carries no per-agent signal "
+            "about what this agent's own tokens cost. The response note says which."
+        ),
+    )
     compute_cost: float = Field(
         0.0,
         description=(
@@ -371,7 +380,32 @@ class AgentCostAttribution(BaseModel):
     )
     total_cost: float = 0.0
     invocations: int = 0
-    cost_per_invocation: float = 0.0
+    # None, not 0.0, and the distinction is the whole point of this field.
+    #
+    # This used to be a plain float that was always populated, and under pro-rata
+    # allocation it was arithmetically incapable of differing between agents: the Bedrock
+    # component is `invocations x fleet_blended_rate`, so dividing it back by invocations
+    # returns the fleet rate itself. Every agent therefore published the SAME
+    # $/invocation, under a Live badge, on a table whose entire purpose is comparing
+    # agents by unit economics. A FinOps reader ranking that column believed they were
+    # seeing per-agent cost efficiency; the only part that actually varied was compute.
+    #
+    # So it is published only when it means something per-agent: when the Bedrock spend
+    # was tag-attributed (cost_allocation_tag is set), or when there is no Bedrock
+    # component at all and the figure is purely measured compute. Under pro-rata
+    # allocation it is None, and the fleet-level blended rate - which IS a real number -
+    # is reported where it belongs, in the response totals and note.
+    cost_per_invocation: Optional[float] = Field(
+        None,
+        description=(
+            "Total cost divided by invocations for THIS agent, or null when no per-agent "
+            "unit cost can be established - which is the case whenever bedrock_cost was "
+            "allocated pro-rata rather than attributed, because that component is "
+            "the fleet blended rate by construction and is identical for every agent. "
+            "Render null as 'not attributable', never as $0.00. Also null when "
+            "invocations is 0, where the quotient is undefined rather than zero."
+        ),
+    )
     inference_profile: Optional[str] = None
     cost_allocation_tag: Optional[str] = None
 
@@ -380,11 +414,98 @@ class AgentCostResponse(BaseModel):
     """Per-agent cost breakdown for chargeback and unit economics."""
 
     by_agent: List[AgentCostAttribution] = Field(default_factory=list)
+    #: The sum of `by_agent[].bedrock_cost`, i.e. the spend that could be ATTRIBUTED.
+    #: On an estate where nothing carries the `agent` tag this is legitimately 0.00 while
+    #: real spend exists -- which is why it is no longer the only Bedrock number here.
     total_bedrock: float = 0.0
     total_compute: float = 0.0
     total: float = 0.0
-    period_start: str
-    period_end: str
+    #: ══════════════════════════════════════════════════════════════════════════════════
+    #: WHAT COST EXPLORER ACTUALLY REPORTED, added 2026-11-17.
+    #: ══════════════════════════════════════════════════════════════════════════════════
+    #:
+    #: `total_bedrock` above is a sum over `by_agent`. When no resource carries the `agent`
+    #: cost-allocation tag, every Cost Explorer group comes back `untagged` and is skipped,
+    #: so that sum is 0.00 -- and the surface rendered "$0" over **$26,870.92 of measured
+    #: six-month Bedrock spend** (verified against `ce:GetCostAndUsage` from inside the
+    #: container on 2026-11-17: May $323.60, Jun $1,948.22, Jul $4,313.97, Aug $17,732.54,
+    #: Sep $978.95, Oct $1,573.64).
+    #:
+    #: A zero that means "none of it is attributable" and a zero that means "there is no
+    #: spend" are different facts, and only one of them is true here. These two fields make
+    #: the difference visible instead of collapsing it.
+    #: NULLABLE AS OF 2026-11-30, AND THE `0.0` DEFAULT WAS THE DEFECT THESE FIELDS EXIST TO
+    #: PREVENT, ONE LEVEL DOWN.
+    #:
+    #: The comment above says a zero meaning "none of it is attributable" and a zero meaning
+    #: "there is no spend" are different facts and must not collapse. True - and the `0.0`
+    #: default collapsed a THIRD meaning into the same zero: **this code path does not measure
+    #: these at all**.
+    #:
+    #: TWO ROUTES SHARE THIS MODEL and only one populates them. `_fetch_agent_costs` computes
+    #: both from Cost Explorer; `_fetch_agentcore_costs` constructs `AgentCostResponse` at TWO
+    #: sites and omits them at both, so every `/agentcore-costs` response published
+    #: `bedrock_total_measured: 0.0` - indistinguishable from a measured zero. CLAUDE.md
+    #: recorded this as "DECLARED BUT NOT MEASURABLE ... Backend change needed" and was right.
+    #:
+    #: `None` now means NOT MEASURED ON THIS PATH. The FinOps surface already guarded on
+    #: `bedrock_total_measured > 0` before quoting the split, which is why nothing visibly
+    #: broke - but a guard in one component is not a contract, and the next consumer would
+    #: have read 0.0 as a measurement.
+    bedrock_total_measured: Optional[float] = Field(
+        None,
+        description=(
+            "All Bedrock spend Cost Explorer returned for the window, tagged or not. "
+            "Compare with total_bedrock: the gap is what cannot be attributed yet. "
+            "NULL means this code path does not measure it - which is NOT zero spend. "
+            "`/agent-costs` populates it; `/agentcore-costs` does not."
+        ),
+    )
+    bedrock_untagged: Optional[float] = Field(
+        None,
+        description=(
+            "The part of bedrock_total_measured carrying no `agent` tag. Equal to the "
+            "whole until an attribution path is wired, because an InvokeModel call is not "
+            "a taggable resource. NULL on any path that does not measure it."
+        ),
+    )
+    #: ══════════════════════════════════════════════════════════════════════════════════
+    #: RESTORED 2026-11-17. I DELETED THESE TWO EARLIER THE SAME DAY, BY ACCIDENT.
+    #: ══════════════════════════════════════════════════════════════════════════════════
+    #:
+    #: Adding `bedrock_total_measured` / `bedrock_untagged` above, I replaced this whole
+    #: field block and my replacement simply omitted `period_start` and `period_end`.
+    #:
+    #: NOTHING CAUGHT IT. The service still passes both as keyword arguments, and pydantic
+    #: v2 IGNORES unknown kwargs by default rather than raising -- so the values were
+    #: accepted and silently dropped, every call, with no error anywhere. The full backend
+    #: suite stayed green at 7271 passed because no test asserted the window.
+    #:
+    #: WHAT IT LOOKED LIKE ON SCREEN: the FinOps "Total Bedrock Spend" card rendered
+    #: `${data.period_start} to ${data.period_end}` through a template literal, which
+    #: STRINGIFIES undefined -- so a real $2,199 figure sat above the literal text
+    #: "undefined to undefined". Found by driving the page, not by any gate.
+    #:
+    #: Declared OPTIONAL rather than required, deliberately: `_fetch_agentcore_costs` has
+    #: an `except` arm that builds this model without a window, and making these mandatory
+    #: would turn a degraded read into a 500. The consumer must handle absence -- which is
+    #: now what the frontend does, instead of interpolating it.
+    period_start: Optional[str] = Field(
+        None, description="ISO date the window starts. None when the read could not report one."
+    )
+    period_end: Optional[str] = Field(
+        None, description="ISO date the window ends. None when the read could not report one."
+    )
+    #: TRUE WHEN THE READS SUCCEEDED, not when rows were produced.
+    #:
+    #: This was `len(by_agent) > 0`, and that conflation produced a FALSE operator-facing
+    #: alarm: the FinOps dashboard summary treats `live=False` here as a failed read and
+    #: rendered "NOT MEASURED: 1 of 7 dashboard reads failed ... nothing was read. Grant
+    #: the named actions, or check the region and credentials." Measured 2026-11-17, BOTH
+    #: underlying calls succeed -- `ce:GetCostAndUsage` returns the figures above and
+    #: `cloudwatch:GetMetricData` returns `StatusCode: Complete` with 0 datapoints. So the
+    #: card told an operator to go fix IAM when IAM was fine, which is this repo's usual
+    #: defect running backwards: a MEASURED ZERO published as an unread.
     live: bool
     source: str
     note: Optional[str] = None
@@ -407,7 +528,24 @@ class AgentForecast(BaseModel):
     agent_name: Optional[str] = None
     historical_invocations: int = Field(0, description="Total invocations in lookback period")
     historical_cost: float = Field(0.0, description="Total cost in lookback period")
-    avg_cost_per_invocation: float = 0.0
+    # Named honestly rather than silently: this is the FLEET blended rate
+    # (total Bedrock spend / total fleet invocations) used as the projection basis, not a
+    # measurement of this agent's own unit cost. It is therefore identical across every
+    # AgentForecast in a response. Same shape as the defect fixed in
+    # AgentCostAttribution.cost_per_invocation; left as a real number here because a
+    # forecast legitimately needs a rate to multiply the invocation trend by, and the
+    # fleet rate is the only one available. NOT because a cost-allocation tag needs
+    # activating - Bedrock spend carries no tags at all, measured - but because
+    # attribution needs APPLICATION inference profiles or LiteLLM key metadata.
+    avg_cost_per_invocation: float = Field(
+        0.0,
+        description=(
+            "Fleet blended Bedrock rate (total spend / total fleet invocations) used as "
+            "the basis for this forecast. NOT this agent's measured unit cost - it is the "
+            "same value for every agent in the response. Do not present it as per-agent "
+            "cost efficiency."
+        ),
+    )
     trend: str = Field("stable", description="growing | declining | stable")
     trend_pct: float = Field(0.0, description="Week-over-week growth rate as percentage")
     forecast: List[AgentForecastPoint] = Field(default_factory=list)
@@ -852,6 +990,307 @@ class CostCategoriesResponse(BaseModel):
 
     categories: List[CostCategory] = Field(default_factory=list)
     total: int = Field(0, description="Total number of cost categories")
+    live: bool
+    source: str
+    note: Optional[str] = None
+
+
+class CostControlPlanResponse(BaseModel):
+    """What a cost-control run would do, or did. DRY RUN unless `dry_run` is False.
+
+    WHY THIS ENDPOINT EXISTS. All 30 `/govern/cost/*` endpoints are GET. The reads are
+    thorough - `budgets` joins actual against limit, `dashboard-summary` counts budgets
+    over 80% and 100% - so the gap was never shallow data, it was that nothing could ACT.
+    Measured on this account: $7,389.70 actual against $6,500 of limits, a live breach that
+    was visible and un-actionable.
+
+    READ `specs[].enforcement` BEFORE DESCRIBING ANY OF THIS AS A CAP. A budget ALERTS; it
+    does not stop spend. The cap is a separate budget ACTION that can attach a deny policy,
+    and this endpoint deliberately does not create one.
+    """
+
+    dry_run: bool = Field(
+        True, description="True when NOTHING was written. The default, matching the other planners."
+    )
+    applied: List[str] = Field(default_factory=list)
+    apply_errors: List[str] = Field(default_factory=list)
+    to_create: List[str] = Field(default_factory=list)
+    existing: List[str] = Field(default_factory=list)
+    skipped: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Controls that could not be planned, each naming what is missing. A budget "
+            "with no configured limit lands here rather than being created at a default - "
+            "there is no sensible default, and notifications at a figure nobody chose are "
+            "notifications nobody trusts."
+        ),
+    )
+    foreign: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Budgets and anomaly monitors already on the account that AVA does NOT own "
+            "(measured here: `Bedrock`, `Demo-Monthly-Cost-Budget`, "
+            "`Default-Services-Monitor`). Reported so a reader sees everything that is "
+            "watching; never updated, never deleted, never offered as orphaned."
+        ),
+    )
+    specs: List[dict] = Field(
+        default_factory=list,
+        description="Each proposed control in full, carrying its own `enforcement` string.",
+    )
+    per_agent_budget_possible: bool = Field(
+        False,
+        description=(
+            "Whether a budget scoped to the `agent` tag could work. False while Bedrock "
+            "spend carries no resource tags: such a budget would match nothing and render "
+            "an unattributable agent as one comfortably under budget."
+        ),
+    )
+    per_agent_budget_reason: str = ""
+    live: bool
+    source: str
+    note: Optional[str] = None
+
+
+# ══════════════════════════════════════════════════════════════════════════════════════
+# CALLER ATTRIBUTION (TIER 3, DERIVED)
+# ══════════════════════════════════════════════════════════════════════════════════════
+#
+# Added 2026-11-17. The response for `GET /govern/cost/attribution`, which answers "which
+# use case spent this money" on an UNMODIFIED estate -- no gateway, no inference-profile
+# routing, no cost-allocation tag. See `core/caller_attribution` for why that matters:
+# every customer starts in exactly that state, and an `InvokeModel` call is not a taggable
+# resource, so no amount of tag activation can reach it.
+
+
+class CallerRuleRow(BaseModel):
+    """One stored caller rule: a regex over the caller identity -> a use case."""
+
+    rule_id: str
+    pattern: str = Field(
+        ..., description="Regex matched against the FULL caller identity, so it can key on "
+                         "the role, the STS session name, or both."
+    )
+    use_case_id: str
+    label: str = ""
+    specificity: int = Field(
+        1, description="Higher wins when two rules match. Equal specificity naming "
+                       "different use cases is a CONFLICT and is refused, not resolved by "
+                       "order. Convention-derived rules sit at 0 so any stored rule beats "
+                       "them."
+    )
+    claims_overhead: bool = Field(
+        False,
+        description=(
+            "This rule may claim an OVERHEAD kind that is normally not claimable "
+            "(eval-job, platform-tooling, service-role). It can never claim a person or an "
+            "unidentified principal -- that is refused regardless of this flag."
+        ),
+    )
+    declared_kind: Optional[str] = Field(
+        None,
+        description=(
+            "This rule DECLARES what a matching caller is, overriding inference. Needed for "
+            "the cases inference cannot reach: an Isengard-style admin session (a person) "
+            "and a hand-rolled IRSA role (a Kubernetes workload) both look like nothing. "
+            "The resulting kind_basis is 'operator-declared', never presented as measured."
+        ),
+    )
+    set_by: str = Field(
+        "", description="Who stored this rule. Never defaulted to a placeholder -- a rule "
+                        "reassigns real money, so an unattributable one is refused at write."
+    )
+
+
+class CallerRulesResponse(BaseModel):
+    """The stored rule set.
+
+    `live` MEANS THE READ SUCCEEDED, never "rows came out". An unprovisioned table is a
+    successful read of an empty rule set (`live: true`, `provisioned: false`); a denied read
+    is `live: false`. Those are different claims and the surface renders them differently —
+    collapsing them would publish "you have no rules" over an estate we failed to read.
+    """
+
+    rules: List[CallerRuleRow] = Field(default_factory=list)
+    provisioned: bool = Field(
+        ..., description="False when the rule table does not exist yet (Terraform has not "
+                         "applied). Not an error: it means no rules can exist."
+    )
+    max_rules: int = Field(
+        ..., description="Write-time cap. Every pattern is evaluated against every caller, "
+                         "so the count multiplies request cost."
+    )
+    live: bool
+    source: str
+    note: Optional[str] = None
+
+
+class CallerRuleWriteResponse(BaseModel):
+    """The outcome of storing or deleting one rule.
+
+    `written` is the ACT, reported separately from `message`. A refusal is a successful
+    request that changed nothing, so the surface must not read a 200 as a write.
+    """
+
+    written: bool
+    rule_id: str
+    message: str
+    live: bool = True
+    source: str = "caller-rule-store"
+
+
+class CallerSpendRow(BaseModel):
+    """One Bedrock caller, its measured usage, and its apportioned cost."""
+
+    identity: str = Field(
+        ...,
+        description=(
+            "The caller, account id stripped. Typically '<role>/<session-name>' -- the "
+            "session name matters because one role commonly serves several workloads."
+        ),
+    )
+    invocations: int = 0
+    tokens_total: int = 0
+    tokens_by_model: Dict[str, int] = Field(default_factory=dict)
+    #: `None` means apportionment did not run for this row. `0.0` means it ran and the
+    #: answer is zero. Collapsing those would publish "this use case is free".
+    cost_usd: Optional[float] = Field(
+        None, description="Apportioned USD. None = not computed; 0.0 = computed as zero."
+    )
+    use_case_id: Optional[str] = Field(
+        None, description="The use case this caller maps to, or null when no rule claims it."
+    )
+    # ── WHAT KIND of principal, and WHAT THAT VERDICT RESTS ON ──
+    # The kind is INFERRED from the identity string; every other figure on this row is
+    # measured. `kind_basis` is what keeps those apart on one row: `arn-structure` means
+    # AWS's ARN grammar says so and a rename cannot change it, `naming-convention` means a
+    # name we or AWS chose says so and a rename breaks it silently, `unclassified` means
+    # nothing said it. An unrecognised principal is `unknown`, never `workload`.
+    principal_kind: str = Field(
+        "unknown",
+        description="human | agent-runtime | eval-job | platform-tooling | workload | "
+                    "service-role | unknown. INFERRED from the identity, not measured.",
+    )
+    kind_basis: str = Field(
+        "unclassified",
+        description="arn-structure (ARN grammar, rename-proof) | naming-convention "
+                    "(a chosen name, breaks on rename) | unclassified (not claimed).",
+    )
+    kind_detail: str = Field("", description="Why this kind was assigned, in one clause.")
+    map_source: str = Field(
+        ...,
+        description=(
+            "Why the use case is or is not set. Closed set from core.caller_attribution: "
+            "rule-matched | no-rule-matched | rule-invalid-use-case | rule-conflict | "
+            "rules-unreadable. The last is UNMEASURED -- unknown, not absent."
+        ),
+    )
+    map_detail: str = ""
+    tier: str = Field(
+        ..., description="exact | metered | derived. This endpoint only ever emits 'derived'."
+    )
+
+
+class CallerAttributionResponse(BaseModel):
+    """Per-caller Bedrock spend, apportioned from measured tokens.
+
+    THE FIELD TO READ FIRST IS `tier`, not the dollars. Every row here is an
+    APPORTIONMENT of a measured Cost Explorer total, not a metered per-caller bill, and
+    `token_basis_note` states the one imprecision that cannot be removed from it.
+
+    THE ACCOUNTING IDENTITY: `apportioned_usd + unapportionable_usd == measured_usd`,
+    published as `reconciles` with a human statement. When it is false the dollars must
+    NOT be presented as attribution -- money went missing between the measurement and the
+    split, which is the defect that once made $27,613.24 render as $0.00.
+    """
+
+    rows: List[CallerSpendRow] = Field(default_factory=list)
+    window_days: int
+    period_start: Optional[str] = None
+    period_end: Optional[str] = None
+
+    #: Cost Explorer's Bedrock total for the window, per model. The apportionment base.
+    measured_usd: float = 0.0
+    apportioned_usd: float = 0.0
+    #: Cost for a model the invocation log never saw, so no caller can be charged for it.
+    #: NAMED rather than dropped -- that omission is this module's original sin.
+    unapportionable_usd: float = 0.0
+    reconciles: bool = False
+    reconcile_statement: str = ""
+
+    #: The attribution census. These partition `rows` and are COUNTED, never ORed.
+    attributed_count: int = 0
+    unmapped_count: int = 0
+    unknown_count: int = Field(
+        0, description="Rows whose mapping could not be read. Unknown, NOT unattributed."
+    )
+
+    #: True when the identity read hit its record ceiling, so counts are a floor.
+    total_is_floor: bool = False
+
+    # ── SPEND BY KIND OF PRINCIPAL ──
+    # An ACCOUNTING IDENTITY over `rows`: every caller lands in exactly one kind, so the
+    # sum over `by_kind` equals the sum over `rows`. A rollup that can disagree with the
+    # rows it summarises is how one screen ends up showing two different totals.
+    #
+    # Why this is the PRIMARY breakdown rather than the use-case one: measured 2026-11-18,
+    # 97.3% of this account's Bedrock spend came from a human IAM user, AVA's own eval
+    # tooling, and the Bedrock console -- none of which a business use case should claim.
+    # Each row carries `claimable` saying whether a use-case rule may claim that kind.
+    by_kind: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Apportioned spend grouped by principal kind, heaviest first. Each row "
+                    "carries label, claimable, why, callers, invocations, tokens, cost_usd "
+                    "and basis_mix (how many of its members were classified structurally "
+                    "vs by naming convention).",
+    )
+
+    # ── KUBERNETES SPEND BY NAMESPACE + SERVICE ACCOUNT ──
+    # A SUB-ROLLUP of the `kubernetes` row above, not a peer of it: the sum over this list
+    # equals that one row's cost_usd, so it does not double-count against `by_kind`.
+    #
+    # Namespace + service account is the key because that is the unit a platform team owns.
+    # Pod is deliberately not, because pod names churn on every deploy.
+    #
+    # EXPECT A LARGE "(namespace undetermined)" LINE, and do not read it as a bug. Of the
+    # three ways a pod reaches Bedrock only a SHORT eksctl IRSA role carries a recoverable
+    # namespace: EKS Pod Identity sessions carry none, and CloudFormation truncates it out
+    # of long role names. Measured against a real EKS cluster 2026-11-23, Pod Identity also
+    # TRUNCATES the cluster and pod names to 10 characters, so even the cluster cannot be
+    # named from the identity -- `ava-attr-validate` arrived as `ava-attr-v`. Rows that
+    # cannot be keyed are charged to that named bucket rather than dropped or folded into a
+    # neighbouring namespace, which would inflate someone else's bill.
+    #
+    # `cost_usd` on a row is NULL, not 0.0, until its members have been apportioned: a
+    # workload nobody has costed and one that cost nothing are different facts.
+    kubernetes_by_workload: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Kubernetes/EKS spend grouped by namespace and service account, "
+                    "heaviest first. A sub-rollup of the `kubernetes` row in by_kind. Each "
+                    "row carries workload, cluster, namespace, service_account, determined, "
+                    "callers, invocations, tokens, cost_usd, basis_mix and a note saying why "
+                    "a row could not be keyed. Empty when no Kubernetes caller was seen.",
+    )
+
+    # ── REGION COVERAGE, published because a single-region read once reported 97% of this
+    # account's spend as unattributable. `regions_with_spend` comes from Cost Explorer
+    # (GroupBy REGION, measured, not parsed from the `USW2-` usage-type prefix);
+    # `regions_read` are the ones whose invocation log answered. The difference is a NAMED
+    # coverage bound, not a failed read -- a partial answer must be able to say which part.
+    regions_with_spend: List[str] = Field(
+        default_factory=list, description="Regions Cost Explorer reports Bedrock spend in."
+    )
+    regions_read: List[str] = Field(
+        default_factory=list, description="Regions whose Bedrock invocation log answered."
+    )
+    regions_unread: List[str] = Field(
+        default_factory=list,
+        description="Regions with spend whose invocation log could NOT be read. Their "
+                    "spend is unattributable and this is why.",
+    )
+
+    token_basis_note: str = ""
+    tier: str = "derived"
     live: bool
     source: str
     note: Optional[str] = None

@@ -27,6 +27,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from core.security_utils import mask_account_id
 from core.ttl_cache import get_or_load
+from core import aws_clients
 from models.govern_sagemaker import (
     ClarifyJob,
     ClarifyJobsResponse,
@@ -67,7 +68,30 @@ _MONITOR_TTL = 180      # 3 min - drift results refresh when a new analyzer run 
 _MONITOR_BASELINE_PREFIX = "ava-govern-seed/baseline-results/"
 _MONITOR_RESULTS_PREFIX = "ava-govern-seed/monitor-results/"
 _MONITOR_JOB_NAME = "ava-govern-monitor-run-1"
+_MONITOR_BASELINE_JOB_NAME = "ava-govern-monitor-baseline-1"
 _MONITOR_ENDPOINT = "ava-govern-fraud-endpoint"
+
+# ── THE CAVEAT THAT SEPARATES "SAGEMAKER COMPUTED THIS" FROM "THIS IS ABOUT PRODUCTION"
+# Carried on every live Model Monitor response, for the same reason and over the SAME
+# features as `govern_model_attribution_service.DATASET_CAVEAT`.
+#
+# The arithmetic here is genuinely SageMaker's: two processing jobs
+# (`ava-govern-monitor-baseline-1`, `ava-govern-monitor-run-1`) ran to Completed and wrote
+# real `statistics.json` / `constraints.json` / `constraint_violations.json`. The
+# `extra_column_check` violation is a real schema-drift detection.
+#
+# The DATASET is not. Read out of `baseline-results/statistics.json` on 2026-11-16:
+# f1 mean 24.5 over range 0-49, f2 14.5 over 0-29, f3 9.5 over 0-19 -- each exactly the
+# mean of a plain integer sequence, over 300 records with 0 missing. Rendering
+# `f1 mean 24.5` under a bare Live badge would be TECHNICALLY TRUE and substantively
+# misleading, which is the failure this constant exists to prevent.
+DATASET_CAVEAT = (
+    "SageMaker really computed these statistics -- two processing jobs ran to Completed "
+    "and wrote this output -- but the dataset is SYNTHETIC. The features (f1-f4) are "
+    "seeded integer sequences, not production features, so f1's mean of 24.5 is the "
+    "midpoint of a generated 0-49 range. The computation is real and verifiable; it is "
+    "NOT evidence about a production model."
+)
 
 
 def _iso(ts) -> Optional[str]:
@@ -105,17 +129,17 @@ class GovernSageMakerService:
 
     def _sm_client(self):
         if self._sagemaker is None:
-            self._sagemaker = boto3.client("sagemaker", region_name=self.region)
+            self._sagemaker = aws_clients.client("sagemaker", self.region)
         return self._sagemaker
 
     def _s3_client(self):
         if self._s3 is None:
-            self._s3 = boto3.client("s3", region_name=self.region)
+            self._s3 = aws_clients.client("s3", self.region)
         return self._s3
 
     def _sts_client(self):
         if self._sts is None:
-            self._sts = boto3.client("sts", region_name=self.region)
+            self._sts = aws_clients.client("sts", self.region)
         return self._sts
 
     # -------------------------------------------------------------------------
@@ -623,55 +647,152 @@ class GovernSageMakerService:
         )
         return _with_cache_note(result, cached_at)
 
-    def _get_json_object(self, s3, bucket: str, key: str) -> Optional[dict]:
-        """Read + parse one JSON S3 object, or None if absent/unreadable.
+    def _get_json_object(self, s3, bucket: str, key: str) -> tuple[Optional[dict], Optional[str]]:
+        """Read + parse one JSON S3 object AND its write time, or (None, None).
 
         Guarded so a missing monitor output (404 before the run lands) or a
         permission gap on a single key never sinks the whole drift response.
+
+        ── WHY THE TIMESTAMP, ADDED 2026-11-17 ─────────────────────────────────────────
+        This returned only the parsed dict and threw `LastModified` away, so the ARTIFACTS
+        had no age anywhere on the wire. The only time this response published was
+        `last_run`, the analyzer job's `ProcessingEndTime` -- and those are different
+        facts. A job can re-run and re-read a baseline written months earlier; the job's
+        end time then looks like the age of evidence that is far older.
+
+        Measured on this account 2026-11-17: `last_run` is 2026-09-01, i.e. 76 days old,
+        and a consumer had no way to tell whether the feature means it renders were
+        computed then or long before.
+
+        `get_object` ALREADY RETURNS `LastModified` in the same response, so this costs
+        **no extra AWS call** -- the information was being discarded, not missing. That is
+        why this is a two-line change rather than a `head_object` per key.
         """
         try:
-            body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+            resp = s3.get_object(Bucket=bucket, Key=key)
+            body = resp["Body"].read()
             doc = json.loads(body)
-            return doc if isinstance(doc, dict) else None
+            if not isinstance(doc, dict):
+                return None, None
+            return doc, _iso(resp.get("LastModified"))
         except (ClientError, BotoCoreError, KeyError, ValueError, TypeError) as e:
             logger.info("Model Monitor object s3://<bucket>/%s not readable: %s", key, e)
-            return None
+            return None, None
 
     @staticmethod
-    def _feature_means(doc: Optional[dict]) -> dict[str, float]:
-        """Map feature name -> numerical_statistics.mean from a statistics.json doc."""
-        means: dict[str, float] = {}
+    def _num(v) -> Optional[float]:
+        """Coerce a statistics.json numeric, rejecting bool (which is an int in Python)."""
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+        return None
+
+    @classmethod
+    def _feature_profiles(cls, doc: Optional[dict]) -> dict[str, dict]:
+        """Map feature name -> its full numerical_statistics profile.
+
+        Widened from `_feature_means`, which returned the mean alone. The baseline's
+        std_dev / min / max are in the same object and are what make a baseline-only row
+        readable: `f1 mean 24.5` says little, `mean 24.5, sd 14.43, range 0-49 over 300
+        records` is a profile a reader can judge (and, here, immediately recognise as a
+        synthetic sequence).
+        """
+        out: dict[str, dict] = {}
         if not doc:
-            return means
+            return out
         for feat in doc.get("features", []) or []:
             name = feat.get("name")
+            if name is None:
+                continue
             num = feat.get("numerical_statistics") or {}
-            mean = num.get("mean")
-            if name is not None and isinstance(mean, (int, float)) and not isinstance(mean, bool):
-                means[name] = float(mean)
-        return means
+            mean = cls._num(num.get("mean"))
+            if mean is None:
+                continue
+            out[name] = {
+                "mean": mean,
+                "std_dev": cls._num(num.get("std_dev")),
+                "min": cls._num(num.get("min")),
+                "max": cls._num(num.get("max")),
+                "inferred_type": feat.get("inferred_type"),
+            }
+        return out
 
     def _compute_feature_stats(
         self, baseline_doc: Optional[dict], current_doc: Optional[dict]
     ) -> list[SmDriftFeatureStat]:
-        """Per-feature baseline vs current mean + drift_pct, for features in BOTH."""
-        base = self._feature_means(baseline_doc)
-        cur = self._feature_means(current_doc)
+        """One row per BASELINE feature; drift filled in only where a current mean exists.
+
+        The old version iterated the baseline and `continue`d past any feature missing
+        from the current run, so with no `monitor-results/statistics.json` at all it
+        returned an empty list and the real baseline was thrown away. See the
+        `SmDriftFeatureStat` docstring.
+
+        A feature present in the CURRENT run but not the baseline is still skipped, and
+        deliberately: there is no baseline to diff it against, and the fact that the
+        current dataset has columns the baseline does not is already reported -- it is
+        the `extra_column_check` violation, which is the real finding here.
+        """
+        base = self._feature_profiles(baseline_doc)
+        cur = self._feature_profiles(current_doc)
         stats: list[SmDriftFeatureStat] = []
-        for name, b in base.items():
-            if name not in cur:
-                continue
-            c = cur[name]
-            drift = ((c - b) / b * 100.0) if b != 0 else None
+        for name, prof in base.items():
+            b = prof["mean"]
+            c = cur.get(name, {}).get("mean")
+            # `b != 0` guards the division. `c is None` is the no-current-run case, and
+            # it must stay None rather than becoming 0.0 -- see the model docstring.
+            drift = ((c - b) / b * 100.0) if (c is not None and b != 0) else None
             stats.append(SmDriftFeatureStat(
                 feature=name,
                 baseline=round(b, 4),
-                current=round(c, 4),
+                current=round(c, 4) if c is not None else None,
                 drift_pct=round(drift, 2) if drift is not None else None,
+                baseline_std_dev=round(prof["std_dev"], 4) if prof["std_dev"] is not None else None,
+                baseline_min=prof["min"],
+                baseline_max=prof["max"],
+                inferred_type=prof["inferred_type"],
             ))
-        # Biggest movers first; features with no computable drift sink to the end.
+        # Biggest movers first; features with no computable drift sink to the end. With
+        # no current run every drift is None, so this degrades to the baseline's own
+        # order rather than to a misleading ranking.
         stats.sort(key=lambda s: abs(s.drift_pct) if s.drift_pct is not None else -1.0, reverse=True)
         return stats
+
+    @staticmethod
+    def _monitor_note(
+        violations: list,
+        feature_stats: list,
+        current_present: bool,
+        record_count: Optional[int],
+    ) -> Optional[str]:
+        """State WHAT was compared, so a null drift column is not read as 'no drift'.
+
+        The old note was `None if violations else "No data-quality drift violations
+        detected against the baseline."`, and that sentence was reachable in a state it
+        was wrong for: with no `monitor-results/statistics.json`, no distribution
+        comparison ran at all, so "no violations detected" credited the model with
+        passing a check that was never performed. `constraints.json` has
+        `distribution_constraints.perform_comparison: Enabled`, which makes the omission
+        easy to miss -- the config says comparison is on, and only the absent output
+        says it did not happen.
+        """
+        parts: list[str] = []
+        if feature_stats:
+            scope = f"{len(feature_stats)} baseline feature profile(s)"
+            if record_count:
+                scope += f" over {record_count} records"
+            parts.append(scope + " read from the baseline statistics.")
+        if not current_present:
+            parts.append(
+                "NO monitor-run statistics.json exists, so no distribution comparison "
+                "was performed and per-feature drift is NOT COMPUTED rather than zero. "
+                "Only the schema checks below actually ran."
+            )
+        if violations:
+            parts.append(f"{len(violations)} constraint violation(s) reported by the analyzer run.")
+        elif current_present:
+            parts.append("No data-quality drift violations detected against the baseline.")
+        else:
+            parts.append("The analyzer run reported no constraint violations.")
+        return " ".join(parts) if parts else None
 
     def _fetch_model_monitor(self) -> ModelMonitorResponse:
         """Real Model Monitor data-quality drift from the seeded analyzer run.
@@ -707,13 +828,14 @@ class GovernSageMakerService:
 
             # --- Baseline constraints.json -> feature count ---
             baseline_features = 0
-            constraints_doc = self._get_json_object(s3, bucket, f"{_MONITOR_BASELINE_PREFIX}constraints.json")
+            constraints_doc, _ = self._get_json_object(s3, bucket, f"{_MONITOR_BASELINE_PREFIX}constraints.json")
             if constraints_doc:
                 baseline_features = len(constraints_doc.get("features", []) or [])
 
             # --- Monitor-run constraint_violations.json -> violations ---
             violations: list[SmDriftViolation] = []
-            violations_doc = self._get_json_object(s3, bucket, f"{_MONITOR_RESULTS_PREFIX}constraint_violations.json")
+            violations_doc, violations_written_at = self._get_json_object(
+                s3, bucket, f"{_MONITOR_RESULTS_PREFIX}constraint_violations.json")
             if violations_doc:
                 for v in violations_doc.get("violations", []) or []:
                     violations.append(SmDriftViolation(
@@ -722,16 +844,36 @@ class GovernSageMakerService:
                         description=mask_account_id(v.get("description", "") or "") or "",
                     ))
 
-            # --- Baseline vs monitor-run statistics.json -> per-feature drift ---
-            baseline_stats_doc = self._get_json_object(s3, bucket, f"{_MONITOR_BASELINE_PREFIX}statistics.json")
-            current_stats_doc = self._get_json_object(s3, bucket, f"{_MONITOR_RESULTS_PREFIX}statistics.json")
+            # --- Baseline vs monitor-run statistics.json -> per-feature profile + drift ---
+            # TWO ARTIFACTS, TWO AGES, kept apart on purpose. The baseline statistics are
+            # where every feature MEAN comes from; the constraint violations are where the
+            # rose violation COUNT comes from. They are written by different runs and can
+            # differ by months, so collapsing them into one "age" would publish one
+            # artifact's vintage as the other's -- the substitution this module keeps
+            # having to refuse.
+            baseline_stats_doc, baseline_written_at = self._get_json_object(
+                s3, bucket, f"{_MONITOR_BASELINE_PREFIX}statistics.json")
+            current_stats_doc, _ = self._get_json_object(s3, bucket, f"{_MONITOR_RESULTS_PREFIX}statistics.json")
             feature_stats = self._compute_feature_stats(baseline_stats_doc, current_stats_doc)
+            baseline_record_count = None
+            if baseline_stats_doc:
+                baseline_record_count = self._num(
+                    (baseline_stats_doc.get("dataset") or {}).get("item_count")
+                )
+                baseline_record_count = int(baseline_record_count) if baseline_record_count is not None else None
 
-            data_present = (violations_doc is not None) or (current_stats_doc is not None)
+            # The BASELINE being readable is itself live data. This used to require the
+            # violations file or a CURRENT statistics file, so an account with a real
+            # baseline and no analyzer output yet reported live=False while holding
+            # 13,568 bytes of genuine SageMaker statistics.
+            data_present = (
+                (violations_doc is not None)
+                or (current_stats_doc is not None)
+                or bool(feature_stats)
+            )
 
             if data_present:
                 # Real drift data landed — this is the honest live outcome.
-                note = None if violations else "No data-quality drift violations detected against the baseline."
                 return ModelMonitorResponse(
                     monitor_configured=monitor_configured,
                     monitored_endpoint=endpoint,
@@ -741,9 +883,21 @@ class GovernSageMakerService:
                     feature_stats=feature_stats,
                     last_run_status=last_run_status,
                     last_run=last_run,
+                    baseline_record_count=baseline_record_count,
+                    current_statistics_present=current_stats_doc is not None,
+                    # The two artifact write times. See the model's fields for why they are
+                    # separate and why `last_run` is not a substitute for either.
+                    baseline_written_at=baseline_written_at,
+                    violations_written_at=violations_written_at,
+                    dataset_caveat=DATASET_CAVEAT,
                     live=True,
                     source="sagemaker-model-monitor-s3",
-                    note=note,
+                    note=self._monitor_note(
+                        violations=violations,
+                        feature_stats=feature_stats,
+                        current_present=current_stats_doc is not None,
+                        record_count=baseline_record_count,
+                    ),
                 )
 
             if monitor_configured:

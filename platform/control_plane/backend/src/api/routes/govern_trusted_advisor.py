@@ -40,8 +40,12 @@ def _svc() -> GovernTrustedAdvisorService:
     return _svc_singleton
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/summary", response_model=TrustedAdvisorSummaryResponse)
-async def get_summary(_=Depends(require_role(Role.VIEWER))):
+def get_summary(_=Depends(require_role(Role.VIEWER))):
     """Live AWS Trusted Advisor summary: check counts rolled up by category and by
     status, total flagged resources, cost-optimization savings estimate, and the
     top flagged checks (names only). Honest-degrades when the account lacks a

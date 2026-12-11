@@ -96,9 +96,16 @@ json.dump(outputs, open('/tmp/outputs.json', 'w'))
 # Write outputs to the control plane DynamoDB using AWS_DEFAULT_REGION
 # (the CodeBuild execution region, where the control plane table lives),
 # NOT AWS_TARGET_REGION (the deployment region, where the app was deployed).
+#
+# Corrected 2026-12-08: this fallback said us-east-2. The deployed control plane reads
+# us-east-1 - measured 2026-12-07 from task definition ava-cp-dev-110193-task:28 (all 4
+# running tasks on that revision set AWS_REGION=us-east-1 and AWS_DEFAULT_REGION=us-east-1);
+# that measurement is second-hand and was NOT independently re-verified here. us-east-2 is
+# the local-compose region only, so it was never a correct fallback for the control plane's
+# own table. This fallback only applies when AWS_DEFAULT_REGION is unset; CodeBuild sets it.
 table_name = os.environ.get('DEPLOYMENTS_TABLE', '')
 deployment_id = os.environ.get('DEPLOYMENT_ID', '')
-cp_region = os.environ.get('AWS_DEFAULT_REGION', 'us-east-2')
+cp_region = os.environ.get('AWS_DEFAULT_REGION', 'us-east-1')
 if table_name and deployment_id:
     try:
         import boto3

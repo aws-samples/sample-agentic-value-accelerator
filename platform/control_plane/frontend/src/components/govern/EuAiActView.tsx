@@ -8,7 +8,7 @@
  * - Conformity Assessment tracker (Art. 43) with timeline
  * - Article-by-article control status (Art. 9-15 High-Risk requirements)
  * - GPAI obligations section
- * - Effective dates timeline (2024-2027 rollout)
+ * - Application timeline (Art. 113 rollout, 2024-2028), derived from ./euAiActProvenance
  *
  * Backend-first design; falls back to mock data when offline.
  */
@@ -19,19 +19,21 @@ import { MockDataBadge, LiveDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 import { Icon } from './icons';
 import { COMPLIANCE_CENTER_FRAMEWORKS, MODEL_DETAILS } from './mockData';
-import { useControlEvaluation } from './useControlEvaluation';
-import type { ControlEvaluation } from '../../api/client';
+import {
+  EU_AI_ACT_AMENDMENT,
+  EU_AI_ACT_APPLICATION_SCHEME,
+  EU_AI_ACT_GENERAL_APPLICATION,
+  EU_AI_ACT_HIGH_RISK_APPLICATION,
+} from './euAiActProvenance';
+import { checklistCompletenessPct } from './controlBasis';
+import { useControlEvaluation, resolveVerdict } from './useControlEvaluation';
 import GpaiModelCard from './compliance/GpaiModelCard';
 import { ComplianceGapGuidanceCompact } from './compliance/ComplianceGapGuidance';
 
-// Maps a live control-evaluation status onto the framework's ControlStatus union.
-// 'not-evaluated' surfaces as 'not-started' so it flows through the existing
-// applicable = total - notStarted denominator convention.
-function liveControlStatus(
-  status: ControlEvaluation['status'],
-): 'pass' | 'fail' | 'in-progress' | 'not-started' {
-  return status === 'not-evaluated' ? 'not-started' : status;
-}
+// The local `liveControlStatus` mapper this file used to carry is gone; see `resolveVerdict`
+// in ./useControlEvaluation. It was typed against a `ControlEvaluation['status']` union that
+// did not match the wire, so it type-checked while returning the raw strings 'partial',
+// 'unknown' and 'error' into a four-member ControlStatus field.
 
 // ───────────────────────────────────── Types ─────────────────────────────────────
 
@@ -137,16 +139,70 @@ const OBLIGATIONS_MATRIX: ObligationItem[] = [
   { id: 'ob-14', obligation: 'Serious incident reporting (Art. 73)', article: 'Art. 73', provider: true, deployer: true, status: 'in-progress' },
 ];
 
-// EU AI Act effective dates timeline
-const TIMELINE_EVENTS: TimelineEvent[] = [
-  { date: '2024-08-01', label: 'Entry into Force', description: 'Regulation 2024/1689 entered into force', status: 'complete' },
-  { date: '2025-02-02', label: 'Prohibited Practices (Art. 5)', description: 'Prohibitions on unacceptable-risk AI practices apply', status: 'complete' },
-  { date: '2025-08-02', label: 'GPAI & Governance', description: 'GPAI model obligations (Art. 51-55); governance structures; penalties', status: 'complete' },
-  { date: '2026-08-02', label: 'High-Risk AI Systems', description: 'All Annex III high-risk AI system requirements apply', status: 'current' },
-  { date: '2027-08-02', label: 'Annex I Systems', description: 'High-risk AI systems under Annex I product safety legislation', status: 'upcoming' },
-];
+// EU AI Act APPLICATION timeline — Article 113, AS AMENDED by Reg. (EU) 2026/1744.
+//
+// DERIVED from ./euAiActProvenance.ts, not restated here. This file used to carry its own
+// five-row copy of the scheme, and the copy is exactly what went wrong: it was correct when
+// written and went stale on 2026-07-27, after which it still rendered a single 2027-08-02
+// "Annex I Systems" row (the amendment replaced that with TWO dates keyed on Annex, and
+// moved Annex I to 2028-08-02) and still described 2026-08-02 as "All Annex III high-risk AI
+// system requirements apply" (the amendment deferred that whole obligation set to
+// 2027-12-02). Deriving means the next amendment to the scheme reaches this view by editing
+// one module, and a new tranche cannot be silently missing from the timeline.
+//
+// `status` is COMPUTED against the clock rather than hardcoded. The old array pinned
+// `status: 'current'` on 2026-08-02, so the amber "you are here" marker would have stayed on
+// that row for ever — including after 2027-12-02, when it would have been actively
+// misleading about whether the high-risk regime had started.
+const TODAY_ISO = new Date().toISOString().slice(0, 10);
 
-// Conformity assessment milestones
+/** Tranches already in application, chronologically. ISO dates compare lexicographically. */
+const APPLIED_STAGES = EU_AI_ACT_APPLICATION_SCHEME.filter(d => d.date <= TODAY_ISO);
+
+/** The most recent tranche to have taken effect, or null before the first one. */
+const CURRENT_STAGE = APPLIED_STAGES.length > 0
+  ? APPLIED_STAGES[APPLIED_STAGES.length - 1]
+  : null;
+
+/** The next tranche, or null once the scheme is fully in application. */
+const NEXT_STAGE = EU_AI_ACT_APPLICATION_SCHEME.find(d => d.date > TODAY_ISO) ?? null;
+
+const TIMELINE_EVENTS: TimelineEvent[] = EU_AI_ACT_APPLICATION_SCHEME.map(d => ({
+  date: d.date,
+  label: d.label,
+  description: d.brief,
+  status: d.date > TODAY_ISO
+    ? 'upcoming'
+    : d.date === CURRENT_STAGE?.date ? 'current' : 'complete',
+}));
+
+/** "2024-2028" — read off the scheme so it cannot say 2027 after a tranche moves to 2028. */
+const TIMELINE_SPAN = TIMELINE_EVENTS.length > 0
+  ? `${TIMELINE_EVENTS[0].date.slice(0, 4)}-${TIMELINE_EVENTS[TIMELINE_EVENTS.length - 1].date.slice(0, 4)}`
+  : '';
+
+// Conformity assessment milestones — AVA'S OWN INTERNAL PROGRAMME TARGETS, NOT STATUTORY
+// DATES. Nothing in Article 113 or Article 43 sets any of the dates below.
+//
+// WHY THEY ARE LEFT EXACTLY AS THEY ARE. They appear to have been calendared against the
+// assumption that the Annex III high-risk obligations went live on 2026-08-02. THAT IS AN
+// INFERENCE FROM THE CLUSTERING, not a documented fact: the two completed steps fall in
+// the five months before that date (2026-03-15, 2026-04-01) and all four open ones in the
+// four months after it (2026-09-01, 2026-10-01, 2026-11-01, 2026-12-01), with none more
+// than four months away from it in either direction. Reg. (EU) 2026/1744 replaced
+// Art. 113's point (c) and moved that obligation set to 2027-12-02 — SIXTEEN MONTHS LATER
+// — so whatever they were keyed to, the statutory date nearest them has moved.
+//
+// Re-dating them would be INVENTING A SCHEDULE. There is no measured source for when a
+// customer's compliance team intends to finish a quality management system, and picking
+// 2027-dated equivalents would manufacture a plan nobody agreed to and render it as fact.
+// So the dates stand, and the SURFACE states what they are and what moved underneath them
+// (see the note rendered in the Conformity Assessment card). The statutory anchor in that
+// note is imported from ./euAiActProvenance, so it tracks the next amendment instead of
+// becoming a third stale copy.
+//
+// If real programme dates are ever supplied, they belong in the backend operations store
+// with an owner and a revision, not in a literal here.
 const CONFORMITY_MILESTONES = [
   { step: 'Risk Classification', status: 'complete' as const, date: '2026-03-15', owner: 'RAI Council' },
   { step: 'Technical Documentation (Annex IV)', status: 'complete' as const, date: '2026-04-01', owner: 'ML Platform' },
@@ -196,22 +252,35 @@ export default function EuAiActView({ embedded = false, onNavigateToProgram }: E
       controls: cat.controls.map(c => {
         const ev = liveEvaluations.get(c.id);
         if (!ev) return c;
-        return { ...c, status: liveControlStatus(ev.status), evidence: ev.evidence || c.evidence };
+        const verdict = resolveVerdict(ev.status);
+        // No verdict ('unknown' / 'error') leaves the control alone. It is neither a pass
+        // nor a fail, and the previous mapper wrote those raw strings straight into
+        // `status`, so the row rendered with no status config at all.
+        if (verdict.kind !== 'verdict') return c;
+        return { ...c, status: verdict.status, evidence: ev.evidence || c.evidence };
       }),
     }));
   }, [euAiActFramework, controlsLive, liveEvaluations]);
 
   // Compute stats from the (live-overlaid) framework controls
   const stats = useMemo(() => {
-    if (!euAiActFramework) return { total: 0, passed: 0, inProgress: 0, failed: 0, conformancePct: 0 };
+    // `conformancePct: null`, not 0, on the no-framework path too. A framework this view
+    // cannot find is an unanswered question, not an estate that scored zero — and the two
+    // render identically if both are spelled `0`.
+    if (!euAiActFramework) return { total: 0, passed: 0, inProgress: 0, failed: 0, conformancePct: null };
     const allControls = liveCategories.flatMap(c => c.controls);
     const total = allControls.length;
     const passed = allControls.filter(c => c.status === 'pass').length;
     const inProgress = allControls.filter(c => c.status === 'in-progress').length;
     const failed = allControls.filter(c => c.status === 'fail').length;
     const notStarted = allControls.filter(c => c.status === 'not-started').length;
-    const applicable = total - notStarted;
-    const conformancePct = applicable > 0 ? Math.round((passed / applicable) * 100) : 0;
+    // NULLABLE via the shared helper, which returns null when nothing was assessed. The
+    // inline `applicable > 0 ? ... : 0` this replaced put a confident 0% on the tile for a
+    // catalog nobody had looked at — indistinguishable from "every assessed control
+    // failed", the strongest failure claim available. Since the seeded statuses all became
+    // `'not-started'` the null arm is the COMMON case: a verdict reaches these controls
+    // only from a live AWS evaluator above.
+    const conformancePct = checklistCompletenessPct(passed, total, notStarted);
     return { total, passed, inProgress, failed, conformancePct };
   }, [euAiActFramework, liveCategories]);
 
@@ -260,7 +329,29 @@ export default function EuAiActView({ embedded = false, onNavigateToProgram }: E
         <StatCard label="Conformant" value={stats.passed} variant="success" />
         <StatCard label="In Progress" value={stats.inProgress} variant="warning" />
         <StatCard label="Gaps" value={stats.failed} variant={stats.failed > 0 ? 'danger' : 'muted'} />
-        <StatCard label="Conformance" value={`${stats.conformancePct}%`} variant="info" sub="excl. not started" />
+        {/* `=== null` FIRST, before any numeric branch. `null` is not a small number here:
+            `${null}%` prints the literal "null%", and the `: 0` fallback this replaced
+            printed a confident blue 0%. A measured 0 still prints `0%` in the info variant
+            — only the unmeasured case becomes a dash, and the `sub` swaps with it so the
+            disclosure matches whichever arm rendered ("excl. not started" is meaningless
+            when the exclusion consumed the whole denominator). */}
+        <StatCard
+          label="Conformance"
+          value={
+            stats.conformancePct === null
+              ? (
+                <span
+                  className="text-slate-400"
+                  title={`0 of ${stats.total} controls assessed — nothing to score. Not assessed is not the same as failing.`}
+                >
+                  —
+                </span>
+              )
+              : `${stats.conformancePct}%`
+          }
+          variant={stats.conformancePct === null ? 'muted' : 'info'}
+          sub={stats.conformancePct === null ? `0 of ${stats.total} assessed` : 'excl. not started'}
+        />
       </div>
 
       {/* Risk Classification Pyramid — Hero Visual */}
@@ -444,8 +535,30 @@ export default function EuAiActView({ embedded = false, onNavigateToProgram }: E
       {/* Conformity Assessment Tracker (Art. 43) */}
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
         <div className="px-5 py-2.5 border-b border-slate-100">
-          <div className="text-sm font-semibold text-slate-900">Conformity Assessment (Art. 43)</div>
+          <div className="flex items-center justify-between gap-3">
+            <div className="text-sm font-semibold text-slate-900">Conformity Assessment (Art. 43)</div>
+            <MockDataBadge integration="Internal programme plan — not sourced from a system of record" />
+          </div>
           <div className="text-[10px] text-slate-500 mt-0.5">Internal conformity assessment for Annex III high-risk systems (self-certification per Art. 43(2))</div>
+          {/*
+            The milestones below are INTERNAL TARGETS, and the statutory date they were
+            planned against has moved. Saying so is the whole point: a viewer who reads
+            "Due: 2026-12-01" next to an EU AI Act heading will read it as a regulatory
+            deadline. The statutory date is imported, never typed, so this note cannot
+            drift from EU_AI_ACT_HIGH_RISK_APPLICATION.
+          */}
+          <div className="mt-2 flex items-start gap-1.5 rounded-lg bg-amber-50 border border-amber-200/70 px-2.5 py-1.5">
+            <Icon name="exclamation-triangle" className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-px" />
+            <div className="text-[10px] text-amber-800 leading-snug">
+              <span className="font-semibold">Internal programme targets, not statutory deadlines.</span>{' '}
+              Article 43 sets no dates. These were calendared against an assumed
+              Annex III high-risk go-live of {EU_AI_ACT_GENERAL_APPLICATION}; Regulation (EU) 2026/1744
+              replaced Article 113(3), point (c), and moved those obligations to{' '}
+              <span className="font-semibold">{EU_AI_ACT_HIGH_RISK_APPLICATION.annexIII}</span>{' '}
+              for Annex III systems (and {EU_AI_ACT_HIGH_RISK_APPLICATION.annexI} for Annex I).
+              The target dates below have not been re-planned against the new date.
+            </div>
+          </div>
         </div>
         <div className="p-5">
           <div className="relative">
@@ -562,11 +675,20 @@ export default function EuAiActView({ embedded = false, onNavigateToProgram }: E
                 <Icon name="document-text" className="w-4 h-4 text-amber-600" />
                 <span className="text-xs font-semibold text-amber-800">GPAI Model Transparency Cards (Art. 53)</span>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-medium">3 Complete</span>
-                <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-medium">2 Partial</span>
-                <span className="text-[9px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-medium">1 Systemic Risk</span>
-              </div>
+              {/* These pills used to read "3 Complete / 2 Partial / 1 Systemic Risk",
+                  hardcoded from a GPAI_MODELS_REGISTRY fixture that has since been
+                  DELETED - its "1 Systemic Risk" asserted an Article 51 determination
+                  about a named vendor model that nobody had made. The modal this button
+                  opens now reads SageMaker model-cards live and reports 0 cards against
+                  123 models in scope, so leaving these would have put a confident
+                  3/2/1 on the button and a measured 0% behind it.
+
+                  Deliberately NOT replaced with a live count here: that would duplicate
+                  the modal's own read on a button label, and this view does not fetch it.
+                  The modal is where the measurement belongs. */}
+              <span className="text-[9px] text-slate-500">
+                card inventory read live inside
+              </span>
             </div>
             <p className="text-[10px] text-amber-700 mb-3">
               Article 53 requires GPAI model providers to maintain transparency documentation including training data summaries,
@@ -610,7 +732,9 @@ export default function EuAiActView({ embedded = false, onNavigateToProgram }: E
       <div className="bg-white/80 backdrop-blur-sm rounded-xl border border-slate-200/60 shadow-sm overflow-hidden">
         <div className="px-5 py-2.5 border-b border-slate-100">
           <div className="text-sm font-semibold text-slate-900">EU AI Act Rollout Timeline</div>
-          <div className="text-[10px] text-slate-500 mt-0.5">Phased implementation 2024-2027</div>
+          <div className="text-[10px] text-slate-500 mt-0.5">
+            Phased implementation {TIMELINE_SPAN} — Art. 113 as amended by Reg. (EU) 2026/1744
+          </div>
         </div>
         <div className="p-5">
           <div className="flex items-center overflow-x-auto pb-2">
@@ -645,14 +769,40 @@ export default function EuAiActView({ embedded = false, onNavigateToProgram }: E
             })}
           </div>
 
-          {/* Current Status Callout */}
+          {/* Current Status Callout — derived from the scheme, never asserted.
+              This block previously read "Current Phase: High-Risk AI Systems / As of
+              August 2, 2026, all Annex III high-risk AI system requirements apply." Both
+              sentences were superseded on 2026-07-27: Reg. (EU) 2026/1744 replaced Art.
+              113's point (c) and deferred Chapter III Sections 1-3 to 2027-12-02 (Annex
+              III) and 2028-08-02 (Annex I). Telling a customer their high-risk conformity
+              assessment was already due would be the most costly single claim on this
+              page, so the phase and the next deadline are now read off the scheme. */}
           <div className="mt-4 p-3 rounded-lg bg-amber-50 border border-amber-200">
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
-              <span className="text-[11px] font-semibold text-amber-800">Current Phase: High-Risk AI Systems</span>
+              <span className="text-[11px] font-semibold text-amber-800">
+                {CURRENT_STAGE
+                  ? `Current Phase: ${CURRENT_STAGE.label}`
+                  : 'No tranche of the Regulation is in application yet'}
+              </span>
             </div>
             <div className="text-[10px] text-amber-700 mt-1">
-              As of August 2, 2026, all Annex III high-risk AI system requirements apply. Organizations must ensure conformity assessment, technical documentation, and registration are complete.
+              {CURRENT_STAGE
+                ? `${CURRENT_STAGE.scope} (${CURRENT_STAGE.article}, from ${CURRENT_STAGE.date}.)`
+                : 'The earliest date in the Article 113 scheme is still in the future.'}
+              {NEXT_STAGE && (
+                <>
+                  {' '}Next: {NEXT_STAGE.label} from {NEXT_STAGE.date} ({NEXT_STAGE.article}).
+                  {NEXT_STAGE.highRiskRoute
+                    && ` Scoped to systems classified as high-risk pursuant to ${NEXT_STAGE.highRiskRoute.classifiedUnder} and ${NEXT_STAGE.highRiskRoute.annex}.`}
+                </>
+              )}
+            </div>
+            <div className="text-[9px] text-amber-600 mt-1.5">
+              Article 113 as amended by {EU_AI_ACT_AMENDMENT.title.split(' amending ')[0]}
+              {' '}({EU_AI_ACT_AMENDMENT.ojReference}), in force {EU_AI_ACT_AMENDMENT.entryIntoForce}.
+              {!EU_AI_ACT_AMENDMENT.consolidatedVersionAvailable
+                && ' No consolidated text of Regulation (EU) 2024/1689 is published, so the amendment is applied by hand from the authentic text of both regulations.'}
             </div>
           </div>
         </div>

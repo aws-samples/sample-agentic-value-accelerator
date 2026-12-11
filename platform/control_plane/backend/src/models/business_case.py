@@ -5,8 +5,10 @@ from datetime import datetime
 from enum import Enum
 from typing import Annotated, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 import uuid
+
+from core.use_case_scope import UC_ID_RE
 
 
 # ---------------------------------------------------------------------------
@@ -199,10 +201,50 @@ class Computed(BaseModel):
 # Business case shape
 # ---------------------------------------------------------------------------
 
+def _coerce_scope_use_case_id(value: object) -> Optional[str]:
+    """Normalise and validate a registered-use-case reference at the boundary.
+
+    Three outcomes, deliberately distinct:
+      - None / blank        -> None. The business case is simply not scoped yet. An empty
+                              string is never stored: a sentinel in a join key is a
+                              fabricated join.
+      - a well-formed uc-id -> stripped and lowercased, so `pk = USECASE#<id>` stays exact.
+      - anything else       -> ValueError. A typo must be rejected here rather than
+                              quietly collapsing to None, which would read downstream as
+                              "no initiative" and hide the broken reference.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("scope_use_case_id must be a registered use case id string")
+    candidate = value.strip().lower()
+    if not candidate:
+        return None
+    if not UC_ID_RE.match(candidate):
+        raise ValueError(
+            "scope_use_case_id must be a registered use case id matching "
+            f"{UC_ID_RE.pattern}; got {value!r}"
+        )
+    return candidate
+
+
+# Foreign key onto the single scope anchor: the uc- id of a registered use case
+# (models/prioritization.py UseCase). Persisted, not derived - so it lives here and not in
+# the `computed` block - and it is an identifier, not free text like inputs.sponsor, so it
+# does not belong in ProjectInputs either.
+ScopeUseCaseId = Annotated[Optional[str], BeforeValidator(_coerce_scope_use_case_id)]
+
+
 class BusinessCaseBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     description: Optional[str] = Field(default="", max_length=2000)
     status: BusinessCaseStatus = BusinessCaseStatus.DRAFT
+    scope_use_case_id: ScopeUseCaseId = Field(
+        default=None,
+        description="Registered use case (uc-) this business case is attributed to. Null "
+                    "when it has not been attributed to an initiative; there is no "
+                    "placeholder value, and a malformed id is rejected rather than nulled.",
+    )
 
 
 class BusinessCaseCreate(BusinessCaseBase):
@@ -214,6 +256,8 @@ class BusinessCaseCreate(BusinessCaseBase):
 
 
 class BusinessCaseUpdate(BaseModel):
+    """Partial update — this model re-declares every field rather than inheriting
+    BusinessCaseBase, so a field added to the base must be repeated here."""
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     description: Optional[str] = Field(default=None, max_length=2000)
     status: Optional[BusinessCaseStatus] = None
@@ -222,6 +266,10 @@ class BusinessCaseUpdate(BaseModel):
     benefits: Optional[BenefitModel] = None
     risk_scores: Optional[RiskScorecard] = None
     risk_weights: Optional[RiskWeights] = None
+    # Note: BusinessCaseService.update() applies model_dump(exclude_none=True), so this
+    # field can be SET or CHANGED through the update path but not cleared back to None.
+    # Clearing needs an explicit sentinel and is out of Phase 0 scope.
+    scope_use_case_id: ScopeUseCaseId = None
 
 
 def _default_costs() -> CostModel:

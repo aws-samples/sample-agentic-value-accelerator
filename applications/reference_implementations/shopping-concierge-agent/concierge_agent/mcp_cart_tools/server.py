@@ -25,7 +25,7 @@ if not REGION:
 
 # Create MCP server
 mcp = FastMCP(
-    "Cart Tools", host="0.0.0.0", stateless_http=True
+    "Cart Tools", host="0.0.0.0", port=8080, stateless_http=True
 )  # nosec B104:standard pattern for containerized MCP servers
 
 # Initialize DynamoDB manager

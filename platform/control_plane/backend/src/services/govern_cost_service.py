@@ -13,20 +13,32 @@ routes `ce` calls through us-east-1 regardless, which is fine here.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
-from typing import Optional
+from typing import Dict, List, Optional, Sequence
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+from pydantic import Field
 
 import re
 
 from core.region_config import get_governed_regions
 from core.ttl_cache import get_or_load
-from core.security_utils import mask_account_id, mask_budget_name
+from core.security_utils import mask_account_id, mask_arn_in_text, mask_budget_name
+from core.use_case_scope import ScopeResolution, normalize_foundry_slug
+from core import aws_clients
+from core.aws_errors import err_label
+from services.spend_aggregator import AGGREGATION_PERIODS, UNATTRIBUTED_USE_CASE
+from services.use_case_scope_resolver import (
+    ScopeMapSnapshot,
+    UseCaseScopeResolver,
+    SOURCE_TABLE as SCOPE_SOURCE_TABLE,
+    SOURCE_UNAVAILABLE as SCOPE_SOURCE_UNAVAILABLE,
+)
 from models.govern_cost import (
     AgentCostAttribution,
     AgentCostResponse,
@@ -41,6 +53,8 @@ from models.govern_cost import (
     CostAnomalies,
     CostAnomaly,
     CostByDay,
+    CallerAttributionResponse,
+    CallerSpendRow,
     CostByModel,
     CostByMonth,
     CostByOperation,
@@ -90,6 +104,17 @@ from models.govern_cost import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Record ceiling for the caller-attribution identity query (`_fetch_caller_token_split`).
+#: Logs Insights cost is O(records scanned), so the read must be bounded -- and a read that
+#: HITS the bound has not seen the whole estate, which is why `is_floor` travels with the
+#: result rather than the counts being published as totals.
+#:
+#: A module constant rather than a local literal SO THE BOUNDARY CAN BE CROSSED BY A TEST.
+#: With a hardcoded 10,000 no fixture could reach it, so `len(rows) >= limit` survived
+#: being mutated to `False` (found 2026-11-17) -- the exact shape this repo records as
+#: "a fixture that does not cross the branch the code branches on".
+CALLER_SPLIT_RECORD_LIMIT = 10_000
 
 # Cost Explorer calls are ~1s each and monthly spend barely moves intraday, so a
 # 15-min TTL keeps repeat page loads instant. Applied to the model-surface reads.
@@ -153,6 +178,113 @@ def _agentcore_agent_id(name_dim: str) -> str:
 def _new_agent_row() -> dict:
     """Blank per-agent accumulator for the AgentCore cost join."""
     return {"invocations": 0, "tagged_cost": 0.0, "cpu_hours": 0.0, "mem_hours": 0.0}
+
+
+# ─── Why per-agent Bedrock cost is pro-rata: ONE statement of it ───
+#
+# This sentence was previously typed out in four places that drifted apart: the
+# /agent-costs note, the /agentcore-costs note, a code comment, and a frontend
+# tooltip. The drift was not cosmetic - two of the four still carried the RETRACTED
+# advice to "activate the `agent` cost-allocation tag", one carried the amputated
+# stump of a half-applied correction ("...Activating the Bedrock spend is not
+# tag-bearing..."), and one carried a hardcoded "(0 exist)" that was measured as 16.
+#
+# So: no count appears here. A count belongs to whatever read it, and the only read
+# that measures this is `GET /govern/agentcore/attribution-readiness`, which calls
+# `core.inference_profiles.attribution_is_live(profiles, profile_dimensioned_series)`.
+# Hand-typing the number into a note is what produced "(0 exist)" against 16 live
+# profiles; naming the endpoint instead cannot go stale.
+#
+# The actually-blocking fact, and it is the one nothing used to say: creating profiles
+# attributes nothing. Attribution starts when the agents INVOKE THROUGH the profile
+# ARN, which is a change in the agent repository and a redeploy.
+_PRO_RATA_BLOCKER = (
+    "Per-agent Bedrock cost here is a PRO-RATA share, not a measurement. An "
+    "InvokeModel call is not a tagged resource, so no cost-allocation tag "
+    "activation can attribute it — the `agent` key is not even present in "
+    "ListCostAllocationTags because no resource carries it. The only "
+    "application-level path open to this fleet is APPLICATION-type inference "
+    "profiles (AWS Projects do not support bedrock-runtime), and creating them "
+    "changes nothing until the agents pass the profile ARN where they currently "
+    "pass a model id. See GET /govern/agentcore/attribution-readiness for the "
+    "measured state of each prerequisite"
+)
+
+
+# ─── Dashboard-summary honesty ───
+#
+# Pure, module-level and separately testable ON PURPOSE. The defect it fixes was
+# `live=True` with every AWS read failed, and a gate that only drives the whole
+# method through boto3 stubs cannot assert the RULE - it can only assert one sample
+# of it. Asserting the value of this function is what makes the rule checkable.
+
+#: What each sub-fetcher of `_fetch_dashboard_summary` reads, keyed by the name the
+#: futures map uses. Named so the note tells an operator WHICH grant is missing
+#: rather than "something failed".
+_DASHBOARD_READ_LABELS = {
+    "mtd": "month-to-date total spend (ce:GetCostAndUsage)",
+    "last_month": "last full month total spend (ce:GetCostAndUsage)",
+    "ai_mtd": "month-to-date AI/ML spend (ce:GetCostAndUsage)",
+    "ai_last_month": "last full month AI/ML spend (ce:GetCostAndUsage)",
+    "budgets": "AWS Budgets (sts:GetCallerIdentity + budgets:DescribeBudgets)",
+    "anomalies": "cost anomalies (ce:GetAnomalies)",
+    "agents": "per-agent AgentCore cost (cloudwatch + ce:GetCostAndUsage)",
+}
+
+
+def _dashboard_summary_liveness(failed: list) -> tuple:
+    """(live, note) for the FinOps dashboard summary, from the reads that FAILED.
+
+    `live` is `all(ok)` - not "any read worked". A dashboard summary is read as one
+    coherent statement about the account: "$X spent, N budgets, M of them over 100%".
+    One missing read makes some number on that row a zero that is not a measurement,
+    and the response model has no way to em-dash a single tile, so the whole statement
+    degrades and the note says which read is missing. `budgets` failing is the sharpest
+    case: `budgets_over_100_pct` would be 0 against a live breach.
+
+    Returns `(True, None)` only when `failed` is empty, so a caller cannot get a live
+    verdict with a non-empty failure list.
+    """
+    if not failed:
+        return True, None
+    labels = [_DASHBOARD_READ_LABELS.get(name, name) for name in failed]
+    return False, (
+        f"NOT MEASURED: {len(labels)} of {len(_DASHBOARD_READ_LABELS)} dashboard reads "
+        f"failed - " + "; ".join(labels) + ". The figures on this card are NOT a "
+        "measurement of zero: nothing was read. Grant the named actions, or check the "
+        "region and credentials the backend resolved."
+    )
+
+
+def _split_budget_rows(raw: list) -> tuple:
+    """Split `describe_budgets` rows into (assessable, unassessable-against-a-limit).
+
+    A budget is assessable here only if it carries a numeric `BudgetLimit.Amount` GREATER
+    THAN ZERO. A literal $0 limit is not reachable through the AWS console (a cost budget
+    takes a positive amount) but it is withheld on the same grounds if it ever arrives:
+    `actual / 0` has no value, so there is no percentage to publish.
+
+    `BudgetLimit` is OPTIONAL in the Budgets API: the four RI/Savings-Plans types
+    (RI_UTILIZATION, RI_COVERAGE, SAVINGS_PLANS_UTILIZATION, SAVINGS_PLANS_COVERAGE)
+    carry a utilisation/coverage target instead and have no spending limit at all.
+
+    The old code did `float(b.get("BudgetLimit", {}).get("Amount", 0) or 0)`, which
+    turned that absence into a limit of 0.00 and then a `pct_used` of 0.0 - a limitless
+    budget rendering as one at 0% of its limit, coloured green, while its real spend was
+    still summed into the actual-versus-limit headline. So the row subtracted from the
+    denominator and added to the numerator at the same time, and the `if limit > 0`
+    guard meant it could never raise the over-80%/over-100% counts that make the
+    headline a warning.
+    """
+    assessable, unassessable = [], []
+    for b in raw or []:
+        amount = (b.get("BudgetLimit") or {}).get("Amount")
+        try:
+            usable = amount is not None and float(amount) > 0
+        except (TypeError, ValueError):
+            usable = False
+        (assessable if usable else unassessable).append(b)
+    return assessable, unassessable
 
 
 # ─── Cost Explorer USAGE_TYPE parsing (Bedrock) ───
@@ -223,10 +355,849 @@ def _cost_cache_note(result, cached_at: float):
     return result.model_copy(update={"note": note})
 
 
+# ─── the trailing-window filter: FOUR outcomes, not two ───
+#
+# `_fetch_by_use_case` used to decide window membership with `str(it.get("date", "")) <
+# cutoff`, comparing a stored string against an ISO cutoff string. That happens to work
+# for a well-formed `YYYY-MM-DD` and fails in OPPOSITE directions for the two malformed
+# cases, which is why the same bad data deflated one number and inflated another:
+#
+#   no `date` attribute   `""` sorts BELOW every cutoff, so the row was dropped from every
+#                         window. A $9.99 / 5-request row vanished and the endpoint
+#                         published $12.00 where the store held $21.99 - an ABSENT read
+#                         rendered as a confident exclusion.
+#   `date="not-a-date"`   `"n"` sorts ABOVE every cutoff, so the row was counted in every
+#                         window, however old. Published $19.77.
+#   `date="2026-10"`      a MONTHLY period key (`spend_aggregator._get_period_key`) sorts
+#                         below a `YYYY-MM-DD` cutoff in the same month, so every monthly
+#                         roll-up was silently dropped.
+#   `date="2026-W43"`     a WEEKLY period key sorts above every cutoff (`W` > any digit),
+#                         so every weekly roll-up was always counted.
+#
+# So the date is PARSED now, and the parse has three results, not two: in the window, out
+# of the window, or UNDETERMINED. Undetermined is a fourth bucket alongside in / out - it
+# is not "out", because nothing was measured that would place it there, and it is not "in",
+# because nothing was measured that would place it there either. Its rows are published in
+# their own list with their own count and dollars, and `total_cost_usd` is then declared a
+# FLOOR (`total_is_floor`) rather than a fact.
+#
+# Only `periods=["daily"]` is written today (`spend_aggregator_handler.py:254`), so in
+# practice every live row is a `YYYY-MM-DD`. The coarser shapes are handled because
+# `SpendAggregator.aggregate()` defaults to all four periods and anything calling it
+# without the keyword fills this table with week and month keys.
+
+# ─── ONE GRAIN, AND THE READER PICKS IT ───
+#
+# `SpendAggregator._get_period_key` emits FOUR period shapes for the same dollars -
+# `2026-10-24T13:00:00Z` hourly, `2026-10-24` daily, `2026-W43` weekly, `2026-10` monthly -
+# and `aggregate()` defaults to ALL FOUR. The DynamoDB key is `pk="SPEND#<slug>#<date>"` /
+# `sk="MODEL#<model>"` with no grain component, so the four do not collide: one run of the
+# writer with the default argument lands the same spend in this table four times over, at
+# four different `pk`s, each row stamped with its own `period` attribute.
+#
+# This reader used to apply NO grain filter, and summed whatever it found. The four-times
+# overstatement was LATENT rather than live only because
+# `spend_aggregator_handler.py:254` happens to pass `periods=["daily"]` - i.e. the only
+# thing standing between a customer-facing dollar figure and a 4x error was one keyword
+# argument at one call site, enforced nowhere. (The live exposure was 2x, not 4x: the date
+# classifier above already sends week and month KEYS to the undetermined bucket, but an
+# hourly key parses to a perfectly readable calendar day, so hourly rows were counted
+# IN-WINDOW alongside the daily rows that roll them up.)
+#
+# THE FIX IS IN THE READER, NOT THE WRITER'S DISCIPLINE. Three reasons:
+#
+#   1. The reader is where the total is PUBLISHED. A writer convention cannot be asserted
+#      by the surface that depends on it, and this surface is the one that would be wrong.
+#   2. `aggregate()`'s DEFAULT is all four grains, and no reader can safely consume that.
+#      A reader that only works against a non-default argument is not defensive, it is
+#      lucky.
+#   3. A defensive reader keeps working if someone later enables weekly roll-ups for a
+#      legitimate reason - which is a writer CHOICE, not a defect, and must not silently
+#      quadruple a cost figure.
+#
+# So the grain is selected EXPLICITLY here, declared in every response on
+# `ScopedUseCaseSpendResponse.reported_grain`, and every row at any other grain goes to the
+# fourth bucket with its own reason (WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN) rather than
+# being silently summed or silently dropped.
+#
+# AND A MIXED-GRAIN STORE IS DETECTABLE, which is the point of `grains_observed`. Filtering
+# quietly would hide the thing an operator most needs to know: a store holding weekly rows
+# means someone changed the writer, and this endpoint's answer to that must be to say so,
+# not to tidy it away.
+
+#: The ONE aggregation grain `_fetch_by_use_case` reports. `daily` because it is what the
+#: only live writer emits (`spend_aggregator_handler.py:254`), because the window cutoff is
+#: itself a calendar day so a day-grain row is the only shape that can be placed inside or
+#: outside it without straddling, and because it is the finest grain that does not multiply
+#: the row count by 24.
+REPORTED_PERIOD_GRAIN = "daily"
+
+#: `window_source` on a row whose spend date parsed to a single calendar day at or after
+#: the cutoff. The DEFAULT, because that is what every well-formed daily row is, so nothing
+#: else constructing a `ScopedUseCaseSpend` has to care about this field.
+WINDOW_IN = "in-window"
+
+#: Parsed to a single calendar day strictly BEFORE the cutoff. Excluded from the window,
+#: and that exclusion is MEASURED - which is exactly what distinguishes it from the three
+#: undetermined values below.
+WINDOW_OUT = "out-of-window"
+
+#: UNDETERMINED #1 - the row carries no `date` attribute at all, or only whitespace.
+#: The operator fix is at the writer: every row needs an ISO UTC date.
+WINDOW_UNDETERMINED_NO_DATE = "undetermined-no-date"
+
+#: UNDETERMINED #2 - the row carries a `date` that is not a readable date in any shape.
+#: Distinct from #1 because the fix is different: something WAS recorded and it is wrong,
+#: rather than nothing having been recorded.
+WINDOW_UNDETERMINED_UNREADABLE_DATE = "undetermined-unreadable-date"
+
+#: UNDETERMINED #3 - the row's `date` is a period bucket COARSER than a day (`2026-10`
+#: monthly, `2026-W43` weekly). This is genuinely undetermined rather than unreadable: the
+#: value is perfectly well-formed, but a bucket spanning a week or a month can straddle a
+#: day-grain cutoff, so no single in/out answer about it is true. Counting it whole would
+#: over-report (it also double-counts the daily rows it rolls up) and dropping it silently
+#: is the defect this whole block exists to remove.
+#:
+#: STILL REACHABLE after the grain filter below, and the row shape it now describes is a
+#: narrower one: the GRAIN check runs first, so a row that DECLARES `period="weekly"` is
+#: classified on its declaration and its `date` is never examined. What reaches this value
+#: is the SELF-CONTRADICTING row - `period="daily"` next to `date="2026-W43"` - where the
+#: declaration and the key disagree and neither can be trusted over the other. That is a
+#: different defect from the one below (one attribute is wrong, rather than two attributes
+#: being consistent about a grain this endpoint does not report), so it keeps its own value.
+WINDOW_UNDETERMINED_COARSER_THAN_A_DAY = "undetermined-coarser-than-a-day"
+
+#: UNDETERMINED #4 - the row's `period` attribute is not the aggregation grain this endpoint
+#: reports (see REPORTED_PERIOD_GRAIN), or it is absent / not one of the four the writer can
+#: emit at all.
+#:
+#: ONE value for all of those, and that is a deliberate judgement against splitting it
+#: further. The rule in this block is that a reason earns its own constant only when the
+#: OPERATOR FIX differs, and here it does not: finer (`hourly`), coarser (`weekly`,
+#: `monthly`), absent and unrecognised all resolve to the same single action - make the
+#: writer and this reader agree on one grain, by pinning `SpendAggregator.aggregate(
+#: periods=[...])` to the grain reported here or by giving this endpoint a grain selector.
+#: Which of the shapes it was is DIAGNOSTIC DETAIL, not a different fix, and it is published
+#: as detail: the stored `period` value is quoted in the row's `window_note` and the whole
+#: observed distribution is published in `grains_observed`, so an operator can tell an
+#: hourly row from a weekly one from a typo without a second constant to branch on.
+#:
+#: It is a WINDOW reason rather than a scope or liveness one because the fourth bucket is
+#: exactly the machinery this needs: the dollars must not enter `total_cost_usd` (they would
+#: double-count the daily rows a coarser bucket rolls up, or be double-counted BY the daily
+#: row that rolls THEM up), must not be dropped in silence, and must keep their row census.
+WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN = "undetermined-not-the-reported-grain"
+
+#: The closed set of `window_source` values that mean "neither in nor out". A consumer may
+#: branch on it exhaustively; `_fetch_by_use_case` uses it to build the fourth bucket.
+WINDOW_UNDETERMINED_SOURCES = frozenset({
+    WINDOW_UNDETERMINED_NO_DATE,
+    WINDOW_UNDETERMINED_UNREADABLE_DATE,
+    WINDOW_UNDETERMINED_COARSER_THAN_A_DAY,
+    WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN,
+})
+
+#: Operator-facing wording per undetermined reason, so a note can name the SPECIFIC cause
+#: that occurred instead of listing the ones that might have.
+WINDOW_UNDETERMINED_REASONS = {
+    WINDOW_UNDETERMINED_NO_DATE: (
+        "carry no `date` attribute at all, so there is no day to compare against the "
+        "window cutoff"
+    ),
+    WINDOW_UNDETERMINED_UNREADABLE_DATE: (
+        "carry a `date` that is not a readable calendar date"
+    ),
+    WINDOW_UNDETERMINED_COARSER_THAN_A_DAY: (
+        "carry a `date` that is a weekly or monthly period bucket rather than one day, so "
+        "it can straddle the window cutoff and also double-counts the daily rows it rolls up"
+    ),
+    WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN: (
+        f"are aggregated at a grain other than the '{REPORTED_PERIOD_GRAIN}' one this "
+        "endpoint reports, or declare no grain at all, so adding them would double-count "
+        f"the '{REPORTED_PERIOD_GRAIN}' rows they roll up (or are rolled up by)"
+    ),
+}
+
+#: The operator's NEXT ACTION per undetermined reason. Three of the four are fixed at the
+#: aggregator's date stamping and one is not, so a single trailing sentence naming the date
+#: would send the operator to the wrong attribute for the grain reason - which is the exact
+#: failure mode the `unavailable-fallback` message was rewritten to remove further down
+#: ("table not provisioned or access denied" against a table that was provisioned).
+WINDOW_UNDETERMINED_FIXES = {
+    WINDOW_UNDETERMINED_NO_DATE: (
+        "Fix it at the spend aggregator, which must stamp every row with an ISO "
+        "(YYYY-MM-DD) UTC day."
+    ),
+    WINDOW_UNDETERMINED_UNREADABLE_DATE: (
+        "Fix it at the spend aggregator, which must stamp every row with an ISO "
+        "(YYYY-MM-DD) UTC day."
+    ),
+    WINDOW_UNDETERMINED_COARSER_THAN_A_DAY: (
+        "Fix it at the spend aggregator, which must stamp every row with an ISO "
+        "(YYYY-MM-DD) UTC day."
+    ),
+    WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN: (
+        f"Either pin the writer to one grain - `SpendAggregator.aggregate(periods=["
+        f"'{REPORTED_PERIOD_GRAIN}'])`, which is what `spend_aggregator_handler` already "
+        "passes - or ask for a grain selector on this endpoint. Nothing here is "
+        "necessarily broken: a store written at several grains is a writer CHOICE, and this "
+        "reader reports one of them rather than summing across all of them."
+    ),
+}
+
+#: Which stored attribute an undetermined row's note is quoting. Three reasons quote `date`
+#: and one quotes `period`; a note that said "stored value" for both would leave the
+#: operator opening the wrong attribute.
+WINDOW_UNDETERMINED_QUOTED_ATTRIBUTE = {
+    WINDOW_UNDETERMINED_UNREADABLE_DATE: "date",
+    WINDOW_UNDETERMINED_COARSER_THAN_A_DAY: "date",
+    WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN: "period",
+}
+
+#: `grains_observed` key standing in for a row that carries no `period` attribute at all.
+#: Parenthesised and spaced so it can never collide with a real grain token - every value
+#: `_get_period_key` can produce is a bare lowercase word from AGGREGATION_PERIODS.
+GRAIN_ABSENT = "(no period attribute)"
+
+# Shape tests run BEFORE any `fromisoformat` call, and that order is the point. Python 3.11+
+# widened `date.fromisoformat` to the full ISO 8601 date grammar, so `date.fromisoformat(
+# "2026-W43")` SUCCEEDS and returns the Monday of that ISO week - silently converting a
+# seven-day bucket into one day and publishing a sixth of it as a fact. The week and month
+# shapes are therefore matched and classified explicitly, never parsed.
+_SPEND_DATE_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")          # daily period key
+_SPEND_DATE_DAY_BASIC = re.compile(r"^\d{8}$")                # ISO basic, e.g. 20261022
+_SPEND_DATE_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]")  # hourly period key
+_SPEND_DATE_WEEK = re.compile(r"^\d{4}-W\d{2}$", re.IGNORECASE)   # weekly period key
+_SPEND_DATE_MONTH = re.compile(r"^\d{4}-\d{2}$")              # monthly period key
+
+#: Cap on how much of a bad `date` value is quoted back. The attribute is free text that
+#: reaches the store from LiteLLM metadata, so its length is not this service's to trust.
+_BAD_DATE_QUOTE_CHARS = 40
+
+
+def _classify_spend_date(raw: object, cutoff: date) -> tuple[str, Optional[str]]:
+    """Classify one spend row's stored `date` against the window cutoff.
+
+    Returns `(window_source, quoted_value)`. `window_source` is one of `WINDOW_IN`,
+    `WINDOW_OUT`, or one of the three `WINDOW_UNDETERMINED_*` values. `quoted_value` is
+    the offending value, truncated and masked, on the undetermined-with-a-value branches
+    and None otherwise - a note that cannot quote the token leaves the operator unable to
+    tell a typo from a missing writer field.
+
+    `cutoff` is a `datetime.date` computed by the caller from `datetime.now(timezone.utc)`,
+    so every comparison here is against the SAME UTC clock the window itself is built from.
+    There is deliberately no absolute date literal anywhere in this function: a hardcoded
+    one in a test fixture already aged out of the 30-day window and failed ten tests
+    reading exactly like the product bug they exist to catch.
+    """
+    if raw is None:
+        return WINDOW_UNDETERMINED_NO_DATE, None
+    text = str(raw).strip()
+    if not text:
+        return WINDOW_UNDETERMINED_NO_DATE, None
+
+    # MASK FIRST, TRUNCATE SECOND. Truncating first can cut an ARN in half, leaving a
+    # fragment `mask_arn_in_text` no longer recognises - and while `mask_account_id` would
+    # still catch the 12 digits if they survived the cut, the ARN tail would not be reduced.
+    # `mask_arn_in_text` before `mask_account_id`, per the platform rule: the ARN pass needs
+    # the account segment intact to find its boundaries.
+    masked = mask_account_id(mask_arn_in_text(text)) or ""
+    quoted = masked[:_BAD_DATE_QUOTE_CHARS]
+
+    # Coarser-than-a-day shapes first - see the comment on the regexes above.
+    if _SPEND_DATE_WEEK.match(text) or _SPEND_DATE_MONTH.match(text):
+        return WINDOW_UNDETERMINED_COARSER_THAN_A_DAY, quoted
+
+    day: Optional[date] = None
+    if _SPEND_DATE_DAY.match(text) or _SPEND_DATE_DAY_BASIC.match(text):
+        try:
+            day = date.fromisoformat(text)
+        except ValueError:
+            day = None
+    elif _SPEND_DATE_TIMESTAMP.match(text):
+        # An hourly period key is `%Y-%m-%dT%H:00:00Z`, and `date.fromisoformat` rejects a
+        # trailing `Z` on every version. Normalised to UTC before taking the calendar day,
+        # so a `+10:00` timestamp near midnight lands on the day the cutoff would put it on
+        # rather than the day its own offset reads as.
+        try:
+            moment = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+        except ValueError:
+            moment = None
+        if moment is not None:
+            if moment.tzinfo is None:
+                # The writer stamps UTC (`_get_period_key` formats a UTC datetime), so a
+                # naive value is read as UTC rather than as local time. Assuming local here
+                # would shift a midnight row by a day on any non-UTC host.
+                moment = moment.replace(tzinfo=timezone.utc)
+            day = moment.astimezone(timezone.utc).date()
+
+    if day is None:
+        return WINDOW_UNDETERMINED_UNREADABLE_DATE, quoted
+    return (WINDOW_IN if day >= cutoff else WINDOW_OUT), None
+
+
+def _classify_spend_grain(raw: object) -> tuple[Optional[str], Optional[str], str]:
+    """Decide whether one spend row is at the grain this endpoint reports.
+
+    Returns `(window_source, quoted_period, grain_label)`.
+
+    `window_source` is None when the row IS the reported grain, which is the caller's
+    signal to go on and classify its `date`. Otherwise it is
+    `WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN` and the row never reaches the date classifier
+    at all - its grain is the dispositive fact and its date cannot change it.
+
+    `quoted_period` is the stored value, masked and truncated, or None when there was no
+    value to quote. `grain_label` is the census key for `grains_observed`: the normalized
+    grain token, or `GRAIN_ABSENT`, or the masked token for anything unrecognised.
+
+    THERE IS NO `fromisoformat` IN HERE AND THIS FUNCTION NEVER TOUCHES `date`. It reads
+    only the `period` ATTRIBUTE, so it cannot re-open the trap `_classify_spend_date`
+    documents above: `date.fromisoformat("2026-W43")` SUCCEEDS on Python 3.11+ and returns
+    that ISO week's Monday, silently turning a seven-day bucket into one day. The shape
+    regexes there still run BEFORE any parse, and running this grain check first does not
+    move that ordering - it only means a row that declares its grain is answered on the
+    declaration rather than on a string shape.
+
+    The comparison is case-folded. `period` is a controlled vocabulary of four lowercase
+    tokens (`AGGREGATION_PERIODS`) and `_get_period_key` raises on anything else, so only a
+    hand-edited row can carry `"Daily"` - and treating that as a grain this endpoint does
+    not report would be the READER inventing a distinction the writer never made. Case
+    folding a closed vocabulary is normalization, not guessing; `normalize_foundry_slug`
+    does the same thing to the slug on this same row.
+    """
+    if raw is None:
+        return WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN, None, GRAIN_ABSENT
+    text = str(raw).strip()
+    if not text:
+        # Blank and whitespace join absent rather than being quoted as a value: there is
+        # nothing to show an operator, and `(stored period: '')` reads as a bug in the note.
+        return WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN, None, GRAIN_ABSENT
+    folded = text.lower()
+    # MASK BEFORE TRUNCATE, `mask_arn_in_text` before `mask_account_id` - same order and
+    # same reasons as `_classify_spend_date`. `period` is no more trustworthy than `date`:
+    # both reach the store as free text and both are quoted back into a response AND a
+    # `grains_observed` key, so both go through the maskers.
+    masked = mask_account_id(mask_arn_in_text(text)) or ""
+    quoted = masked[:_BAD_DATE_QUOTE_CHARS]
+    if folded == REPORTED_PERIOD_GRAIN:
+        return None, None, REPORTED_PERIOD_GRAIN
+    if folded in AGGREGATION_PERIODS:
+        # A recognised grain, just not this endpoint's. The census key is the normalized
+        # token so `hourly` and `Hourly` are one row of the distribution, not two.
+        return WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN, quoted, folded
+    # Unrecognised. The census key is the MASKED token rather than a single catch-all
+    # bucket, because an operator chasing a mixed-grain store needs to see which token the
+    # writer actually wrote; the mask is why that is safe to publish.
+    return WINDOW_UNDETERMINED_NOT_REPORTED_GRAIN, quoted, quoted
+
+
+# ─── THE NON-SPEND ROW: a bookkeeping row is not undetermined spend ───
+#
+# This table is NOT a pure spend table. Both write paths keep their own sync cursor as an
+# ordinary item in it, so a scan of a perfectly healthy store returns rows that are not
+# spend records at all:
+#
+#   pk="SYNC_STATE#spend_aggregator" / sk="LAST_RUN"
+#       `spend_aggregator_handler._save_last_sync_timestamp`. Carries `last_sync_timestamp`
+#       and `updated_at`, and NOTHING else - no `date`, no `period`, no `use_case_id`, no
+#       `total_cost_usd`.
+#   pk="META#SPEND_AGGREGATOR" / sk="LAST_SYNC"
+#       `spend_aggregator.FinOpsDataStoreWriter.save_last_sync_timestamp`. Carries
+#       `timestamp` and `updated_at`. A SECOND shape, from a different class, which is the
+#       whole reason this is not a one-line `pk` comparison.
+#
+# `_fetch_by_use_case` scans the table with no filter, so both were classified as SPEND
+# rows. Having no `period`, they went to the fourth bucket under
+# `undetermined-not-the-reported-grain` (the grain check runs first; before that check
+# existed it was `undetermined-no-date`), which made `total_is_floor` TRUE on every healthy
+# populated store - telling a customer the published total was a lower bound when it covered
+# every spend row in the store. The doctrine runs in BOTH directions: a total that excludes
+# rows declares itself a floor WITH the count, and a total that excludes nothing must not
+# claim to be one.
+#
+# They also landed under `use_case_id="unknown"`, so they appeared in `window_undetermined`
+# as a billing token with excluded spend, mixed in with genuinely unattributable dollars.
+#
+# HOW A NON-SPEND ROW IS IDENTIFIED, AND WHY THIS WAY. Two tests, and a row is non-spend
+# only when BOTH agree. Each one alone fails in a direction the other covers:
+#
+#   1. ITS PRIMARY KEY IS OUTSIDE THE SPEND NAMESPACE. Every spend record either writer
+#      produces is `pk=f"SPEND#{use_case}#{date}"` - the two bookkeeping rows are under
+#      `SYNC_STATE#` and `META#`. This is a POSITIVE test for what a spend row IS, made
+#      against the one attribute DynamoDB will not let a writer omit or malform, and it is
+#      already the convention the two sibling readers of this same table use server-side
+#      (`litellm.py`: `begins_with(pk, :prefix)` with `:prefix="SPEND#"`). A prefix match on
+#      `SYNC_STATE#` would have missed `META#SPEND_AGGREGATOR` entirely, and the full
+#      literal would have missed both the second shape AND the next one someone adds.
+#
+#      Deliberately NOT a test on the ATTRIBUTES a spend row needs, which was the obvious
+#      alternative and is wrong here: a spend row with no `date`, an unreadable `date` or a
+#      `period` at the wrong grain is EXACTLY what the four undetermined buckets exist to
+#      report. An attribute-completeness test would reclassify every one of those as
+#      "not a spend row", delete the four buckets' only reachable inputs, and hide the
+#      writer defects this file was built to surface. Identity is not validity.
+#
+#   2. IT MAKES NO CLAIM ABOUT SPEND. It carries none of `SPEND_ROW_MARKER_ATTRIBUTES`.
+#      This is the guard on the exclusion rather than the reason for it: if someone adds a
+#      SECOND spend-row shape under a different `pk` namespace, test 1 alone would drop its
+#      dollars out of the census silently - the opposite defect, and a worse one. With this
+#      test, such a row stays in the spend census and its date and grain are classified
+#      normally, so if it cannot be placed it declares a floor and is never lost.
+#
+#      Write stamps are NOT markers. `updated_at`, `last_updated`, `timestamp` and
+#      `last_sync_timestamp` say when a row was written, not what was spent - and both
+#      bookkeeping rows carry one, so admitting them as markers would defeat the test.
+#
+# A NON-SPEND ROW DOES NOT VANISH. It is counted in `non_spend_rows`, its `pk` namespace is
+# published in `non_spend_key_namespaces`, and `rows_scanned` still counts it - because
+# `rows_scanned` means "rows the scan actually saw" and that is the only figure that proves
+# the census is complete. The published identity is therefore
+# `rows_in_window + rows_out_of_window + window_undetermined_row_count + non_spend_rows ==
+# rows_scanned`, and it is checked in code (see `_fetch_by_use_case`).
+
+#: The partition-key namespace every spend record is written under, by BOTH write paths
+#: (`FinOpsDataStoreWriter._to_dynamo_item` and
+#: `spend_aggregator_handler._write_to_dynamodb_idempotent`, which format the identical
+#: `f"SPEND#{record.use_case}#{record.date}"`). The same prefix `litellm.py`'s two readers
+#: already filter this table on server-side.
+SPEND_ROW_PK_PREFIX = "SPEND#"
+
+#: Attributes whose presence means a row is making a CLAIM ABOUT SPEND, whatever its key
+#: looks like. Spend FACTS only: the dollars, the tokens, the requests, and the three
+#: dimensions they are recorded against. Write stamps are excluded on purpose - see test 2
+#: above - and so is `avg_latency_ms`, which `FinOpsDataStoreWriter` writes but
+#: `spend_aggregator_handler` does not, so it is not a reliable marker of either shape.
+SPEND_ROW_MARKER_ATTRIBUTES = frozenset({
+    "use_case_id",
+    "model_id",
+    "period",
+    "date",
+    "total_cost_usd",
+    "input_tokens",
+    "output_tokens",
+    "request_count",
+})
+
+#: `non_spend_key_namespaces` key for a row that carries no `pk` at all. DynamoDB cannot
+#: store such an item, so this is unreachable through the table - it exists because the
+#: census must stay total against a stubbed or replayed scan response too.
+NON_SPEND_NAMESPACE_ABSENT = "(no pk attribute)"
+
+#: Cap on distinct keys in `non_spend_key_namespaces`, and the bucket the remainder is
+#: totalled under. The namespace is the segment before the first `#`, so real data is
+#: low-cardinality by construction (`SYNC_STATE`, `META`); the cap is there so a store of
+#: hand-written rows with unique `#`-free keys cannot grow an unbounded response body.
+_NON_SPEND_NAMESPACE_CAP = 12
+NON_SPEND_NAMESPACE_OVERFLOW = "(other namespaces)"
+
+#: Cap on how much of a `pk` namespace is quoted back, same reason as `_BAD_DATE_QUOTE_CHARS`.
+_NAMESPACE_QUOTE_CHARS = 40
+
+
+def _is_spend_row(item: dict) -> bool:
+    """True when `item` is a spend record rather than one of the table's bookkeeping rows.
+
+    Both tests described in the block above must agree before a row is called non-spend:
+    its `pk` must be outside the `SPEND#` namespace AND it must carry none of
+    `SPEND_ROW_MARKER_ATTRIBUTES`. A row inside the namespace is a spend row whatever its
+    attributes look like, because an attribute defect on a spend row is what the four
+    undetermined buckets report; a row outside it that still carries spend facts stays in
+    the census, because losing measured dollars is worse than counting a stray row.
+
+    `None` is tested explicitly rather than by falsiness: `total_cost_usd=Decimal("0")`,
+    `request_count=0` and `input_tokens=0` are all falsy and all REAL MEASUREMENTS, and a
+    measured-zero spend row must survive.
+    """
+    pk = item.get("pk")
+    if pk is not None and str(pk).startswith(SPEND_ROW_PK_PREFIX):
+        return True
+    return any(item.get(attr) is not None for attr in SPEND_ROW_MARKER_ATTRIBUTES)
+
+
+def _census_shortfall(
+    rows_scanned: int, rows_in: int, rows_out: int,
+    undetermined_rows: int, non_spend_rows: int,
+) -> int:
+    """THE CENSUS IDENTITY, as the one number that says whether it holds.
+
+        rows_in + rows_out + undetermined_rows + non_spend_rows == rows_scanned
+
+    Returns `rows_scanned` minus the four buckets: 0 when the identity holds, positive when
+    rows the scan returned landed in no bucket, negative when a row was double-counted.
+
+    A NAMED FUNCTION rather than an inline expression, because the identity is the thing
+    `rows_scanned` exists to prove and a proof nobody evaluates is a claim. Returning the
+    shortfall rather than a bool lets the caller say HOW MANY rows are unaccounted for,
+    which is the difference between a disclosure and an alarm.
+    """
+    return rows_scanned - (rows_in + rows_out + undetermined_rows + non_spend_rows)
+
+
+def _non_spend_namespace(item: dict) -> str:
+    """Census key for one non-spend row: its `pk` namespace, masked and truncated.
+
+    The segment BEFORE the first `#` and not the whole `pk`, for two reasons: it keeps the
+    key count low enough to publish (`SYNC_STATE`, `META`) and it does not echo the slug or
+    date a fuller key would carry.
+
+    Masked because this becomes a RESPONSE FIELD and a dict KEY, exactly like a
+    `grains_observed` key - `mask_arn_in_text` first so the ARN pass still has the account
+    segment intact to find its boundaries, then `mask_account_id`, then truncate.
+    """
+    pk = item.get("pk")
+    if pk is None:
+        return NON_SPEND_NAMESPACE_ABSENT
+    text = str(pk).strip()
+    if not text:
+        return NON_SPEND_NAMESPACE_ABSENT
+    namespace = text.split("#", 1)[0] or NON_SPEND_NAMESPACE_ABSENT
+    masked = mask_account_id(mask_arn_in_text(namespace)) or ""
+    return masked[:_NAMESPACE_QUOTE_CHARS] or NON_SPEND_NAMESPACE_ABSENT
+
+
+# ─── Per-use-case spend: the Foundry-slug -> uc- anchor join ───
+#
+# The FinOps spend store is keyed on the Foundry SLUG (concept C): spend_aggregator
+# writes pk="SPEND#<slug>#<date>" with a `use_case_id` ATTRIBUTE that holds the slug,
+# taken from LiteLLM virtual-key metadata["use_case"]. The scope anchor every module
+# is meant to filter by is the REGISTERED use case id, `uc-<10hex>` (concept A).
+# Those are two namespaces under one name, so /by-use-case reported spend that could
+# not be attributed to an initiative at all.
+#
+# These two models carry BOTH: `use_case_id` keeps holding the slug (every existing
+# consumer - Chargeback.tsx, UnitEconomics.tsx, FinOps.tsx - reads it and must not
+# change meaning), `foundry_slug` states that explicitly, and `scope_use_case_id`
+# carries the anchor when, and only when, the join was actually measured.
+#
+# They subclass rather than extend models/govern_cost.py because that module is owned
+# by a different stream in this change; folding these fields into UseCaseSpend /
+# UseCaseSpendResponse is the follow-up.
+
+
+class ScopedUseCaseSpend(UseCaseSpend):
+    """One spend row, plus the outcome of resolving its slug to a `uc-` anchor.
+
+    `scope_use_case_id` is set ONLY on resolver outcome 1 (exactly one registered use
+    case claims the slug). Every other outcome leaves it None and says why in
+    `scope_note` - there is no sentinel, no "unknown" string and no empty string,
+    because a placeholder in a join key is a fabricated join.
+
+    `scope_source` is the fact, not a flavour of falsy:
+      `prioritization-table` - the mapping was READ. Absence here is measured absence.
+      `unavailable`          - the mapping could not be read. Attribution is UNKNOWN.
+      `no-slug`              - the row carries no Foundry slug to resolve at all.
+      `malformed-slug`       - the row carries a token that is not a well-formed slug, so
+                               no registered use case can claim it. Also measured absence,
+                               but a different operator fix, so a different value.
+    """
+
+    foundry_slug: str = Field(
+        ...,
+        description=(
+            "The Foundry slug this spend was recorded under (concept C). Empty only when "
+            "the row carried no token at all or just the 'unknown' placeholder; when "
+            "scope_source is 'malformed-slug' this echoes the stored token verbatim and "
+            "is deliberately NOT a well-formed slug."
+        ),
+    )
+    scope_use_case_id: Optional[str] = Field(
+        default=None,
+        description="Registered use case anchor (uc-<10hex>), set only when measured.",
+    )
+    scope_source: str = Field(
+        ..., description="prioritization-table | unavailable | no-slug | malformed-slug",
+    )
+    scope_note: Optional[str] = Field(
+        default=None,
+        description="Mandatory whenever scope_use_case_id is null: names the concrete reason.",
+    )
+
+    # ── the window dimension, which is independent of the scope dimension above ──
+    # A row has BOTH facts and they fail separately: a perfectly attributed row can have an
+    # unreadable date, and a row with a clean date can be unattributable. Borrowing one
+    # dimension's flag for the other is what produced the original bug report upstream of
+    # this field, so they are two fields and neither is derived from the other.
+    window_source: str = Field(
+        default=WINDOW_IN,
+        description=(
+            "in-window | out-of-window | undetermined-no-date | undetermined-unreadable-date "
+            "| undetermined-coarser-than-a-day | undetermined-not-the-reported-grain. "
+            "Defaults to in-window, which is what every row in `by_use_case` is; the "
+            "undetermined values appear only on rows in `window_undetermined`."
+        ),
+    )
+    window_note: Optional[str] = Field(
+        default=None,
+        description=(
+            "Mandatory whenever window_source is undetermined: names the concrete reason "
+            "and quotes the stored `date` value when there was one."
+        ),
+    )
+
+
+class ScopedUseCaseSpendResponse(UseCaseSpendResponse):
+    """Per-use-case spend with the scope join and its unattributed remainder.
+
+    TWO INDEPENDENT SPLITS, and they must not be read as one. The ATTRIBUTION split
+    (`attributed` / `unattributed` / `attribution_unknown`) says which initiative each
+    in-window dollar belongs to. The WINDOW split (`rows_in_window` /
+    `rows_out_of_window` / `window_undetermined_row_count`) says whether a stored row
+    belongs in the reported period at all. A row can be fully attributed and have an
+    unreadable date, or have a clean date and be unattributable.
+
+    `total_cost_usd` is the sum over every row IN `by_use_case`, attributed or not, and
+    the three attribution cost buckets always re-add to it. A scope-filtered figure that
+    silently dropped the unattributed rows would be a derived number under a Live badge.
+
+    `total_cost_usd` is a FLOOR, not the measured whole, whenever `total_is_floor` is
+    True. The rows behind that are in `window_undetermined` with their own count, dollars
+    and request count: their spend date could not be placed inside or outside the window,
+    so they are neither added (which would over-report, and is what a garbage date used
+    to do) nor dropped in silence (which under-reports, and is what an absent date used
+    to do). And the converse half is equally load-bearing: a total that excludes NOTHING
+    must not claim to be a floor, which is what the fourth census bucket below is for.
+
+    THE CENSUS IDENTITY, which is total and is checked in `_fetch_by_use_case`:
+
+        rows_in_window + rows_out_of_window + window_undetermined_row_count
+            + non_spend_rows == rows_scanned
+
+    `rows_scanned` means "rows the scan actually saw" and keeps that meaning - it is the
+    only figure that proves the census is complete, so a non-spend row still counts toward
+    it. `non_spend_rows` is the fourth term and it exists because this table is NOT a pure
+    spend table: both write paths keep a sync cursor in it as an ordinary item, and
+    classifying those as undetermined SPEND set `total_is_floor` True on every healthy
+    populated store. They are excluded from the spend census, never silently: the count is
+    published and so is the `pk` namespace census beside it.
+
+    ONE GRAIN, STATED. `reported_grain` names the single aggregation grain these figures
+    are at, and `grains_observed` is the census of every grain the store actually held. The
+    writer emits up to four shapes of the SAME dollars under four different `pk`s, so a
+    reader that summed whatever it found could publish up to 4x the real spend; rows at any
+    other grain are in `window_undetermined` under
+    `undetermined-not-the-reported-grain`. More than one key in `grains_observed` is a
+    MIXED-GRAIN store and is reported as such rather than filtered in silence.
+
+    `live` follows the aggregate, not the rows: if any slug's attribution could not
+    be determined (resolver outcome 4) this is False with a note naming how many, even
+    though the DOLLARS are measured. Rows that did resolve keep their anchor either way.
+    An undetermined WINDOW does NOT flip `live`, deliberately: the in-window dollars were
+    measured, and demoting them to a Demo badge over an unreadable date on a DIFFERENT row
+    would lose a real measurement to make a point about a missing one. `total_is_floor`
+    carries that caveat instead, which is what a caveat is for. A row at another GRAIN does
+    not flip it either, for the same reason and one more: a multi-grain store is a writer
+    choice rather than a failed read, so there is nothing unmeasured to demote.
+    """
+
+    by_use_case: List[ScopedUseCaseSpend] = Field(
+        default_factory=list,
+        description=(
+            "Rows whose spend date was measured to fall INSIDE the window. Rows whose "
+            "window membership could not be determined are in `window_undetermined`, "
+            "never here, so a consumer summing this list can never silently include them."
+        ),
+    )
+
+    attributed_count: int = Field(
+        default=0, description="Rows whose slug resolved to exactly one registered use case."
+    )
+    unattributed_count: int = Field(
+        default=0,
+        description=(
+            "Rows whose lack of attribution was MEASURED - the mapping was read and no "
+            "single use case claims the slug, or the row carries no slug."
+        ),
+    )
+    attribution_unknown_count: int = Field(
+        default=0,
+        description="Rows whose attribution could NOT be determined - the mapping was unreadable.",
+    )
+    attributed_cost_usd: float = 0.0
+    unattributed_cost_usd: float = 0.0
+    attribution_unknown_cost_usd: float = 0.0
+
+    scope_live: bool = Field(
+        default=False, description="True when the slug -> uc- mapping was read successfully."
+    )
+    scope_source: str = Field(
+        default="unavailable", description="prioritization-table | unavailable"
+    )
+    scope_note: Optional[str] = None
+
+    # ── the fourth bucket: rows that are neither in nor out of the window ──
+    window_undetermined: List[ScopedUseCaseSpend] = Field(
+        default_factory=list,
+        description=(
+            "Rows whose spend date could NOT be placed inside or outside the window "
+            "(absent, unreadable, or a period bucket coarser than a day). Their own list, "
+            "not merged into `by_use_case` and not dropped. Each row's `window_source` "
+            "names which of the three reasons applies and `window_note` quotes the stored "
+            "value. Their dollars are NOT in `total_cost_usd`."
+        ),
+    )
+    # THESE EIGHT ARE NULLABLE AND THE NULL IS THE POINT. They are row CENSUS figures, and
+    # a census of zero rows is a different fact from never having counted: on the
+    # `not-configured` and `unavailable-fallback` arms no scan was attempted at all, so
+    # `0` there would publish "the store holds nothing undetermined" as a measurement when
+    # nothing was measured - which is the exact failure this whole change exists to remove.
+    # `None` means "not counted", `0` means "counted, and it was none".
+    window_undetermined_row_count: Optional[int] = Field(
+        default=None,
+        description=(
+            "SPEND-STORE ROWS (not slug groups) whose window membership is undetermined. "
+            "`len(window_undetermined)` is the group count and is usually smaller, because "
+            "rows are grouped by (slug, reason). NULL when no scan was attempted."
+        ),
+    )
+    window_undetermined_cost_usd: Optional[float] = Field(
+        default=None,
+        description=(
+            "Dollars in those rows, EXCLUDED from total_cost_usd. This is the size of the "
+            "gap between the reported floor and the store's whole. NULL when no scan was "
+            "attempted - test `is None`, not falsiness, because 0.0 is a real answer."
+        ),
+    )
+    window_undetermined_request_count: Optional[int] = Field(
+        default=None,
+        description=(
+            "Requests in those rows, also excluded from the window figures. Published "
+            "separately because a sub-cent row's request count is not zero even when its "
+            "rounded dollars are. NULL when no scan was attempted."
+        ),
+    )
+    rows_scanned: Optional[int] = Field(
+        default=None,
+        description=(
+            "Every spend row read from the store across all scan pages - the ATTEMPTED "
+            "count the floor is relative to. NULL on the not-configured and unreachable "
+            "arms, where nothing was attempted; 0 when the table was read and was empty."
+        ),
+    )
+    rows_in_window: Optional[int] = Field(
+        default=None,
+        description=(
+            "Of `rows_scanned`, those measured to be inside the window. NULL when no scan "
+            "was attempted."
+        ),
+    )
+    rows_out_of_window: Optional[int] = Field(
+        default=None,
+        description=(
+            "Of `rows_scanned`, those measured to be OLDER than the cutoff. A measured "
+            "exclusion, which is what separates it from the undetermined count. NULL when "
+            "no scan was attempted."
+        ),
+    )
+    non_spend_rows: Optional[int] = Field(
+        default=None,
+        description=(
+            "Of `rows_scanned`, those that are NOT spend records at all and so were "
+            "excluded from the spend census rather than called undetermined spend. This "
+            "table is not a pure spend table: both write paths keep a sync cursor in it as "
+            "an ordinary item (`SYNC_STATE#spend_aggregator`/`LAST_RUN` and "
+            "`META#SPEND_AGGREGATOR`/`LAST_SYNC`), and counting those as undetermined spend "
+            "made `total_is_floor` True on every healthy populated store. Published rather "
+            "than silently skipped, so a sudden jump is visible; 1 or 2 is the normal "
+            "steady state. These rows are NOT a gap in the total - there is no spend in "
+            "them to be missing. NULL when no scan was attempted."
+        ),
+    )
+    non_spend_key_namespaces: Optional[Dict[str, int]] = Field(
+        default=None,
+        description=(
+            "`pk` namespace (the segment before the first '#') -> number of non-spend rows "
+            "carrying it. The diagnostic beside `non_spend_rows`, for the same reason "
+            "`grains_observed` sits beside the grain filter: a count says a jump happened "
+            "and this says which kind of row caused it. Keys are masked and truncated like "
+            "any other echoed stored value, and capped in number with the remainder "
+            "totalled under `(other namespaces)` so the response body stays bounded. NULL "
+            "when no scan was attempted; `{}` means counted, and every row was a spend row."
+        ),
+    )
+    total_is_floor: bool = Field(
+        default=False,
+        description=(
+            "True when at least one row was excluded as window-undetermined, so "
+            "total_cost_usd is a LOWER BOUND rather than the measured whole. A consumer "
+            "must not present the total as complete while this is true. A plain bool, not "
+            "nullable, because it is a CAVEAT and not a measurement: on the arms where "
+            "nothing was scanned there is no total to caveat and `live` already says so. "
+            "A NON-SPEND row does NOT make the total a floor, and that is the point of "
+            "counting them separately: there is no spend in a sync-cursor row for the total "
+            "to be missing, so calling it undetermined spend put a false lower-bound caveat "
+            "on a complete figure on every healthy populated store. "
+            "NOTE on the grain reason: the excluded dollars must NOT simply be added back "
+            "to reach 'the real number' - a coarser roll-up double-counts the reported-grain "
+            "rows beneath it. The floor claim is about which STORED ROWS the total covers, "
+            "and the note says which arithmetic is and is not valid."
+        ),
+    )
+
+    # ── the grain dimension: which of the writer's four period shapes this total is ──
+    reported_grain: str = Field(
+        default=REPORTED_PERIOD_GRAIN,
+        description=(
+            "The ONE aggregation grain `total_cost_usd` and `by_use_case` are reported at. "
+            "`SpendAggregator._get_period_key` emits four shapes for the same dollars and "
+            "`aggregate()` defaults to all four, so a reader that summed whatever it found "
+            "could overstate spend by up to 4x. This states the selected grain instead of "
+            "leaving it implicit. NOT nullable and set on EVERY arm including the ones that "
+            "scanned nothing: it is a DECLARATION about this reader, not a measurement of "
+            "the store, so it is true even when there is no store to measure."
+        ),
+    )
+    grains_observed: Optional[Dict[str, int]] = Field(
+        default=None,
+        description=(
+            "Stored `period` value -> number of scanned rows carrying it, over every SPEND "
+            "row read (non-spend rows are out of this census too - counting the sync "
+            "cursor's absent `period` here put `(no period attribute)` in the distribution "
+            "of every healthy store). MORE THAN ONE KEY MEANS A MIXED-GRAIN STORE, which means someone changed "
+            "the writer - published rather than quietly filtered, because silently ignoring "
+            "those rows is exactly how a writer change goes unnoticed. Keys are the "
+            "normalized grain token, `(no period attribute)` for a row that declares none, "
+            "or the masked stored token for anything outside the writer's four. NULL when no "
+            "scan was attempted - a census, like the six above, so `None` means 'not "
+            "counted' and `{}` would mean 'counted, and the store was empty'."
+        ),
+    )
+
+
+#: `scope_source` on a row where the row carries no Foundry slug to resolve at all.
+#: Distinct from `unavailable` (the mapping could not be read) and from
+#: `prioritization-table` (it was read and nobody claims the slug).
+SCOPE_SOURCE_NO_SLUG = "no-slug"
+
+#: `scope_source` on a row whose stored token is non-empty but is not a well-formed Foundry
+#: slug (`"KYC Banking"` - spaces and capitals). Its own value because the operator's fix is
+#: its own: `no-slug` means nothing was recorded, `prioritization-table` means a real slug
+#: nobody claims yet, and this means the token can never be claimed by anything until the
+#: deploy request that produced it is corrected. It is still MEASURED absence - the row
+#: states which token billed it, and no well-formed mapping entry can match a malformed one.
+SCOPE_SOURCE_MALFORMED_SLUG = "malformed-slug"
+
+
+def _scope_fingerprint(snapshot: ScopeMapSnapshot) -> str:
+    """Short digest identifying WHICH slug -> uc- mapping a response was built from.
+
+    `unavailable` when the mapping could not be read, so an unresolved response can
+    never collide with a resolved one in a cache key. Otherwise a digest over the whole
+    mapping: a slug moving from one use case to another changes neither the number of
+    use cases nor any timestamp this endpoint can see, so nothing shorter is sufficient.
+
+    Reads the cached mapping without mutating it (ttl_cache IMMUTABILITY CONTRACT).
+    """
+    mapping, live, _note = snapshot
+    if not live:
+        return "unavailable"
+    joined = "|".join(f"{slug}={','.join(mapping[slug])}" for slug in sorted(mapping))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:12]
+
+
 class GovernCostService:
     def __init__(self, region: str = "us-east-1", default_tag_keys: Optional[list[str]] = None,
                  spend_table_name: str = "", spend_table_region: str = "",
-                 govern_region: str = ""):
+                 govern_region: str = "", scope_resolver: Optional[UseCaseScopeResolver] = None):
         self.region = region
         # Where the GOVERNED fleet lives, for the CloudWatch (AWS/Bedrock,
         # AWS/Bedrock-AgentCore) and Service Quotas reads. Third distinct region on this
@@ -252,50 +1223,262 @@ class GovernCostService:
         # provisioned" when it was provisioned all along, one region over.
         self.spend_table_region = (spend_table_region or "").strip() or region
         self._spend_table = None
+        # Slug -> uc- anchor resolver. Injected in tests; otherwise resolved lazily via
+        # the process singleton so the other ~30 cost endpoints never pay for a
+        # prioritization-table client they do not use.
+        self._scope_resolver = scope_resolver
 
-    def get_by_use_case(self, days: int = 30) -> "UseCaseSpendResponse":
+    def _resolver(self) -> UseCaseScopeResolver:
+        if self._scope_resolver is None:
+            # Imported here, not at module scope: only this one endpoint needs it, and a
+            # lazy import keeps the resolver's boto3 resource out of every other caller's
+            # import path.
+            from services.use_case_scope_resolver import get_scope_resolver
+            self._scope_resolver = get_scope_resolver()
+        return self._scope_resolver
+
+    def _resolve_spend_scope(
+        self, stored_use_case: str, scope_snapshot: ScopeMapSnapshot,
+    ) -> ScopeResolution:
+        """Resolve one spend row's stored `use_case_id` against the scope snapshot.
+
+        Three guards sit in front of the resolver, and all three exist because the stored
+        token is NOT trustworthy input: `FoundryDeployFromGitRequest.use_case_name` is an
+        unvalidated `str` with no catalog lookup, `llm_gateway_provisioning` copies it
+        verbatim into the LiteLLM virtual key's `use_case` metadata, and `spend_aggregator`
+        stores that as this attribute. Whatever a caller typed reaches this method.
+
+          1. NO TOKEN (blank or whitespace). Nothing was recorded to attribute.
+          2. PLACEHOLDER. `spend_aggregator` writes the literal `"unknown"` when a virtual
+             key carried no `use_case` metadata, and that literal is a valid Foundry slug BY
+             SHAPE - so if anyone ever registered a use case with `foundry_slug="unknown"`,
+             resolving it would sweep every unattributable dollar in the account onto that
+             one initiative's dashboard, silently and plausibly.
+          3. MALFORMED (`"KYC Banking"`). Neither blank nor a slug. Passing it through would
+             return the resolver's `invalid-input` resolution, which is wrong here in three
+             ways at once: its note says "No Foundry slug supplied" beside a row that
+             visibly supplies one, its `source` is a value this endpoint does not document
+             so a consumer branching on the documented set has no branch, and its
+             `live=False` would put a measured fact in the unmeasured bucket.
+
+        `live=True` on all three is deliberate and is NOT the resolver's `invalid-input`
+        case: nothing was left unmeasured. The row itself states which token billed it, and
+        none of the three can be claimed by any registered use case - a `UseCase.foundry_slug`
+        goes through the same `normalize_foundry_slug` on the way in, so a token that fails it
+        cannot appear in the mapping at all, read or not. Measured absence, so these rows land
+        in the unattributed bucket rather than the attribution-unknown one.
+
+        On the malformed branch `slug` carries the RAW token rather than a normalized one, so
+        `foundry_slug` keeps naming what the money was recorded under instead of blanking it
+        and making the operator recover it from `use_case_id`. That is local to this row
+        shape, which documents it; it does not loosen `ScopeResolution.slug` anywhere else.
+        """
+        raw = (stored_use_case or "").strip()
+        if not raw:
+            return ScopeResolution(
+                slug="", use_case_id=None, live=True, source=SCOPE_SOURCE_NO_SLUG,
+                note=(
+                    "This spend row carries no use_case_id at all, so there is no Foundry "
+                    "slug to attribute. Redeploy through the LLM gateway so the virtual key "
+                    "that bills it carries its use case."
+                ),
+            )
+        if raw.lower() == UNATTRIBUTED_USE_CASE:
+            return ScopeResolution(
+                slug="", use_case_id=None, live=True, source=SCOPE_SOURCE_NO_SLUG,
+                note=(
+                    f"This spend was recorded under the placeholder use case "
+                    f"'{UNATTRIBUTED_USE_CASE}' — the LiteLLM virtual key that billed it "
+                    "carried no use_case metadata, so there is no Foundry slug to attribute. "
+                    "Redeploy through the gateway so the key carries its use case."
+                ),
+            )
+        if normalize_foundry_slug(raw) is None:
+            return ScopeResolution(
+                slug=raw, use_case_id=None, live=True,
+                source=SCOPE_SOURCE_MALFORMED_SLUG,
+                note=(
+                    f"Spend was recorded under '{raw}', which is not a well-formed Foundry "
+                    "slug (lowercase alphanumeric, underscore and hyphen, starting "
+                    "alphanumeric, max 64 characters), so no registered use case can claim "
+                    "it. The token reaches the spend store from the LiteLLM virtual key's "
+                    "use_case metadata, which copies the deploy request's use_case_name "
+                    "verbatim — correct it there, then redeploy, to make this spend "
+                    "attributable."
+                ),
+            )
+        # `raw`, not a pre-normalized value: `resolve_slug_in` normalizes internally, and
+        # normalizing twice would strip a second `foundry-` prefix off a token like
+        # `foundry-foundry-kyc` and join it to the wrong slug.
+        return self._resolver().resolve_slug_in(raw, scope_snapshot)
+
+    def get_by_use_case(self, days: int = 30) -> "ScopedUseCaseSpendResponse":
         """Cached wrapper around the FinOps spend-store scan (15 min TTL).
 
-        Only live (populated) results are cached; the not-configured / empty state
-        is returned each call so it flips to live the moment the table is provisioned.
+        Only live (populated AND fully scope-resolved) results are cached; the
+        not-configured / empty / scope-unavailable states are returned each call so the
+        response flips to live the moment the missing piece is provisioned.
         """
-        # Keyed on the SPEND TABLE's region, not the Cost Explorer region: relocating the
-        # table must invalidate this entry, and self.region never changes (it is pinned).
-        key = f"cost:by-use-case:{self.spend_table_region}:{self.spend_table_name}:{days}"
+        resolver = self._resolver()
+        # The slug -> uc- mapping is fetched BEFORE the cache lookup, on purpose, and it
+        # is fetched exactly once so the fingerprint below and the per-row resolutions
+        # describe the SAME snapshot. It is not an extra table read per request: the
+        # resolver caches it for 60s, so this costs at most one small scan a minute.
+        snapshot = resolver.slug_map()
+
+        # ── why the fingerprint is IN the key ──
+        # The rows this endpoint returns are re-keyed by the resolution, so two
+        # different mappings produce two different responses from identical spend data.
+        # Keying only on (spend region, spend table, days) - as this did before - would
+        # let a response built while the prioritization table was unreadable, or before a
+        # use case claimed its slug, be served for the next 15 minutes as though the join
+        # had been measured. The fingerprint is a digest of the whole mapping rather than
+        # a row count or an mtime because a slug moving from one use case to another
+        # changes neither. `unavailable` is its own literal so an unresolved response can
+        # never share a key with a resolved one (it is also never cached - `live` is False
+        # on that path - so the literal is the belt to that braces).
+        key = (
+            f"cost:by-use-case:{self.spend_table_region}:{self.spend_table_name}:{days}"
+            f":scope={resolver.table_name}@{resolver.region}:{_scope_fingerprint(snapshot)}"
+        )
         result, cached_at = get_or_load(
-            key, _COST_TTL, lambda: self._fetch_by_use_case(days),
+            key, _COST_TTL, lambda: self._fetch_by_use_case(days, snapshot),
             should_cache=lambda r: r.live,
         )
         return _cost_cache_note(result, cached_at)
 
-    def _fetch_by_use_case(self, days: int = 30) -> "UseCaseSpendResponse":
+    def _fetch_by_use_case(
+        self, days: int = 30, scope_snapshot: Optional[ScopeMapSnapshot] = None,
+    ) -> "ScopedUseCaseSpendResponse":
         """Real per-use-case LLM spend from the FinOps spend store (Build→FinOps loop).
 
-        Scans the spend table, aggregates cost/tokens/requests by use_case_id over
-        the trailing window, tracks each use case's top-cost model. Honest empty
-        state when the table isn't provisioned or has no data yet.
+        Scans the spend table, aggregates cost/tokens/requests by the Foundry slug it
+        was recorded under over the trailing window, tracks each slug's top-cost model,
+        and resolves each slug to a registered `uc-` anchor. Honest empty state when the
+        table isn't provisioned or has no data yet.
+
+        `scope_snapshot` is the resolver's `(mapping, live, note)` triple, passed in so
+        the caller's cache key and these rows come from one snapshot. When omitted the
+        mapping is fetched here (for direct callers and tests).
+
+        No row is ever dropped for being unattributable, and no slug is ever guessed
+        into a `uc-` id: `total_cost_usd` is the sum over every row, and the three
+        per-bucket cost figures re-add to it.
+
+        No row is dropped for being UNDATED either, and none is counted for having a date
+        nobody can read. `_classify_spend_date` returns in / out / undetermined, the
+        undetermined rows get their own list and their own disclosed count and dollars, and
+        `total_is_floor` says out loud that the headline figure is then a lower bound.
+
+        EXACTLY ONE AGGREGATION GRAIN IS SUMMED. The writer emits the same dollars under
+        four `period` shapes at four different `pk`s, so summing whatever the scan returned
+        overstated spend by up to 4x. `_classify_spend_grain` runs FIRST on every row and
+        sends anything that is not `REPORTED_PERIOD_GRAIN` to the fourth bucket, the chosen
+        grain is declared on `reported_grain`, and `grains_observed` publishes the whole
+        distribution so a store someone has re-pointed at another grain announces itself
+        instead of being quietly filtered.
+
+        A MEASURED ZERO SURVIVES. This used to `continue` on `round(cost, 2) <= 0`, which
+        deleted a $0.00 row (a real fact - that use case ran and cost nothing this window)
+        and a $0.004 row (whose 7 requests were not sub-cent at all) along with their
+        request counts. Rounding to cents is this surface's declared precision; deleting
+        the row is not rounding.
         """
         if not self.spend_table_name:
-            return UseCaseSpendResponse(
+            return ScopedUseCaseSpendResponse(
                 by_use_case=[], window_days=days, live=False, source="not-configured",
                 note="Per-use-case spend store not configured — set FINOPS_SPEND_TABLE_NAME and run the spend aggregator (LiteLLM usage).",
             )
+        if scope_snapshot is None:
+            scope_snapshot = self._resolver().slug_map()
         try:
             import boto3
             if self._spend_table is None:
-                self._spend_table = boto3.resource(
-                    "dynamodb", region_name=self.spend_table_region
-                ).Table(self.spend_table_name)
-            cutoff = (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+                self._spend_table = aws_clients.resource("dynamodb", self.spend_table_region).Table(self.spend_table_name)
+            # A `datetime.date`, not its `.isoformat()`: the comparison is now a date
+            # comparison against a parsed date, and handing a string to
+            # `_classify_spend_date` would re-open the lexicographic bug it exists to close.
+            # Computed from `datetime.now(timezone.utc)`, which is the clock every
+            # classification below is made against.
+            cutoff = datetime.now(timezone.utc).date() - timedelta(days=days)
+
+            def _bucket() -> dict:
+                return {"cost": 0.0, "in": 0, "out": 0, "req": 0, "models": {}, "rows": 0}
+
             agg: dict[str, dict] = {}
+            # Keyed by (slug, window_source) rather than slug alone, so one bucket never
+            # mixes an undated row with an unreadable-dated one and then has to pick a
+            # single reason to publish. Carries the quoted bad value for the note.
+            undet: dict[tuple[str, str], dict] = {}
+            # Stored `period` -> rows carrying it, over EVERY scanned row including the
+            # out-of-window ones. The whole census, not just the kept rows: an operator
+            # asking "did someone change the writer?" is asking about the store, and a
+            # distribution that only covered the trailing window would answer a different
+            # question and could report a single grain for a store holding four.
+            grains_observed: dict[str, int] = {}
+            # Rows that are not spend records at all. Outside the spend census, outside
+            # `grains_observed`, and inside `rows_scanned` - see `_is_spend_row`.
+            non_spend_rows = 0
+            non_spend_namespaces: dict[str, int] = {}
+            rows_scanned = 0
+            rows_in = 0
+            rows_out = 0
             scan_kwargs = {}
             while True:
                 resp = self._spend_table.scan(**scan_kwargs)
                 for it in resp.get("Items", []):
-                    if str(it.get("date", "")) < cutoff:
+                    rows_scanned += 1
+                    # NON-SPEND FIRST, BEFORE GRAIN AND DATE. A sync-cursor row has no
+                    # `period` and no `date`, so asking either question about it produces a
+                    # confident wrong answer: it was classified as undetermined SPEND and
+                    # put a false `total_is_floor` on every healthy populated store. It is
+                    # counted here, and its `pk` namespace with it, so an operator can see
+                    # that N rows were skipped and a jump in N is visible. `rows_scanned`
+                    # was already incremented and stays incremented.
+                    if not _is_spend_row(it):
+                        non_spend_rows += 1
+                        namespace = _non_spend_namespace(it)
+                        if (namespace not in non_spend_namespaces
+                                and len(non_spend_namespaces) >= _NON_SPEND_NAMESPACE_CAP):
+                            namespace = NON_SPEND_NAMESPACE_OVERFLOW
+                        non_spend_namespaces[namespace] = (
+                            non_spend_namespaces.get(namespace, 0) + 1
+                        )
                         continue
-                    uc = it.get("use_case_id") or "unknown"
-                    b = agg.setdefault(uc, {"cost": 0.0, "in": 0, "out": 0, "req": 0, "models": {}})
+                    # GRAIN FIRST, DATE SECOND. A row at another grain is not in this
+                    # series at all, so its date is not a question worth asking - and
+                    # asking it is what let hourly rows (whose key parses to a clean
+                    # calendar day) be summed alongside the daily rows that roll them up.
+                    grain_source, bad_grain, grain_label = _classify_spend_grain(it.get("period"))
+                    grains_observed[grain_label] = grains_observed.get(grain_label, 0) + 1
+                    if grain_source is not None:
+                        window_source, bad_value = grain_source, bad_grain
+                    else:
+                        window_source, bad_value = _classify_spend_date(it.get("date"), cutoff)
+                    if window_source == WINDOW_OUT:
+                        # The only branch that drops a row, and the only one where the
+                        # exclusion was MEASURED: the date parsed and it is older than the
+                        # cutoff. Counted so the floor below has its denominator.
+                        rows_out += 1
+                        continue
+                    # The stored `use_case_id` attribute holds the Foundry SLUG, not a uc-
+                    # anchor. Bucketed by the raw stored value so the row keeps naming the
+                    # exact key the money was recorded under; the normalized slug used for
+                    # the join is carried separately on each row.
+                    uc = it.get("use_case_id") or UNATTRIBUTED_USE_CASE
+                    if window_source == WINDOW_IN:
+                        rows_in += 1
+                        b = agg.setdefault(uc, _bucket())
+                    else:
+                        b = undet.setdefault((uc, window_source), _bucket())
+                        if bad_value and not b.get("bad_date"):
+                            # One slot, because the bucket key already carries the reason
+                            # and `WINDOW_UNDETERMINED_QUOTED_ATTRIBUTE` turns that reason
+                            # into the right word for what is quoted. A second slot would
+                            # let a bucket hold a date and a period at once, which its key
+                            # makes impossible.
+                            b["bad_date"] = bad_value
+                    b["rows"] += 1
                     cost = float(it.get("total_cost_usd", 0) or 0)
                     b["cost"] += cost
                     b["in"] += int(it.get("input_tokens", 0) or 0)
@@ -308,21 +1491,301 @@ class GovernCostService:
                     break
                 scan_kwargs["ExclusiveStartKey"] = lek
 
-            rows = [
-                UseCaseSpend(
-                    use_case_id=uc,
+            def _row(uc: str, b: dict, window_source: str) -> ScopedUseCaseSpend:
+                res = self._resolve_spend_scope(uc, scope_snapshot)
+                window_note = None
+                if window_source in WINDOW_UNDETERMINED_SOURCES:
+                    attribute = WINDOW_UNDETERMINED_QUOTED_ATTRIBUTE.get(window_source, "value")
+                    quoted = (
+                        f" (stored {attribute}: '{b['bad_date']}')" if b.get("bad_date") else ""
+                    )
+                    window_note = (
+                        f"{b['rows']} spend row(s) under this token "
+                        f"{WINDOW_UNDETERMINED_REASONS[window_source]}{quoted}, so they are "
+                        f"neither inside nor outside the {days}-day window and their "
+                        f"${round(b['cost'], 2):,.2f} is excluded from the reported total. "
+                        f"{WINDOW_UNDETERMINED_FIXES[window_source]}"
+                    )
+                return ScopedUseCaseSpend(
+                    use_case_id=uc,  # unchanged meaning: the slug the money was keyed by
+                    foundry_slug=res.slug,
+                    scope_use_case_id=res.use_case_id,
+                    scope_source=res.source,
+                    # Mandatory whenever the anchor is absent, and suppressed when it is
+                    # present: a resolved row has nothing to explain, and an empty-string
+                    # note would render as a caveat that says nothing.
+                    scope_note=res.note or None,
                     total_cost_usd=round(b["cost"], 2),
                     input_tokens=b["in"], output_tokens=b["out"], request_count=b["req"],
                     top_model=max(b["models"].items(), key=lambda kv: kv[1])[0] if b["models"] else None,
+                    window_source=window_source,
+                    window_note=window_note,
                 )
-                for uc, b in agg.items() if round(b["cost"], 2) > 0
+
+            # NO `round(cost, 2) <= 0` FILTER. Every bucket here was created by at least one
+            # scanned row, so every bucket is a measurement, and a measured $0.00 is a fact
+            # that must reach the surface with its request count attached.
+            rows: List[ScopedUseCaseSpend] = [
+                _row(uc, b, WINDOW_IN) for uc, b in agg.items()
             ]
             rows.sort(key=lambda r: r.total_cost_usd, reverse=True)
             total = round(sum(r.total_cost_usd for r in rows), 2)
-            return UseCaseSpendResponse(
+
+            undetermined_rows: List[ScopedUseCaseSpend] = [
+                _row(uc, b, window_source) for (uc, window_source), b in undet.items()
+            ]
+            undetermined_rows.sort(key=lambda r: r.total_cost_usd, reverse=True)
+            undetermined_row_count = sum(b["rows"] for b in undet.values())
+            undetermined_cost = round(sum(b["cost"] for b in undet.values()), 2)
+            undetermined_requests = sum(b["req"] for b in undet.values())
+
+            # ── THE CENSUS IDENTITY, CHECKED IN CODE ──
+            #
+            #   rows_in + rows_out + undetermined + non_spend == rows_scanned
+            #
+            # Total by construction - the four counters are incremented on mutually
+            # exclusive branches of one loop - so this can only fail if that loop is edited
+            # wrongly. It is checked anyway, because the whole value of `rows_scanned` is
+            # that it PROVES the census covers every row the scan saw, and a proof nobody
+            # evaluates is a claim.
+            #
+            # It does NOT raise. A `ValueError` here would be swallowed by this method's own
+            # `except` and reported as `unavailable-fallback` - an unreachable table, about a
+            # table that was read perfectly - and an `AssertionError` would 500 a
+            # customer-facing endpoint and be stripped under `python -O` anyway. Instead it
+            # fails SAFE in the direction doctrine requires: log it, say it in the note, and
+            # declare the total a floor, because a census that does not reconcile cannot
+            # support a claim that the total is complete.
+            census_shortfall = _census_shortfall(
+                rows_scanned, rows_in, rows_out, undetermined_row_count, non_spend_rows,
+            )
+            census_reconciles = census_shortfall == 0
+            if not census_reconciles:
+                logger.error(
+                    "Spend census does not reconcile on table %r in %s: "
+                    "in=%d out=%d undetermined=%d non_spend=%d against %d row(s) scanned, "
+                    "leaving %d unaccounted for. total_cost_usd is being published as a FLOOR.",
+                    self.spend_table_name, self.spend_table_region,
+                    rows_in, rows_out, undetermined_row_count, non_spend_rows,
+                    rows_scanned, census_shortfall,
+                )
+
+            # Denominator for every "of N scanned spend row(s)" sentence below. NOT
+            # `rows_scanned`, which counts the bookkeeping rows too: calling those spend rows
+            # in a note is a smaller version of the defect that counting them as spend was.
+            spend_rows_scanned = rows_scanned - non_spend_rows
+
+            # Three disjoint buckets that re-add to `total`. The split is what lets a
+            # scoped dashboard publish "this initiative's spend" alongside the remainder
+            # instead of quietly presenting a filtered subtotal as the whole.
+            # `unknown` and `unattributed` are split on scope_source, not on falsiness of
+            # the anchor, because both have a null anchor and they are different facts:
+            # unknown = the mapping was never read, unattributed = the absence was measured
+            # (`prioritization-table`, `no-slug` or `malformed-slug`, all of which carry
+            # live=True on their resolution for exactly this reason).
+            attributed = [r for r in rows if r.scope_use_case_id]
+            unknown = [r for r in rows
+                       if not r.scope_use_case_id and r.scope_source == SCOPE_SOURCE_UNAVAILABLE]
+            unattributed = [r for r in rows
+                            if not r.scope_use_case_id and r.scope_source != SCOPE_SOURCE_UNAVAILABLE]
+
+            _mapping, scope_live, scope_map_note = scope_snapshot
+            notes: list[str] = []
+            if not rows and not undetermined_rows:
+                notes.append(
+                    "No per-use-case spend recorded yet — deploy a use case through the LLM gateway to populate."
+                )
+            elif not rows:
+                # The empty-state note above would be a REASSURING LIE here: there IS spend
+                # in the store, every row of it just could not be placed in this window.
+                # Saying "none recorded yet" would send the operator to the gateway to deploy
+                # something, when the fix is at the aggregator that wrote these rows.
+                #
+                # Deliberately does NOT name the date as the cause any more: with the grain
+                # filter in place a store written entirely at, say, the weekly grain reaches
+                # here with perfectly readable dates, and "have a date that cannot be
+                # compared to the cutoff" would be a confident wrong diagnosis. The `causes`
+                # clause below names whichever reason actually occurred.
+                notes.append(
+                    f"No spend row could be placed inside the {days}-day {REPORTED_PERIOD_GRAIN}"
+                    f"-grain window, but the store is NOT empty: all "
+                    f"{undetermined_row_count} row(s) carrying ${undetermined_cost:,.2f} "
+                    "could not be placed inside or outside it. This is a writer defect or a "
+                    "writer/reader grain mismatch, not an empty store — see "
+                    "window_undetermined."
+                )
+            # ── MIXED-GRAIN DISCLOSURE ──
+            # More than one of the WRITER'S grains in one store means somebody changed the
+            # writer, and that is the single most useful thing this response can tell an
+            # operator. It is said OUT LOUD rather than left to be inferred from the
+            # undetermined bucket, because the bucket's other three reasons are data defects
+            # and this one is a configuration divergence with a different fix.
+            #
+            # GATED ON RECOGNISED GRAINS, and that is not a loophole - it is the evidence
+            # for the specific accusation this clause makes. "Someone has changed the writer
+            # away from periods=['daily']" is only supported by finding a SECOND grain the
+            # writer can actually emit. Rows that declare no grain, or a token outside
+            # AGGREGATION_PERIODS, are a different claim and already have their own: they
+            # are in the fourth bucket, named by the per-reason clause below, and visible in
+            # `grains_observed` either way, so nothing is hidden by not accusing the writer
+            # of something this response cannot show.
+            #
+            # STILL LIVE, NOT DEAD CODE, and the reason it is live has CHANGED. The carve-out
+            # was originally justified by the two sync-cursor rows this table carries, which
+            # have no `period` and used to reach `grains_observed` as `(no period attribute)`
+            # - firing "someone changed the writer" at every healthy populated store. Those
+            # rows are now excluded from the spend census entirely (`_is_spend_row`), so that
+            # justification is gone. What remains is the EVIDENTIARY one above, and it stands
+            # on its own against a still-reachable row shape: a row under `SPEND#` carrying
+            # no `period` at all, or a hand-edited one carrying a token outside the writer's
+            # four. Both are real writer/data defects, both still land in `grains_observed`,
+            # and neither is evidence of a GRAIN CHANGE - accusing the writer of one on that
+            # basis would be the same class of confident wrong diagnosis as the
+            # `unavailable-fallback` message that blamed a missing table for a wrong region.
+            # Removing the gate would reintroduce exactly that, one row shape over.
+            writer_grains = {
+                grain: count for grain, count in grains_observed.items()
+                if grain in AGGREGATION_PERIODS
+            }
+            if len(writer_grains) > 1:
+                spread = ", ".join(
+                    f"{grain} {count:,}" for grain, count in sorted(grains_observed.items())
+                )
+                notes.append(
+                    f"MIXED-GRAIN STORE: the {spend_rows_scanned:,} scanned spend row(s) carry "
+                    f"{len(grains_observed)} different `period` values ({spread}). These "
+                    f"figures report the '{REPORTED_PERIOD_GRAIN}' grain ONLY — summing "
+                    "across grains would count the same dollars more than once, because "
+                    "`SpendAggregator._get_period_key` writes the same spend under an "
+                    "hourly, daily, weekly and monthly key at four different `pk`s. Someone "
+                    "has changed the writer away from `periods=['daily']`; the other grains' "
+                    "rows are in window_undetermined, not dropped."
+                )
+            if undetermined_rows:
+                # One clause per reason that ACTUALLY occurred, so the note names the cause
+                # rather than listing the four it could have been.
+                by_reason: dict[str, dict] = {}
+                for (_uc, window_source), b in undet.items():
+                    agg_reason = by_reason.setdefault(
+                        window_source, {"rows": 0, "cost": 0.0, "bad_date": None}
+                    )
+                    agg_reason["rows"] += b["rows"]
+                    agg_reason["cost"] += b["cost"]
+                    if b.get("bad_date") and not agg_reason["bad_date"]:
+                        agg_reason["bad_date"] = b["bad_date"]
+                causes = "; ".join(
+                    f"{v['rows']} row(s) totalling ${round(v['cost'], 2):,.2f} "
+                    f"{WINDOW_UNDETERMINED_REASONS[k]}"
+                    + (
+                        # Names the attribute the sample came from, same reason as the
+                        # per-row note: "e.g. 'weekly'" beside a sentence about dates sends
+                        # the operator to the wrong field.
+                        f" (e.g. {WINDOW_UNDETERMINED_QUOTED_ATTRIBUTE.get(k, 'value')}="
+                        f"'{v['bad_date']}')"
+                        if v["bad_date"] else ""
+                    )
+                    for k, v in sorted(by_reason.items())
+                )
+                notes.append(
+                    f"${undetermined_cost:,.2f} and {undetermined_requests:,} request(s) across "
+                    f"{undetermined_row_count} of {spend_rows_scanned} scanned spend row(s) are "
+                    f"EXCLUDED from the ${total:,.2f} total, so that total is a FLOOR and not "
+                    f"the measured whole: {causes}. These rows are published in "
+                    f"window_undetermined rather than dropped."
+                )
+            if non_spend_rows:
+                # DISCLOSED, NOT A CAVEAT. These rows hold no spend, so the total is not
+                # missing anything on their account and `total_is_floor` stays False - which
+                # is the entire fix. The sentence exists so the skip is VISIBLE: 1 or 2 rows
+                # is the expected steady state (one sync cursor per write path), and a jump
+                # off that is the thing an operator needs to notice, so the count and the
+                # namespaces are both named rather than left to be inferred from a
+                # difference between two other numbers.
+                spread = ", ".join(
+                    f"{namespace} {count:,}"
+                    for namespace, count in sorted(non_spend_namespaces.items())
+                )
+                notes.append(
+                    f"{non_spend_rows} of {rows_scanned} scanned row(s) are not spend records "
+                    f"and were excluded from the spend census, not counted as undetermined "
+                    f"spend ({spread}). Both write paths keep a sync cursor in this table as "
+                    f"an ordinary item, so one or two is normal; they carry no dollars, so "
+                    f"the ${total:,.2f} total is not missing anything on their account."
+                )
+            if not census_reconciles:
+                notes.append(
+                    f"CENSUS DOES NOT RECONCILE: {rows_in} in-window + {rows_out} "
+                    f"out-of-window + {undetermined_row_count} undetermined + "
+                    f"{non_spend_rows} non-spend does not account for the {rows_scanned} "
+                    f"row(s) the scan saw - {abs(census_shortfall)} row(s) are "
+                    f"{'unaccounted for' if census_shortfall > 0 else 'counted twice'}. Every "
+                    f"scanned row must land in exactly one bucket, so the ${total:,.2f} total "
+                    f"is reported as a FLOOR: this response cannot show which rows it covers."
+                )
+            if not scope_live and rows:
+                # Aggregate degrades, rows do not. The dollars ARE measured; what is not
+                # measured is which initiative they belong to, so publishing this as a
+                # scoped aggregate under live=true would be the overclaim.
+                notes.append(
+                    f"Spend is measured, but the use-case scope join is NOT: "
+                    f"{len(unknown)} of {len(rows)} row(s) could not be attributed because "
+                    f"{scope_map_note or 'the use-case mapping could not be read'}"
+                )
+            elif unattributed:
+                notes.append(
+                    f"${sum(r.total_cost_usd for r in unattributed):,.2f} of ${total:,.2f} is "
+                    f"unattributed: {len(unattributed)} row(s) were recorded under a token that "
+                    f"does not resolve to exactly one registered use case — unclaimed, claimed by "
+                    f"more than one, not a well-formed Foundry slug, or absent. Each row's "
+                    f"scope_note names which one and quotes the token. This is measured absence, "
+                    f"not a gap in the data: attribute it by setting a registered use case's "
+                    f"foundry_slug to that token, or by correcting the token at the deploy request "
+                    f"that created the LiteLLM key."
+                )
+
+            return ScopedUseCaseSpendResponse(
                 by_use_case=rows, total_cost_usd=total, window_days=days,
-                live=len(rows) > 0, source="finops-spend-store",
-                note=None if rows else "No per-use-case spend recorded yet — deploy a use case through the LLM gateway to populate.",
+                # `live` requires BOTH: spend to report, and a completed mapping read.
+                live=len(rows) > 0 and scope_live,
+                source="finops-spend-store" if scope_live else "finops-spend-store+scope-unavailable",
+                note=" · ".join(notes) if notes else None,
+                attributed_count=len(attributed),
+                unattributed_count=len(unattributed),
+                attribution_unknown_count=len(unknown),
+                attributed_cost_usd=round(sum(r.total_cost_usd for r in attributed), 2),
+                unattributed_cost_usd=round(sum(r.total_cost_usd for r in unattributed), 2),
+                attribution_unknown_cost_usd=round(sum(r.total_cost_usd for r in unknown), 2),
+                scope_live=scope_live,
+                scope_source=SCOPE_SOURCE_TABLE if scope_live else SCOPE_SOURCE_UNAVAILABLE,
+                scope_note=scope_map_note or None,
+                # The fourth bucket. `total_is_floor` is derived from the row count and not
+                # from the dollars, because a batch of undetermined rows can sum to $0.00
+                # and still mean the window is missing requests it should have counted.
+                window_undetermined=undetermined_rows,
+                window_undetermined_row_count=undetermined_row_count,
+                window_undetermined_cost_usd=undetermined_cost,
+                window_undetermined_request_count=undetermined_requests,
+                rows_scanned=rows_scanned,
+                rows_in_window=rows_in,
+                rows_out_of_window=rows_out,
+                # The fourth census term. NOT a floor condition - see `total_is_floor`
+                # below - and published even when it is 0, because 0 here is the measured
+                # answer "every row the scan saw was a spend row".
+                non_spend_rows=non_spend_rows,
+                non_spend_key_namespaces=non_spend_namespaces,
+                # UNDETERMINED SPEND makes the total a floor. A non-spend row does NOT:
+                # there is no spend in a sync-cursor row for the total to be missing, and
+                # claiming otherwise is the false caveat this condition was fixed to remove.
+                # A census that does not reconcile DOES make it a floor, because then this
+                # response cannot show which rows the total covers.
+                total_is_floor=undetermined_row_count > 0 or not census_reconciles,
+                # The grain dimension. `reported_grain` is a declaration and is always set;
+                # `grains_observed` is a census and is set here BECAUSE a scan happened -
+                # `{}` on an empty table is the measured answer "counted, and there were
+                # none", which is a different fact from the `None` the two arms that
+                # scanned nothing publish.
+                reported_grain=REPORTED_PERIOD_GRAIN,
+                grains_observed=grains_observed,
             )
         except (ClientError, BotoCoreError, KeyError, ValueError) as e:
             # Name the table AND the region searched. The old message asserted "table not
@@ -333,18 +1796,37 @@ class GovernCostService:
                 "FinOps spend store unavailable: table %r in %s: %s",
                 self.spend_table_name, self.spend_table_region, e,
             )
-            return UseCaseSpendResponse(
+            _mapping, scope_live, scope_map_note = scope_snapshot
+            return ScopedUseCaseSpendResponse(
                 by_use_case=[], window_days=days, live=False, source="unavailable-fallback",
                 note=(
                     f"FinOps spend store unreachable — table '{self.spend_table_name}' in "
                     f"{self.spend_table_region} is not provisioned there, or access is denied. "
                     "If the table exists in another region, set FINOPS_SPEND_TABLE_REGION."
                 ),
+                # The scope mapping is reported separately from the spend store, because the
+                # two fail independently and a reader debugging an empty panel needs to know
+                # which one is down. No rows, so all three row counts are honestly zero.
+                #
+                # The seven row-census fields are deliberately LEFT AT None here rather than
+                # set to 0: the scan raised, so nothing about this store's contents was
+                # measured. `window_undetermined_row_count=0` would state that the store
+                # holds no undetermined rows, which is a claim this arm cannot make, and
+                # `non_spend_rows=0` would state that every row in it is a spend row.
+                # `grains_observed` and `non_spend_key_namespaces` are the two census DICTS
+                # and are left at None for the same reason - `{}` here would publish "the
+                # store holds exactly one grain, and it is none" and "no non-spend rows" as
+                # measurements of a store nobody read. `reported_grain` is NOT left out, because
+                # it says what this reader WOULD report and that is true with no store at
+                # all.
+                scope_live=scope_live,
+                scope_source=SCOPE_SOURCE_TABLE if scope_live else SCOPE_SOURCE_UNAVAILABLE,
+                scope_note=scope_map_note or None,
             )
 
     def _ce(self):
         if self._client is None:
-            self._client = boto3.client("ce", region_name=self.region)
+            self._client = aws_clients.client("ce", self.region)
         return self._client
 
     def get_provider_connectors(self) -> "ProviderConnectorsResponse":
@@ -397,17 +1879,219 @@ class GovernCostService:
             note="Only connected providers contribute real spend to the cross-provider view; others are illustrative until a connector is wired.",
         )
 
+    #: The services an "AI spend" control should watch, as Cost Explorer actually spells
+    #: them. READ FROM ce:GetDimensionValues ON THIS ACCOUNT, not guessed:
+    #:
+    #:     Amazon Bedrock
+    #:     Amazon Bedrock AgentCore     <- a SEPARATE service line
+    #:     Amazon Bedrock Service       <- and another
+    #:     Amazon SageMaker
+    #:
+    #: The first version of this list held two names and would have produced a budget that
+    #: silently MISSED AgentCore spend entirely - an AI-spend budget under-counting AI
+    #: spend, which is worse than no budget because it would read as headroom. Found by
+    #: enumerating the real dimension values while diagnosing an unrelated failure.
+    #:
+    #: Note `_fetch_token_costs` elsewhere in this service filters on
+    #: ["Amazon Bedrock", "Amazon Bedrock Service"] and omits AgentCore; that is a
+    #: different query (token usage types, which AgentCore does not emit) and is left
+    #: alone deliberately rather than "made consistent".
+    _AI_SERVICE_VALUES = [
+        "Amazon Bedrock",
+        "Amazon Bedrock AgentCore",
+        "Amazon Bedrock Service",
+        "Amazon SageMaker",
+    ]
+
+    def plan_cost_controls(
+        self, *, apply: bool = False, limit_usd: float | None = None,
+        subscriber_emails: list | None = None,
+    ) -> "CostControlPlanResponse":
+        """Plan - and only on request, create - an AI-spend budget and anomaly monitor.
+
+        DRY RUN BY DEFAULT, matching the alarm and profile planners.
+
+        WHY THIS EXISTS. All 30 `/govern/cost/*` endpoints are GET. The reads are good -
+        `get_budgets` already joins actual against limit, and `dashboard-summary` already
+        counts budgets over 80% and 100% - so the gap is that nothing can ACT. Measured on
+        this account: $7,389.70 actual against $6,500 of limits, i.e. a live breach that is
+        visible and un-actionable, and a single anomaly monitor watching every service
+        equally rather than the AI spend that is growing.
+
+        A BUDGET ALERTS, IT DOES NOT CAP. The cap is a separate budget ACTION which can
+        attach a deny policy; it is deliberately not created here and needs its own
+        authorisation. Every spec returned says so in its `enforcement` field.
+
+        `limit_usd` has NO default. The right number is what the organisation agreed to
+        spend, and a budget at a figure nobody chose produces notifications nobody trusts.
+        """
+        from core.cost_controls import (
+            SERVICE_SCOPED_MONITOR_IMPOSSIBLE,
+            CostControlPlan,
+            ai_anomaly_monitor_spec,
+            ai_spend_budget_spec,
+            is_ava_control,
+            tag_scoped_is_possible,
+        )
+        from models.govern_cost import CostControlPlanResponse
+
+        notes: list[str] = []
+        plan = CostControlPlan()
+        read_ok = True
+
+        account_id = ""
+        existing_budgets: list[str] = []
+        existing_monitors: list[str] = []
+        try:
+            account_id = aws_clients.client("sts", self.region).get_caller_identity()["Account"]
+            bg = aws_clients.client("budgets", self.region)
+            token = None
+            while True:
+                kwargs = {"AccountId": account_id, "MaxResults": 100}
+                if token:
+                    kwargs["NextPageToken"] = token
+                resp = bg.describe_budgets(**kwargs)
+                existing_budgets.extend(
+                    b.get("BudgetName", "") for b in resp.get("Budgets", [])
+                )
+                token = resp.get("NextPageToken")
+                if not token:
+                    break
+        except Exception as err:  # noqa: BLE001
+            read_ok = False
+            notes.append(f"describe_budgets failed ({err_label(err)})")
+
+        try:
+            ce = aws_clients.client("ce", self.region)
+            existing_monitors = [
+                m.get("MonitorName", "")
+                for m in ce.get_anomaly_monitors().get("AnomalyMonitors", [])
+            ]
+        except Exception as err:  # noqa: BLE001
+            read_ok = False
+            notes.append(f"get_anomaly_monitors failed ({err_label(err)})")
+
+        budget = ai_spend_budget_spec(
+            limit_usd, service_values=self._AI_SERVICE_VALUES,
+            subscriber_emails=subscriber_emails,
+        )
+        if budget is None:
+            plan.skipped.append(
+                "AI-spend budget: no limit supplied. Pass limit_usd - there is no default, "
+                "because a budget at a figure nobody chose produces notifications nobody "
+                "trusts."
+            )
+        elif budget.name in existing_budgets:
+            plan.existing.append(budget.name)
+        else:
+            plan.to_create.append(budget)
+
+        monitor = ai_anomaly_monitor_spec(self._AI_SERVICE_VALUES)
+        if monitor is None:
+            # Always None, and the reason is a platform constraint rather than a gap in
+            # configuration - see SERVICE_SCOPED_MONITOR_IMPOSSIBLE. Reported as skipped
+            # with the verbatim API error so nobody attempts it again.
+            plan.skipped.append(SERVICE_SCOPED_MONITOR_IMPOSSIBLE)
+        elif monitor.name in existing_monitors:
+            plan.existing.append(monitor.name)
+        else:
+            plan.to_create.append(monitor)
+
+        # Everything already watching, that AVA does not own. Reported so a reader sees the
+        # full picture; never touched, never offered for update.
+        plan.foreign = sorted(
+            name for name in (existing_budgets + existing_monitors)
+            if name and not is_ava_control(name)
+        )
+
+        # A per-agent budget is blocked behind the attribution work, and saying so here is
+        # cheaper than letting someone discover it as a budget matching $0.00.
+        per_agent_possible, per_agent_reason = tag_scoped_is_possible(False)
+
+        applied: list[str] = []
+        apply_errors: list[str] = []
+        if apply and read_ok:
+            for spec in plan.to_create:
+                try:
+                    if getattr(spec, "kind", None) and spec.kind.value == "budget":
+                        aws_clients.client("budgets", self.region).create_budget(
+                            **spec.to_create_kwargs(account_id)
+                        )
+                    else:
+                        aws_clients.client("ce", self.region).create_anomaly_monitor(
+                            **spec.to_create_kwargs()
+                        )
+                    applied.append(spec.name)
+                except Exception as err:  # noqa: BLE001
+                    apply_errors.append(f"{spec.name}: {err_label(err)}")
+        elif apply and not read_ok:
+            notes.append(
+                "Nothing was applied: the existing-control read failed, so the plan was "
+                "diffed against an incomplete set and could duplicate a control."
+            )
+
+        if not apply and plan.changes:
+            notes.append(
+                f"DRY RUN: {plan.changes} control(s) would be created. Nothing has been "
+                f"created. Re-send with apply=true to act."
+            )
+        if apply and budget and not (subscriber_emails or []):
+            notes.append(
+                "The budget was created with NO subscriber, so its thresholds will fire "
+                "and notify nobody. Pass subscriber_emails."
+            )
+
+        return CostControlPlanResponse(
+            dry_run=not apply,
+            applied=applied,
+            apply_errors=apply_errors,
+            to_create=[s.name for s in plan.to_create],
+            existing=plan.existing,
+            skipped=plan.skipped,
+            foreign=plan.foreign,
+            specs=[
+                {"name": s.name, "kind": s.kind.value, "enforcement": s.enforcement,
+                 "limit_usd": getattr(s, "limit_usd", None),
+                 "thresholds": list(getattr(s, "notification_thresholds", []) or []),
+                 "services": list(
+                     getattr(s, "service_values", None)
+                     or (getattr(s, "cost_filters", {}) or {}).get("Service", [])
+                 )}
+                for s in plan.to_create
+            ],
+            per_agent_budget_possible=per_agent_possible,
+            per_agent_budget_reason=per_agent_reason,
+            live=read_ok,
+            source="aws-budgets+cost-explorer",
+            note=" · ".join(notes) if notes else None,
+        )
+
     def get_budgets(self) -> "BudgetsResponse":
         """Live AWS Budgets (budgets:DescribeBudgets) — real budget-vs-actual.
 
         Honest empty-state when no budgets are defined in the account.
+
+        A BUDGET WITH NO LIMIT IS WITHHELD, NOT ZEROED (fixed 2026-11-02). `BudgetLimit`
+        is optional in the Budgets API - the four RI/Savings-Plans types carry a
+        utilisation/coverage target instead - and this method used to coerce its absence
+        to `0.00`, publish `pct_used=0.0` (green, 0% of its limit) and still sum the row's
+        real spend into `total_actual`. One such row therefore subtracted from the
+        denominator and added to the numerator of the headline at the same time.
+
+        `Budget.limit` and `Budget.pct_used` are non-Optional floats in
+        `models/govern_cost.py`, so this response cannot render that row as an em dash
+        yet; until it can, the limitless rows are EXCLUDED from `budgets` and the note
+        states the count and the exclusion, which keeps the published totals a statement
+        about the rows they actually cover. Making those two fields `Optional[float]` and
+        adding `budgets_unassessable: int` is the better fix and needs the model file.
         """
         try:
-            account_id = boto3.client("sts", region_name=self.region).get_caller_identity()["Account"]
-            budgets_client = boto3.client("budgets", region_name=self.region)
+            account_id = aws_clients.client("sts", self.region).get_caller_identity()["Account"]
+            budgets_client = aws_clients.client("budgets", self.region)
             raw = budgets_client.describe_budgets(AccountId=account_id).get("Budgets", [])
+            assessable, unassessable = _split_budget_rows(raw)
             out: list[Budget] = []
-            for b in raw:
+            for b in assessable:
                 limit = float(b.get("BudgetLimit", {}).get("Amount", 0) or 0)
                 spend = b.get("CalculatedSpend", {}) or {}
                 actual = float(spend.get("ActualSpend", {}).get("Amount", 0) or 0)
@@ -423,13 +2107,35 @@ class GovernCostService:
                     pct_used=round((actual / limit) * 100, 1) if limit > 0 else 0.0,
                 ))
             out.sort(key=lambda x: x.pct_used, reverse=True)
+            notes: list[str] = []
+            if unassessable:
+                withheld = ", ".join(sorted(
+                    (mask_budget_name(b.get("BudgetName", "budget")) or "budget")
+                    for b in unassessable
+                ))
+                notes.append(
+                    f"{len(unassessable)} budget(s) carry no spending limit and are NOT "
+                    f"listed or totalled here ({withheld}) — a reservation-utilisation or "
+                    f"coverage budget has a percentage target, not an amount, so "
+                    f"'{len(out)} of {len(raw)} budgets' is the denominator these totals "
+                    f"cover. They were previously shown at 0% of a $0 limit, which read "
+                    f"as comfortably inside a limit that does not exist."
+                )
+            if not out:
+                notes.append(
+                    "No AWS Budgets with a spending limit are defined in this account — "
+                    "create budgets in the Billing console to track budget-vs-actual here."
+                    if not raw else
+                    "No budget in this account carries a spending limit, so there is no "
+                    "budget-vs-actual to show."
+                )
             return BudgetsResponse(
                 budgets=out,
                 total_limit=round(sum(x.limit for x in out), 2),
                 total_actual=round(sum(x.actual for x in out), 2),
                 live=True,
                 source="aws-budgets",
-                note=None if out else "No AWS Budgets defined in this account — create budgets in the Billing console to track budget-vs-actual here.",
+                note=" · ".join(notes) if notes else None,
             )
         except (ClientError, BotoCoreError, KeyError, ValueError) as e:
             logger.warning("AWS Budgets unavailable: %s", e)
@@ -1082,7 +2788,7 @@ class GovernCostService:
 
         Raises on AWS failure; every caller wraps this in the honest-degrade handler.
         """
-        cw = boto3.client("cloudwatch", region_name=self.govern_region)
+        cw = aws_clients.client("cloudwatch", self.govern_region)
         period = 86400
         queries: list[dict] = []
         qid_map: dict[str, tuple[str, str]] = {}  # qid -> (agent_id, usage field)
@@ -1126,8 +2832,16 @@ class GovernCostService:
                 entry[field] += sum(vals) if vals else 0.0
         return usage
 
-    def _fetch_agentcore_service_spend(self, start_str: str, end_str: str) -> float:
-        """Real Cost Explorer spend on the 'Amazon Bedrock AgentCore' service line."""
+    def _fetch_agentcore_service_spend(self, start_str: str, end_str: str) -> Optional[float]:
+        """Real Cost Explorer spend on the 'Amazon Bedrock AgentCore' service line.
+
+        Returns a float - INCLUDING a genuine 0.0 - or raises. It never returns a
+        sentinel of its own; the two callers convert a failure to `None`, which
+        `_allocate_agentcore_compute` keeps distinct from a measured $0.00. Those two
+        cases used to collapse into `0.0` and both took the rate-estimate arm, whose note
+        says Cost Explorer "was unavailable" - a false statement about the account for an
+        account that simply spent nothing on AgentCore in the window.
+        """
         resp = self._ce().get_cost_and_usage(
             TimePeriod={"Start": start_str, "End": end_str},
             Granularity="MONTHLY",
@@ -1141,7 +2855,7 @@ class GovernCostService:
 
     @staticmethod
     def _allocate_agentcore_compute(
-        usage: dict[str, dict[str, float]], service_spend: float,
+        usage: dict[str, dict[str, float]], service_spend: Optional[float],
     ) -> tuple[dict[str, float], str]:
         """Split the REAL AgentCore bill across agents by their measured usage.
 
@@ -1149,10 +2863,18 @@ class GovernCostService:
         the two metered dimensions commensurable with each other; the resulting
         allocation total equals the actual Cost Explorer amount.
 
+        `service_spend` is `None` when the Cost Explorer read FAILED and a float when it
+        succeeded, including a genuine `0.0`. The two were previously indistinguishable
+        (both arrived as `0.0`) and both took the rate-estimate arm under a note saying
+        Cost Explorer "was unavailable" — a claim about AVA's access made on behalf of an
+        account that had simply spent nothing.
+
         Returns (compute cost per agent, basis):
-          'allocated'     — real CE service line split pro-rata by measured usage
-          'rate-estimate' — CE line unavailable/zero: list-price approximation
-          'no-usage'      — nothing measured to attribute
+          'allocated'              — real CE service line split pro-rata by measured usage
+          'rate-estimate-unread'   — the CE read FAILED: list-price approximation
+          'rate-estimate-zero'     — the CE line was READ and is $0.00: list-price
+                                     approximation, and the zero is a measurement
+          'no-usage'               — nothing measured to attribute
         """
         weights = {
             agent_id: (u.get("cpu_hours", 0.0) * _AGENTCORE_VCPU_HOUR_RATE
@@ -1162,14 +2884,20 @@ class GovernCostService:
         total_weight = sum(weights.values())
         if total_weight <= 0:
             return {}, "no-usage"
+        if service_spend is None:
+            return dict(weights), "rate-estimate-unread"
         if service_spend > 0:
             return {a: service_spend * (w / total_weight) for a, w in weights.items()}, "allocated"
-        return dict(weights), "rate-estimate"
+        return dict(weights), "rate-estimate-zero"
 
     @staticmethod
     def _agentcore_compute_note(compute_by_agent: dict[str, float], basis: str) -> Optional[str]:
         """Plain-language provenance for the compute column — never claims per-agent billing."""
         total = sum(compute_by_agent.values())
+        rates = (
+            f"${_AGENTCORE_VCPU_HOUR_RATE}/vCPU-hour, "
+            f"${_AGENTCORE_GB_HOUR_RATE}/GB-hour"
+        )
         if basis == "allocated":
             return (
                 f"${total:.2f} AgentCore compute taken from the Cost Explorer "
@@ -1177,13 +2905,20 @@ class GovernCostService:
                 f"{len(compute_by_agent)} runtime(s) pro-rata to measured vCPU-hours/"
                 f"GB-hours — an allocation, not per-runtime billing"
             )
-        if basis == "rate-estimate":
+        if basis == "rate-estimate-unread":
             return (
                 f"${total:.2f} AgentCore compute ESTIMATED from measured vCPU-hours/"
-                f"GB-hours at list prices (${_AGENTCORE_VCPU_HOUR_RATE}/vCPU-hour, "
-                f"${_AGENTCORE_GB_HOUR_RATE}/GB-hour); the Cost Explorer AgentCore "
-                f"service line was unavailable, so treat this as a list-price "
-                f"approximation, not measured billing"
+                f"GB-hours at list prices ({rates}); the Cost Explorer AgentCore service "
+                f"line could NOT BE READ, so treat this as a list-price approximation, "
+                f"not measured billing"
+            )
+        if basis == "rate-estimate-zero":
+            return (
+                f"${total:.2f} AgentCore compute ESTIMATED from measured vCPU-hours/"
+                f"GB-hours at list prices ({rates}). Cost Explorer WAS read and reports "
+                f"$0.00 on the 'Amazon Bedrock AgentCore' service line for this window — "
+                f"a measurement, not a failure — so there is no real bill to allocate; "
+                f"the usage is most likely inside the free tier or not yet invoiced"
             )
         return None
 
@@ -1216,6 +2951,12 @@ class GovernCostService:
         """
         start, end = self._default_window(months, months_offset)
         by_agent: dict[str, AgentCostAttribution] = {}
+        # READ SUCCESS, TRACKED SEPARATELY FROM ROW COUNT. These three were previously
+        # unknowable from the response: `live` was `len(by_agent) > 0`, so "the call
+        # failed" and "the call worked and nothing carries the tag" were the same value.
+        ce_read_ok = False
+        bedrock_total_measured = 0.0
+        bedrock_untagged = 0.0
 
         try:
             resp = self._ce().get_cost_and_usage(
@@ -1229,14 +2970,23 @@ class GovernCostService:
                 for grp in period.get("Groups", []):
                     raw = grp["Keys"][0]
                     agent_tag = raw.split("$", 1)[1] if "$" in raw else raw
-                    if not agent_tag or agent_tag == "untagged":
-                        continue
                     amt = float(grp["Metrics"]["UnblendedCost"]["Amount"])
+                    # EVERY group counts toward the measured total, including untagged.
+                    # Skipping untagged rows is right for PER-AGENT attribution and wrong
+                    # for the account total, and conflating the two is what published $0.00
+                    # over $26,870.92 of real spend.
+                    bedrock_total_measured += amt
+                    if not agent_tag or agent_tag == "untagged":
+                        bedrock_untagged += amt
+                        continue
                     if agent_tag not in by_agent:
                         by_agent[agent_tag] = AgentCostAttribution(
                             agent_id=agent_tag, cost_allocation_tag="agent",
                         )
                     by_agent[agent_tag].bedrock_cost += amt
+            # Reached only if the call returned and parsed. This is the honest basis for
+            # `live` -- not how many rows came out of it.
+            ce_read_ok = True
         except (ClientError, BotoCoreError, KeyError, ValueError) as e:
             logger.warning("Cost Explorer agent costs unavailable: %s", e)
 
@@ -1273,10 +3023,12 @@ class GovernCostService:
 
         if usage:
             try:
-                service_spend = self._fetch_agentcore_service_spend(start, end)
+                service_spend: Optional[float] = self._fetch_agentcore_service_spend(start, end)
             except (ClientError, BotoCoreError, KeyError, ValueError) as e:
                 logger.warning("AgentCore service-line spend unavailable: %s", e)
-                service_spend = 0.0
+                # None, NOT 0.0. This is the route-exposed /agent-costs path and a 0.0 here
+                # is indistinguishable from an account that spent nothing on AgentCore.
+                service_spend = None
             compute_by_agent, compute_basis = self._allocate_agentcore_compute(usage, service_spend)
             compute_note = self._agentcore_compute_note(compute_by_agent, compute_basis)
             for agent_id, cost in compute_by_agent.items():
@@ -1287,6 +3039,13 @@ class GovernCostService:
         for a in by_agent.values():
             a.bedrock_cost = round(a.bedrock_cost, 2)
             a.total_cost = round(a.bedrock_cost + a.compute_cost, 2)
+            # This path DOES publish a per-agent $/invocation, and the asymmetry with
+            # get_agentcore_costs is deliberate rather than an oversight: every dollar of
+            # bedrock_cost here came from Cost Explorer grouped BY THE `agent` TAG, so it
+            # is this agent's own spend and the quotient is a real unit cost. The other
+            # path allocates the fleet total pro-rata, where the same quotient is the
+            # fleet blended rate for every row. Left as None when invocations is 0 - the
+            # quotient is undefined there, not zero.
             if a.invocations > 0:
                 a.cost_per_invocation = round(a.total_cost / a.invocations, 4)
 
@@ -1296,27 +3055,48 @@ class GovernCostService:
 
         notes = []
         if total_bedrock == 0:
-            notes.append(
-                "No Bedrock spend tagged with 'agent' in this window, so the Bedrock "
-                "column is $0 — tag Bedrock resources with the agent name for per-agent "
-                "token attribution"
-            )
+            # RETRACTED ADVICE REMOVED, 2026-11-02. This read "tag Bedrock resources with
+            # the agent name for per-agent token attribution", which is the exact
+            # recommendation the comment in `_fetch_agentcore_costs` retracts and explains
+            # at length: an `InvokeModel` call is NOT A TAGGED RESOURCE, so there is
+            # nothing to tag and the `agent` key is not even present in
+            # ListCostAllocationTags. Following it would have produced no change and read
+            # as a configuration failure. The correction had been applied in one place and
+            # not the other — this repo's documented propagation failure mode.
+            notes.append(_PRO_RATA_BLOCKER)
         if compute_note:
             notes.append(compute_note)
 
         source = "cost-explorer"
         if compute_basis == "allocated":
             source = "cost-explorer+cloudwatch-agentcore"
-        elif compute_basis == "rate-estimate":
+        elif compute_basis.startswith("rate-estimate"):
             source = "cost-explorer+cloudwatch-agentcore-estimate"
+
+        # THE ATTRIBUTION GAP, STATED. Without this a reader sees $0.00 and concludes
+        # there is no Bedrock spend, when the truth is that all of it is unattributable.
+        if ce_read_ok and bedrock_total_measured > 0 and total_bedrock == 0:
+            notes.append(
+                f"Cost Explorer measured ${bedrock_total_measured:,.2f} of Bedrock spend "
+                f"in this window and NONE of it is attributable to an agent: "
+                f"${bedrock_untagged:,.2f} carries no `agent` tag. This is a measured "
+                f"zero for ATTRIBUTION, not an absence of spend, and not a failed read."
+            )
 
         return AgentCostResponse(
             by_agent=agents,
             total_bedrock=total_bedrock,
             total_compute=total_compute,
             total=round(total_bedrock + total_compute, 2),
+            bedrock_total_measured=round(bedrock_total_measured, 2),
+            bedrock_untagged=round(bedrock_untagged, 2),
             period_start=start, period_end=end,
-            live=len(agents) > 0,
+            # `ce_read_ok`, NOT `len(agents) > 0`. The old expression made a successful
+            # read of a fully-untagged estate indistinguishable from a permissions
+            # failure, and the dashboard summary turned that into "nothing was read.
+            # Grant the named actions" -- sending an operator after an IAM problem that
+            # does not exist. Both calls were verified succeeding on 2026-11-17.
+            live=ce_read_ok,
             source=source,
             note=". ".join(notes) if notes else None,
         )
@@ -1458,7 +3238,7 @@ class GovernCostService:
     def _fetch_service_quotas(self, service_code: str = "bedrock") -> ServiceQuotasResponse:
         """Fetch service quotas from AWS Service Quotas API."""
         try:
-            sq = boto3.client("service-quotas", region_name=self.govern_region)
+            sq = aws_clients.client("service-quotas", self.govern_region)
             paginator = sq.get_paginator("list_service_quotas")
             quotas: list[ServiceQuota] = []
             for page in paginator.paginate(ServiceCode=service_code):
@@ -1516,7 +3296,7 @@ class GovernCostService:
     def _fetch_service_quotas_lite(self, service_code: str = "bedrock") -> ServiceQuotasResponse:
         """Fetch only key quotas by code - much faster than full pagination."""
         try:
-            sq = boto3.client("service-quotas", region_name=self.govern_region)
+            sq = aws_clients.client("service-quotas", self.govern_region)
             quotas: list[ServiceQuota] = []
 
             # Get specific important quotas by code
@@ -1584,7 +3364,7 @@ class GovernCostService:
         end_str = end.strftime("%Y-%m-%d")
 
         try:
-            cw = boto3.client("cloudwatch", region_name=self.govern_region)
+            cw = aws_clients.client("cloudwatch", self.govern_region)
 
             def fetch_cloudwatch_metrics():
                 """Fetch all agent invocations via batch get_metric_data."""
@@ -1645,12 +3425,15 @@ class GovernCostService:
                     return None
 
             def fetch_agentcore_service_cost():
-                """Real 'Amazon Bedrock AgentCore' Cost Explorer service line."""
+                """Real 'Amazon Bedrock AgentCore' Cost Explorer service line.
+
+                None on failure, never 0.0 — see `_allocate_agentcore_compute`.
+                """
                 try:
                     return self._fetch_agentcore_service_spend(start_str, end_str)
                 except (ClientError, BotoCoreError, KeyError, ValueError) as e:
                     logger.warning("AgentCore service-line spend unavailable: %s", e)
-                    return 0.0
+                    return None
 
             def fetch_bedrock_cost():
                 """Fetch total Bedrock cost from Cost Explorer."""
@@ -1676,7 +3459,51 @@ class GovernCostService:
                 usage = usage_future.result()
                 agentcore_service_spend = compute_ce_future.result()
 
-            # Tag-based attribution skipped for now (tags need 24h to propagate to Cost Explorer)
+            # Tag-based attribution is NOT wired here, and this empty dict is the reason
+            # every row below falls to the proportional arm. Stated plainly because the
+            # `tagged_cost > 0` branch further down reads like a live code path and is in
+            # fact unreachable from this method.
+            #
+            # CORRECTION, measured 2026-10-21. An earlier version of this comment - and
+            # GOVERN_DEEP_AUDIT row 60, and the commit message of fa8b1b7c - said the fix
+            # was to ACTIVATE the `agent` cost-allocation tag in Billing. That is wrong,
+            # and activating it would change nothing.
+            #
+            # Bedrock invocation spend carries NO resource tags at all. Measured against
+            # this account over 30 days: grouping the $683.11 of Amazon Bedrock spend by
+            # TAG returns 100% in the empty-tag-value group under `agent`, under `project`,
+            # AND under `agentcore:project-name` - which is already Active. The `agent` key
+            # is not even present in ListCostAllocationTags, i.e. no resource carries it,
+            # so there is nothing to activate. An InvokeModel call is not a tagged
+            # resource; the cost lands on the account.
+            #
+            # The two paths that CAN attribute Bedrock spend:
+            #   1. APPLICATION-type inference profiles, which ARE taggable and which
+            #      Bedrock bills through. `AgentCostAttribution.inference_profile` already
+            #      exists for it.
+            #
+            #      NO COUNT IS STATED HERE, and that is the fix of 2026-11-02 rather than
+            #      an omission. This comment used to read "50 inference profiles exist in
+            #      this account and 0 are APPLICATION-type, so this needs them created
+            #      first". Both halves went stale: measured in us-east-1 on 2026-10-31 it
+            #      is 99 total and 16 APPLICATION, i.e. they HAVE been created. And the
+            #      stale count was being restated into a rendered note, which is how it
+            #      reached a customer-facing string as "(0 exist)".
+            #
+            #      Creating them was also never the blocking step. `attribution_is_live`
+            #      in `core/inference_profiles.py` is evidenced by CloudWatch series
+            #      DIMENSIONED BY a profile, never by how many profiles exist, and that
+            #      count is still zero - nothing invokes through the ARNs yet. The
+            #      measured state of every prerequisite is at
+            #      `GET /govern/agentcore/attribution-readiness`; read it there rather
+            #      than copying a number into this file again.
+            #   2. The LiteLLM virtual-key `metadata["use_case"]`, which is configured in
+            #      this deployment and already carries a use-case token.
+            #
+            # Until one of those is wired, a pro-rata share is the only honest per-agent
+            # Bedrock figure, which is what this computes - and cost_per_invocation is
+            # withheld for those rows rather than published as the fleet rate wearing a
+            # per-agent label.
             tagged_spend: dict[str, float] = {}
             tag_source_used = None
 
@@ -1729,6 +3556,24 @@ class GovernCostService:
                 total_cost = compute_cost + bedrock_cost
                 total_compute += compute_cost
 
+                # $/invocation is published only when it can differ between agents. Under
+                # the proportional arm above, bedrock_cost IS `inv * cost_per_inv`, so
+                # dividing it back by inv returns cost_per_inv - the fleet blended rate,
+                # identical for every row. See AgentCostAttribution.cost_per_invocation.
+                # The remaining compute component is measured and real, but publishing
+                # `fleet_rate + compute/inv` under a column header that reads as per-agent
+                # unit economics invites exactly the comparison it cannot support.
+                if inv <= 0:
+                    unit_cost = None
+                elif tagged_cost > 0:
+                    unit_cost = round(total_cost / inv, 4)
+                elif bedrock_cost == 0:
+                    # No Bedrock component to contaminate it: this is measured compute
+                    # divided by measured invocations, which is a genuine per-agent figure.
+                    unit_cost = round(total_cost / inv, 4)
+                else:
+                    unit_cost = None
+
                 agents.append(AgentCostAttribution(
                     agent_id=name,
                     agent_name=name,
@@ -1736,7 +3581,7 @@ class GovernCostService:
                     compute_cost=round(compute_cost, 4),
                     total_cost=round(total_cost, 2),
                     invocations=inv,
-                    cost_per_invocation=round(total_cost / inv, 4) if inv > 0 else 0,
+                    cost_per_invocation=unit_cost,
                     cost_allocation_tag=tag_source_used if tagged_cost > 0 else None,
                 ))
 
@@ -1749,6 +3594,23 @@ class GovernCostService:
                 untagged = total_bedrock - tagged_total
                 if untagged > 0:
                     note_parts.append(f"${untagged:.2f} proportionally allocated ({total_inv} invocations, ${cost_per_inv:.4f}/inv)")
+                    # The fleet blended rate above is a real number and this is the right
+                    # place for it. What is NOT published is that same rate repeated into
+                    # every row's cost_per_invocation as if it were a per-agent measurement.
+                    # REPAIRED 2026-11-02. This string carried the amputated stump of a
+                    # half-applied correction - "...Activating the Bedrock spend is not
+                    # tag-bearing..." - and a hardcoded "(0 exist)" that measured 16 in
+                    # us-east-1 on 2026-10-31. The blocker now comes from
+                    # `_PRO_RATA_BLOCKER`, the single statement of it in this module, and
+                    # carries NO count: the count belongs to
+                    # /govern/agentcore/attribution-readiness, which measures it.
+                    note_parts.append(
+                        f"Per-agent $/invocation is not published for proportionally "
+                        f"allocated rows: the Bedrock component is the fleet blended rate "
+                        f"(${cost_per_inv:.4f}/inv) by construction, so it is identical for "
+                        f"every agent and cannot be compared between them. "
+                        f"{_PRO_RATA_BLOCKER}"
+                    )
             else:
                 note_parts.append("No AgentCore invocations in this period")
             compute_note = self._agentcore_compute_note(compute_by_agent, compute_basis)
@@ -1779,9 +3641,40 @@ class GovernCostService:
                 total=round(total_bedrock + total_compute, 2),
                 period_start=start_str,
                 period_end=end_str,
-                live=len(agents) > 0,
+                # `True`, NOT `len(agents) > 0`. Reaching this line means the whole try
+                # block completed: the CloudWatch and Cost Explorer reads both returned.
+                # A genuine failure exits through the `except` arm below, which already
+                # reports `live=False` with `source="unavailable-fallback"` -- so this
+                # function always had a correct failure signal and was overwriting it with
+                # a row count.
+                #
+                # WHAT THE CONFLATION COST, measured 2026-11-17. `total_bedrock` here is
+                # `ce_future.result()`, the REAL Cost Explorer total -- not a sum over
+                # rows. So on an estate with no tagged agents this returned a correct
+                # figure and flagged itself not-live, and `_fetch_dashboard_summary`
+                # treats a not-live agent read as FAILED and renders "NOT MEASURED: 1 of 7
+                # dashboard reads failed ... nothing was read. Grant the named actions, or
+                # check the region and credentials." Both calls were verified succeeding:
+                # `ce:GetCostAndUsage` returned real spend and `cloudwatch:GetMetricData`
+                # returned `StatusCode: Complete` with 0 datapoints. The card sent an
+                # operator after an IAM problem that does not exist, and threw away a
+                # measured total on the way.
+                live=True,
                 source=source,
                 note=note,
+                # NOT MEASURED ON THIS PATH, stated explicitly rather than defaulted.
+                #
+                # This route reads CloudWatch AgentCore metrics plus a Cost Explorer COMPUTE
+                # figure. It never computes the Bedrock tagged/untagged split that
+                # `_fetch_agent_costs` derives, so publishing `0.0` here claimed a measurement
+                # that was never taken - and `0.0` is indistinguishable from "Cost Explorer
+                # returned no Bedrock spend", which is a completely different fact.
+                #
+                # The fields are nullable as of 2026-11-30 precisely so this path can say
+                # "unmeasured" instead of "zero". `live=True` above is still correct: the
+                # reads this path DOES make succeeded.
+                bedrock_total_measured=None,
+                bedrock_untagged=None,
             )
         except (ClientError, BotoCoreError, KeyError, ValueError) as e:
             logger.warning("AgentCore costs unavailable: %s", e)
@@ -1792,12 +3685,17 @@ class GovernCostService:
                 live=False,
                 source="unavailable-fallback",
                 note="CloudWatch AWS/Bedrock-AgentCore metrics not available.",
+                # EXPLICIT, not left to the default. This path measures no Bedrock split, and
+                # saying so in code is the difference between a deliberate absence and an
+                # omission somebody will "fix" by computing a zero.
+                bedrock_total_measured=None,
+                bedrock_untagged=None,
             )
 
     def get_bedrock_usage_metrics(self, days: int = 7) -> BedrockUsageResponse:
         """Bedrock usage metrics from CloudWatch (invocations, tokens, latency)."""
         try:
-            cw = boto3.client("cloudwatch", region_name=self.govern_region)
+            cw = aws_clients.client("cloudwatch", self.govern_region)
             end = datetime.now(timezone.utc)
             start = end - timedelta(days=days)
 
@@ -1900,7 +3798,7 @@ class GovernCostService:
         end_str = end.strftime("%Y-%m-%d")
 
         try:
-            cw = boto3.client("cloudwatch", region_name=self.govern_region)
+            cw = aws_clients.client("cloudwatch", self.govern_region)
 
             resp = cw.list_metrics(
                 Namespace="AWS/Bedrock-AgentCore",
@@ -2425,7 +4323,27 @@ class GovernCostService:
         )
 
     def _fetch_dashboard_summary(self) -> FinOpsDashboardSummary:
-        """Parallel fetch of dashboard summary metrics."""
+        """Parallel fetch of dashboard summary metrics.
+
+        HONESTY CONTRACT (fixed 2026-11-02). Every one of the seven sub-fetchers used to
+        catch bare `Exception` and return 0.0/0, the futures loop substituted the same
+        zeros on timeout, and the return then set `live=True` unconditionally with no note.
+        So the ONE reachable answer when the account has no Cost Explorer grant at all was
+        a complete, green, all-zero dashboard: $0 spend, 0 budgets, **0 budgets over
+        100%** - a painted all-clear over a live budget breach. `should_cache=lambda r:
+        r.live` then pinned exactly that answer for 120s.
+
+        No path through this method yielded `live=False`, which is the same defect class as
+        a gate that cannot fail. Now each sub-fetcher returns `None` for "the read failed"
+        - distinct from a measured zero - the failures are collected by NAME, and
+        `_dashboard_summary_liveness` turns that list into (live, note). The response model
+        cannot yet express a per-section absence (its fields are non-Optional floats), so
+        an unread section still serialises as 0 - but `live` is False and the note names
+        the read, and `FinOps.tsx`'s `!live` arm renders the note INSTEAD of the tiles, so
+        no zero reaches a reader under a Live badge. Making the per-section fields
+        `Optional[float]` so a partial answer can em-dash per tile is the next step and
+        needs `models/govern_cost.py`.
+        """
         today = datetime.now(timezone.utc).date()
         mtd_start = today.replace(day=1)
         last_month_end = mtd_start - timedelta(days=1)
@@ -2441,8 +4359,9 @@ class GovernCostService:
                     Metrics=["UnblendedCost"],
                 )
                 return sum(float(p["Total"]["UnblendedCost"]["Amount"]) for p in resp.get("ResultsByTime", []))
-            except Exception:
-                return 0.0
+            except Exception as err:  # noqa: BLE001
+                logger.warning("dashboard-summary: total MTD spend unavailable: %s", err)
+                return None
 
         def fetch_last_month_spend():
             try:
@@ -2452,8 +4371,9 @@ class GovernCostService:
                     Metrics=["UnblendedCost"],
                 )
                 return sum(float(p["Total"]["UnblendedCost"]["Amount"]) for p in resp.get("ResultsByTime", []))
-            except Exception:
-                return 0.0
+            except Exception as err:  # noqa: BLE001
+                logger.warning("dashboard-summary: last-month spend unavailable: %s", err)
+                return None
 
         def fetch_ai_mtd():
             try:
@@ -2464,8 +4384,9 @@ class GovernCostService:
                     Filter={"Dimensions": {"Key": "SERVICE", "Values": ["Amazon Bedrock", "Amazon Bedrock Service", "Amazon SageMaker"]}},
                 )
                 return sum(float(p["Total"]["UnblendedCost"]["Amount"]) for p in resp.get("ResultsByTime", []))
-            except Exception:
-                return 0.0
+            except Exception as err:  # noqa: BLE001
+                logger.warning("dashboard-summary: AI MTD spend unavailable: %s", err)
+                return None
 
         def fetch_ai_last_month():
             try:
@@ -2476,17 +4397,25 @@ class GovernCostService:
                     Filter={"Dimensions": {"Key": "SERVICE", "Values": ["Amazon Bedrock", "Amazon Bedrock Service", "Amazon SageMaker"]}},
                 )
                 return sum(float(p["Total"]["UnblendedCost"]["Amount"]) for p in resp.get("ResultsByTime", []))
-            except Exception:
-                return 0.0
+            except Exception as err:  # noqa: BLE001
+                logger.warning("dashboard-summary: AI last-month spend unavailable: %s", err)
+                return None
 
         def fetch_budgets():
             try:
-                account_id = boto3.client("sts", region_name=self.region).get_caller_identity()["Account"]
-                budgets_client = boto3.client("budgets", region_name=self.region)
+                account_id = aws_clients.client("sts", self.region).get_caller_identity()["Account"]
+                budgets_client = aws_clients.client("budgets", self.region)
                 raw = budgets_client.describe_budgets(AccountId=account_id).get("Budgets", [])
                 over_80 = 0
                 over_100 = 0
-                for b in raw:
+                # A budget with no BudgetLimit cannot be assessed against one. The four
+                # RI/Savings-Plans budget types carry a utilisation/coverage target
+                # instead, so `BudgetLimit` is genuinely absent - see `_split_budget_rows`.
+                # It used to be counted into `count` (rendered as "active budgets") while
+                # being structurally unable to raise over_80/over_100, so a single
+                # limitless budget read as one comfortably inside its limit.
+                assessable, unassessable = _split_budget_rows(raw)
+                for b in assessable:
                     limit = float(b.get("BudgetLimit", {}).get("Amount", 0) or 0)
                     actual = float(b.get("CalculatedSpend", {}).get("ActualSpend", {}).get("Amount", 0) or 0)
                     if limit > 0:
@@ -2495,9 +4424,13 @@ class GovernCostService:
                             over_100 += 1
                         elif pct >= 80:
                             over_80 += 1
-                return {"count": len(raw), "over_80": over_80, "over_100": over_100}
-            except Exception:
-                return {"count": 0, "over_80": 0, "over_100": 0}
+                return {
+                    "count": len(assessable), "over_80": over_80, "over_100": over_100,
+                    "unassessable": len(unassessable),
+                }
+            except Exception as err:  # noqa: BLE001
+                logger.warning("dashboard-summary: AWS Budgets unavailable: %s", err)
+                return None
 
         def fetch_anomalies():
             try:
@@ -2507,17 +4440,22 @@ class GovernCostService:
                     MaxResults=100,
                 )
                 return len(resp.get("Anomalies", []))
-            except Exception:
-                return 0
+            except Exception as err:  # noqa: BLE001
+                logger.warning("dashboard-summary: cost anomalies unavailable: %s", err)
+                return None
 
         def fetch_agent_costs():
             try:
                 agent_data = self._fetch_agentcore_costs(days=30)
                 if agent_data.live:
                     return {"count": len(agent_data.by_agent), "total": agent_data.total}
-                return {"count": 0, "total": 0.0}
-            except Exception:
-                return {"count": 0, "total": 0.0}
+                # An HONEST live=False from the agent-cost path is a failed read, not an
+                # estate with no agents. Converting it to {0, 0.0} here is what let a
+                # failure arrive as a measurement.
+                return None
+            except Exception as err:  # noqa: BLE001
+                logger.warning("dashboard-summary: AgentCore costs unavailable: %s", err)
+                return None
 
         # Run all fetches in parallel
         with ThreadPoolExecutor(max_workers=7) as executor:
@@ -2533,42 +4471,57 @@ class GovernCostService:
             for key, future in futures.items():
                 try:
                     results[key] = future.result(timeout=10)
-                except Exception:
-                    if key == "budgets":
-                        results[key] = {"count": 0, "over_80": 0, "over_100": 0}
-                    elif key == "agents":
-                        results[key] = {"count": 0, "total": 0.0}
-                    else:
-                        results[key] = 0
+                except Exception as err:  # noqa: BLE001
+                    # A timeout is a failed read too. It used to substitute the same zeros
+                    # the except-arms did, so a saturated threadpool published an
+                    # all-clear.
+                    logger.warning("dashboard-summary: %s timed out or raised: %s", key, err)
+                    results[key] = None
 
-        mtd = results.get("mtd", 0)
-        last_month = results.get("last_month", 0)
-        budgets = results.get("budgets", {})
-        agents = results.get("agents", {"count": 0, "total": 0.0})
+        failed = sorted(name for name, value in results.items() if value is None)
+        live, note = _dashboard_summary_liveness(failed)
 
-        # Calculate MoM change (pro-rated for partial month)
+        mtd = results.get("mtd") or 0.0
+        last_month = results.get("last_month") or 0.0
+        budgets = results.get("budgets") or {}
+        agents = results.get("agents") or {}
+
+        # Calculate MoM change (pro-rated for partial month). Only derivable when BOTH
+        # halves were measured: an unread last month used to make this 0.0, which renders
+        # as "+0.0% MoM" - a measured-looking claim of a flat month.
         days_in_month = (mtd_start.replace(month=mtd_start.month % 12 + 1, day=1) - timedelta(days=1)).day
         day_of_month = today.day
-        if last_month > 0 and day_of_month > 0:
+        both_months_read = results.get("mtd") is not None and results.get("last_month") is not None
+        if both_months_read and last_month > 0 and day_of_month > 0:
             projected_full_month = mtd * (days_in_month / day_of_month)
             mtd_change_pct = ((projected_full_month - last_month) / last_month) * 100
         else:
             mtd_change_pct = 0
 
+        if budgets.get("unassessable"):
+            note = " · ".join(filter(None, [
+                note,
+                f"{budgets['unassessable']} budget(s) carry no BudgetLimit (RI/Savings-Plans "
+                f"utilisation and coverage budgets do not have one), so they are excluded "
+                f"from the {budgets.get('count', 0)} counted here and from the over-80%/"
+                f"over-100% counts rather than reported as being within a limit.",
+            ]))
+
         return FinOpsDashboardSummary(
             total_mtd=round(mtd, 2),
             total_last_month=round(last_month, 2),
             mtd_change_pct=round(mtd_change_pct, 1),
-            ai_mtd=round(results.get("ai_mtd", 0), 2),
-            ai_last_month=round(results.get("ai_last_month", 0), 2),
+            ai_mtd=round(results.get("ai_mtd") or 0.0, 2),
+            ai_last_month=round(results.get("ai_last_month") or 0.0, 2),
             budget_count=budgets.get("count", 0),
             budgets_over_80_pct=budgets.get("over_80", 0),
             budgets_over_100_pct=budgets.get("over_100", 0),
-            anomaly_count_30d=results.get("anomalies", 0),
+            anomaly_count_30d=results.get("anomalies") or 0,
             agent_count=agents.get("count", 0),
             agent_total_cost_30d=round(agents.get("total", 0.0), 2),
-            live=True,
-            source="cost-explorer+budgets+agentcore",
+            live=live,
+            source="cost-explorer+budgets+agentcore" if live else "partial-read-failure",
+            note=note,
         )
 
     # ─── Savings Plans Purchase Recommendations ───
@@ -2896,3 +4849,494 @@ class GovernCostService:
                 source="unavailable-fallback",
                 note="ce:GetCostCategories not available or no cost categories defined.",
             )
+
+    # ══════════════════════════════════════════════════════════════════════════════════
+    # CALLER ATTRIBUTION (TIER 3, DERIVED) -- added 2026-11-17
+    # ══════════════════════════════════════════════════════════════════════════════════
+
+    def get_caller_attribution(self, days: int = 30) -> CallerAttributionResponse:
+        """Cached wrapper. 10 min TTL: the Logs Insights identity read is the expensive
+        half and its answer does not move minute to minute."""
+        key = f"cost:caller-attribution:{self.govern_region}:{days}"
+        result, cached_at = get_or_load(
+            key, 600, lambda: self._fetch_caller_attribution(days),
+            should_cache=lambda r: r.live,
+        )
+        return _cost_cache_note(result, cached_at)
+
+    def _model_name_for_log_id(self, model_id: str, catalog: Dict[str, str]) -> str:
+        """Join the invocation log's `modelId` to Cost Explorer's model NAME.
+
+        TWO KEY SPACES, AND THIS REPO HAS BEEN BITTEN BY EXACTLY THIS JOIN BEFORE.
+        The log emits `anthropic.claude-sonnet-4-5-20250929-v1:0`; CE's USAGE_TYPE parses
+        to `Claude Sonnet 4.5`. `govern_models`' catalog carries BOTH as `model_id` and
+        `name`, so it is the join table rather than a string heuristic -- which is the
+        difference between a join and a guess.
+
+        An id the catalog does not claim returns UNCHANGED. It then fails to match any CE
+        cost key, which routes its spend into `unapportionable_usd` where it is NAMED.
+        Guessing a normalisation here would instead charge it to the wrong model.
+        """
+        if not model_id:
+            # An invocation record with no modelId. Named rather than rendered as an empty
+            # scope, so it cannot be mistaken for a model called "".
+            return "(unknown model)"
+        # The log's `modelId` is often a FULL INFERENCE-PROFILE ARN, which carries the
+        # account id. Taking the last path segment is what keeps that out of
+        # `tokens_by_model`, which is a published field.
+        bare = model_id.split("/")[-1]
+        for candidate in (bare, bare.split(":")[0]):
+            if candidate in catalog:
+                return catalog[candidate]
+
+        # Cross-region inference prefixes are not in the catalog. `global` BELONGS IN THIS
+        # SET and its absence was the second half of the 97%-unapportionable defect:
+        # measured 2026-11-17, us-west-2's log reports
+        # `arn:aws:bedrock:us-west-2:<account>:inference-profile/global.anthropic.claude-opus-5`
+        # for 19,100 calls and 10.8M tokens -- the records behind $2,127 of spend. With only
+        # {us, eu, apac} stripped, `global.anthropic.claude-opus-5` matched no catalog row
+        # and no CE scope, so fixing the region read alone still attributed 3%.
+        routing = {"us", "eu", "apac", "global", "us-gov"}
+        stem = bare
+        if "." in stem and stem.split(".", 1)[0] in routing:
+            stem = stem.split(".", 1)[1]
+        for candidate in (stem, stem.split(":")[0]):
+            if candidate in catalog:
+                return catalog[candidate]
+
+        # LAST RESORT, AND IT IS A STRUCTURAL MATCH RATHER THAN A SIMILARITY GUESS.
+        # Cost Explorer's dotted SKU and the log's profile id carry the SAME
+        # `<vendor>.<family>-<tier>-<version>` stem; CE appends the billing marker
+        # `-mantle` and the log prepends a routing prefix:
+        #
+        #     CE   USW2-anthropic.claude-opus-5-mantle-output-tokens-global-standard
+        #     log  .../inference-profile/global.anthropic.claude-opus-5
+        #
+        # So the one canonicaliser already in this class defines the name space for both
+        # sides, instead of a second parser inventing a parallel one. Re-attaching
+        # `-mantle` is what lets `_model_from_usage_type` recognise the stem, and using
+        # that function rather than reimplementing it is what guarantees the two sides
+        # cannot drift apart. Versions stay DISTINCT through it: `claude-sonnet-5` and
+        # `claude-sonnet-5-5` canonicalise to 'Claude Sonnet 5' and 'Claude Sonnet 5.5'.
+        trimmed = re.sub(r"-\d{8}-v\d+(?::\d+)?$", "", stem)   # -20251001-v1:0
+        trimmed = re.sub(r"-v\d+(?::\d+)?$", "", trimmed)      # -v1:0
+        if re.match(r"^[a-z]+\.[a-z]+-[a-z]+-[0-9-]+$", trimmed):
+            canonical = self._model_from_usage_type(f"{trimmed}-mantle-input-tokens")
+            if canonical and canonical != f"{trimmed}-mantle-input-tokens":
+                return canonical
+        # Unrecognised: returned UNCHANGED, so it fails to match any CE scope and its spend
+        # lands in `unapportionable_usd` where it is named. Guessing here would charge a
+        # caller for the wrong model, which is worse than declining to charge it.
+        return bare
+
+    def _fetch_caller_attribution(self, days: int = 30) -> CallerAttributionResponse:
+        """Apportion measured Bedrock cost across measured callers.
+
+        THREE READS, each degrading independently:
+          1. Cost Explorer by USAGE_TYPE -> per-model cost. The apportionment BASE.
+          2. The Bedrock invocation log -> (identity, model, tokens, invocations).
+          3. The model catalog -> the modelId/name join table.
+
+        If (1) fails there is nothing to apportion and `live` is False. If (2) fails the
+        same is true -- an apportionment with no denominator is not a figure. Neither is
+        reported as a zero.
+        """
+        from core.caller_attribution import (
+            MAP_MATCHED,
+            MAP_UNMEASURED,
+            TOKEN_BASIS_NOTE,
+            CallerAttribution,
+            apportion,
+            classify_caller,
+            derive_rules_from_profiles,
+            classify_principal,
+            resolve_principal_kind,
+            reconcile,
+            rollup_by_kind,
+            rollup_kubernetes_by_workload,
+            scope_label,
+            shorten_identity,
+        )
+
+        end = datetime.utcnow()
+        start = end - timedelta(days=days)
+        start_str, end_str = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+        # ── 1. per-model-PER-REGION cost, the apportionment base ──
+        #
+        # GROUPED BY REGION AS WELL AS USAGE_TYPE, and the region is MEASURED rather than
+        # parsed off the `USW2-`/`USE1-` prefix. Cost Explorer accepts two GroupBy
+        # dimensions, so it states the region itself -- and the AWS billing prefixes are
+        # not a safe mapping to guess from (`APS3` is `ap-south-1`, not `ap-southeast-3`).
+        # See `scope_label` for the measurement that forced this: 96.8% of this account's
+        # Bedrock spend is in a region the identity read was not looking at.
+        cost_by_model: Dict[str, float] = {}
+        spend_regions: Dict[str, float] = {}
+        ce_ok = False
+        try:
+            resp = self._ce().get_cost_and_usage(
+                TimePeriod={"Start": start_str, "End": end_str},
+                Granularity="MONTHLY",
+                Metrics=["UnblendedCost"],
+                Filter={"Dimensions": {"Key": "SERVICE", "Values": ["Amazon Bedrock", "Amazon Bedrock Service"]}},
+                GroupBy=[
+                    {"Type": "DIMENSION", "Key": "USAGE_TYPE"},
+                    {"Type": "DIMENSION", "Key": "REGION"},
+                ],
+            )
+            for period in resp.get("ResultsByTime", []):
+                for grp in period.get("Groups", []):
+                    keys = grp.get("Keys") or []
+                    usage_type = keys[0] if keys else ""
+                    # A CE group with no region (credits, some global line items) keeps an
+                    # empty region rather than being dropped or assigned to a guess: it
+                    # then matches no log-side scope and its money lands in
+                    # `unapportionable_usd`, where it is NAMED. Dropping it is the
+                    # $27,613-renders-as-$0 defect.
+                    region = keys[1] if len(keys) > 1 else ""
+                    if region in ("NoRegion", "global"):
+                        region = ""
+                    model = self._model_from_usage_type(usage_type)
+                    amt = float(grp["Metrics"]["UnblendedCost"]["Amount"])
+                    scope = scope_label(model, region)
+                    cost_by_model[scope] = cost_by_model.get(scope, 0.0) + amt
+                    if region:
+                        spend_regions[region] = spend_regions.get(region, 0.0) + amt
+            ce_ok = True
+        except (ClientError, BotoCoreError, KeyError, ValueError) as e:
+            logger.warning("caller-attribution: Cost Explorer unavailable: %s", e)
+
+        # ── 2. the identity/token split, IN EVERY REGION THAT HAS SPEND ──
+        #
+        # Bounded by the customer's actual Bedrock footprint, not by a region list: a
+        # region with no spend is not queried, so this costs one Logs Insights scan per
+        # region that is actually billing. If Cost Explorer did not answer there is no
+        # region list to drive it, and `govern_region` is the only honest fallback.
+        target_regions = sorted(spend_regions) or [self.govern_region]
+        callers_raw, identity_ok, is_floor, regions_read, regions_unread = (
+            self._fetch_caller_token_split(start, end, target_regions)
+        )
+
+        # ── 3. the join table ──
+        catalog: Dict[str, str] = {}
+        try:
+            from services.govern_models_service import GovernModelsService
+            cat = GovernModelsService(region=self.govern_region).get_catalog()
+            for m in getattr(cat, "models", []) or []:
+                mid, name = getattr(m, "model_id", None), getattr(m, "name", None)
+                if mid and name:
+                    catalog[mid] = name
+        except Exception as e:  # noqa: BLE001 - a missing join table must not sink the read
+            logger.info("caller-attribution: catalog join table unavailable: %s", e)
+
+        # ── the rule set: AVA's profile convention PLUS the customer's own rules ──
+        #
+        # `None` propagates from EITHER source: an unreadable rule source must reach
+        # `classify_caller` as `None`, not as an empty rule list, or every caller reads as
+        # unattributed when the truth is that attribution is UNKNOWN. See
+        # `_ava_profile_names` for the seam where returning `[]` on failure made
+        # `MAP_UNREADABLE` unreachable from this service altogether.
+        #
+        # AND IF EITHER SOURCE IS UNREADABLE, THE WHOLE SET IS UNKNOWN -- not partially
+        # known. A caller that no derived rule claims might have been claimed by a stored
+        # rule we could not read, and a caller a derived rule DOES claim might have been
+        # overridden by one. Publishing the half we can see as though it were the whole
+        # would be a partial answer wearing a complete one's confidence.
+        profile_names = self._ava_profile_names()
+        derived = None if profile_names is None else derive_rules_from_profiles(profile_names)
+        stored, rule_store_note = self._load_caller_rules()
+        rules = None if (derived is None or stored is None) else [*derived, *stored]
+
+        callers: List[CallerAttribution] = []
+        for identity, per_model in callers_raw.items():
+            tokens_by_model: Dict[str, int] = {}
+            invocations = 0
+            # The log side is keyed (region, modelId) and must produce the SAME scope label
+            # the CE side produced, or the join silently misses and the money all reads as
+            # unapportionable -- which is exactly how the 97% figure arose.
+            for (region, model_id), (tokens, calls) in per_model.items():
+                name = self._model_name_for_log_id(model_id, catalog)
+                scope = scope_label(name, region)
+                tokens_by_model[scope] = tokens_by_model.get(scope, 0) + tokens
+                invocations += calls
+            # WHAT KIND of principal this is, inferred from the identity. Carries its own
+            # basis because the kind is an inference while the cost and tokens beside it
+            # are measurements -- see `classify_principal`.
+            #
+            # CLASSIFIED FIRST because the use-case mapping now depends on it: a kind whose
+            # KIND_META says `claimable: False` cannot be claimed by a rule, and that check
+            # lives inside classify_caller. The order was the other way round until
+            # 2026-11-23, when the claimable flag was reported and enforced nowhere.
+            # resolve_principal_kind, not classify_principal: an operator's DECLARED
+            # kind outranks inference. Needed because inference cannot reach the two
+            # cases that matter most -- an Isengard-style human session and a
+            # hand-rolled IRSA role both look like nothing and would stay `unknown`,
+            # which is neither claimable nor overridable.
+            kind, kind_basis, kind_detail = resolve_principal_kind(identity, rules)
+            uc, map_source, detail = classify_caller(identity, rules, kind)
+            callers.append(CallerAttribution(
+                identity=identity,
+                tokens_by_model=tokens_by_model,
+                invocations=invocations,
+                use_case_id=uc,
+                map_source=map_source,
+                map_detail=detail,
+                principal_kind=kind,
+                kind_basis=kind_basis,
+                kind_detail=kind_detail,
+            ))
+
+        callers, diag = apportion(callers, cost_by_model)
+        balances, statement = reconcile(callers, cost_by_model, diag)
+
+        rows = [
+            CallerSpendRow(
+                identity=shorten_identity(c.identity),
+                invocations=c.invocations,
+                tokens_total=c.tokens_total,
+                tokens_by_model=c.tokens_by_model,
+                cost_usd=c.cost_usd,
+                use_case_id=c.use_case_id,
+                map_source=c.map_source,
+                map_detail=c.map_detail,
+                tier=c.tier,
+                principal_kind=c.principal_kind,
+                kind_basis=c.kind_basis,
+                kind_detail=c.kind_detail,
+            )
+            for c in callers
+        ]
+        rows.sort(key=lambda r: (r.cost_usd or 0.0), reverse=True)
+
+        # COUNTED, never ORed, and `unknown` is kept apart from `unmapped`: a mapping we
+        # could not read is not an unattributed caller.
+        attributed = sum(1 for c in callers if c.map_source == MAP_MATCHED)
+        unknown = sum(1 for c in callers if c.map_source in MAP_UNMEASURED)
+        unmapped = len(callers) - attributed - unknown
+
+        # `note` CARRIES ONLY WHAT NO OTHER FIELD CARRIES. It used to begin
+        # `[TOKEN_BASIS_NOTE, statement]`, and both of those are already dedicated response
+        # fields (`token_basis_note`, `reconcile_statement`) -- so a surface rendering all
+        # three printed the same 60-word paragraph twice, which I found by driving the built
+        # page rather than by reading the code. A duplicated caveat reads as two different
+        # caveats and trains the operator to skip both.
+        notes: List[str] = []
+        if not ce_ok:
+            notes.append("Cost Explorer did not answer, so there is no measured total to apportion.")
+        if not identity_ok:
+            notes.append(
+                "The invocation-log identity read did not answer. Without it there is no "
+                "denominator, so no caller share could be computed -- this is not a finding "
+                "of zero spend per caller."
+            )
+        if rule_store_note:
+            notes.append(rule_store_note)
+        if rules is None:
+            notes.append(
+                "The inference-profile rule source could not be read, so every caller's use "
+                "case is UNKNOWN rather than unattributed -- the costs below are measured, "
+                "the mapping is not."
+            )
+        if is_floor:
+            notes.append("The identity read hit its record ceiling, so these counts are a FLOOR.")
+        if regions_unread:
+            # COVERAGE, NOT A FAILED INPUT -- the distinction the enforcement service had to
+            # learn. A region whose log group is missing or denied does not invalidate the
+            # regions that WERE read; it bounds them, and the bound has to be named or a
+            # partial answer reads as a complete one.
+            notes.append(
+                "Bedrock spend exists in "
+                + ", ".join(sorted(regions_unread))
+                + " but its invocation log could not be read there, so that region's spend "
+                "cannot be attributed to a caller. Enable Bedrock invocation logging in that "
+                "region, or grant logs:StartQuery there."
+            )
+        if diag["unapportionable_usd"] > 0:
+            notes.append(
+                f"${diag['unapportionable_usd']:,.2f} is charged to a model/region pair that "
+                f"no invocation record matched, so no caller can be charged for it. It stays "
+                f"in the total."
+            )
+
+        return CallerAttributionResponse(
+            rows=rows,
+            window_days=days,
+            period_start=start_str,
+            period_end=end_str,
+            measured_usd=round(sum(cost_by_model.values()), 2),
+            apportioned_usd=round(diag["apportioned_usd"], 2),
+            unapportionable_usd=round(diag["unapportionable_usd"], 2),
+            reconciles=balances,
+            reconcile_statement=statement,
+            attributed_count=attributed,
+            unmapped_count=unmapped,
+            unknown_count=unknown,
+            total_is_floor=is_floor,
+            by_kind=rollup_by_kind(callers),
+            # A SUB-rollup of by_kind's `kubernetes` row, not a peer: it re-splits that
+            # one row by namespace/service account, so it must not be summed alongside
+            # by_kind or the Kubernetes spend counts twice. Empty when no Kubernetes
+            # caller was seen, which is the common case on an estate without EKS.
+            kubernetes_by_workload=rollup_kubernetes_by_workload(callers),
+            regions_with_spend=sorted(spend_regions),
+            regions_read=sorted(regions_read),
+            regions_unread=sorted(regions_unread),
+            token_basis_note=TOKEN_BASIS_NOTE,
+            # `live` means BOTH READS SUCCEEDED, not "rows came out". An untagged estate
+            # with many callers and no rules is a successful read of an unmapped fleet --
+            # the conflation fixed in `_fetch_agent_costs` on the same day.
+            live=ce_ok and identity_ok,
+            source="cost-explorer+bedrock-invocation-logs",
+            note=". ".join(n for n in notes if n) or None,
+        )
+
+    def _load_caller_rules(self):
+        """-> (rules, note). `None` means the store could not be READ, never "no rules".
+
+        A MISSING TABLE IS `[]`, NOT `None`. The rule table is created by Terraform and
+        will not exist until that applies; a customer who never wrote a rule must see "no
+        rules configured" rather than an estate-wide UNKNOWN. `caller_rule_store` draws
+        that line, and this method only chooses the region and table name.
+
+        The rules live in the CONTROL-PLANE table region (`settings.AWS_REGION`), not in
+        `govern_region`. Reading a table from the governed-fleet region is the mistake that
+        once returned `ResourceNotFoundException` on a Scan while a Bedrock read in the same
+        request path succeeded.
+
+        THE REGION FACT THAT USED TO BE HERE WAS WRONG; corrected 2026-12-01 along with the
+        duplicate copy in `api/routes/govern_cost.py`. It claimed the two regions "differ on
+        this deployment -- us-east-2 vs us-east-1 -- and every `fsi-control-plane-*` table is
+        in the former". Measured: all 23 of those tables exist in BOTH regions with identical
+        name sets, and the deployed task definition sets `AWS_REGION = us-east-1`. The text
+        described local compose as if it were the deployment. The REGION CHOICE above is
+        unchanged and still correct; only the justifying fact was false - and because the
+        same table names exist in both regions, a wrong-region read would return the other
+        region's rows rather than failing.
+        """
+        from core.caller_rule_store import load_rules
+        from core.config import settings
+
+        table = getattr(settings, "GOVERN_CALLER_RULES_TABLE_NAME", "")
+        return load_rules(settings.AWS_REGION, table)
+
+    def _ava_profile_names(self) -> Optional[List[str]]:
+        """AVA's application-inference-profile names, for zero-config rule bootstrap.
+
+        RETURNS `None` WHEN THE READ FAILED, and `[]` when it succeeded and there are no
+        profiles. THOSE ARE DIFFERENT FACTS and this method used to collapse them.
+
+        The collapse was found by mutation on 2026-11-17: `unknown = sum(... in
+        MAP_UNMEASURED)` in `_fetch_caller_attribution` survived being replaced with
+        `unknown = 0`, because no test could make it nonzero -- and no test could make it
+        nonzero because this method returned `[]` on failure, so `classify_caller` never
+        saw `rules is None` and `MAP_UNREADABLE` was unreachable from the service.
+
+        `core/caller_attribution` goes to deliberate trouble to keep "we could not read the
+        rules" apart from "we read them and nobody claimed this caller". Returning `[]`
+        here threw that away at the seam and published a failed read as an unattributed
+        estate -- the same shape as the DENIED tag read that was counted as an untagged
+        agent in `use_case_scope`, which is the defect that vocabulary exists to prevent.
+        """
+        try:
+            resp = aws_clients.client("bedrock", self.govern_region).list_inference_profiles(
+                typeEquals="APPLICATION", maxResults=100
+            )
+            return [
+                p.get("inferenceProfileName", "")
+                for p in resp.get("inferenceProfileSummaries", []) or []
+            ]
+        except Exception as e:  # noqa: BLE001
+            logger.info("caller-attribution: inference profiles unreadable: %s", e)
+            return None
+
+    def _fetch_caller_token_split(self, start, end, regions: Sequence[str]):
+        """-> ({identity: {(region, model_id): (tokens, calls)}}, ok, is_floor, read, unread).
+
+        Reads the Bedrock invocation log group IN EVERY SUPPLIED REGION with Logs Insights.
+        This is the ONLY signal that works on an unmodified estate: it exists whenever
+        invocation logging is on and it covers 100% of calls, unlike a gateway or a profile
+        ARN.
+
+        MULTI-REGION BECAUSE A SINGLE-REGION READ PUBLISHED A PLAUSIBLE WRONG ANSWER.
+        Measured 2026-11-17: this read only `govern_region` (us-east-1) while 96.8% of the
+        account's Bedrock spend was in us-west-2, where a 46 MB invocation log group held
+        exactly the missing records. 97% of the money came back "unapportionable", with a
+        note blaming absent logging. See `caller_attribution.scope_label`.
+
+        `ok` IS TRUE IF ANY REGION ANSWERED, and the regions that did not are returned by
+        NAME rather than folded into the boolean -- a partial read must be able to say which
+        part. A total failure (no region answered) is `ok=False`, which is not a finding of
+        zero spend per caller.
+
+        COST SHAPE, measured 2026-11-17: 25,439 records scanned in ~25s in us-east-1. This
+        is O(records scanned) PER REGION, so only regions with measured spend are queried,
+        `CALLER_SPLIT_RECORD_LIMIT` bounds each one, and `is_floor` is returned when any
+        region hits its bound -- a truncated read must say its counts are a floor rather
+        than publish them as totals.
+        """
+        import time as _time
+
+        group = "/aws/bedrock/model-invocations"
+        limit = CALLER_SPLIT_RECORD_LIMIT
+        query = (
+            "fields identity.arn as who, modelId as model, "
+            "coalesce(input.inputTokenCount,0) + coalesce(output.outputTokenCount,0) as toks "
+            "| stats sum(toks) as tokens, count(*) as calls by who, model "
+            f"| sort tokens desc | limit {limit}"
+        )
+
+        out: Dict[str, Dict[tuple, tuple]] = {}
+        read: List[str] = []
+        unread: List[str] = []
+        is_floor = False
+
+        for region in regions:
+            try:
+                logs = aws_clients.client("logs", region)
+                started = logs.start_query(
+                    logGroupName=group,
+                    startTime=int(start.timestamp()),
+                    endTime=int(end.timestamp()),
+                    queryString=query,
+                )
+                qid = started["queryId"]
+                deadline = _time.time() + 90
+                res = None
+                while _time.time() < deadline:
+                    res = logs.get_query_results(queryId=qid)
+                    if res.get("status") in ("Complete", "Failed", "Cancelled", "Timeout"):
+                        break
+                    _time.sleep(2)
+                if not res or res.get("status") != "Complete":
+                    logger.warning(
+                        "caller-attribution: identity query in %s did not complete: %s",
+                        region, (res or {}).get("status"),
+                    )
+                    unread.append(region)
+                    continue
+
+                rows = res.get("results") or []
+                for row in rows:
+                    f = {c["field"]: c["value"] for c in row}
+                    who = f.get("who") or ""
+                    model = f.get("model") or ""
+                    try:
+                        tokens = int(float(f.get("tokens") or 0))
+                        calls = int(float(f.get("calls") or 0))
+                    except (TypeError, ValueError):
+                        continue
+                    # Keyed (region, model): the same model in two regions is two separately
+                    # priced line items, so pooling them would let one region's callers draw
+                    # down another region's bill.
+                    out.setdefault(who, {})[(region, model)] = (tokens, calls)
+                read.append(region)
+                if len(rows) >= limit:
+                    is_floor = True
+            except (ClientError, BotoCoreError, KeyError, ValueError) as e:
+                logger.warning(
+                    "caller-attribution: invocation-log identity read failed in %s: %s",
+                    region, e,
+                )
+                unread.append(region)
+
+        return out, bool(read), is_floor, read, unread

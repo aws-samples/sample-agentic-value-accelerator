@@ -44,6 +44,7 @@ from pydantic import BaseModel, Field
 
 from core.ttl_cache import get_or_load
 from core.security_utils import mask_account_id, mask_arn_in_text, mask_identity
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +183,7 @@ class GovernResourceTagsService:
         # resourcegroupstaggingapi is regional — scope it to the govern region so the
         # denominator reflects the AI estate in the account's governed region.
         if self._rgt is None:
-            self._rgt = boto3.client("resourcegroupstaggingapi", region_name=self.region)
+            self._rgt = aws_clients.client("resourcegroupstaggingapi", self.region)
         return self._rgt
 
     def get_resource_tags(

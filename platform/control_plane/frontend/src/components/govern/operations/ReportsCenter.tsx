@@ -18,8 +18,11 @@ import { useState, useMemo } from 'react';
 import { Icon } from '../icons';
 import StatCard from '../StatCard';
 import { MockDataBadge } from '../DataSourceIndicator';
-import CoreBadge from '../CoreBadge';
 import Drawer from '../Drawer';
+// The AI-scope claim this file used to make per row now comes from the one place that
+// owns it. Not a second source of truth, and deliberately not a warning banner — the
+// instrument is real and the only correction needed is whose reading the scope is.
+import { SR26_AI_SCOPE_IS_INFERENCE } from '../sr26Provenance';
 
 // ============================================================================
 // Types
@@ -32,7 +35,11 @@ type AttestationStatus = 'pending' | 'attested' | 'rejected' | 'expired';
 type RemediationStatus = 'open' | 'in-progress' | 'blocked' | 'resolved' | 'accepted-risk';
 type EvidenceType = 'log-query' | 'screenshot' | 'config-export' | 'test-script' | 'ticket' | 'report' | 'attestation' | 'video-recording' | 'api-response' | 'policy-document';
 type CollectionMethod = 'automated' | 'manual' | 'api-pull';
-type IntegrityStatus = 'verified' | 'pending' | 'failed';
+/** Reviewer verdict on a catalogued evidence artifact — a human workflow state,
+ *  NOT a cryptographic integrity result. This used to be `IntegrityStatus` and
+ *  rendered as "Integrity Status: Verified" next to a fabricated `sha256:` value;
+ *  see the note on `recordRef` below. */
+type EvidenceReviewStatus = 'verified' | 'pending' | 'failed';
 
 interface CollectorIdentity {
   name: string;
@@ -65,9 +72,20 @@ interface EnterpriseEvidenceArtifact {
   collectionMethod: CollectionMethod;
   collectorIdentity: CollectorIdentity;
   systemSource: string;
-  integrityHash: string;
-  hashVerifiedAt: string;
-  integrityStatus: IntegrityStatus;
+  /** Opaque reference to the catalogued artifact.
+   *
+   *  DO NOT RE-LABEL THIS AS A HASH. It was `integrityHash`, seeded with
+   *  hand-typed `sha256:` hex strings and rendered under the heading "Integrity
+   *  Hash (SHA-256)" with a "Verified: <timestamp>" line beside it. Nothing was
+   *  ever digested: the values are filler, and AVA computes no hash over stored
+   *  evidence. That is the same defect that was removed from AuditIncidents.tsx
+   *  (a random number labelled SHA-256). An integrity claim here would need a
+   *  server-side digest taken over the artifact at collection time. */
+  recordRef: string;
+  /** When the artifact was catalogued in the vault. Was `hashVerifiedAt` — there
+   *  is no hash and therefore no verification event to timestamp. */
+  catalogedAt: string;
+  reviewStatus: EvidenceReviewStatus;
   chainOfCustody: ChainOfCustodyEntry[];
   retentionPolicy: RetentionPolicy;
   fileSize?: string;
@@ -172,7 +190,6 @@ interface Attestation {
   status: AttestationStatus;
   comments?: string;
   expiresAt: string;
-  digitalSignature?: string;
 }
 
 // ============================================================================
@@ -340,14 +357,39 @@ const MOCK_AGENTS: Agent[] = reseedMockDates<Agent>([
 ]);
 
 const MOCK_REQUIREMENTS: RegulatoryRequirement[] = [
-  // SR 26-2 Requirements
-  { id: 'sr26-1', framework: 'SR 26-2', section: '1.1', title: 'Model Risk Governance', description: 'Board-level oversight of AI/ML model risk', controlIds: ['ctrl-pol-001', 'ctrl-plat-001'] },
-  { id: 'sr26-2', framework: 'SR 26-2', section: '1.2', title: 'Model Inventory', description: 'Comprehensive inventory of all AI models in use', controlIds: ['ctrl-plat-001', 'ctrl-plat-005'] },
-  { id: 'sr26-3', framework: 'SR 26-2', section: '2.1', title: 'Model Development Standards', description: 'Documented development and validation standards', controlIds: ['ctrl-pol-002', 'ctrl-gr-005'] },
-  { id: 'sr26-4', framework: 'SR 26-2', section: '2.2', title: 'Model Validation', description: 'Independent validation of model performance', controlIds: ['ctrl-pol-002', 'ctrl-gr-003'] },
-  { id: 'sr26-5', framework: 'SR 26-2', section: '3.1', title: 'Ongoing Monitoring', description: 'Continuous monitoring of model performance', controlIds: ['ctrl-plat-001', 'ctrl-pol-002', 'ctrl-gr-005'] },
-  { id: 'sr26-6', framework: 'SR 26-2', section: '3.2', title: 'Model Changes', description: 'Change management for model updates', controlIds: ['ctrl-pol-003', 'ctrl-plat-002'] },
-  { id: 'sr26-7', framework: 'SR 26-2', section: '4.1', title: 'Third-Party Models', description: 'Due diligence for third-party AI models', controlIds: ['ctrl-pol-001', 'ctrl-gr-002'] },
+  // SR 26-2 requirements. Verified 2026-10-23 against the Federal Reserve letter
+  // (sr2602.htm); full record in ../sr26Provenance.ts. Three things were wrong:
+  //   - "Board-level oversight of AI/ML model risk", "inventory of all AI models" and
+  //     "due diligence for third-party AI models" stated an AI scope as the letter's
+  //     own. It has no such scope: footnote 3 of the attached guidance places generative
+  //     and agentic AI expressly OUTSIDE it. Applying it to agents is AVA's extension
+  //     PAST that carve-out; that is now disclosed ONCE in the panel header rather than
+  //     smuggled into seven rows. (This comment used to say the letter "does not mention
+  //     AI, ML or artificial intelligence anywhere" — read off the cover note, false of
+  //     the attachment, and a weaker disclosure than the carve-out it replaced.)
+  //   - section 4.1 was titled "Third-Party Models" and described third-party *AI*
+  //     models, which is the discarded "OCC third-party AI letter" identity this
+  //     product used to assert for this same letter number.
+  //   - the 1.1 / 2.1 / 3.1 / 4.1 numbering was invented and conflicted with the
+  //     scheme carried by mockData.ts `COMPLIANCE_CENTER_FRAMEWORKS['sr26-2']` and by
+  //     the catalog generated from it (backend/src/data/compliance_catalog.json) — so
+  //     one product cited two different sections for the same requirement.
+  //   - the scheme it was realigned TO was itself invented. The guidance was then read
+  //     (SR2602a1.pdf, the attachment — the .htm page is only a cover note) and it has
+  //     SEVEN sections, I–VII, with NAMED sub-headings and no lettered or decimal
+  //     subsections at all. So §IV.A/§IV.B/§IV.C/§IV.D did not exist either, and
+  //     validation and monitoring are in §V not §IV. Realigned a second time, now to
+  //     the instrument: governance §VI, inventory §VI Model Inventory, development §IV
+  //     Model Development, validation §V Components of Model Validation, monitoring §V
+  //     Ongoing Model Monitoring, use §IV Model Use, third-party §VII.
+  //     See ../sr26Provenance.ts `SR26_REAL_STRUCTURE`.
+  { id: 'sr26-1', framework: 'SR 26-2', section: '§VI', title: 'Model Risk Governance', description: 'Board and senior-management oversight of model risk', controlIds: ['ctrl-pol-001', 'ctrl-plat-001'] },
+  { id: 'sr26-2', framework: 'SR 26-2', section: '§VI Model Inventory', title: 'Model Inventory', description: 'Comprehensive inventory of models in use', controlIds: ['ctrl-plat-001', 'ctrl-plat-005'] },
+  { id: 'sr26-3', framework: 'SR 26-2', section: '§IV Model Development', title: 'Model Development Standards', description: 'Documented development and validation standards', controlIds: ['ctrl-pol-002', 'ctrl-gr-005'] },
+  { id: 'sr26-4', framework: 'SR 26-2', section: '§V Components of Model Validation', title: 'Model Validation', description: 'Independent validation of model performance', controlIds: ['ctrl-pol-002', 'ctrl-gr-003'] },
+  { id: 'sr26-5', framework: 'SR 26-2', section: '§V Ongoing Model Monitoring', title: 'Ongoing Monitoring', description: 'Continuous monitoring of model performance', controlIds: ['ctrl-plat-001', 'ctrl-pol-002', 'ctrl-gr-005'] },
+  { id: 'sr26-6', framework: 'SR 26-2', section: '§IV Model Use', title: 'Model Changes', description: 'Change management for model updates', controlIds: ['ctrl-pol-003', 'ctrl-plat-002'] },
+  { id: 'sr26-7', framework: 'SR 26-2', section: '§VII', title: 'Third-Party Model Risk', description: 'Due diligence for third-party and vendor models', controlIds: ['ctrl-pol-001', 'ctrl-gr-002'] },
   // NIST AI RMF Requirements
   { id: 'nist-gov-1', framework: 'NIST AI RMF', section: 'GOVERN 1.1', title: 'AI Policies', description: 'Organizational AI policies and procedures', controlIds: ['ctrl-pol-001', 'ctrl-pol-003'] },
   { id: 'nist-gov-2', framework: 'NIST AI RMF', section: 'GOVERN 1.2', title: 'Accountability', description: 'Clear roles and accountability for AI systems', controlIds: ['ctrl-plat-005', 'ctrl-pol-001'] },
@@ -810,12 +852,12 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'automated',
     collectorIdentity: { name: 'AWS Lambda', email: 'automation@company.com', role: 'System Automation' },
     systemSource: 'AWS CloudWatch Logs Insights',
-    integrityHash: 'sha256:a3f2c8d9e1b4567890abcdef1234567890abcdef1234567890abcdef12345678',
-    hashVerifiedAt: '2024-08-10T14:35:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-a3f2c8d9e1',
+    catalogedAt: '2024-08-10T14:35:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Created', actor: 'Lambda:EvidenceCollector', timestamp: '2024-08-10T14:30:00Z', notes: 'Automated daily collection' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-10T14:35:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-10T14:35:00Z' },
       { action: 'Archived', actor: 'S3 Lifecycle', timestamp: '2024-08-10T14:40:00Z', notes: 'Moved to Glacier Deep Archive' },
     ],
     retentionPolicy: { retainUntil: '2027-08-10', legalHold: false, deletionApprover: 'Chief Compliance Officer' },
@@ -833,13 +875,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'manual',
     collectorIdentity: { name: 'Sarah Chen', email: 'schen@company.com', role: 'Privacy Engineer' },
     systemSource: 'AWS Management Console',
-    integrityHash: 'sha256:b4c5d6e7f8901234abcdef567890abcdef123456789012345678901234567890',
-    hashVerifiedAt: '2024-08-05T10:20:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-b4c5d6e7f8',
+    catalogedAt: '2024-08-05T10:20:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Captured', actor: 'Sarah Chen', timestamp: '2024-08-05T10:15:00Z', notes: 'Manual screenshot during quarterly review' },
       { action: 'Uploaded', actor: 'Sarah Chen', timestamp: '2024-08-05T10:18:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-05T10:20:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-05T10:20:00Z' },
       { action: 'Reviewed', actor: 'James Wilson', timestamp: '2024-08-06T09:00:00Z', notes: 'Approved for audit package' },
     ],
     retentionPolicy: { retainUntil: '2027-08-05', legalHold: false },
@@ -857,12 +899,12 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'api-pull',
     collectorIdentity: { name: 'Config Collector Service', email: 'config-svc@company.com', role: 'Service Account' },
     systemSource: 'AWS IAM API',
-    integrityHash: 'sha256:c5d6e7f8901234567890abcdef1234567890abcdef12345678901234567890ab',
-    hashVerifiedAt: '2024-07-15T08:05:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-c5d6e7f890',
+    catalogedAt: '2024-07-15T08:05:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Extracted', actor: 'ConfigCollector:IAMExporter', timestamp: '2024-07-15T08:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-07-15T08:05:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-07-15T08:05:00Z' },
       { action: 'Reviewed', actor: 'Security Team', timestamp: '2024-07-16T14:00:00Z', notes: 'Quarterly IAM review complete' },
     ],
     retentionPolicy: { retainUntil: '2027-07-15', legalHold: false },
@@ -880,13 +922,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'manual',
     collectorIdentity: { name: 'Red Team', email: 'redteam@company.com', role: 'Security Testing' },
     systemSource: 'Internal Test Repository',
-    integrityHash: 'sha256:d6e7f8901234567890abcdef1234567890abcdef123456789012345678901234',
-    hashVerifiedAt: '2024-08-04T16:10:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-d6e7f89012',
+    catalogedAt: '2024-08-04T16:10:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Committed', actor: 'Red Team', timestamp: '2024-08-04T15:45:00Z', notes: 'Version 2.3 release' },
       { action: 'Exported', actor: 'Mike Rodriguez', timestamp: '2024-08-04T16:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-04T16:10:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-04T16:10:00Z' },
     ],
     retentionPolicy: { retainUntil: '2029-08-04', legalHold: true, deletionApprover: 'CISO' },
     fileSize: '2.1 MB',
@@ -903,15 +945,24 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'api-pull',
     collectorIdentity: { name: 'ServiceNow Connector', email: 'snow-sync@company.com', role: 'Integration Service' },
     systemSource: 'ServiceNow ITSM',
-    integrityHash: 'sha256:e7f8901234567890abcdef1234567890abcdef1234567890123456789012345',
-    hashVerifiedAt: '2024-08-02T11:35:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-e7f8901234',
+    catalogedAt: '2024-08-02T11:35:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Ticket Created', actor: 'Risk Management', timestamp: '2024-07-28T09:00:00Z' },
       { action: 'Approved', actor: 'CAB', timestamp: '2024-08-01T14:00:00Z', notes: 'Change Advisory Board approval' },
       { action: 'Synced', actor: 'ServiceNow Connector', timestamp: '2024-08-02T11:30:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-02T11:35:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-02T11:35:00Z' },
     ],
+    // DO NOT "FIX" THIS DATE. 2027-08-02 is the superseded EU AI Act Art. 6(1) application
+    // date, so it reads like a stale regulatory claim copied into a seed. It is not. It is
+    // `collectedAt` (2024-08-02) + exactly 3 years, under the same 3-year rule every other
+    // non-legal-hold record in EVIDENCE_VAULT follows: 2024-08-10 -> 2027-08-10, 2024-08-05
+    // -> 2027-08-05, 2024-07-15 -> 2027-07-15, 2024-07-30 -> 2027-07-30, 2024-07-28 ->
+    // 2027-07-28 (legal-hold rows get 5/7/10 years instead: 2029, 2031, 2034). Checked
+    // against all siblings 2026-10-26. The collision is a coincidence of the seeded
+    // collection date, not a provenance defect, and re-dating it would break the only
+    // internally consistent thing about this field.
     retentionPolicy: { retainUntil: '2027-08-02', legalHold: false },
     fileSize: '45 KB',
     mimeType: 'application/json',
@@ -927,13 +978,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'automated',
     collectorIdentity: { name: 'ML Ops Pipeline', email: 'mlops@company.com', role: 'System Automation' },
     systemSource: 'Amazon SageMaker Model Monitor',
-    integrityHash: 'sha256:f8901234567890abcdef1234567890abcdef12345678901234567890123456',
-    hashVerifiedAt: '2024-08-01T09:10:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-f890123456',
+    catalogedAt: '2024-08-01T09:10:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Generated', actor: 'SageMaker Model Monitor', timestamp: '2024-08-01T08:55:00Z' },
       { action: 'Uploaded', actor: 'MLOps Pipeline', timestamp: '2024-08-01T09:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-01T09:10:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-01T09:10:00Z' },
       { action: 'Reviewed', actor: 'ML Ops Lead', timestamp: '2024-08-02T10:00:00Z', notes: 'No significant drift detected' },
     ],
     retentionPolicy: { retainUntil: '2027-08-01', legalHold: false },
@@ -951,14 +1002,14 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'manual',
     collectorIdentity: { name: 'Emily Zhang', email: 'ezhang@company.com', role: 'Risk Manager' },
     systemSource: 'DocuSign',
-    integrityHash: 'sha256:01234567890abcdef1234567890abcdef123456789012345678901234567890',
-    hashVerifiedAt: '2024-08-02T15:05:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-0123456789',
+    catalogedAt: '2024-08-02T15:05:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Drafted', actor: 'Emily Zhang', timestamp: '2024-08-01T10:00:00Z' },
       { action: 'Signed', actor: 'Emily Zhang', timestamp: '2024-08-02T14:55:00Z', notes: 'Digital signature via DocuSign' },
       { action: 'Uploaded', actor: 'Emily Zhang', timestamp: '2024-08-02T15:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-02T15:05:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-02T15:05:00Z' },
     ],
     retentionPolicy: { retainUntil: '2031-08-02', legalHold: true, deletionApprover: 'General Counsel' },
     fileSize: '1.8 MB',
@@ -975,13 +1026,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'manual',
     collectorIdentity: { name: 'James Wilson', email: 'jwilson@company.com', role: 'Fraud Operations Manager' },
     systemSource: 'OBS Studio Recording',
-    integrityHash: 'sha256:1234567890abcdef1234567890abcdef1234567890123456789012345678901',
-    hashVerifiedAt: '2024-08-05T14:30:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-1234567890',
+    catalogedAt: '2024-08-05T14:30:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Recorded', actor: 'James Wilson', timestamp: '2024-08-05T13:30:00Z' },
       { action: 'Uploaded', actor: 'James Wilson', timestamp: '2024-08-05T14:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-05T14:30:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-05T14:30:00Z' },
       { action: 'Reviewed', actor: 'Internal Audit', timestamp: '2024-08-06T11:00:00Z', notes: 'Accepted as SOC 2 evidence' },
     ],
     retentionPolicy: { retainUntil: '2027-08-05', legalHold: false },
@@ -999,12 +1050,12 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'api-pull',
     collectorIdentity: { name: 'Evidence Collector Lambda', email: 'automation@company.com', role: 'System Automation' },
     systemSource: 'AWS CloudWatch API',
-    integrityHash: 'sha256:234567890abcdef1234567890abcdef12345678901234567890123456789012',
-    hashVerifiedAt: '2024-08-01T12:05:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-234567890a',
+    catalogedAt: '2024-08-01T12:05:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Captured', actor: 'Lambda:EvidenceCollector', timestamp: '2024-08-01T12:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-01T12:05:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-01T12:05:00Z' },
     ],
     retentionPolicy: { retainUntil: '2027-08-01', legalHold: false },
     fileSize: '128 KB',
@@ -1021,13 +1072,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'manual',
     collectorIdentity: { name: 'Privacy Team', email: 'privacy@company.com', role: 'Policy Owner' },
     systemSource: 'SharePoint Policy Library',
-    integrityHash: 'sha256:34567890abcdef1234567890abcdef123456789012345678901234567890123',
-    hashVerifiedAt: '2024-07-01T09:10:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-34567890ab',
+    catalogedAt: '2024-07-01T09:10:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Published', actor: 'Privacy Team', timestamp: '2024-07-01T08:45:00Z' },
       { action: 'Uploaded', actor: 'Privacy Team', timestamp: '2024-07-01T09:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-07-01T09:10:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-07-01T09:10:00Z' },
       { action: 'Attested', actor: 'Chief Privacy Officer', timestamp: '2024-07-01T10:00:00Z', notes: 'Policy approved and effective' },
     ],
     retentionPolicy: { retainUntil: '2034-07-01', legalHold: true, deletionApprover: 'General Counsel' },
@@ -1045,13 +1096,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'manual',
     collectorIdentity: { name: 'QA Team', email: 'qa@company.com', role: 'Quality Assurance' },
     systemSource: 'GitLab Repository',
-    integrityHash: 'sha256:4567890abcdef1234567890abcdef1234567890123456789012345678901234',
-    hashVerifiedAt: '2024-07-30T11:05:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-4567890abc',
+    catalogedAt: '2024-07-30T11:05:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Committed', actor: 'QA Team', timestamp: '2024-07-30T10:45:00Z' },
       { action: 'Exported', actor: 'QA Team', timestamp: '2024-07-30T11:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-07-30T11:05:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-07-30T11:05:00Z' },
     ],
     retentionPolicy: { retainUntil: '2027-07-30', legalHold: false },
     fileSize: '890 KB',
@@ -1068,12 +1119,12 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'automated',
     collectorIdentity: { name: 'Config Collector Service', email: 'config-svc@company.com', role: 'Service Account' },
     systemSource: 'AWS Secrets Manager',
-    integrityHash: 'sha256:567890abcdef1234567890abcdef12345678901234567890123456789012345',
-    hashVerifiedAt: '2024-08-05T06:05:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-567890abcd',
+    catalogedAt: '2024-08-05T06:05:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Extracted', actor: 'ConfigCollector:SecretsExporter', timestamp: '2024-08-05T06:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-05T06:05:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-05T06:05:00Z' },
     ],
     retentionPolicy: { retainUntil: '2027-08-05', legalHold: false },
     fileSize: '67 KB',
@@ -1090,13 +1141,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'automated',
     collectorIdentity: { name: 'Fairness Pipeline', email: 'mlops@company.com', role: 'System Automation' },
     systemSource: 'SageMaker Clarify',
-    integrityHash: 'sha256:67890abcdef1234567890abcdef123456789012345678901234567890123456',
-    hashVerifiedAt: '2024-08-01T10:10:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-67890abcde',
+    catalogedAt: '2024-08-01T10:10:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Generated', actor: 'SageMaker Clarify', timestamp: '2024-08-01T09:45:00Z' },
       { action: 'Uploaded', actor: 'Fairness Pipeline', timestamp: '2024-08-01T10:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-01T10:10:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-01T10:10:00Z' },
       { action: 'Reviewed', actor: 'Risk Management', timestamp: '2024-08-03T14:00:00Z', notes: 'Minor variance noted, within thresholds' },
     ],
     retentionPolicy: { retainUntil: '2031-08-01', legalHold: true, deletionApprover: 'Chief Risk Officer' },
@@ -1114,14 +1165,14 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'api-pull',
     collectorIdentity: { name: 'ServiceNow Connector', email: 'snow-sync@company.com', role: 'Integration Service' },
     systemSource: 'ServiceNow ITSM',
-    integrityHash: 'sha256:7890abcdef1234567890abcdef1234567890123456789012345678901234567',
-    hashVerifiedAt: '2024-08-03T16:05:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-7890abcdef',
+    catalogedAt: '2024-08-03T16:05:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Incident Simulated', actor: 'SRE Team', timestamp: '2024-08-03T15:30:00Z' },
       { action: 'Resolved', actor: 'SRE Team', timestamp: '2024-08-03T15:45:00Z', notes: 'Within SLA' },
       { action: 'Synced', actor: 'ServiceNow Connector', timestamp: '2024-08-03T16:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-03T16:05:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-03T16:05:00Z' },
     ],
     retentionPolicy: { retainUntil: '2027-08-03', legalHold: false },
     fileSize: '38 KB',
@@ -1138,12 +1189,12 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'api-pull',
     collectorIdentity: { name: 'Evidence Collector Lambda', email: 'automation@company.com', role: 'System Automation' },
     systemSource: 'Amazon Bedrock Guardrails API',
-    integrityHash: 'sha256:890abcdef1234567890abcdef12345678901234567890123456789012345678',
-    hashVerifiedAt: '2024-07-28T14:05:00Z',
-    integrityStatus: 'pending',
+    recordRef: 'evref-890abcdef1',
+    catalogedAt: '2024-07-28T14:05:00Z',
+    reviewStatus: 'pending',
     chainOfCustody: [
       { action: 'Captured', actor: 'Lambda:EvidenceCollector', timestamp: '2024-07-28T14:00:00Z' },
-      { action: 'Hash Verification Scheduled', actor: 'System', timestamp: '2024-07-28T14:05:00Z', notes: 'Awaiting nightly verification job' },
+      { action: 'Cataloguing scheduled', actor: 'System', timestamp: '2024-07-28T14:05:00Z', notes: 'Awaiting nightly vault indexing job' },
     ],
     retentionPolicy: { retainUntil: '2027-07-28', legalHold: false },
     fileSize: '256 KB',
@@ -1160,12 +1211,12 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'api-pull',
     collectorIdentity: { name: 'Config Collector Service', email: 'config-svc@company.com', role: 'Service Account' },
     systemSource: 'AWS EC2 API',
-    integrityHash: 'sha256:90abcdef1234567890abcdef123456789012345678901234567890123456789',
-    hashVerifiedAt: '2024-04-18T07:05:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-90abcdef12',
+    catalogedAt: '2024-04-18T07:05:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Extracted', actor: 'ConfigCollector:VPCExporter', timestamp: '2024-04-18T07:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-04-18T07:05:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-04-18T07:05:00Z' },
       { action: 'Reviewed', actor: 'Infrastructure Team', timestamp: '2024-04-19T10:00:00Z' },
     ],
     retentionPolicy: { retainUntil: '2027-07-20', legalHold: false },
@@ -1184,13 +1235,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'automated',
     collectorIdentity: { name: 'Reporting Pipeline', email: 'reporting@company.com', role: 'System Automation' },
     systemSource: 'Custom Analytics Pipeline',
-    integrityHash: 'sha256:0abcdef1234567890abcdef1234567890123456789012345678901234567890',
-    hashVerifiedAt: '2024-08-05T08:10:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-0abcdef123',
+    catalogedAt: '2024-08-05T08:10:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Generated', actor: 'Reporting Pipeline', timestamp: '2024-08-05T07:45:00Z' },
       { action: 'Uploaded', actor: 'Reporting Pipeline', timestamp: '2024-08-05T08:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-05T08:10:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-05T08:10:00Z' },
     ],
     retentionPolicy: { retainUntil: '2024-11-05', legalHold: false },
     fileSize: '4.2 MB',
@@ -1207,13 +1258,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'manual',
     collectorIdentity: { name: 'Risk Management', email: 'risk@company.com', role: 'Policy Owner' },
     systemSource: 'SharePoint Policy Library',
-    integrityHash: 'sha256:abcdef1234567890abcdef12345678901234567890123456789012345678901',
-    hashVerifiedAt: '2024-06-15T09:10:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-abcdef1234',
+    catalogedAt: '2024-06-15T09:10:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Published', actor: 'Risk Management', timestamp: '2024-06-15T08:30:00Z' },
       { action: 'Uploaded', actor: 'Risk Management', timestamp: '2024-06-15T09:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-06-15T09:10:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-06-15T09:10:00Z' },
       { action: 'Board Approved', actor: 'Board Risk Committee', timestamp: '2024-06-20T14:00:00Z', notes: 'Approved in quarterly meeting' },
     ],
     retentionPolicy: { retainUntil: '2034-06-15', legalHold: true, deletionApprover: 'General Counsel' },
@@ -1231,12 +1282,12 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'manual',
     collectorIdentity: { name: 'Platform Team', email: 'platform-team@company.com', role: 'Platform Engineer' },
     systemSource: 'AWS CloudWatch Console',
-    integrityHash: 'sha256:bcdef1234567890abcdef123456789012345678901234567890123456789012',
-    hashVerifiedAt: '2024-08-10T10:05:00Z',
-    integrityStatus: 'failed',
+    recordRef: 'evref-bcdef12345',
+    catalogedAt: '2024-08-10T10:05:00Z',
+    reviewStatus: 'failed',
     chainOfCustody: [
       { action: 'Captured', actor: 'Platform Team', timestamp: '2024-08-10T10:00:00Z' },
-      { action: 'Hash Verification Failed', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-10T10:05:00Z', notes: 'Hash mismatch - recollection required' },
+      { action: 'Review rejected', actor: 'Platform Team', timestamp: '2024-08-10T10:05:00Z', notes: 'Screenshot is unreadable at this resolution - recollection required' },
     ],
     retentionPolicy: { retainUntil: '2027-08-10', legalHold: false },
     fileSize: '1.8 MB',
@@ -1253,13 +1304,13 @@ const MOCK_ENTERPRISE_EVIDENCE: EnterpriseEvidenceArtifact[] = reseedMockDates<E
     collectionMethod: 'manual',
     collectorIdentity: { name: 'Fraud Operations', email: 'fraud-ops@company.com', role: 'Fraud Analyst' },
     systemSource: 'Loom Recording',
-    integrityHash: 'sha256:cdef1234567890abcdef1234567890123456789012345678901234567890123',
-    hashVerifiedAt: '2024-08-06T11:30:00Z',
-    integrityStatus: 'verified',
+    recordRef: 'evref-cdef123456',
+    catalogedAt: '2024-08-06T11:30:00Z',
+    reviewStatus: 'verified',
     chainOfCustody: [
       { action: 'Recorded', actor: 'Fraud Operations', timestamp: '2024-08-06T10:30:00Z' },
       { action: 'Uploaded', actor: 'Fraud Operations', timestamp: '2024-08-06T11:00:00Z' },
-      { action: 'Hash Verified', actor: 'Lambda:IntegrityChecker', timestamp: '2024-08-06T11:30:00Z' },
+      { action: 'Catalogued in vault', actor: 'Lambda:EvidenceIndexer', timestamp: '2024-08-06T11:30:00Z' },
     ],
     retentionPolicy: { retainUntil: '2027-08-06', legalHold: false },
     fileSize: '178 MB',
@@ -1435,10 +1486,14 @@ const EVIDENCE_TYPE_CONFIG: Record<EvidenceType, { bg: string; text: string; lab
   'policy-document': { bg: 'bg-amber-100', text: 'text-amber-700', label: 'Policy Doc', icon: 'document-text' },
 };
 
-const INTEGRITY_STATUS_CONFIG: Record<IntegrityStatus, { bg: string; text: string; label: string; icon: string }> = {
-  'verified': { bg: 'bg-emerald-100', text: 'text-emerald-700', label: 'Verified', icon: 'shield-check' },
-  'pending': { bg: 'bg-amber-100', text: 'text-amber-700', label: 'Pending', icon: 'clock' },
-  'failed': { bg: 'bg-rose-100', text: 'text-rose-700', label: 'Failed', icon: 'shield-exclamation' },
+/** Labels say who did what, not what a cipher proved: a reviewer accepted the
+ *  artifact, has not got to it, or rejected it. The old 'Verified' / 'Failed'
+ *  pair sat under an "Integrity Status" heading and read as the result of a
+ *  digest check that never ran. */
+const REVIEW_STATUS_CONFIG: Record<EvidenceReviewStatus, { bg: string; text: string; label: string; icon: string }> = {
+  'verified': { bg: 'bg-emerald-100', text: 'text-emerald-700', label: 'Review accepted', icon: 'check-badge' },
+  'pending': { bg: 'bg-amber-100', text: 'text-amber-700', label: 'Review pending', icon: 'clock' },
+  'failed': { bg: 'bg-rose-100', text: 'text-rose-700', label: 'Review rejected', icon: 'x-circle' },
 };
 
 const COLLECTION_METHOD_CONFIG: Record<CollectionMethod, { bg: string; text: string; label: string }> = {
@@ -1753,6 +1808,11 @@ function RequirementMappingView({ controls }: { controls: Control[] }) {
           {frameworks.map(f => <option key={f} value={f}>{f}</option>)}
         </select>
       </div>
+      {(selectedFramework === 'all' || selectedFramework === 'SR 26-2') && (
+        <p className="px-4 py-2 text-xs text-slate-500 bg-slate-50/60 border-b border-slate-100">
+          {SR26_AI_SCOPE_IS_INFERENCE}
+        </p>
+      )}
       <div className="divide-y divide-slate-100 max-h-[500px] overflow-y-auto">
         {filteredRequirements.map((req) => {
           const mappedControls = controls.filter(c => req.controlIds.includes(c.id));
@@ -2107,7 +2167,7 @@ function AggregateStats({
 function EvidenceManagement({ controls }: { controls: Control[] }) {
   const [filterType, setFilterType] = useState<EvidenceType | 'all'>('all');
   const [filterControl, setFilterControl] = useState<string>('all');
-  const [filterIntegrity, setFilterIntegrity] = useState<IntegrityStatus | 'all'>('all');
+  const [filterReview, setFilterReview] = useState<EvidenceReviewStatus | 'all'>('all');
   const [filterDateRange, setFilterDateRange] = useState<'all' | '7d' | '30d' | '90d'>('all');
   const [selectedEvidence, setSelectedEvidence] = useState<Set<string>>(new Set());
   const [expandedEvidence, setExpandedEvidence] = useState<string | null>(null);
@@ -2118,7 +2178,7 @@ function EvidenceManagement({ controls }: { controls: Control[] }) {
     return MOCK_ENTERPRISE_EVIDENCE.filter(ev => {
       if (filterType !== 'all' && ev.type !== filterType) return false;
       if (filterControl !== 'all' && !ev.controlIds.includes(filterControl)) return false;
-      if (filterIntegrity !== 'all' && ev.integrityStatus !== filterIntegrity) return false;
+      if (filterReview !== 'all' && ev.reviewStatus !== filterReview) return false;
       if (filterDateRange !== 'all') {
         const collectedDate = new Date(ev.collectedAt);
         const now = new Date();
@@ -2128,16 +2188,16 @@ function EvidenceManagement({ controls }: { controls: Control[] }) {
       }
       return true;
     });
-  }, [filterType, filterControl, filterIntegrity, filterDateRange]);
+  }, [filterType, filterControl, filterReview, filterDateRange]);
 
   const stats = useMemo(() => {
     const all = MOCK_ENTERPRISE_EVIDENCE;
     const now = new Date();
     return {
       total: all.length,
-      verified: all.filter(e => e.integrityStatus === 'verified').length,
-      pending: all.filter(e => e.integrityStatus === 'pending').length,
-      failed: all.filter(e => e.integrityStatus === 'failed').length,
+      verified: all.filter(e => e.reviewStatus === 'verified').length,
+      pending: all.filter(e => e.reviewStatus === 'pending').length,
+      failed: all.filter(e => e.reviewStatus === 'failed').length,
       autoCollected: all.filter(e => e.collectionMethod === 'automated').length,
       manual: all.filter(e => e.collectionMethod === 'manual').length,
       expiringSoon: all.filter(e => {
@@ -2214,15 +2274,15 @@ function EvidenceManagement({ controls }: { controls: Control[] }) {
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-lg border border-slate-200/60 p-3 text-center">
           <div className="text-lg font-bold text-emerald-600">{stats.verified}</div>
-          <div className="text-[10px] text-slate-500">Verified</div>
+          <div className="text-[10px] text-slate-500">Review accepted</div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-lg border border-slate-200/60 p-3 text-center">
           <div className="text-lg font-bold text-amber-600">{stats.pending}</div>
-          <div className="text-[10px] text-slate-500">Pending</div>
+          <div className="text-[10px] text-slate-500">Review pending</div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-lg border border-slate-200/60 p-3 text-center">
           <div className="text-lg font-bold text-rose-600">{stats.failed}</div>
-          <div className="text-[10px] text-slate-500">Failed</div>
+          <div className="text-[10px] text-slate-500">Review rejected</div>
         </div>
         <div className="bg-white/80 backdrop-blur-sm rounded-lg border border-slate-200/60 p-3 text-center">
           <div className="text-lg font-bold text-blue-600">{stats.autoCollected}</div>
@@ -2268,14 +2328,14 @@ function EvidenceManagement({ controls }: { controls: Control[] }) {
           </select>
 
           <select
-            value={filterIntegrity}
-            onChange={(e) => setFilterIntegrity(e.target.value as IntegrityStatus | 'all')}
+            value={filterReview}
+            onChange={(e) => setFilterReview(e.target.value as EvidenceReviewStatus | 'all')}
             className="px-3 py-1.5 text-sm border border-slate-200 rounded-lg"
           >
-            <option value="all">All Integrity Status</option>
-            <option value="verified">Verified</option>
-            <option value="pending">Pending</option>
-            <option value="failed">Failed</option>
+            <option value="all">All review states</option>
+            <option value="verified">Review accepted</option>
+            <option value="pending">Review pending</option>
+            <option value="failed">Review rejected</option>
           </select>
 
           <select
@@ -2366,7 +2426,7 @@ function EvidenceManagement({ controls }: { controls: Control[] }) {
         <div className="divide-y divide-slate-100 max-h-[600px] overflow-y-auto">
           {filteredEvidence.map((evidence) => {
             const typeConfig = EVIDENCE_TYPE_CONFIG[evidence.type];
-            const integrityConfig = INTEGRITY_STATUS_CONFIG[evidence.integrityStatus];
+            const reviewConfig = REVIEW_STATUS_CONFIG[evidence.reviewStatus];
             const collectionBadge = getCollectionStatusBadge(evidence);
             const isExpanded = expandedEvidence === evidence.id;
             const linkedControls = MOCK_CONTROLS.filter(c => evidence.controlIds.includes(c.id));
@@ -2415,9 +2475,9 @@ function EvidenceManagement({ controls }: { controls: Control[] }) {
                     <span className={`px-2 py-0.5 rounded text-[10px] font-medium ${collectionBadge.bg} ${collectionBadge.text}`}>
                       {collectionBadge.label}
                     </span>
-                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium ${integrityConfig.bg} ${integrityConfig.text}`}>
-                      <Icon name={integrityConfig.icon as any} className="w-3 h-3" />
-                      {integrityConfig.label}
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium ${reviewConfig.bg} ${reviewConfig.text}`}>
+                      <Icon name={reviewConfig.icon as any} className="w-3 h-3" />
+                      {reviewConfig.label}
                     </span>
                   </div>
 
@@ -2462,16 +2522,21 @@ function EvidenceManagement({ controls }: { controls: Control[] }) {
                         </div>
                       </div>
 
-                      {/* Integrity Hash */}
+                      {/* Record reference — explicitly not a digest. See the note on
+                          `recordRef` in EnterpriseEvidenceArtifact. */}
                       <div>
-                        <h4 className="text-xs font-semibold text-slate-700 mb-1">Integrity Hash (SHA-256)</h4>
+                        <h4 className="text-xs font-semibold text-slate-700 mb-1">Record reference</h4>
                         <div className="flex items-center gap-2">
                           <code className="flex-1 text-[10px] font-mono text-slate-600 bg-slate-100 px-2 py-1 rounded truncate">
-                            {evidence.integrityHash}
+                            {evidence.recordRef}
                           </code>
                           <span className="text-[10px] text-slate-500">
-                            Verified: {formatDateTime(evidence.hashVerifiedAt)}
+                            Catalogued: {formatDateTime(evidence.catalogedAt)}
                           </span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-1">
+                          An opaque vault reference, not an integrity digest — no hash is computed over stored
+                          evidence, so this cannot show that an artifact is unaltered.
                         </div>
                       </div>
 
@@ -2578,22 +2643,27 @@ function EvidenceManagement({ controls }: { controls: Control[] }) {
                   <div className="font-medium text-slate-800">{formatDateTime(showCustodyDrawer.collectedAt)}</div>
                 </div>
                 <div>
-                  <span className="text-slate-500">Integrity Status</span>
-                  <div className={`font-medium ${INTEGRITY_STATUS_CONFIG[showCustodyDrawer.integrityStatus].text}`}>
-                    {INTEGRITY_STATUS_CONFIG[showCustodyDrawer.integrityStatus].label}
+                  <span className="text-slate-500">Review state</span>
+                  <div className={`font-medium ${REVIEW_STATUS_CONFIG[showCustodyDrawer.reviewStatus].text}`}>
+                    {REVIEW_STATUS_CONFIG[showCustodyDrawer.reviewStatus].label}
                   </div>
                 </div>
               </div>
             </div>
 
-            {/* Integrity Hash */}
+            {/* Record reference — explicitly not a digest. See the note on `recordRef`
+                in EnterpriseEvidenceArtifact. */}
             <div>
-              <h4 className="text-sm font-semibold text-slate-900 mb-2">Integrity Hash</h4>
+              <h4 className="text-sm font-semibold text-slate-900 mb-2">Record reference</h4>
               <code className="text-[10px] font-mono text-slate-600 bg-slate-100 px-3 py-2 rounded block break-all">
-                {showCustodyDrawer.integrityHash}
+                {showCustodyDrawer.recordRef}
               </code>
               <div className="text-xs text-slate-500 mt-1">
-                Last verified: {formatDateTime(showCustodyDrawer.hashVerifiedAt)}
+                Catalogued: {formatDateTime(showCustodyDrawer.catalogedAt)}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">
+                The custody entries below are recorded handling actions, not a cryptographic chain of
+                custody: no digest is computed over the artifact and no entry is signed.
               </div>
             </div>
 
@@ -2763,7 +2833,6 @@ export default function ReportsCenter() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <CoreBadge pillar="show" compact />
           <MockDataBadge integration="Connect GRC, ITSM, and Audit systems for live data" />
         </div>
         <button

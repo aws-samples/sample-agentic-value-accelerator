@@ -180,7 +180,7 @@ class AnalyzerA(StrandsAgent):
     Respond ONLY with a JSON object. No preamble, no markdown fences,
     no explanation.\"\"\"
     tools = []                                   # ← EMPTY
-    model_kwargs = {{"temperature": 0.1, "max_tokens": 16384}}
+    model_kwargs = {{"effort": "medium", "max_tokens": 64000}}
 ```
 
 ANTI-PATTERNS THAT WILL BE REJECTED AT VALIDATION:
@@ -285,15 +285,23 @@ CRITICAL RULES for generated tools:
 
 CRITICAL RULES for the AGENTS that CALL these tools:
   * An agent whose job is deterministic computation (calls tools, doesn't
-    narrate) MUST set `model_kwargs = {{"temperature": 0.0, "max_tokens":
-    16384}}`. Temperature 0.1 causes the analyzer to pick different tool
-    arguments on re-runs (e.g. guessing a different assumed interest rate
-    when computing DSCR) → ratios swing between runs → reviewers lose
-    trust in the output. Zero temperature means: same inputs → same tool
-    calls → same numbers. Do NOT leave analyzer-that-uses-tools agents
-    at 0.1.
-  * Analyzer agents that narrate (memo_writer, summarizer, explainer) can
-    keep 0.1–0.2 for natural prose. Only the tool-calling agents need 0.0.
+    narrate) MUST set `model_kwargs = {{"effort": "low", "max_tokens":
+    64000}}`. Do NOT set `temperature`, `top_p` or `top_k`: Anthropic
+    4.7-generation and later models reject them with a 400, and
+    `temperature=0` never guaranteed identical outputs even where it was
+    accepted — so it was never the determinism control it looked like.
+    What actually stabilises tool arguments is removing the guess: if the
+    analyzer is inventing an assumed interest rate when computing DSCR,
+    that rate belongs in the tool's inputs or the prefetched data block,
+    not in the model's discretion. `effort: "low"` keeps reasoning short
+    and cheap; the audit trail comes from the tool's `formula`/`inputs`
+    keys, which is what a reviewer needs to trust a ratio.
+  * Analyzer agents that narrate (memo_writer, summarizer, explainer) use
+    `{{"effort": "medium", "max_tokens": 64000}}`.
+  * `max_tokens` must leave room for thinking as well as the reply — on
+    always-on-thinking models thinking counts toward the ceiling even when
+    its text is not returned, so a limit sized for a no-thinking route
+    truncates mid-answer.
 
 When in doubt, create a tool. It's cheaper than a hallucinated number in
 a generated credit memo.

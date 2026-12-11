@@ -199,10 +199,21 @@ config-store threshold can drift apart. The console's live-verification calls in
 scenario fixtures rather than the real assessment output — they demonstrate the controls, they do not
 gate the decision.
 
-### 2.7 Undeployable sibling templates
+### 2.7 Sibling templates with no `jobs[]`
 
-`payments-fraud` and `sales-recommend` have no `jobs[]` in their `template.json` and cannot be
-deployed from the Control Plane UI. Pre-existing, unrelated to this port, and cheap to fix.
+Corrected and partly resolved. Of the two named here, only `payments-fraud` has no `jobs[]` in its
+`template.json`; `sales-recommend` does declare both lifecycle jobs. Across the whole catalog it is
+22 of the 32 shipped templates that declare none.
+
+Those 22 are now **deployable**: `create_deployment` gates the Step Functions pipeline behind
+`has_pipeline_jobs(template)` and a jobless template's deployment is the S3 bundle delivery, ending
+at `DELIVERED`.
+
+They remain **undestroyable**, deliberately. There is no S3-only destroy path, so
+`POST /deployments/{id}/destroy` returns `409` rather than reporting a teardown it did not perform;
+the body distinguishes "infrastructure was provisioned and must be removed with the template's IaC",
+"nothing was ever provisioned" and "the record cannot say which". Giving a template an `offboarding`
+job is what makes it destroyable from the UI. Still pre-existing and unrelated to this port.
 
 ---
 

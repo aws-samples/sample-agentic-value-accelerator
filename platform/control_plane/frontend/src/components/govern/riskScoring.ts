@@ -116,7 +116,14 @@ export const RISK_TIER_CONFIG: RiskTierConfig[] = [
     description: 'Moderate operational impact with standard risk controls sufficient',
     revalidationDays: 180,
     hitlRequired: false,
-    euAiActClassification: 'Limited Risk (Art. 52)',
+    // Art. 50, not Art. 52. "Limited risk" is the transparency tier, and in the PUBLISHED
+    // Regulation the transparency obligations are Article 50 ("Transparency obligations for
+    // providers and deployers of certain AI systems"). Article 52 is titled "Procedure" and
+    // sets the systemic-risk notification procedure for general-purpose AI models — nothing
+    // to do with the transparency tier. "Art. 52" is DRAFT-ERA numbering that survived into
+    // this file. Verified 2026-10-26 against the authentic text:
+    // http://publications.europa.eu/resource/celex/32024R1689 -> HTTP 200, 1,262,391 bytes.
+    euAiActClassification: 'Limited Risk (Art. 50)',
   },
   {
     tier: 'Low',

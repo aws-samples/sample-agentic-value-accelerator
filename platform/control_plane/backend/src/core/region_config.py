@@ -73,7 +73,26 @@ def table_region(table_key: str) -> str:
     """Home region of one control-plane DynamoDB table.
 
     `table_key` is the settings prefix of the table, i.e. the part before
-    `_TABLE_NAME`: "GUARDRAILS" for GUARDRAILS_TABLE_NAME.
+    `_TABLE_NAME`: "GUARDRAILS" for GUARDRAILS_TABLE_NAME, "PRIORITIZATION" for
+    PRIORITIZATION_TABLE_NAME, "BUSINESS_CASES" for BUSINESS_CASES_TABLE_NAME.
+
+    There is no registry of accepted keys and deliberately no validation of them - the key is
+    only ever interpolated into an env var name, so any settings prefix resolves the moment a
+    caller passes it. Worth stating because it means the opposite of what it looks like: a
+    table does not become relocatable by being named in this module, only by having its boto3
+    construction site route through this function.
+
+    So this function's coverage is a property of the CALL SITES, and it is not uniform.
+    Measured on this branch: 40 sites still pass `region=settings.AWS_REGION` directly, 20 of
+    them alongside a `*_TABLE_NAME`, and some tables are reached both ways from different
+    routes - GOVERN_AUDIT resolves through table_region() in routes/govern_audit.py while
+    routes/govern_a2a_trust.py, govern_enforcement.py, govern_graduation.py and govern_sr26.py
+    each build their own GovernAuditService on raw AWS_REGION; DEPLOYMENTS likewise splits
+    between routes/app_factory.py and routes/applications.py. Setting
+    CONTROL_PLANE_TABLE_REGION today therefore moves some readers of a table and not others,
+    which is a split control plane rather than a relocation. Nothing in this file can reveal
+    that, because the gap is at the callers - do not read a resolved region here as evidence
+    that every reader of that table agrees on it.
 
     Resolution order, most specific first:
       1. `<TABLE_KEY>_TABLE_REGION` env var - relocate one table
@@ -236,6 +255,15 @@ def resolution_report() -> List[Dict[str, str]]:
     # `source` field named CONTROL_PLANE_TABLE_REGION, so the two halves of one row disagreed.
     cp_tables = table_region("")
     governed = get_governed_regions()
+    # Only GUARDRAILS gets a row of its own, and only because it is the one table this
+    # deployment actually relocates (GUARDRAILS_TABLE_REGION=us-east-1 in
+    # docker-compose.yaml). The prioritization and business-cases tables now resolve through
+    # table_region() too, but they are NOT listed here: every table without its own override
+    # is already reported by the tier-1 row above, which is the same resolution they get, and
+    # turning this from "one row per tier" into a per-table inventory is a different contract
+    # than the one test_region_resolution_report.py pins (it asserts the tier set exactly).
+    # If a row per table is wanted, that is a deliberate widening plus a test change, not a
+    # drive-by addition.
     guardrails = table_region("GUARDRAILS")
 
     if settings.GOVERN_AWS_REGION_DECLARED:
@@ -331,6 +359,180 @@ def log_resolution() -> None:
             )
     except Exception as e:  # pragma: no cover - reporting must never break startup
         logger.warning("Could not report region resolution (non-fatal): %s", e)
+
+
+# ---------------------------------------------------------------------------
+# Startup assertion
+# ---------------------------------------------------------------------------
+
+
+class RegionResolutionError(RuntimeError):
+    """The resolved region tiers contradict what the deployment stated.
+
+    Raised at startup, deliberately fatal. Everything else in this module reports; this
+    is the one thing that refuses. The reason is the asymmetry the module docstring opens
+    with: a wrong region is not an error anywhere downstream. Bedrock, CloudWatch,
+    CloudTrail, Service Quotas and DynamoDB all answer the wrong region with that region's
+    contents - an empty list, or a ResourceNotFoundException that a caller reasonably
+    treats as "nothing there". So a misconfigured tier does not surface as a failure, it
+    surfaces as a measured zero under a Live badge, which is indistinguishable from an
+    honest finding of absence. There is no later point at which this gets easier to catch.
+    """
+
+
+def _parse_expected(spec: str) -> Dict[str, str]:
+    """Parse `control=us-east-2,governed=us-east-1` into {'control': ..., 'governed': ...}.
+
+    Unknown keys raise rather than being ignored: a typo'd key in a setting whose entire
+    purpose is to catch typo'd regions would otherwise disable the check silently, which is
+    the failure mode this function exists to remove. Empty spec yields {} - nothing stated.
+    """
+    out: Dict[str, str] = {}
+    spec = (spec or "").strip()
+    if not spec:
+        return out
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise RegionResolutionError(
+                f"REGION_TIERS_EXPECTED entry {part!r} is not key=value; expected "
+                f"'control=<region>,governed=<region>'"
+            )
+        key, _, value = part.partition("=")
+        key = key.strip().lower()
+        value = value.strip()
+        if key not in ("control", "governed"):
+            raise RegionResolutionError(
+                f"REGION_TIERS_EXPECTED key {key!r} is not recognised; expected "
+                f"'control' or 'governed'"
+            )
+        if not value:
+            raise RegionResolutionError(
+                f"REGION_TIERS_EXPECTED key {key!r} has no region; an empty expectation "
+                f"cannot be checked, so omit the key instead"
+            )
+        out[key] = value
+    return out
+
+
+#: Where to look for a committed .env whose AWS_REGION an ambient variable may have beaten.
+#: Relative to this file: core -> src -> backend -> control_plane. The control_plane one is
+#: the file compose reads, which is the one that has actually been overridden in practice.
+_ENV_FILE_CANDIDATES = (
+    os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))))), ".env"),
+    os.path.join(os.getcwd(), ".env"),
+)
+
+
+def env_file_declared_region(candidates=None) -> Optional[Dict[str, str]]:
+    """AWS_REGION / GOVERN_AWS_REGION as DECLARED in a discoverable .env, or None.
+
+    Returns None when no .env is discoverable, which is the normal container case: compose
+    has already resolved the file into real environment variables and does not ship it into
+    the image. None means "no second opinion available", NOT "they agree" - the caller must
+    not read a missing file as a passing check.
+
+    Parsed with a deliberately small reader rather than a dotenv dependency: this runs
+    before anything else at startup and only needs two keys.
+    """
+    for path in (candidates if candidates is not None else _ENV_FILE_CANDIDATES):
+        try:
+            if not os.path.isfile(path):
+                continue
+            found: Dict[str, str] = {}
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, _, value = line.partition("=")
+                    key = key.strip()
+                    if key in ("AWS_REGION", "GOVERN_AWS_REGION"):
+                        # Strip inline quotes but not inline comments: a region never
+                        # contains '#', and a value that does is a conflict worth surfacing.
+                        found[key] = value.strip().strip('"').strip("'")
+            if found:
+                found["_path"] = path
+                return found
+        except OSError:
+            continue
+    return None
+
+
+def resolution_conflicts() -> List[str]:
+    """Every way the resolved tiers contradict a stated expectation. Empty list == agree.
+
+    Pure and side-effect free so the rule can be tested without starting an app. Returns
+    messages rather than raising so that ALL conflicts are reported at once - fixing a
+    region, restarting, and discovering the next one is a slow way to learn about three.
+
+    An UNSTATED expectation produces no conflict, by design. This is the honest limit of
+    the check and worth being explicit about: it cannot tell a deliberate single-region
+    deployment from an operator who never learned tier 2 exists, because nothing in the
+    process distinguishes them. That gap is what REGION_TIERS_EXPECTED closes, and why the
+    startup report separately labels an inherited tier 2 as INHERITED rather than silently
+    printing a region.
+    """
+    conflicts: List[str] = []
+
+    expected = _parse_expected(settings.REGION_TIERS_EXPECTED)
+    if "control" in expected:
+        actual = table_region("")
+        if actual != expected["control"]:
+            conflicts.append(
+                f"tier 1 (control plane) resolved to {actual} but REGION_TIERS_EXPECTED "
+                f"states control={expected['control']}. AVA's own DynamoDB tables live in "
+                f"exactly one region; reading {actual} returns no rows rather than an "
+                f"error, so this would surface as empty dashboards, not a failure."
+            )
+    if "governed" in expected:
+        governed = get_governed_regions()
+        if expected["governed"] not in governed:
+            conflicts.append(
+                f"tier 2 (governed fleet) resolved to [{', '.join(governed)}] which does "
+                f"not include the stated governed={expected['governed']}. AWS answers the "
+                f"wrong region with that region's inventory, so the governed estate would "
+                f"be measured as near-zero under a Live badge."
+            )
+
+    if settings.REGION_ENV_FILE_CROSSCHECK:
+        declared = env_file_declared_region()
+        if declared:
+            path = declared.get("_path", ".env")
+            file_region = (declared.get("AWS_REGION") or "").strip()
+            resolved = control_region()
+            if file_region and file_region != resolved:
+                conflicts.append(
+                    f"tier 1 (control plane) resolved to {resolved} but {path} declares "
+                    f"AWS_REGION={file_region}. Precedence is 'shell environment > .env', "
+                    f"so an ambient AWS_REGION nobody chose has beaten the committed file. "
+                    f"Unset it, or state the intent in REGION_TIERS_EXPECTED."
+                )
+    return conflicts
+
+
+def assert_resolution() -> None:
+    """Fail startup when the resolved regions contradict the stated split.
+
+    MUST NOT be wrapped in a bare `except` by the caller. log_resolution() next door is
+    best-effort on purpose - a broken reporter should not stop a working app - and the two
+    are easy to conflate. This one is load-bearing: swallowing it restores the exact
+    silent-substitution behaviour it exists to prevent, so the call site in main.py keeps
+    it outside the reporting try/except and lets it propagate.
+    """
+    conflicts = resolution_conflicts()
+    if not conflicts:
+        return
+    detail = "; ".join(conflicts)
+    logger.error("REGION-TIER CONFLICT - refusing to start: %s", detail)
+    raise RegionResolutionError(
+        "Region tier resolution conflicts with the stated configuration. "
+        "A wrong region does not raise downstream, it reports a measured zero, so this "
+        f"is fatal by design. {detail}"
+    )
 
 
 def set_governed_regions(regions: List[str], mode: str = "add") -> List[str]:

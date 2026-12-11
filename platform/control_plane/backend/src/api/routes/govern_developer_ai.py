@@ -11,16 +11,26 @@ Endpoints:
 - GET /govern/developer-ai/shadow-ai - Identify potential unauthorized AI usage
 - GET /govern/developer-ai/agentic-coding - Agentic coding activity and governance
 - GET /govern/developer-ai/posture - Combined assisted + agentic posture
+- GET /govern/developer-ai/coding-agent-insights - CloudWatch Coding Agent Insights,
+  PromQL over the OTLP metrics store. A DIFFERENT source from the CloudTrail and
+  classic-metrics routes above; see services/govern_coding_agent_insights.py for why
+  the two cannot share a client.
 """
 
 import logging
-from typing import List, Optional
+from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+import functools
 
-from core import region_scope
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from core import aws_clients, region_scope
 from core.config import settings
 from core.rbac import Role, require_role
+from services.govern_developer_ai_service import (
+    PolicyConflict,
+    PolicyNotFound,
+)
 from models.govern_developer_ai import (
     AiToolProvenanceResponse,
     AgentPolicy,
@@ -36,21 +46,48 @@ from models.govern_developer_ai import (
     PolicyUpdateRequest,
     ShadowAIResponse,
 )
+from services.govern_coding_agent_insights import CodingAgentInsightsClient
 from services.govern_developer_ai_service import GovernDeveloperAIService
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/govern/developer-ai", tags=["govern-developer-ai"])
 
+
+def _policy_http_errors(fn):
+    """Map the policy service's typed errors onto HTTP status codes.
+
+    WHY A DECORATOR AND NOT FOUR try/excepts: four routes call into the policy store, and
+    a mapping copied four times is a mapping that will diverge. One of the four already
+    did diverge -- it had no handling at all.
+
+    THE DEFECT, measured 2026-11-20 by sweeping all 53 parameterised Govern GET routes
+    with a synthetic id: GET /policies/{policy_id} and /policies/{policy_id}/evaluate
+    returned **500** for any unknown id, because the service raised a bare ValueError and
+    nothing caught it. A mistyped URL produced an Internal Server Error, which tells a
+    caller the server is broken when in fact the request was simply for something absent.
+
+    404 for absent, 409 for well-formed-but-impossible. Anything else is NOT caught, so a
+    real bug still surfaces as a 500 rather than being flattened into a tidy 404 -- which
+    would be the more dangerous failure, since nobody investigates a 404.
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except PolicyNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        except PolicyConflict as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+    return wrapper
+
+
 # Region scope, declared for GET /govern/regions/scope. See core/region_scope.py.
 REGION_SCOPE = region_scope.declare("govern_developer_ai", region_scope.SINGLE_REGION, prefix="/govern/developer-ai")
-
-_svc: Optional[GovernDeveloperAIService] = None
 
 
 def get_service() -> GovernDeveloperAIService:
     """Lazy-init the service singleton with config from settings."""
-    global _svc
-    if _svc is None:
+    def _build() -> GovernDeveloperAIService:
         # Parse approved tools from env (comma-separated)
         approved_tools_raw = getattr(settings, "DEVELOPER_AI_APPROVED_TOOLS", "claude-code")
         approved_tools = [t.strip() for t in approved_tools_raw.split(",") if t.strip()]
@@ -63,7 +100,7 @@ def get_service() -> GovernDeveloperAIService:
         spend_threshold = float(getattr(settings, "DEVELOPER_AI_SPEND_SPIKE_THRESHOLD", "2.0"))
         runaway_threshold = int(getattr(settings, "DEVELOPER_AI_RUNAWAY_TOKEN_RATE", "100000"))
 
-        _svc = GovernDeveloperAIService(
+        return GovernDeveloperAIService(
             region=settings.GOVERN_AWS_REGION,
             namespace=getattr(settings, "DEVELOPER_AI_NAMESPACE", "claude_code"),
             approved_tools=approved_tools,
@@ -71,11 +108,16 @@ def get_service() -> GovernDeveloperAIService:
             spend_spike_threshold=spend_threshold,
             runaway_token_rate=runaway_threshold,
         )
-    return _svc
+
+    return aws_clients.process_cached("govern_developer_ai:get_service", _build)
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("/usage", response_model=DeveloperUsageResponse)
-async def get_developer_ai_usage(
+def get_developer_ai_usage(
     days: int = Query(default=7, ge=1, le=90, description="Trailing days to include"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -93,7 +135,7 @@ async def get_developer_ai_usage(
 
 
 @router.get("/users", response_model=DeveloperUsersResponse)
-async def get_developer_ai_users(
+def get_developer_ai_users(
     days: int = Query(default=30, ge=1, le=90, description="Trailing days to scan for users"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -107,7 +149,7 @@ async def get_developer_ai_users(
 
 
 @router.get("/anomalies", response_model=AnomaliesResponse)
-async def get_developer_ai_anomalies(
+def get_developer_ai_anomalies(
     hours: int = Query(
         default=24, ge=1, le=720,
         description="Trailing hours to scan for anomalies (max 720 = 30 days, matching the UI window selector)",
@@ -130,7 +172,7 @@ async def get_developer_ai_anomalies(
 
 
 @router.get("/shadow-ai", response_model=ShadowAIResponse)
-async def get_shadow_ai(
+def get_shadow_ai(
     days: int = Query(default=30, ge=1, le=90, description="Trailing days to scan for shadow AI"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -149,7 +191,7 @@ async def get_shadow_ai(
 
 
 @router.get("/agentic-coding", response_model=AgenticCodingActivity)
-async def get_agentic_coding(
+def get_agentic_coding(
     period: str = Query(
         default="7d",
         regex="^(24h|7d|30d)$",
@@ -186,7 +228,7 @@ async def get_agentic_coding(
 
 
 @router.get("/posture", response_model=DeveloperAIPostureResponse)
-async def get_developer_ai_posture(
+def get_developer_ai_posture(
     period: str = Query(
         default="7d",
         regex="^(24h|7d|30d)$",
@@ -213,7 +255,7 @@ async def get_developer_ai_posture(
 
 
 @router.get("/local-agents", response_model=LocalAgentDiscoveryResponse)
-async def discover_local_agents(
+def discover_local_agents(
     limit: int = Query(default=100, ge=1, le=500, description="Max agents to return"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -243,7 +285,7 @@ async def discover_local_agents(
 
 
 @router.get("/provenance", response_model=AiToolProvenanceResponse)
-async def get_ai_tool_provenance(
+def get_ai_tool_provenance(
     days: int = Query(default=7, ge=1, le=90, description="CloudTrail lookback in days"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -284,7 +326,7 @@ async def get_ai_tool_provenance(
 # -------------------------------------------------------------------------
 
 @router.get("/policies", response_model=PolicyListResponse)
-async def list_policies(
+def list_policies(
     _=Depends(require_role(Role.VIEWER)),
 ):
     """List all configured governance policies.
@@ -295,7 +337,8 @@ async def list_policies(
 
 
 @router.get("/policies/{policy_id}", response_model=AgentPolicy)
-async def get_policy(
+@_policy_http_errors
+def get_policy(
     policy_id: str,
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -311,7 +354,8 @@ async def get_policy(
 
 
 @router.get("/policies/{policy_id}/evaluate", response_model=PolicyEvaluationResult)
-async def evaluate_policy(
+@_policy_http_errors
+def evaluate_policy(
     policy_id: str,
     days: int = Query(default=7, ge=1, le=30, description="Days of history to evaluate"),
     _=Depends(require_role(Role.VIEWER)),
@@ -335,7 +379,8 @@ async def evaluate_policy(
 
 
 @router.patch("/policies/{policy_id}", response_model=AgentPolicy)
-async def update_policy(
+@_policy_http_errors
+def update_policy(
     policy_id: str,
     update: PolicyUpdateRequest,
     _=Depends(require_role(Role.ADMIN)),
@@ -357,7 +402,7 @@ async def update_policy(
 
 
 @router.post("/policies", response_model=AgentPolicy)
-async def create_policy(
+def create_policy(
     policy: AgentPolicy,
     _=Depends(require_role(Role.ADMIN)),
 ):
@@ -369,7 +414,8 @@ async def create_policy(
 
 
 @router.delete("/policies/{policy_id}")
-async def delete_policy(
+@_policy_http_errors
+def delete_policy(
     policy_id: str,
     _=Depends(require_role(Role.ADMIN)),
 ):
@@ -382,7 +428,7 @@ async def delete_policy(
 
 
 @router.post("/policies/{policy_id}/activate", response_model=PolicyListResponse)
-async def activate_policy(
+def activate_policy(
     policy_id: str,
     _=Depends(require_role(Role.ADMIN)),
 ):
@@ -398,7 +444,7 @@ async def activate_policy(
 # -------------------------------------------------------------------------
 
 @router.get("/cost-attribution", response_model=CostAttributionResponse)
-async def get_cost_attribution(
+def get_cost_attribution(
     days: int = Query(default=7, ge=1, le=30, description="Days of history"),
     _=Depends(require_role(Role.VIEWER)),
 ):
@@ -414,3 +460,84 @@ async def get_cost_attribution(
     Actual costs may vary - use AWS Cost Explorer for authoritative data.
     """
     return get_service().get_cost_attribution(days)
+
+
+# -------------------------------------------------------------------------
+# CloudWatch Coding Agent Insights (PromQL over OTLP metrics)
+#
+# A separate source from everything above. The routes above read CloudTrail and
+# the classic CloudWatch Metrics API; these read the OTLP metrics store with
+# PromQL, which is where CloudWatch Coding Agent Insights telemetry actually
+# lands. See services/govern_coding_agent_insights.py for why the two cannot be
+# merged behind one client.
+# -------------------------------------------------------------------------
+
+_insights: Optional[CodingAgentInsightsClient] = None
+
+
+def get_insights() -> CodingAgentInsightsClient:
+    """Lazy singleton for the PromQL client.
+
+    Pinned to the GOVERNED fleet region, not the control-plane region: coding
+    agents export to whichever Region the organisation told them to, which is the
+    same tier as the rest of the governed estate.
+    """
+    global _insights
+    if _insights is None:
+        _insights = CodingAgentInsightsClient(
+            region=getattr(settings, "GOVERN_AWS_REGION", None)
+            or getattr(settings, "AWS_REGION", None)
+        )
+    return _insights
+
+
+@router.get("/coding-agent-insights", response_model=dict)
+def get_coding_agent_insights(_=Depends(require_role(Role.VIEWER))):
+    """Which AI coding agents are observed exporting OTel telemetry to CloudWatch.
+
+    Reads the CloudWatch OTLP metrics store with PromQL - the store that backs
+    the console's GenAI Observability > Coding Agent Insights dashboards.
+
+    `live` is true only when a metric name returned a time series. An empty
+    result means no agent is configured to export, which is absence of
+    instrumentation and NOT absence of coding-agent usage; the note says which.
+    """
+    r = get_insights().detect_agents()
+    return {
+        "agents": r.series,
+        "agents_observed": len(r.series),
+        "live": r.live,
+        "source": r.source,
+        "note": r.note,
+    }
+
+
+@router.get("/coding-agent-insights/usage", response_model=dict)
+def get_coding_agent_usage(
+    metric: str = Query(
+        default="claude_code.token.usage",
+        description="OTel metric name, e.g. claude_code.token.usage",
+    ),
+    group_by: str = Query(
+        default="@resource.team.id",
+        description=(
+            "PromQL label to group by. Identity and organisational attributes are OTel "
+            "RESOURCE attributes and need the @resource. prefix - @resource.user.email, "
+            "@resource.team.id, @resource.department, @resource.cost_center, "
+            "@resource.organization. A bare user.email is a datapoint attribute and "
+            "will not match."
+        ),
+    ),
+    _=Depends(require_role(Role.VIEWER)),
+):
+    """Sum one coding-agent metric grouped by one PromQL label."""
+    r = get_insights().group_by_label(metric, group_by)
+    return {
+        "series": r.series,
+        "series_count": r.count,
+        "metric": metric,
+        "group_by": group_by,
+        "live": r.live,
+        "source": r.source,
+        "note": r.note,
+    }

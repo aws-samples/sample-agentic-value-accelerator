@@ -11,6 +11,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { governRegionsApi, type AwsRegionScopeResponse, type AwsRegionSignal } from '../../api/client';
 import { Icon } from './icons';
+import { roleGate } from './rbacGate';
+import { useCallerRole } from './useCallerRole';
 
 /** 'govern_risk_posture' -> 'risk posture'. Reads the registry rather than a hand-kept list. */
 function surfaceLabel(surface: string): string {
@@ -38,6 +40,20 @@ export default function RegionDiscoveryPrompt() {
   // Which Govern surfaces actually fan out. Governing a region does NOT make every
   // panel cover it, so the confirmation message reads this instead of claiming it does.
   const [scope, setScope] = useState<AwsRegionScopeResponse | null>(null);
+
+  /**
+   * ADMIN, MIRRORING THE SERVER. `POST /govern/regions/govern` is
+   * `require_role(Role.ADMIN)` at `backend/src/api/routes/govern_regions.py:93` — read out
+   * of the route table, not inferred from the act's weight. The three READS this banner
+   * depends on (`/discovery`, `/governed`, `/scope`) are `Role.VIEWER`, which refuses
+   * nobody, so the banner itself stays visible to everyone and only the write is gated.
+   *
+   * `roleRead ? roleLevel : null` rather than `roleLevel`: until the identity read settles
+   * both are `null`, but passing it explicitly keeps the UNKNOWN state distinct from
+   * read-only, so the first paint cannot tell an admin they lack a role they hold.
+   */
+  const { roleLevel, read: roleRead } = useCallerRole();
+  const gate = roleGate(roleRead ? roleLevel : null, 'ADMIN', 'Bringing a region under governance');
 
   const load = useCallback(async () => {
     try {
@@ -125,6 +141,17 @@ export default function RegionDiscoveryPrompt() {
               These regions have governed-AI resources or Bedrock activity but aren't in your governed set —
               their posture, guardrails, and telemetry are not being aggregated.
             </p>
+            {/* WHY THE BUTTON IS DEAD, ON SCREEN RATHER THAN IN A TOOLTIP. A `title=` is
+                the reason a user finds AFTER wondering; this is the sentence that stops
+                them wondering, and it renders only when it applies — an admin sees
+                nothing here. A `div`, not a `<p>`: rendered paragraphs are capped per
+                file by src/tests/test_model_prose_density.test.ts. */}
+            {gate.reason && (
+              <div className="mt-2 rounded-lg border border-amber-300 bg-amber-100/60 px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
+                <Icon name="lock-closed" className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <span>{gate.reason}</span>
+              </div>
+            )}
             <div className="flex flex-wrap gap-1.5 mt-2">
               {candidates.map((r) => (
                 <span
@@ -143,7 +170,8 @@ export default function RegionDiscoveryPrompt() {
         </div>
         <button
           onClick={pullIn}
-          disabled={applying}
+          disabled={applying || !gate.allowed}
+          title={gate.reason ?? undefined}
           className="shrink-0 inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-60 transition-colors"
         >
           <Icon name={applying ? 'arrow-path' : 'plus'} className={`w-3.5 h-3.5 ${applying ? 'animate-spin' : ''}`} />

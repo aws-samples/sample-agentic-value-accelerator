@@ -5,7 +5,7 @@ from typing import Dict, List, Tuple
 
 from fastapi import APIRouter, Depends, Query
 
-from core import region_scope
+from core import aws_clients, region_scope
 from core.multiregion import as_dict, live_region_count, merge_note, provenance, run_over_regions
 from core.rbac import Role, require_role
 from models.govern_knowledge_bases import KnowledgeBasesResponse
@@ -18,13 +18,12 @@ router = APIRouter(prefix="/govern/knowledge-bases", tags=["govern-knowledge-bas
 REGION_SCOPE = region_scope.declare("govern_knowledge_bases", region_scope.MULTI_REGION, prefix="/govern/knowledge-bases")
 
 # One service instance per region (preserves each region's internal TTL cache).
-_svcs: Dict[str, GovernKnowledgeBasesService] = {}
 
 
 def _svc_for(region: str) -> GovernKnowledgeBasesService:
-    if region not in _svcs:
-        _svcs[region] = GovernKnowledgeBasesService(region=region)
-    return _svcs[region]
+    return aws_clients.process_cached(
+        f"govern_knowledge_bases:svc_for:{region}", lambda: GovernKnowledgeBasesService(region=region)
+    )
 
 
 def _merge(results: List[Tuple[str, object]]) -> KnowledgeBasesResponse:
@@ -62,8 +61,12 @@ def _merge(results: List[Tuple[str, object]]) -> KnowledgeBasesResponse:
     )
 
 
+# SYNC ON PURPOSE — the handlers below are `def`, not `async def`. They do blocking
+# AWS / DynamoDB / database I/O, which on the single uvicorn event loop starves every
+# other request in the process. FastAPI runs a plain `def` handler in its threadpool.
+# Measurements and the regression gate: tests/test_api_route_handlers_are_sync.py.
 @router.get("", response_model=KnowledgeBasesResponse)
-async def get_knowledge_bases(
+def get_knowledge_bases(
     max_kbs: int = Query(default=100, ge=1, le=500),
     _=Depends(require_role(Role.VIEWER)),
 ):

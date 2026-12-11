@@ -50,12 +50,23 @@ _tjs_path = os.path.join(
 )
 _tjs_abs = os.path.abspath(_tjs_path)
 
-# Read the source and patch the relative import
-with open(_tjs_abs) as _f:
+# Read the source and repoint its model import at the module loaded above.
+#
+# The replacement target must match the source EXACTLY or this silently does
+# nothing and the exec below resolves `models.template` off sys.path instead —
+# which happens to work, so a stale target here would not fail, it would just stop
+# isolating. It is `from models.template import ...`, absolute, because src/ is on
+# pythonpath and `..models` would be a relative import past the top-level package.
+_IMPORT_LINE = "from models.template import Job, Template"
+
+with open(_tjs_abs, encoding="utf-8") as _f:
     _tjs_source = _f.read()
 
+assert _IMPORT_LINE in _tjs_source, (
+    f"{_tjs_abs} no longer contains {_IMPORT_LINE!r}; update this patch target"
+)
 _tjs_source = _tjs_source.replace(
-    "from ..models.template import Job, Template",
+    _IMPORT_LINE,
     "from template_job_service_models import Job, Template",
 )
 

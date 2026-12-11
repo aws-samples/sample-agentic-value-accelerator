@@ -42,6 +42,135 @@ CODECOMMIT_REPO_PREFIX_FOUNDRY = "fsi-foundry"
 DEFAULT_BRANCH = "main"
 REPO_DESCRIPTION_TEMPLATE = "FSI Foundry Use Case: {name} - Auto-synced from template catalog"
 
+#: The schema the control plane validates template.json against. The manifests this
+#: script synthesizes are read back by TemplateCatalog and by
+#: POST /api/v1/templates/{id}/validate, so they are checked against it before they are
+#: written — see `validate_synthesized_metadata`.
+TEMPLATE_METADATA_SCHEMA = (
+    REPO_ROOT / "platform" / "control_plane" / "backend" / "schemas" / "template_metadata_schema.json"
+)
+
+#: Version stamped on a manifest this script synthesizes. `version` is REQUIRED by the
+#: schema and the offerings registry carries none, so this is not a defaulted measurement
+#: of someone else's input — it is this script's own assertion about the artifact it is
+#: creating, namely the first commit of a new repository. The README it writes alongside
+#: already documents v1.0.0 as the initial release tag.
+SYNTHESIZED_TEMPLATE_VERSION = "1.0.0"
+
+#: Display names for framework and deployment-pattern ids, measured from the 32 shipped
+#: template.json files — the schema requires a `name` on every frameworks[] and
+#: deployment_patterns[] entry and the registry supplies bare ids. An id with no measured
+#: display name falls back to the id itself, which is honest: there is no prettier name on
+#: record, so none is invented.
+FRAMEWORK_DISPLAY_NAMES = {
+    "strands": "Strands Agents SDK",
+    "langchain_langgraph": "LangGraph",
+}
+DEPLOYMENT_PATTERN_DISPLAY_NAMES = {
+    "terraform": "Terraform",
+    "cdk": "AWS CDK",
+}
+
+
+class SynthesizedTemplateInvalid(ValueError):
+    """The manifest this script was about to write does not satisfy the control plane's
+    schema, so seeding it would create a template that is invalid from birth.
+
+    That is exactly what used to happen: the synthesized manifest carried no `version`
+    (required), an `id` taken verbatim from the registry's `use_case_name` and therefore
+    containing underscores (which both the schema's id pattern and
+    TemplateMetadata.validate_id reject, so the catalog could never load it), a `type` of
+    "fsi_foundry_use_case" (outside the schema's enum), and frameworks[]/
+    deployment_patterns[] entries with no `name` (required). Nothing noticed, because
+    nothing validated the output.
+    """
+
+
+def normalize_template_id(use_case_name: str) -> str:
+    """Map a registry `use_case_name` into the catalog's template-id namespace.
+
+    The registry names use cases in snake_case (`kyc_banking`); template ids are
+    lowercase and hyphenated (`^[a-z][a-z0-9-]*$`) in all 32 shipped manifests, and both
+    the schema and `TemplateMetadata.validate_id` enforce it. This is a translation
+    between two namespaces, not an invented value — the raw registry name is preserved
+    verbatim on the manifest as `_registry_use_case_name`, and the CodeCommit repository
+    name still derives from the raw value so existing repositories keep their names.
+    """
+    return use_case_name.strip().lower().replace("_", "-")
+
+
+def build_synthesized_template_metadata(template: Dict) -> Dict:
+    """Build the template.json for an FSI Foundry use case bundle.
+
+    Pure and side-effect free so it can be tested without AWS credentials; see
+    `platform/control_plane/backend/tests/test_seeded_template_is_born_valid.py`.
+    """
+    frameworks = []
+    for fw in template.get("frameworks") or []:
+        fw_id = fw.get("id")
+        frameworks.append({
+            "id": fw_id,
+            "name": FRAMEWORK_DISPLAY_NAMES.get(fw_id, fw_id),
+            "path": fw.get("path", "."),
+        })
+
+    patterns = []
+    for pattern in template.get("deployment_patterns") or []:
+        pattern_id = pattern.get("id")
+        patterns.append({
+            "id": pattern_id,
+            "name": DEPLOYMENT_PATTERN_DISPLAY_NAMES.get(pattern_id, pattern_id),
+            "path": pattern.get("path", "."),
+        })
+
+    metadata = {
+        "id": normalize_template_id(template["id"]),
+        "name": template.get("name"),
+        "description": template.get("description"),
+        "version": SYNTHESIZED_TEMPLATE_VERSION,
+        # "usecase" is the schema's canonical value for this kind and what
+        # TemplateCatalog.list_templates(template_type=...) filters on. The old
+        # "fsi_foundry_use_case" was outside the enum; `_source` below is where the
+        # provenance belongs and it was already being written.
+        "type": "usecase",
+        "_source": "fsi_foundry",
+        "_registry_id": template.get("_registry_id"),
+        "_registry_use_case_name": template["id"],
+    }
+    # Omitted rather than emitted empty: the schema puts minItems=1 on both arrays, and an
+    # empty array would be a claim that the use case supports no framework at all.
+    if frameworks:
+        metadata["frameworks"] = frameworks
+    if patterns:
+        metadata["deployment_patterns"] = patterns
+    return metadata
+
+
+def validate_synthesized_metadata(metadata: Dict) -> List[str]:
+    """Validate a synthesized manifest against the control plane's real schema.
+
+    Returns the list of violations, empty when valid. A missing `jsonschema` or a missing
+    schema file returns a single UNCHECKED marker rather than an empty list, because
+    "nothing was checked" must not be reported as "nothing was wrong" — the caller prints
+    it as a warning and proceeds.
+    """
+    try:
+        import jsonschema
+    except ImportError:
+        return ["UNCHECKED: jsonschema is not installed, so the synthesized manifest was not validated"]
+
+    if not TEMPLATE_METADATA_SCHEMA.is_file():
+        return [f"UNCHECKED: schema not found at {TEMPLATE_METADATA_SCHEMA.as_posix()}"]
+
+    schema = json.loads(TEMPLATE_METADATA_SCHEMA.read_text(encoding="utf-8"))
+    errors = sorted(
+        jsonschema.Draft7Validator(schema).iter_errors(metadata),
+        key=lambda e: list(e.absolute_path),
+    )
+    return [
+        f"{'/'.join(str(x) for x in e.absolute_path) or '(root)'}: {e.message}" for e in errors
+    ]
+
 
 class CodeCommitSeeder:
     def __init__(self, dry_run: bool = False, region: str = "us-east-1"):
@@ -66,7 +195,12 @@ class CodeCommitSeeder:
                 if not template_json.exists():
                     continue
 
-                with open(template_json) as f:
+                # encoding is explicit on every read and write in this script. The
+                # default is the locale codec, which on Windows is cp1252: it cannot
+                # decode a template.json containing an em dash (several do) and it cannot
+                # ENCODE the generated README, which carries U+2713 and U+25CB. This repo
+                # has had real cp1252 file corruption.
+                with open(template_json, encoding="utf-8") as f:
                     template = json.load(f)
 
                 template["_path"] = template_dir
@@ -77,7 +211,7 @@ class CodeCommitSeeder:
         # Source 2: fsi_foundry/use_cases/ (from offerings.json registry)
         print(f"\n🔍 Scanning FSI Foundry use cases in: {FSI_FOUNDRY_USE_CASES_DIR}")
         if FSI_FOUNDRY_REGISTRY.exists():
-            with open(FSI_FOUNDRY_REGISTRY) as f:
+            with open(FSI_FOUNDRY_REGISTRY, encoding="utf-8") as f:
                 registry = json.load(f)
 
             for uc in registry.get("use_cases", []):
@@ -90,7 +224,11 @@ class CodeCommitSeeder:
                     "id": uc["use_case_name"],
                     "name": uc["name"],
                     "description": uc.get("description", ""),
-                    "type": "fsi_foundry_use_case",
+                    # "usecase" is the schema's canonical type for this kind. It used to
+                    # be "fsi_foundry_use_case", which is outside the enum and so made
+                    # the synthesized manifest invalid; `_source` below carries the
+                    # provenance, which is what that value was really expressing.
+                    "type": "usecase",
                     "frameworks": [{"id": fw, "path": "."} for fw in uc.get("supported_frameworks", [])],
                     "deployment_patterns": [{"id": p, "path": "."} for p in uc.get("supported_patterns", [])],
                     "parameters": [],
@@ -250,17 +388,25 @@ class CodeCommitSeeder:
                     (tmpdir_path / "ui").mkdir(exist_ok=True)
                     shutil.copytree(ui_react_dir, tmpdir_path / "ui" / use_case_name, ignore=ignore)
 
-                # 7. template.json metadata (synthesized)
-                (tmpdir_path / "template.json").write_text(json.dumps({
-                    "id": template["id"],
-                    "name": template.get("name"),
-                    "description": template.get("description"),
-                    "type": template.get("type"),
-                    "frameworks": template.get("frameworks", []),
-                    "deployment_patterns": template.get("deployment_patterns", []),
-                    "_source": "fsi_foundry",
-                    "_registry_id": template.get("_registry_id"),
-                }, indent=2))
+                # 8. template.json metadata (synthesized, and checked before it is
+                #    written — a manifest that fails the control plane's schema can
+                #    never be loaded by TemplateCatalog, so seeding it would publish a
+                #    repository holding a template that does not exist as far as the
+                #    product is concerned).
+                metadata = build_synthesized_template_metadata(template)
+                problems = validate_synthesized_metadata(metadata)
+                unchecked = [p for p in problems if p.startswith("UNCHECKED:")]
+                violations = [p for p in problems if not p.startswith("UNCHECKED:")]
+                for note in unchecked:
+                    print(f"    [warn] {note}")
+                if violations:
+                    raise SynthesizedTemplateInvalid(
+                        f"synthesized template.json for {template['id']} is invalid:\n      "
+                        + "\n      ".join(violations)
+                    )
+                (tmpdir_path / "template.json").write_text(
+                    json.dumps(metadata, indent=2), encoding="utf-8"
+                )
             else:
                 # reference_implementations: copy directory contents as-is
                 print(f"    📁 Copying template files from {template_path}")
@@ -276,7 +422,7 @@ class CodeCommitSeeder:
 
             # Create README.md with deployment instructions
             readme_content = self._generate_readme(template)
-            (tmpdir_path / "README.md").write_text(readme_content)
+            (tmpdir_path / "README.md").write_text(readme_content, encoding="utf-8")
 
             # Create .gitignore
             gitignore_content = """
@@ -289,7 +435,7 @@ node_modules/
 .env
 .DS_Store
 """
-            (tmpdir_path / ".gitignore").write_text(gitignore_content.strip())
+            (tmpdir_path / ".gitignore").write_text(gitignore_content.strip(), encoding="utf-8")
 
             # Commit files
             subprocess.run(["git", "add", "."], cwd=tmpdir, check=True)

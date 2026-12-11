@@ -1,0 +1,128 @@
+{
+  "agent": {
+    "run_as_user": "root",
+    "debug": false
+  },
+  "logs": {
+    "force_flush_interval": 60,
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/ava/euc-agent-digest.log",
+            "log_group_name": "/ava/govern/euc/agent-digest",
+            "log_group_class": "STANDARD",
+            "log_stream_name": "{local_hostname}",
+            "auto_removal": false,
+            "filters": [
+              {
+                "type": "include",
+                "expression": "\"tool\"\\s*:"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)(secret|token|password|api[_-]?key|authorization|bearer|credential)[a-z0-9_.-]{0,32}[\"']?\\s*[:=]\\s*[\"']?[^\"',}\\s]{8,}"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)bearer\\s+[A-Za-z0-9._~+/=-]{16,}"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)\\b[a-z][a-z0-9+.-]{0,31}://[^/\\s:@\"',}]*:[^/\\s@\"',}]+@"
+              },
+              {
+                "type": "exclude",
+                "expression": "(AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]{1,32}KEY-----"
+              },
+              {
+                "type": "exclude",
+                "expression": "[A-Za-z0-9+/]{60,}={0,2}"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)([a-z]:)?[\\\\/]{1,2}(users|home)[$]?[\\\\/]{1,2}[^\"',}\\s\\\\/]+"
+              }
+            ]
+          },
+          {
+            "file_path": "/Users/*/Library/Logs/ava/euc-agent-digest.log",
+            "publish_multi_logs": true,
+            "log_group_name": "/ava/govern/euc/agent-digest",
+            "log_group_class": "STANDARD",
+            "log_stream_name": "{local_hostname}",
+            "auto_removal": false,
+            "filters": [
+              {
+                "type": "include",
+                "expression": "\"tool\"\\s*:"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)(secret|token|password|api[_-]?key|authorization|bearer|credential)[a-z0-9_.-]{0,32}[\"']?\\s*[:=]\\s*[\"']?[^\"',}\\s]{8,}"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)bearer\\s+[A-Za-z0-9._~+/=-]{16,}"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)\\b[a-z][a-z0-9+.-]{0,31}://[^/\\s:@\"',}]*:[^/\\s@\"',}]+@"
+              },
+              {
+                "type": "exclude",
+                "expression": "(AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]{1,32}KEY-----"
+              },
+              {
+                "type": "exclude",
+                "expression": "[A-Za-z0-9+/]{60,}={0,2}"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)([a-z]:)?[\\\\/]{1,2}(users|home)[$]?[\\\\/]{1,2}[^\"',}\\s\\\\/]+"
+              }
+            ]
+          },
+          {
+            "file_path": "/home/*/.local/state/ava/log/euc-agent-digest.log",
+            "publish_multi_logs": true,
+            "log_group_name": "/ava/govern/euc/agent-digest",
+            "log_group_class": "STANDARD",
+            "log_stream_name": "{local_hostname}",
+            "auto_removal": false,
+            "filters": [
+              {
+                "type": "include",
+                "expression": "\"tool\"\\s*:"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)(secret|token|password|api[_-]?key|authorization|bearer|credential)[a-z0-9_.-]{0,32}[\"']?\\s*[:=]\\s*[\"']?[^\"',}\\s]{8,}"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)bearer\\s+[A-Za-z0-9._~+/=-]{16,}"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)\\b[a-z][a-z0-9+.-]{0,31}://[^/\\s:@\"',}]*:[^/\\s@\"',}]+@"
+              },
+              {
+                "type": "exclude",
+                "expression": "(AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]{1,32}KEY-----"
+              },
+              {
+                "type": "exclude",
+                "expression": "[A-Za-z0-9+/]{60,}={0,2}"
+              },
+              {
+                "type": "exclude",
+                "expression": "(?i)([a-z]:)?[\\\\/]{1,2}(users|home)[$]?[\\\\/]{1,2}[^\"',}\\s\\\\/]+"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

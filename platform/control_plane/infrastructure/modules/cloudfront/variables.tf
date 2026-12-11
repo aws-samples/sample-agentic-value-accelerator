@@ -59,3 +59,33 @@ variable "web_acl_arn" {
   type        = string
   default     = ""
 }
+
+# ============================================================================
+# API ORIGIN — so the SPA can reach the backend on its OWN hostname
+# ============================================================================
+# WHY THIS EXISTS. The frontend client is
+# `axios.create({ baseURL: import.meta.env.VITE_API_URL || "" })`, i.e. RELATIVE
+# paths. With no /api/* behaviour on this distribution, every `/api/v1/...` call
+# was answered by the S3 origin's SPA fallback: index.html with status **200**.
+# The app then had no usable response and `DataSourceIndicator.tsx`
+# (`sources[id]?.status ?? 'not_probed'`) rendered all 63 data sources as
+# unknown. Measured on the deployed demo 2026-11-18.
+#
+# Worth stating because it defeats the obvious check: a 200 carrying HTML is
+# indistinguishable from an empty result at the call site, so every status-code
+# probe read healthy for a month.
+#
+# Both default to "" so the module stays backward compatible: with either unset,
+# no API origin and no /api/* behaviour are created and the distribution behaves
+# exactly as before.
+variable "api_origin_domain_name" {
+  description = "Regional domain of the API Gateway that fronts the backend, e.g. <api-id>.execute-api.<region>.amazonaws.com. When empty, no /api/* behaviour is created."
+  type        = string
+  default     = ""
+}
+
+variable "api_origin_path" {
+  description = "Stage path prefix on the API origin, e.g. /dev. CloudFront appends the viewer path to this, so the backend receives /dev/api/v1/... which it strips via ROOT_PATH."
+  type        = string
+  default     = ""
+}

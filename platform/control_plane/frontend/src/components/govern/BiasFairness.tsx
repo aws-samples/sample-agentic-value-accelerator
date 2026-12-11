@@ -25,18 +25,23 @@ import { Link } from 'react-router-dom';
 import { governEvalsApi, governGuardrailsApi, type AwsGuardrailTelemetryResponse } from '../../api/client';
 import {
   BIAS_FAIRNESS, BIAS_MODELS, LIVE_BIAS_METRICS,
-  type FairStatus, type FairnessDefinition,
+  // `FairnessDefinition` went with the Decision Fairness tab -- it typed the four
+  // demographic-parity / equal-opportunity / equalised-odds / predictive-parity verdicts.
+  // The TYPE and its builders are left in `biasFairnessData.ts`: that module is shared and
+  // this file simply no longer imports them, which is the narrower change.
+  type FairStatus,
 } from './biasFairnessData';
 import LiveHeader from './LiveHeader';
 import { usePollingKey } from './usePollingKey';
 import { LiveDataBadge, MockDataBadge } from './DataSourceIndicator';
 import StatCard from './StatCard';
 
-type Section = 'llm' | 'decision' | 'proxy' | 'regulatory';
+// `'decision'` removed from this union 2026-11-17 with the tab it named. Keeping it in
+// the type would let `section === 'decision'` compile forever against nothing.
+type Section = 'llm' | 'proxy' | 'regulatory';
 
 const SECTIONS: { id: Section; label: string }[] = [
   { id: 'llm', label: 'LLM-Native Bias' },
-  { id: 'decision', label: 'Decision Fairness' },
   { id: 'proxy', label: 'Proxy & Intersectional' },
   { id: 'regulatory', label: 'Regulatory & Mitigation' },
 ];
@@ -61,13 +66,22 @@ export default function BiasFairness({ modelId: propModelId }: { modelId?: strin
       {/* Intro + cross-links */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">Bias &amp; Fairness</h2>
-          <p className="text-[11px] text-slate-500 max-w-2xl">
-            LLM-native bias from live evaluations, formal decision-fairness across protected classes,
-            proxy &amp; intersectional analysis, and regulatory mapping with a mitigation tracker.
-            Feature attribution and adverse-action transparency live in{' '}
-            <Link to="/govern/models?tab=explainability" className="text-blue-600 hover:text-blue-700 font-medium">Explainability →</Link>.
-          </p>
+          {/* The four-section description moved off the page and onto the heading it
+              describes; the cross-link stays an element, because a link inside a `title=`
+              is not reachable. */}
+          <h2
+            className="text-sm font-semibold text-slate-900 w-fit cursor-help"
+            title="LLM-native bias from live evaluations, formal decision-fairness across protected classes, proxy & intersectional analysis, and regulatory mapping with a mitigation tracker."
+          >
+            Bias &amp; Fairness
+          </h2>
+          <Link
+            to="/govern/models?tab=explainability"
+            className="text-[11px] text-blue-600 hover:text-blue-700 font-medium"
+            title="Feature attribution and adverse-action transparency are not on this tab; they live on Explainability."
+          >
+            Explainability →
+          </Link>
         </div>
         {!propModelId && (
           <label className="flex items-center gap-2 text-xs text-slate-600">
@@ -101,7 +115,6 @@ export default function BiasFairness({ modelId: propModelId }: { modelId?: strin
       </div>
 
       {section === 'llm' && <LlmBiasSection data={data} />}
-      {section === 'decision' && <DecisionFairnessSection data={data} />}
       {section === 'proxy' && <ProxyIntersectionalSection data={data} />}
       {section === 'regulatory' && <RegulatorySection data={data} />}
     </div>
@@ -376,90 +389,49 @@ function LlmBiasSection({ data }: { data: Bundle }) {
   );
 }
 
-/* ───────── 2. Decision fairness (multiple definitions) ───────── */
 
-function DefinitionPill({ def }: { def: FairnessDefinition }) {
-  const display = def.kind === 'ratio' ? def.value.toFixed(2) : `${(def.value * 100).toFixed(1)}%`;
-  const thr = def.kind === 'ratio' ? `≥${def.threshold}` : `≤${(def.threshold * 100).toFixed(0)}%`;
-  return (
-    <div className="bg-white rounded-lg p-2.5 border border-slate-200/70" style={{ borderLeft: `3px solid ${barColor(def.status)}` }} title={def.plainMeaning}>
-      <div className="flex items-center justify-between mb-0.5">
-        <span className="text-[10px] font-semibold text-slate-700">{def.label}</span>
-        <span className={`text-[9px] font-bold px-1.5 rounded ${statusBadgeCls(def.status)}`}>{display}</span>
-      </div>
-      <div className="text-[8px] text-slate-400">{def.kind === 'ratio' ? 'ratio' : 'gap'} · target {thr}</div>
-      <div className="text-[9px] text-slate-500 leading-snug mt-1">{def.plainMeaning}</div>
-    </div>
-  );
-}
+// `DefinitionPill` went with the Decision Fairness tab: it rendered the four
+// fairness-definition Pass/Review/Fail verdicts and had no other caller.
 
-function DecisionFairnessSection({ data }: { data: Bundle }) {
-  return (
-    <div className="space-y-4">
-      <div className="text-[11px] text-slate-500 px-1">
-        Four formal fairness definitions per protected attribute. They can conflict — a model can satisfy demographic parity yet fail equalized odds —
-        so the attribute badge reflects the <span className="font-medium text-slate-700">strictest failing</span> definition. Illustrative (shaped for SageMaker Clarify wiring).
-      </div>
-      {data.fairness.map((fa, idx) => {
-        const maxRate = Math.max(...fa.subgroups.map(s => s.approvalRate));
-        return (
-          <div key={idx} className={card}>
-            <div className="flex items-center justify-between mb-3">
-              <h3 className={heading}>{fa.attribute}</h3>
-              <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${statusBadgeCls(fa.status)}`}>{statusLabel(fa.status)}</span>
-            </div>
+/* ════════════════════════════════════════════════════════════════════════════════════════
+   THE "DECISION FAIRNESS" TAB WAS DELETED 2026-11-17, AND IT WAS THE ONLY UNBADGED ONE
+   ════════════════════════════════════════════════════════════════════════════════════════
 
-            {/* Definitions row */}
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mb-4">
-              {fa.definitions.map(d => <DefinitionPill key={d.key} def={d} />)}
-            </div>
+   It rendered, across Race/Ethnicity, Gender and Age Group:
+     - selection rate, TRUE POSITIVE RATE, FALSE POSITIVE RATE, accuracy and n per subgroup
+     - four formal fairness definitions (demographic parity, equal opportunity, equalised
+       odds, predictive parity), each with a Pass / Review / Fail verdict
 
-            {/* Subgroup table */}
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-[11px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
-                  <th scope="col" className="py-2 px-3 text-left font-medium">Subgroup</th>
-                  <th scope="col" className="py-2 px-3 text-left font-medium">Selection rate</th>
-                  <th scope="col" className="py-2 px-3 text-center font-medium">TPR</th>
-                  <th scope="col" className="py-2 px-3 text-center font-medium">FPR</th>
-                  <th scope="col" className="py-2 px-3 text-center font-medium">Accuracy</th>
-                  <th scope="col" className="py-2 px-3 text-right font-medium">n</th>
-                </tr>
-              </thead>
-              <tbody>
-                {fa.subgroups.map((s, i) => {
-                  const isPriv = s.group === fa.privilegedGroup;
-                  return (
-                    <tr key={i} className="border-t border-slate-100">
-                      <td className="py-2 px-3 font-medium text-slate-800">{s.group}{isPriv && <span className="ml-1 text-[9px] text-slate-400">(ref)</span>}</td>
-                      <td className="py-2 px-3">
-                        <div className="flex items-center gap-2">
-                          <div className="flex-1 h-1.5 rounded-full bg-slate-200 overflow-hidden max-w-[140px]">
-                            <div className="h-full rounded-full" style={{ width: `${(s.approvalRate / maxRate) * 100}%`, backgroundColor: s.approvalRate / maxRate >= 0.8 ? '#10b981' : '#f59e0b' }} />
-                          </div>
-                          <span className="text-[11px] text-slate-600">{(s.approvalRate * 100).toFixed(1)}%</span>
-                        </div>
-                      </td>
-                      <td className="py-2 px-3 text-center text-[11px] text-slate-600">{(s.tpr * 100).toFixed(1)}%</td>
-                      <td className="py-2 px-3 text-center text-[11px] text-slate-600">{(s.fpr * 100).toFixed(1)}%</td>
-                      <td className="py-2 px-3 text-center text-[11px] text-slate-600">{(s.accuracy * 100).toFixed(1)}%</td>
-                      <td className="py-2 px-3 text-right text-[11px] text-slate-400">{s.count.toLocaleString()}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-            <div className="text-[10px] text-slate-500 mt-2">{fa.note}</div>
-          </div>
-        );
-      })}
-      <div className="text-[10px] text-slate-400 px-1">
-        Findings flagged Review/Fail should be documented and escalated to fair-lending compliance — see{' '}
-        <Link to="/govern/risk" className="text-blue-600 hover:text-blue-700">Risk Management</Link>.
-      </div>
-    </div>
-  );
-}
+   WHY IT WENT AND THE OTHER THREE SECTIONS DID NOT. Every other fixture-backed section here
+   carries a `MockDataBadge` naming the integration it needs. This one carried NOTHING: the
+   only honesty marker was the word "Illustrative" inside a prose sentence, and it sat two
+   blocks below two genuinely LIVE panels (`LiveGuardrailPanel`, and the eval read that
+   returns a real `Builtin.Stereotyping` score). This file's own comment, a few lines below
+   where this tab used to end, states the rule it broke: these tables "sit beside genuinely
+   live panels, so an unbadged table here reads as measured by association".
+
+   TPR and FPR are also the most measurement-like things on the surface. A rate with a
+   denominator reads as computed in a way a bar chart does not.
+
+   WHY IT IS IMPOSSIBLE, NOT MERELY UNWIRED. A true/false positive rate needs GROUND-TRUTH
+   OUTCOMES labelled per protected group. This account has one SageMaker model and one
+   endpoint (`ava-govern-fraud-*`) whose only features are f1-f4, synthetic integer
+   sequences from a seeded demo dataset. The five models in this surface's own selector are
+   Bedrock FOUNDATION models, which emit no per-applicant decision at all, so there is
+   nothing to score against a label. SageMaker Clarify, which would compute the
+   pre-training bias metrics, refuses to run here (`ValidationException: maintenance mode,
+   not available to new customers`).
+
+   DELETED RATHER THAN BADGED, against this repo's usual rule. That rule -- mount a measured
+   panel BESIDE the fixture, never remove its badge -- assumes the fixture has a real
+   referent a badge could qualify. Four fairness verdicts over absent labels do not, and
+   "Fail" against a named protected attribute is a finding someone would escalate.
+
+   KEPT DELIBERATELY: the three remaining sections each name a real, acquirable capability
+   in their badge -- a counterfactual harness, a proxy-correlation analysis, an obligations
+   mapping. Naming a missing integration is honest; publishing a verdict over data you
+   cannot have is not.
+   ════════════════════════════════════════════════════════════════════════════════════════ */
 
 /* ───────── 3. Proxy & intersectional ───────── */
 
@@ -470,9 +442,17 @@ function ProxyIntersectionalSection({ data }: { data: Bundle }) {
     <div className="space-y-4">
       {/* Proxy variables */}
       <div className={card}>
-        <div className="flex items-center justify-between mb-1">
+        <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2">
-            <h3 className={heading}>Proxy Variables</h3>
+            {/* The "a proxy encodes bias even when the protected attribute is excluded"
+                sentence is now this heading's tooltip, not a line of body copy above the
+                table it explains. */}
+            <h3
+              className={`${heading} w-fit cursor-help`}
+              title="Features correlated with a protected class can encode bias even when the protected attribute itself is excluded from inputs."
+            >
+              Proxy Variables
+            </h3>
             {/* Seeded fixture. These tables sit beside genuinely live panels in the same
                 view (LiveDataBadge at :227 and :315), so an unbadged table here reads as
                 measured by association. */}
@@ -480,7 +460,6 @@ function ProxyIntersectionalSection({ data }: { data: Bundle }) {
           </div>
           <span className="text-[10px] text-slate-400">correlation × decision influence = redlining risk</span>
         </div>
-        <p className="text-[11px] text-slate-500 mb-3">Features correlated with a protected class can encode bias even when the protected attribute itself is excluded from inputs.</p>
         <table className="w-full text-sm">
           <thead>
             <tr className="text-[11px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
@@ -508,16 +487,23 @@ function ProxyIntersectionalSection({ data }: { data: Bundle }) {
 
       {/* Intersectional grid */}
       <div className={card}>
-        <div className="flex items-center justify-between mb-1">
+        <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2">
-            <h3 className={heading}>Intersectional Fairness · {grid.attrA} × {grid.attrB}</h3>
+            {/* The cell method (four-fifths vs the best cell) and the reason this grid
+                exists at all (a single-axis check can pass while an intersection fails)
+                are this heading's tooltip rather than a line above the grid. */}
+            <h3
+              className={`${heading} w-fit cursor-help`}
+              title="Selection rate per combined subgroup (four-fifths ratio vs the best cell). Single-axis checks can pass while an intersection fails."
+            >
+              Intersectional Fairness · {grid.attrA} × {grid.attrB}
+            </h3>
             <MockDataBadge integration="Intersectional subgroup analysis — per-cell selection rates across two protected attributes" />
           </div>
           <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${grid.hiddenDisparity ? 'bg-amber-100 text-amber-700' : 'bg-emerald-100 text-emerald-700'}`}>
             {grid.hiddenDisparity ? 'Hidden disparity' : 'No hidden disparity'}
           </span>
         </div>
-        <p className="text-[11px] text-slate-500 mb-3">Selection rate per combined subgroup (four-fifths ratio vs the best cell). Single-axis checks can pass while an intersection fails.</p>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
@@ -556,10 +542,8 @@ function ProxyIntersectionalSection({ data }: { data: Bundle }) {
 /* ───────── 4. Regulatory mapping + mitigation ───────── */
 
 function RegulatorySection({ data }: { data: Bundle }) {
-  const stageBadge = (s: string) =>
-    s === 'pre-processing' ? 'bg-blue-100 text-blue-700' : s === 'in-processing' ? 'bg-violet-100 text-violet-700' : 'bg-teal-100 text-teal-700';
-  const mitStatus = (s: string) =>
-    s === 'applied' ? 'bg-emerald-100 text-emerald-700' : s === 'monitoring' ? 'bg-blue-100 text-blue-700' : 'bg-slate-200 text-slate-600';
+  // `stageBadge` and `mitStatus` went with the Bias Mitigation Tracker: they coloured
+  // its pre/in/post-processing stage and its applied/monitoring/proposed status.
   return (
     <div className="space-y-4">
       {/* Regulatory mapping */}
@@ -598,47 +582,24 @@ function RegulatorySection({ data }: { data: Bundle }) {
         </div>
       </div>
 
-      {/* Mitigation tracker */}
-      <div className={card}>
-        <div className="flex items-center justify-between mb-3">
-          <h3 className={heading}>Bias Mitigation Tracker</h3>
-          <MockDataBadge integration="Before/after debiasing — pre-, in-, and post-processing techniques with the accuracy trade-off" />
-        </div>
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="text-[11px] text-slate-400 uppercase tracking-wide bg-slate-50/50">
-              <th scope="col" className="py-2 px-3 text-left font-medium">Technique</th>
-              <th scope="col" className="py-2 px-3 text-left font-medium">Stage</th>
-              <th scope="col" className="py-2 px-3 text-left font-medium">Attribute</th>
-              <th scope="col" className="py-2 px-3 text-center font-medium">DI before → after</th>
-              <th scope="col" className="py-2 px-3 text-center font-medium">Accuracy Δ</th>
-              <th scope="col" className="py-2 px-3 text-center font-medium">Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.mitigations.map((m, i) => {
-              const improved = m.afterDI > m.beforeDI;
-              return (
-                <tr key={i} className="border-t border-slate-100">
-                  <td className="py-2 px-3 font-medium text-slate-800">{m.technique}</td>
-                  <td className="py-2 px-3"><span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${stageBadge(m.stage)}`}>{m.stage}</span></td>
-                  <td className="py-2 px-3 text-[11px] text-slate-600">{m.attribute}</td>
-                  <td className="py-2 px-3 text-center text-[11px] tabular-nums">
-                    <span className="text-slate-500">{m.beforeDI.toFixed(2)}</span>
-                    <span className="text-slate-300 mx-1">→</span>
-                    <span className={improved ? 'text-emerald-600 font-semibold' : 'text-rose-600 font-semibold'}>{m.afterDI.toFixed(2)}</span>
-                  </td>
-                  <td className={`py-2 px-3 text-center text-[11px] tabular-nums ${m.accuracyDelta < -0.01 ? 'text-amber-600' : 'text-slate-500'}`}>{(m.accuracyDelta * 100).toFixed(1)}%</td>
-                  <td className="py-2 px-3 text-center"><span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${mitStatus(m.status)}`}>{m.status}</span></td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        <div className="text-[10px] text-slate-400 mt-2 px-1">
-          Debiasing trades a small amount of accuracy for a large fairness gain. Each technique is versioned; post-processing (threshold adjustment) needs legal review under ECOA.
-        </div>
-      </div>
+      {/* THE BIAS MITIGATION TRACKER WAS DELETED 2026-11-17.
+
+          It listed three debiasing techniques (Reweighing (Kamiran-Calders) and two more)
+          with a disparate-impact ratio "before -> after", an accuracy delta, and a STATUS
+          of `applied` / `monitoring` / `proposed`.
+
+          `status: 'applied'` (biasFairnessData.ts:332) is why this went rather than getting
+          a badge. It asserts that a debiasing technique WAS APPLIED TO A MODEL IN THIS
+          ACCOUNT -- a claim about an ACTION, not about a number. A `Demo` pill tells a
+          reader where data came from; it does not retract an assertion that something was
+          done. Same class as the three "Execute" buttons deleted from `ModelMonitoring` on
+          2026-11-16, and this repo ranks a fabricated act above any fabricated metric.
+
+          The numbers were impossible anyway. A before/after disparate-impact ratio needs
+          TWO DI measurements, and the Decision Fairness tab deleted in this same commit
+          shows why not even one can be taken: no store on this account holds ground-truth
+          outcomes per protected group. The tracker's columns depended on a measurement its
+          own sibling section proves unavailable. */}
     </div>
   );
 }

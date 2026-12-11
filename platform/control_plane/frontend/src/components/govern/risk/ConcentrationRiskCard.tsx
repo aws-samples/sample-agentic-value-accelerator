@@ -1,14 +1,41 @@
 /**
  * ConcentrationRiskCard - Third-Party Concentration Risk Analysis
  *
- * Measures vendor concentration on two axes that are kept STRICTLY SEPARATE
- * because their denominators are incommensurable:
+ * HKMA ART R.5.2 requires concentration risk to be ASSESSED. This card used to answer
+ * that with the wrong measurement. Its headline was Amazon's share of the Bedrock
+ * foundation-model CATALOG - 21 of 123 models, 17.1% - which is catalog AVAILABILITY,
+ * i.e. what AWS offers in this region. Dependency is what you actually call. Measured on
+ * the live account 2026-10-23:
  *
- *   1. Model axis - share of the live AWS Bedrock foundation-model catalog.
- *   2. Agent axis - share of the agent inventory (currently a demo registry).
+ *     catalog availability   Amazon   21 of  123 models        = 17.1%  -> tier "low"
+ *     measured usage         Amazon 2194 of 2334 invocations    = 94.0%  -> tier "critical"
  *
- * The two are never averaged, max()'d, or summed into a single "dependency %".
- * A vendor's model share says nothing about its agent share and vice versa.
+ * A 76.9 percentage-point understatement, in the reassuring direction, spanning the full
+ * distance from the bottom tier to the top under this card's own thresholds.
+ *
+ * Measures vendor concentration on axes that are kept STRICTLY SEPARATE because their
+ * denominators are incommensurable:
+ *
+ *   1. USAGE axis   - share of measured Bedrock invocations. THE DEPENDENCY NUMBER.
+ *   2. Catalog axis - share of the live Bedrock foundation-model catalog. Availability,
+ *                     retained because "could we switch to someone else" is a real and
+ *                     different question from "who are we relying on".
+ *   3. Agent axis   - share of the agent inventory (currently a demo registry).
+ *
+ * The axes are never averaged, max()'d, or summed into a single "dependency %". The GAP
+ * between the usage axis and the catalog axis is itself a governance finding, so blending
+ * them would destroy the only thing worth reporting.
+ *
+ * The usage rollup is computed in the BACKEND
+ * (`govern_invocations_service.build_usage_concentration`), not here, because grouping a
+ * Bedrock model id onto a vendor needs domain knowledge a second consumer would
+ * reimplement: ARN-prefix stripping, cross-region prefix stripping
+ * (`us.`/`eu.`/`apac.`/`global.`), and a namespace->vendor map in which `moonshot` and
+ * `moonshotai` are one vendor. This component does no string munging of model ids.
+ *
+ * SCOPE CAVEAT: 0 of 2334 invocations carry an agent id in either record shape, so the
+ * usage axis is PROVIDER concentration and never per-agent concentration. The copy says
+ * so, and `agent_attribution` carries the reason from the backend.
  *
  * Capability concentration is attributed PER MODEL from that model's own real
  * `output_modalities` array, so each model is counted once per capability it
@@ -21,7 +48,9 @@
  * never as "100% critical".
  *
  * Data sources:
- * - governModelsApi.catalog()  LIVE Bedrock ListFoundationModels -> model + capability axes
+ * - governModelsApi.invocations(168) LIVE CloudWatch Logs Insights over
+ *                              /aws/bedrock/model-invocations -> USAGE axis (dependency)
+ * - governModelsApi.catalog()  LIVE Bedrock ListFoundationModels -> catalog + capability axes
  * - deploymentsApi.list()      live deployment inventory -> agent axis
  * - AGENT_REGISTRY (mockData)  demo agent inventory -> agent axis (demo, unscored)
  * - EXIT_STRATEGY_RECORDS      demo; no governance system of record is connected
@@ -33,10 +62,38 @@ import type { Deployment } from '../../../types';
 import type { AwsFoundationModelCatalog } from '../../../api/client';
 import { AGENT_PROVIDER_CONFIG, AGENT_REGISTRY } from '../mockData';
 import { Icon } from '../icons';
-import { LiveDataBadge, MockDataBadge } from '../DataSourceIndicator';
+import { LiveDataBadge, MockDataBadge, PendingDataBadge } from '../DataSourceIndicator';
 import { RegionCoverageBadge } from '../RegionCoverageBadge';
+import {
+  deriveUsageConcentration,
+  getConcentrationLevel,
+  summarizeAlerts,
+  tierStyle,
+  formatPct,
+  shareGapPp,
+  TIER_STYLES,
+  NOT_ASSESSED_STYLE,
+  CRITICAL_THRESHOLD,
+  HIGH_THRESHOLD,
+  MEDIUM_THRESHOLD,
+  type AlertProvenance,
+  type InvocationAggregatesWithUsage,
+  type UsageConcentrationView,
+} from './concentrationDerive';
 
-type ConcentrationLevel = 'low' | 'medium' | 'high' | 'critical';
+/** How many alert rows the banner renders before collapsing the rest. */
+const VISIBLE_ALERT_ROWS = 3;
+
+/**
+ * The usage window. 168h is the maximum `/govern/models/invocations` serves
+ * (`Query(..., le=168)`), while the log group retains 120 days - so the counts are a
+ * FLOOR and the backend sets `window_is_floor`, which this card renders verbatim rather
+ * than presenting the 7-day total as an all-time dependency.
+ */
+const USAGE_WINDOW_HOURS = 168;
+
+import type { ConcentrationLevel } from './concentrationDerive';
+
 type ExitStrategyStatus = 'documented' | 'planned' | 'none' | 'unknown';
 type CapabilityType = 'llm' | 'embeddings' | 'image' | 'video' | 'speech';
 type AxisKind = 'models' | 'agents';
@@ -94,14 +151,45 @@ interface CapabilityConcentration {
 interface RiskAlert {
   level: ConcentrationLevel;
   message: string;
-  provenance: 'live-models' | 'demo';
+  /**
+   * `live-usage` = measured invocation dependency (the R.5.2 figure).
+   * `live-models` = measured catalog availability.
+   * `demo`       = at least one input is a fixture.
+   * Kept distinct because `live-usage` and `live-models` are different measurements of
+   * different things, and an alert must say which one it is reporting.
+   *
+   * Load-bearing, not decorative: `summarizeAlerts` counts ONLY the measured
+   * provenances, so this field is what keeps a fixture out of the severity headline.
+   * The type is imported from concentrationDerive so the two cannot drift apart.
+   */
+  provenance: AlertProvenance;
 }
 
 /**
- * Exit-strategy records. Demo data - there is no connected governance system of
- * record. Keys are normalized provider names (lowercased, whitespace-collapsed)
- * so that the real Bedrock provider strings ("Mistral AI", "Stability AI",
- * "AI21 Labs") resolve instead of silently falling through.
+ * Exit-strategy records. A FIXTURE, and the only exit-strategy data anywhere in this
+ * repo — a repo-wide search found no alternative system of record: no vendor route
+ * among the 59 `govern_*.py` modules, no table, no seed file, and every backend
+ * `offboard` hit is DEPLOYMENT offboarding, not vendor exit.
+ *
+ * It stays because the panel is useful in a demo, under three constraints that are
+ * enforced rather than documented:
+ *
+ *   1. It cannot drive a severity count, tier or headline. Alerts built from it are
+ *      tagged `provenance: 'demo'`, and `summarizeAlerts` counts only measured
+ *      provenances. (Before this, a hardcoded 'none' here could print
+ *      "1 High-Risk Concentration Detected".)
+ *   2. It is labelled seeded AT THE NUMBER, not merely in a panel header.
+ *   3. Nothing derived from it is worded as a finding about the customer's estate.
+ *
+ * There is no AWS API to replace it with. Exit strategy is contractual; the closest
+ * Bedrock gets is `GetFoundationModelAvailability` (authorization/entitlement/region
+ * availability) and the `modelLifecycle` end-of-life dates, which are about whether a
+ * model will still EXIST — a substitutability input, not an exit strategy. Those are
+ * measured by `GET /govern/models/continuity` instead.
+ *
+ * Keys are normalized provider names (lowercased, whitespace-collapsed) so that the
+ * real Bedrock provider strings ("Mistral AI", "Stability AI", "AI21 Labs") resolve
+ * instead of silently falling through.
  * A provider absent from this table is 'unknown' (no record), NOT 'none'.
  */
 const EXIT_STRATEGY_RECORDS: Record<string, ExitStrategyStatus> = {
@@ -175,13 +263,6 @@ function providerColor(provider: string): string {
   return PROVIDER_PALETTE[hash % PROVIDER_PALETTE.length];
 }
 
-function getConcentrationLevel(percentage: number): ConcentrationLevel {
-  if (percentage >= 70) return 'critical';
-  if (percentage >= 50) return 'high';
-  if (percentage >= 30) return 'medium';
-  return 'low';
-}
-
 /**
  * Builds a share metric with every division guarded. A zero population yields an
  * explicit "no inventory" state rather than a fabricated denominator of 1.
@@ -216,15 +297,12 @@ function formatCapabilityShare(provider: CapabilityProviderShare): string {
   return `${provider.pct}%`;
 }
 
-const concentrationColors: Record<ConcentrationLevel, { bg: string; text: string; border: string }> = {
-  critical: { bg: 'bg-rose-50', text: 'text-rose-700', border: 'border-rose-200' },
-  high: { bg: 'bg-orange-50', text: 'text-orange-700', border: 'border-orange-200' },
-  medium: { bg: 'bg-amber-50', text: 'text-amber-700', border: 'border-amber-200' },
-  low: { bg: 'bg-emerald-50', text: 'text-emerald-700', border: 'border-emerald-200' },
-};
+// Single tier->style table, shared with the usage axis via concentrationDerive, so the
+// same tier cannot be painted two different colours on the two halves of one card.
+const concentrationColors = TIER_STYLES;
 
 /** Neutral styling for "we did not score this" - never alarm-colored. */
-const unscoredColors = { bg: 'bg-slate-100', text: 'text-slate-600', border: 'border-slate-200' };
+const unscoredColors = NOT_ASSESSED_STYLE;
 
 const unscoredReasonLabels: Record<UnscoredReason, string> = {
   'no-inventory': 'no inventory to measure',
@@ -240,7 +318,9 @@ const exitStrategyColors: Record<ExitStrategyStatus, { bg: string; text: string;
   unknown: { bg: 'bg-slate-100', text: 'text-slate-600', label: 'No record', help: 'Not tracked in any connected system of record' },
 };
 
-const severityRank: Record<ConcentrationLevel, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+// Severity ordering moved to `summarizeAlerts` in concentrationDerive, which owns both
+// the ordering and the seeded/measured split. Keeping a second copy here is what let the
+// render order and the count be computed from two different orderings of one list.
 
 function ShareChip({ share }: { share: ShareMetric }) {
   if (share.level) {
@@ -269,17 +349,25 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
   const [loading, setLoading] = useState(true);
   const [deployments, setDeployments] = useState<Deployment[]>([]);
   const [modelCatalog, setModelCatalog] = useState<AwsFoundationModelCatalog | null>(null);
+  // Separate state, settled separately: a failed usage read must not blank the catalog
+  // payload, and each axis keeps its OWN live/source/note rather than borrowing the
+  // other's flag. `usageLoaded` distinguishes in-flight (-> Pending badge) from a read
+  // that returned nothing (-> not measured).
+  const [usageResp, setUsageResp] = useState<InvocationAggregatesWithUsage | null>(null);
+  const [usageLoaded, setUsageLoaded] = useState(false);
   const [liveDataAvailable, setLiveDataAvailable] = useState(false);
   const [expandedProvider, setExpandedProvider] = useState<string | null>(null);
   const [exitStrategyExpanded, setExitStrategyExpanded] = useState(false);
+  const [usageExpanded, setUsageExpanded] = useState(false);
 
   useEffect(() => {
     const fetchData = async () => {
       setLoading(true);
       try {
-        const [deploymentsRes, modelsRes] = await Promise.allSettled([
+        const [deploymentsRes, modelsRes, usageRes] = await Promise.allSettled([
           deploymentsApi.list(),
           governModelsApi.catalog(),
+          governModelsApi.invocations(USAGE_WINDOW_HOURS),
         ]);
 
         if (deploymentsRes.status === 'fulfilled') {
@@ -287,11 +375,21 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
         }
         if (modelsRes.status === 'fulfilled') {
           setModelCatalog(modelsRes.value);
-          // Governs the MODEL-side panels only. Never implies a live agent axis.
+          // Governs the CATALOG-side panels only. Never implies a live agent or usage axis.
           setLiveDataAvailable(modelsRes.value.live === true);
         }
+        if (usageRes.status === 'fulfilled') {
+          setUsageResp(usageRes.value);
+        } else {
+          // A rejected read leaves usageResp null, which derives to "not measured" —
+          // never to a 0% share.
+          console.error('Usage concentration read failed:', usageRes.reason);
+        }
+        // The read has been attempted either way, so the panel stops saying "Pending".
+        setUsageLoaded(true);
       } catch (err) {
         console.error('Failed to load concentration risk data:', err);
+        setUsageLoaded(true);
       } finally {
         setLoading(false);
       }
@@ -299,6 +397,13 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
 
     fetchData();
   }, []);
+
+  // Pure derivation — see concentrationDerive.ts. Null/failed payload => UNMEASURED,
+  // which is a different view from a measured empty window.
+  const usage: UsageConcentrationView = useMemo(
+    () => deriveUsageConcentration(usageResp, usageLoaded),
+    [usageResp, usageLoaded],
+  );
 
   const {
     modelConcentrations,
@@ -435,17 +540,36 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
     // ─── Alerts. Only from scored (live, sufficiently populated) axes. ───
     const riskAlerts: RiskAlert[] = [];
 
+    // USAGE axis first — it is the dependency measurement R.5.2 asks for, so it leads.
+    // Gated on `usage.live`, and the denominator is inside the message because a share
+    // without its denominator is not a measurement. No fixture input touches this string.
+    if (usage.live && usage.tier && usage.topProvider && usage.topSharePct !== null) {
+      if (usage.tier === 'critical' || usage.tier === 'high') {
+        riskAlerts.push({
+          level: usage.tier,
+          message:
+            `${usage.topProvider} served ${formatPct(usage.topSharePct)} of ` +
+            `${usage.denominator} measured invocations over ${usage.windowHours}h — ` +
+            (usage.tier === 'critical'
+              ? 'single-vendor usage dependency'
+              : 'concentrated usage dependency') +
+            (usage.floorReasons.length > 0 ? ' (floor; see window caveat)' : ''),
+          provenance: 'live-usage',
+        });
+      }
+    }
+
     modelRows.forEach(row => {
       if (row.share.level === 'critical') {
         riskAlerts.push({
           level: 'critical',
-          message: `${row.provider} supplies ${formatShare(row.share)} of the ${modelTotal}-model catalog (${row.share.count} models) — single-vendor dependency risk`,
+          message: `${row.provider} is available as ${formatShare(row.share)} of the ${modelTotal}-model catalog (${row.share.count} models) — catalog availability, not usage dependency`,
           provenance: 'live-models',
         });
       } else if (row.share.level === 'high') {
         riskAlerts.push({
           level: 'high',
-          message: `${row.provider} supplies ${formatShare(row.share)} of the ${modelTotal}-model catalog (${row.share.count} models) — consider diversification`,
+          message: `${row.provider} is available as ${formatShare(row.share)} of the ${modelTotal}-model catalog (${row.share.count} models) — catalog availability, not usage dependency`,
           provenance: 'live-models',
         });
       }
@@ -460,24 +584,41 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
       });
     });
 
-    // Exit-strategy gaps are scored against the LIVE model share only, and only
-    // for vendors reviewed as having no exit strategy (not vendors with no record).
+    // ─── Exit-strategy advisories. SEEDED, and never a severity finding. ───
+    //
+    // The trigger (a live >=30% catalog share) and the provider name are real Bedrock
+    // data, but the ASSERTION — "this vendor has no exit strategy" — comes from
+    // EXIT_STRATEGY_RECORDS, a nine-key literal below. Three things follow:
+    //
+    //  * `level` is 'medium', not 'high'. These rows are carried for inspection, and
+    //    `summarizeAlerts` excludes every seeded alert from the count regardless, but
+    //    a fixture should not even be labelled with a high-risk severity.
+    //  * The wording is about the REGISTER, not about the estate. The old string read
+    //    "No exit strategy on file for Meta (33% of model catalog)", which reads as a
+    //    finding about the customer's vendor management. Nobody reviewed Meta. The
+    //    status was typed into a literal in this file.
+    //  * The seeded part is labelled AT THE NUMBER, not only in a banner header.
     modelRows.forEach(row => {
       if (
         row.exitStrategy === 'none' &&
         row.share.level !== null &&
         row.share.exactPct !== null &&
-        row.share.exactPct >= 30
+        row.share.exactPct >= MEDIUM_THRESHOLD
       ) {
         riskAlerts.push({
-          level: 'high',
-          message: `No exit strategy on file for ${row.provider} (${formatShare(row.share)} of model catalog)`,
+          level: 'medium',
+          message:
+            `Demo exit-strategy register carries "no exit strategy" [seeded] for ${row.provider}, ` +
+            `whose live catalog share is ${formatShare(row.share)} of ${modelTotal} models [measured]. ` +
+            'No exit-strategy system of record is connected, so this is not a finding about this estate.',
           provenance: 'demo',
         });
       }
     });
 
-    riskAlerts.sort((a, b) => severityRank[a.level] - severityRank[b.level]);
+    // Severity ordering and the seeded/measured split both happen in
+    // `summarizeAlerts` — see concentrationDerive. Sorting here as well would make the
+    // render order depend on which of two places ran last.
 
     return {
       modelConcentrations: modelRows,
@@ -492,9 +633,11 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
       modelsWithNoMappedCapability: unmappedModels,
       catalogLive: isCatalogLive,
     };
-  }, [deployments, modelCatalog]);
+  }, [deployments, modelCatalog, usage]);
 
-  if (loading) {
+  // Gate is `loading && !data`, never bare `loading`: a background refetch must not blank
+  // a panel that already holds measured data back to a skeleton.
+  if (loading && !modelCatalog && !usageResp) {
     return (
       <div className={`bg-white rounded-xl border border-slate-200 p-6 ${className}`}>
         <div className="animate-pulse space-y-4">
@@ -505,8 +648,19 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
     );
   }
 
-  const highRiskCount = alerts.filter(a => a.level === 'critical' || a.level === 'high').length;
-  const hasDemoSourcedAlert = alerts.some(a => a.provenance === 'demo');
+  /**
+   * The severity headline, the rendered rows and the provenance pills, all from one
+   * pure function so they cannot disagree with each other.
+   *
+   * What changed: `highRiskCount` used to be a bare filter on `level` over the whole
+   * alert list, with no provenance test, so the seeded exit-strategy alert could turn
+   * the banner rose and print a "High-Risk Concentration Detected" that was a literal
+   * in this file. `summary.highRiskCount` counts measured alerts only, and
+   * `summary.visible` always contains every counted alert — so the previous failure
+   * mode of counting a row that had collapsed into "+N more" cannot recur.
+   */
+  const summary = summarizeAlerts(alerts, VISIBLE_ALERT_ROWS);
+  const highRiskCount = summary.highRiskCount;
   const scoredCapabilities = capabilityConcentrations.filter(c => c.level !== null).length;
 
   // Vendors appearing in the exit-strategy register, with each axis kept separate.
@@ -627,13 +781,27 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
           <div>
             <h3 className="text-sm font-semibold text-slate-800">Concentration Risk Analysis</h3>
             <p className="text-[10px] text-slate-500">
-              Model share and agent share are measured separately and never combined
+              Usage dependency, catalog availability and agent share are measured separately
+              and never combined
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
+          {/* Usage axis badge. `usage.badge` is 'pending' while in flight, 'live' only
+              when a denominator was measured, 'demo' otherwise — so a failed read can
+              never sit under a Live pill. */}
+          {usage.badge === 'pending' ? (
+            <PendingDataBadge api="GET /govern/models/invocations" />
+          ) : usage.badge === 'live' ? (
+            <LiveDataBadge
+              source="CloudWatch Logs Insights"
+              detail={`Usage dependency from ${usage.denominator} measured Bedrock invocations over ${usage.windowHours}h`}
+            />
+          ) : (
+            <MockDataBadge integration="Enable Bedrock model-invocation logging to CloudWatch" />
+          )}
           {liveDataAvailable ? (
-            <LiveDataBadge source="Bedrock" detail="Model catalog from AWS Bedrock ListFoundationModels (model axis only)" />
+            <LiveDataBadge source="Bedrock" detail="Model catalog from AWS Bedrock ListFoundationModels (catalog axis only)" />
           ) : (
             <MockDataBadge integration="Enable AWS Bedrock integration" />
           )}
@@ -657,51 +825,353 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
             <div className="flex-1">
               <div className="flex items-center gap-2 flex-wrap">
                 <div className={`text-xs font-semibold ${highRiskCount > 0 ? 'text-rose-800' : 'text-amber-800'}`}>
-                  {highRiskCount} High-Risk Concentration{highRiskCount !== 1 ? 's' : ''} Detected
+                  {highRiskCount > 0
+                    ? `${highRiskCount} High-Risk Concentration${highRiskCount !== 1 ? 's' : ''} Measured`
+                    : 'No high-risk concentration measured · advisories below'}
                 </div>
-                <MockDataBadge integration="Some inputs (agent counts, exit strategies) are demo data" />
-                {catalogLive && (
-                  <LiveDataBadge source="Bedrock" detail="Model and capability shares computed from the live Bedrock catalog" />
+                {/*
+                  Pills describe what is ON SCREEN. Previously a "Demo" pill and a green
+                  "Live (Bedrock)" pill both rendered unconditionally, side by side, which
+                  misled a reader in both directions at once: it implied a measured alert
+                  might be seeded, and that a seeded one might be live. Both are now gated
+                  on the provenance actually present in `summary.visible`.
+                */}
+                {summary.showSeededPill && (
+                  <MockDataBadge integration="One or more advisories below are seeded fixtures — excluded from the count" />
+                )}
+                {summary.showLivePill && catalogLive && (
+                  <LiveDataBadge source="Bedrock" detail="The counted alerts are computed from live Bedrock data" />
                 )}
               </div>
               <ul className="mt-1 space-y-0.5">
-                {alerts.slice(0, 3).map((alert, i) => (
-                  <li key={i} className={`text-[10px] ${alert.level === 'critical' ? 'text-rose-700' : 'text-amber-700'}`}>
-                    {alert.message}
-                    <span className="text-slate-500 ml-1">
-                      [{alert.provenance === 'live-models' ? 'live model catalog' : 'demo input'}]
-                    </span>
+                {summary.visible.map((alert, i) => {
+                  const seeded = alert.provenance === 'demo';
+                  return (
+                    <li
+                      key={i}
+                      className={`text-[10px] ${
+                        seeded
+                          ? 'text-slate-600'
+                          : alert.level === 'critical'
+                            ? 'text-rose-700'
+                            : 'text-amber-700'
+                      }`}
+                    >
+                      {alert.message}
+                      {/* Three-way, not a two-way ternary: a 'live-usage' alert must not be
+                          labelled "demo input" by falling through the else arm. */}
+                      <span className="text-slate-500 ml-1">
+                        [
+                        {alert.provenance === 'live-usage'
+                          ? 'measured usage'
+                          : alert.provenance === 'live-models'
+                            ? 'live model catalog'
+                            : 'demo input · not counted'}
+                        ]
+                      </span>
+                    </li>
+                  );
+                })}
+                {summary.hiddenCount > 0 && (
+                  /*
+                    Self-describing, because the previous "+N more alerts" could hide a row
+                    that was still being counted in the red headline. `summarizeAlerts`
+                    guarantees nothing counted is ever hidden, and this row states the
+                    provenance mix so the claim is checkable on screen rather than trusted.
+                  */
+                  <li className="text-[10px] text-slate-500">
+                    +{summary.hiddenCount} more advisor{summary.hiddenCount !== 1 ? 'ies' : 'y'}
+                    {summary.hiddenSeededCount > 0 && ` (${summary.hiddenSeededCount} seeded)`}
+                    {' '}— none of them counted in the headline above.
                   </li>
-                ))}
-                {alerts.length > 3 && (
-                  <li className="text-[10px] text-slate-500">+{alerts.length - 3} more alerts</li>
                 )}
               </ul>
-              {!hasDemoSourcedAlert && (
+              {summary.seeded.length === 0 ? (
                 <p className="text-[10px] text-slate-500 mt-1">
-                  Every alert above is derived from the live model catalog. The demo agent inventory
-                  is excluded from alerting.
+                  Every alert above is measured. The demo agent inventory and the
+                  exit-strategy fixture are excluded from alerting.
+                </p>
+              ) : (
+                <p className="text-[10px] text-slate-500 mt-1">
+                  {summary.seeded.length} seeded advisor{summary.seeded.length !== 1 ? 'ies are' : 'y is'} shown
+                  for inspection and excluded from the {highRiskCount}-alert count. A fixture
+                  cannot raise a severity on this card.
                 </p>
               )}
             </div>
           </div>
         </div>
-      ) : (
+      ) : usage.measured ? (
         <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3">
           <div className="flex items-start gap-2">
             <Icon name="check-circle" className="w-4 h-4 mt-0.5 text-emerald-600" />
             <div className="flex-1">
               <div className="text-xs font-semibold text-emerald-800">No scored concentration alerts</div>
               <p className="text-[10px] text-emerald-700 mt-0.5">
+                {usage.live
+                  ? `No vendor exceeds ${HIGH_THRESHOLD}% of the ${usage.denominator} measured invocations in the last ${usage.windowHours}h.`
+                  : `The ${usage.windowHours}h window held no attributable invocation, so no usage dependency could be scored.`}
+                {' '}
                 {catalogLive
-                  ? `No vendor exceeds 50% of the ${totalModels}-model catalog, and ${scoredCapabilities} of ${capabilityConcentrations.length} capability buckets were large enough to score.`
-                  : 'The live model catalog is unavailable, so no model share could be scored.'}
+                  ? `Separately, no vendor exceeds ${HIGH_THRESHOLD}% of the ${totalModels}-model catalog, and ${scoredCapabilities} of ${capabilityConcentrations.length} capability buckets were large enough to score.`
+                  : 'The live model catalog is unavailable, so no catalog share could be scored.'}
                 {' '}The agent inventory is demo data and is excluded from alerting.
               </p>
             </div>
           </div>
         </div>
+      ) : (
+        /* NOT ASSESSED. The usage read did not answer, so "no alerts" is not a clean bill
+           of health — it is an absence of measurement, and must not be emerald. Without
+           this explicit arm the ternary above falls through to its own opposite. */
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+          <div className="flex items-start gap-2">
+            <Icon name="information-circle" className="w-4 h-4 mt-0.5 text-slate-500" />
+            <div className="flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="text-xs font-semibold text-slate-700">
+                  Usage concentration NOT ASSESSED
+                </div>
+                {usage.badge === 'pending' ? (
+                  <PendingDataBadge api="GET /govern/models/invocations" />
+                ) : (
+                  <MockDataBadge integration="Enable Bedrock model-invocation logging to CloudWatch" />
+                )}
+              </div>
+              <p className="text-[10px] text-slate-600 mt-0.5">
+                The invocation read did not answer, so no usage dependency was measured.
+                This is not a finding that concentration is low.
+                {usage.note ? ` ${usage.note}` : ''}
+              </p>
+            </div>
+          </div>
+        </div>
       )}
+
+      {/*
+        USAGE DEPENDENCY — the HKMA ART R.5.2 figure.
+
+        Rendered above the catalog axis because it is the one that answers "who are we
+        relying on". Deliberately a sibling panel to the catalog share below: the two are
+        never averaged or blended, and the pp gap between them is printed as its own
+        finding.
+      */}
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h4 className="text-xs font-semibold text-slate-800">
+              Usage Dependency · share of measured Bedrock invocations
+            </h4>
+            {usage.badge === 'pending' ? (
+              <PendingDataBadge api="GET /govern/models/invocations" />
+            ) : usage.badge === 'live' ? (
+              <LiveDataBadge
+                source="CloudWatch Logs Insights"
+                detail={usage.source ?? '/aws/bedrock/model-invocations'}
+              />
+            ) : (
+              <MockDataBadge integration="Enable Bedrock model-invocation logging to CloudWatch" />
+            )}
+          </div>
+          <p className="text-[10px] text-slate-500 mt-0.5">
+            What this estate actually called. Distinct from the catalog availability share
+            below, which measures what Bedrock <em>offers</em>; a vendor publishing many
+            models you never call is not a dependency. The two are never combined.
+          </p>
+        </div>
+
+        {usage.measured ? (
+          <div className="p-4 space-y-3">
+            {/* Headline tier. `tierStyle(null)` is the explicit NOT ASSESSED arm — slate,
+                never emerald, so an unmeasured tier cannot read as a clean result. */}
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-semibold text-slate-900">
+                  {formatPct(usage.topSharePct)}
+                </span>
+                <span className="text-xs text-slate-600">
+                  {usage.topProvider ?? 'no vendor attributed'}
+                </span>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-medium capitalize ${tierStyle(usage.tier).bg} ${tierStyle(usage.tier).text}`}
+                title={
+                  usage.tier
+                    ? `Tiered from a measured ${formatPct(usage.topSharePct)} usage share (critical >=${CRITICAL_THRESHOLD}%, high >=${HIGH_THRESHOLD}%, medium >=${MEDIUM_THRESHOLD}%)`
+                    : 'NOT ASSESSED — no tier was assigned, which is not a finding of low concentration'
+                }
+              >
+                {tierStyle(usage.tier).label}
+              </span>
+            </div>
+
+            {/* THE DENOMINATOR. A share is only honest with this visible. */}
+            <p className="text-[10px] text-slate-600">
+              Denominator:{' '}
+              <span className="font-medium text-slate-800">
+                {usage.denominator ?? '—'} attributed invocation
+                {usage.denominator === 1 ? '' : 's'}
+              </span>{' '}
+              over {usage.windowHours}h
+              {usage.totalInvocations !== null && (
+                <> · {usage.totalInvocations} invocation{usage.totalInvocations === 1 ? '' : 's'} seen</>
+              )}
+              {usage.unattributable !== null && usage.unattributable > 0 && (
+                <>
+                  {' '}· <span className="text-amber-700">{usage.unattributable} excluded</span> from the
+                  denominator (no vendor namespace in the model id
+                  {usage.unattributableModelIds.length > 0
+                    ? `: ${usage.unattributableModelIds.join(', ')}`
+                    : ''}
+                  ) — excluded, not bucketed into a vendor
+                </>
+              )}
+            </p>
+
+            {/* FLOOR disclosure. Rendered whenever the counts are a lower bound. */}
+            {usage.floorReasons.length > 0 && (
+              <div className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5">
+                <div className="flex items-center gap-1 text-[10px] font-medium text-amber-800">
+                  <Icon name="exclamation-triangle" className="w-3 h-3" />
+                  These counts are a FLOOR
+                </div>
+                <ul className="mt-0.5 space-y-0.5">
+                  {usage.floorReasons.map((reason, i) => (
+                    <li key={i} className="text-[10px] text-amber-700">
+                      {reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Per-vendor rows. Own denominator, own tiers. */}
+            {usage.providers.length > 0 ? (
+              <div className="divide-y divide-slate-100">
+                {usage.providers.map(p => (
+                  <div key={p.namespace} className="py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div
+                          className="w-2.5 h-2.5 rounded shrink-0"
+                          style={{ backgroundColor: providerColor(p.provider) }}
+                        />
+                        <span className="text-xs font-medium text-slate-900 truncate">
+                          {p.provider}
+                        </span>
+                        {!p.labelMapped && (
+                          <span
+                            className="text-[9px] px-1 py-0.5 rounded bg-slate-100 text-slate-500"
+                            title={`"${p.namespace}" is not a provider name in the live model catalog, so this label is the raw Bedrock namespace rather than a confirmed vendor name. The grouping is still correct — only the display name is unconfirmed.`}
+                          >
+                            unmapped label
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[10px] text-slate-500">
+                          {p.invocations} of {usage.denominator}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-medium ${tierStyle(p.tier).bg} ${tierStyle(p.tier).text}`}
+                        >
+                          {formatPct(p.sharePct)} · {tierStyle(p.tier).label}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="mt-1.5 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, p.sharePct ?? 0))}%`,
+                          backgroundColor: providerColor(p.provider),
+                        }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[10px] text-slate-500">
+                No invocation in this window resolved to a vendor namespace, so no usage
+                share exists. This is not a finding of zero concentration.
+              </p>
+            )}
+
+            {/* The two-axis gap — the finding this card previously hid. */}
+            {usage.topProvider !== null &&
+              usage.topSharePct !== null &&
+              (() => {
+                const catalogRow = modelConcentrations.find(r => r.provider === usage.topProvider);
+                const catalogPct = catalogRow?.share.exactPct ?? null;
+                const gap = shareGapPp(catalogPct, usage.topSharePct);
+                if (gap === null || catalogRow === undefined) return null;
+                return (
+                  <p className="text-[10px] text-slate-600 border-t border-slate-100 pt-2">
+                    {usage.topProvider} holds{' '}
+                    <span className="font-medium">{formatShare(catalogRow.share)}</span> of the
+                    catalog ({catalogRow.share.count} of {totalModels} models, tier{' '}
+                    {catalogRow.share.level ?? 'not scored'}) but served{' '}
+                    <span className="font-medium">{formatPct(usage.topSharePct)}</span> of measured
+                    invocations (tier {usage.tier ?? 'NOT ASSESSED'}) — a{' '}
+                    <span className="font-medium">
+                      {gap > 0 ? '+' : ''}
+                      {gap}pp
+                    </span>{' '}
+                    gap. Catalog availability is not dependency; both are shown, neither is
+                    averaged into the other.
+                  </p>
+                );
+              })()}
+
+            {/* Scope caveat — provider, not per-agent. */}
+            <button
+              onClick={() => setUsageExpanded(!usageExpanded)}
+              className="flex items-center gap-1 text-[10px] text-slate-500 hover:text-slate-700"
+            >
+              <Icon
+                name={usageExpanded ? 'chevron-up' : 'chevron-down'}
+                className="w-3 h-3"
+              />
+              What this number does and does not say
+            </button>
+            {usageExpanded && (
+              <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-2 space-y-1">
+                {usage.agentAttribution && (
+                  <p className="text-[10px] text-slate-600">{usage.agentAttribution}</p>
+                )}
+                <p className="text-[10px] text-slate-600">
+                  Grouping is performed in the backend from each model id&apos;s Bedrock vendor
+                  namespace, after stripping the ARN prefix and any cross-region inference
+                  prefix (<code>us.</code>, <code>eu.</code>, <code>apac.</code>,{' '}
+                  <code>global.</code>). Identifiers with no vendor namespace — provisioned
+                  and custom models — are excluded from the denominator rather than bucketed.
+                </p>
+                <p className="text-[10px] text-slate-600">
+                  A tier is assigned only above{' '}
+                  {usageResp?.usage_concentration?.min_invocations_for_tier ?? 10} attributed
+                  invocations; below that a share is a denominator artifact, not a finding.
+                </p>
+                {usage.note && <p className="text-[10px] text-slate-500">{usage.note}</p>}
+              </div>
+            )}
+          </div>
+        ) : (
+          /* NOT MEASURED — explicit arm, slate, no percentage, no tier. */
+          <div className="px-4 py-6 text-center">
+            <Icon name="information-circle" className="w-5 h-5 text-slate-300 mx-auto" />
+            <p className="text-[10px] font-medium text-slate-600 mt-1">
+              Usage dependency NOT ASSESSED
+            </p>
+            <p className="text-[10px] text-slate-500 mt-0.5 max-w-md mx-auto">
+              {usage.badge === 'pending'
+                ? 'Reading /aws/bedrock/model-invocations…'
+                : 'The invocation read did not answer, so no share and no tier were computed. An unmeasured dependency is not a low one.'}
+              {usage.note ? ` ${usage.note}` : ''}
+            </p>
+          </div>
+        )}
+      </div>
 
       {/* Main Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -709,12 +1179,20 @@ export default function ConcentrationRiskCard({ className = '' }: ConcentrationR
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
             <div className="flex items-center justify-between gap-2">
-              <h4 className="text-xs font-semibold text-slate-800">Vendor Dependency Breakdown</h4>
+              <h4 className="text-xs font-semibold text-slate-800">
+                Catalog Availability &amp; Agent Inventory
+              </h4>
               <MockDataBadge integration="Agent counts from demo registry — connect deployment inventory" />
             </div>
+            {/* This panel deliberately no longer says "Dependency". It answers "what is
+                available / what is registered", not "what are we relying on" — that is the
+                Usage Dependency panel above. Mislabelling catalog share as dependency is
+                the defect this card shipped. */}
             <p className="text-[10px] text-slate-500 mt-0.5">
-              Two separate denominators. Model share is out of {totalModels} catalog models; agent share is
-              out of {totalAgents} inventory agents. The two are never combined into one dependency number.
+              Availability and inventory, <strong>not</strong> usage dependency. Two separate
+              denominators: catalog share is out of {totalModels} catalog models; agent share
+              is out of {totalAgents} inventory agents. Neither is combined with the measured
+              usage share above.
             </p>
           </div>
 

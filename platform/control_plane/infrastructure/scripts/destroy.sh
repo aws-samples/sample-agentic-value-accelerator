@@ -69,6 +69,15 @@ if [ -n "$FRONTEND_BUCKET" ]; then
     aws s3 rm s3://$FRONTEND_BUCKET --recursive || true
 fi
 
+# Lake Formation admin principal must be set for the sample_datalake module to
+# refresh/destroy its aws_lakeformation_permissions.admin_data_location. Mirrors
+# the derivation in deploy-full.sh; without it `terraform destroy` aborts with
+#: "principal" does not look like a user/role (empty var.lf_admin_role_arn).
+CALLER_ARN=$(aws sts get-caller-identity --query Arn --output text)
+LF_ADMIN_ROLE_ARN=$(echo "$CALLER_ARN" | sed 's|arn:aws:sts::\([0-9]*\):assumed-role/\([^/]*\)/.*|arn:aws:iam::\1:role/\2|')
+export TF_VAR_lf_admin_role_arn="$LF_ADMIN_ROLE_ARN"
+echo -e "${BLUE}Lake Formation admin role: ${LF_ADMIN_ROLE_ARN}${NC}"
+
 # Run terraform destroy
 echo
 echo "Running terraform destroy..."

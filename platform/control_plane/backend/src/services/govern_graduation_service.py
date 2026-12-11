@@ -21,6 +21,7 @@ import boto3
 from boto3.dynamodb.conditions import Attr
 
 from core.ttl_cache import get_or_load, invalidate
+from core import aws_clients
 from models.govern_audit import AuditCategory, AuditEventCreate, AuditSeverity
 from models.govern_graduation import (
     AGREEMENT_ACTIONS,
@@ -107,7 +108,7 @@ class GovernGraduationService:
         self.table_name = table_name
         self.region = region
         self.audit = audit_service
-        self._dynamodb = boto3.resource("dynamodb", region_name=region)
+        self._dynamodb = aws_clients.resource("dynamodb", region)
         self.table = self._dynamodb.Table(table_name)
 
     def _persist(self, r: GraduationRecord) -> None:

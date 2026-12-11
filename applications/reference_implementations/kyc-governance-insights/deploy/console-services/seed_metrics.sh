@@ -20,7 +20,7 @@
 #                     [--skip-verify]
 #
 # Optional env (only used for the verify curl against an edge-protected gateway):
-#   API_KEY        value sent as the x-api-key header      (default: FsiDemo2026-ProxyAuth)
+#   API_KEY        value sent as the x-api-key header      (REQUIRED for --verify)
 #   ORIGIN_VERIFY  value sent as the x-origin-verify header (default: unset)
 #
 set -euo pipefail
@@ -31,7 +31,10 @@ INTEGRATION_ID="krzr5xcibc"
 ROUTE_KEY="ANY /svc/metrics/metrics-history"
 VERIFY_URL=""
 SKIP_VERIFY=0
-API_KEY="${API_KEY:-FsiDemo2026-ProxyAuth}"
+# No default. This used to carry the demo key inline, which put a credential in
+# version control. Supply it at run time, ideally without it entering a shell history:
+#   asm-exec -- env API_KEY='{{resolve:secretsmanager:kyc-demo/proxy-api-key}}' ./seed_metrics.sh --verify ...
+API_KEY="${API_KEY:-}"
 ORIGIN_VERIFY="${ORIGIN_VERIFY:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -84,6 +87,12 @@ if [[ "${SKIP_VERIFY}" == "1" ]]; then
   echo "==> Skipping endpoint verification (--skip-verify)."
   echo "Done."
   exit 0
+fi
+
+if [[ -z "${API_KEY}" ]]; then
+  echo "ERROR: API_KEY is not set, so the verify curl would send an empty x-api-key" >&2
+  echo "       and report a misleading 403. Set API_KEY, or pass --skip-verify." >&2
+  exit 2
 fi
 
 echo "==> Verifying ${VERIFY_URL} ..."

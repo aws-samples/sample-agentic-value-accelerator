@@ -64,19 +64,50 @@ class ControlAttestation(BaseModel):
 
 
 class ControlAttestationUpdate(BaseModel):
-    """Payload for updating a control attestation."""
+    """Payload for updating a control attestation. THE PUBLIC SHAPE - no provenance here.
+
+    `auto_detected` / `auto_detection_source` USED TO BE SETTABLE ON THIS MODEL, which is
+    the body of `PUT /govern/compliance/frameworks/{id}/controls/{id}/attestation`. Two
+    ways that went wrong, and the second is the one that shipped:
+
+      1. A caller could SET them, stamping a human judgement with machine provenance.
+      2. Worse, and reachable without even naming them: `upsert_attestation` applies only
+         the fields a caller SET, so a human PUT that merely changes `status` INHERITS the
+         probe's provenance off the existing row. `fail auto=True src=macie
+         by=auto-detection` became `pass auto=True src=macie by=someone@example.invalid`,
+         which counts into `auto_detected_count` and renders as "backend auto-detection
+         (macie)". On an HKMA control that is a state NO probe can produce - no HKMA arm
+         can write a PASS by construction - and it rendered as measured.
+
+    The provenance now lives on `AutoDetectedAttestationUpdate` below, which only the
+    scanner builds, and `upsert_attestation` CLEARS provenance on any human-authored
+    status change. So "measured" on a row means a probe measured it.
+    """
     status: Optional[ControlStatus] = None
     owner: Optional[str] = None
     notes: Optional[str] = None
     due_date: Optional[datetime] = None
     reviewed_by: Optional[str] = None
-    # Provenance, settable so it PERSISTS. _apply_auto_detection used to write the
-    # attestation and then set these two flags on the in-memory dict afterwards, which only
-    # worked while the table was unreachable and every attestation happened to live in that
-    # dict. With DynamoDB healthy the key is absent, so the flags were dropped: posture
-    # reported auto_detected_count=0 for 24 auto-detected controls, and the "N auto-detected"
-    # disclosure vanished from the UI exactly when the data became real. Routing them through
-    # the update means the single write in upsert_attestation carries them.
+
+
+class AutoDetectedAttestationUpdate(ControlAttestationUpdate):
+    """The scanner's update: a public update PLUS the provenance of the measurement.
+
+    A SEPARATE TYPE RATHER THAN TWO MORE OPTIONAL FIELDS, because the distinction
+    `upsert_attestation` has to make is "did a probe author this or did a person", and a
+    pair of Optional flags on one shared model cannot express it - an omitted flag and a
+    flag set False look the same to a merge that skips None. The type is the signal:
+    `isinstance(update, AutoDetectedAttestationUpdate)` is the only way to write
+    `auto_detected=True`, and it is not constructible from a request body because no route
+    binds it.
+
+    Settable at all so the provenance PERSISTS. `_apply_auto_detection` used to write the
+    attestation and then set these two flags on the in-memory dict afterwards, which only
+    worked while the table was unreachable and every attestation happened to live in that
+    dict. With DynamoDB healthy the key is absent, so the flags were dropped: posture
+    reported auto_detected_count=0 for 24 auto-detected controls, and the "N auto-detected"
+    disclosure vanished from the UI exactly when the data became real.
+    """
     auto_detected: Optional[bool] = None
     auto_detection_source: Optional[str] = None
 
@@ -105,6 +136,15 @@ class FrameworkSummary(BaseModel):
             "This is NOT coverage of the full control set - a framework with 2 of 16 "
             "controls assessed and both passing reports 100 here. For true coverage of "
             "the control set see assessed_pct."
+        ),
+    )
+    orphaned_attestation_count: int = Field(
+        default=0,
+        description=(
+            "Stored attestations whose control_id is absent from the catalog, and so are "
+            "EXCLUDED from every count here. Non-zero means rows exist that no UI can "
+            "render but which were previously inflating pass_count - see the comment in "
+            "govern_compliance_service.get_framework_summary."
         ),
     )
     assessed_count: int = Field(

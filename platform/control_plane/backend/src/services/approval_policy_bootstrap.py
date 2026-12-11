@@ -37,6 +37,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from core.config import settings
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,51 @@ _DEFAULTS: List[Dict[str, Any]] = [
         "quorum": 1,
         "sla_hours": 24,
     },
+    # ─── Model decisions ─────────────────────────────────────────────
+    # ADDED 2026-11-12, AND ITS ABSENCE WAS TWO DEFECTS AT ONCE.
+    #
+    # A `resource_kind="model"` policy existed in the live store but NOT in this seed: it
+    # was hand-created through the API on 2026-11-02 (its `created_at` is two minutes after
+    # every row here, and it carries a `policy_id` these do not). So the only thing
+    # governing a model approval lived in one DynamoDB table and in no code, and **a fresh
+    # deployment would govern no model decision at all** -- `_evaluate` returns
+    # `PolicyVerdict(mode=MODE_AUTO_APPROVE)` on no match
+    # (`approval_policy_engine.py`), so every model would self-approve. That row's own
+    # description says exactly why it was needed: "an unmatched resource kind falls through
+    # to auto_approve, so without an explicit model policy every model self-approved."
+    #
+    # `action_pattern` is `*`, NOT `deploy`, and that is the second defect. The hand-made
+    # row covered `deploy` only, while `ACTION_VERBS` also lists `invoke`, `update`,
+    # `register` and `delete`. Measured 2026-11-12 against the running stack:
+    #
+    #     POST /approval-policies/match {kind: model, action: deploy} -> 1 match
+    #     POST /approval-policies/match {kind: model, action: invoke} -> matches: []
+    #
+    # An empty match list is the auto-approve path, so an approval recorded for a model
+    # being INVOKED -- the verb that fits a model already in production use -- came back
+    # with `policy_id: ""` and `policy_name: ""`. A governance decision that no policy
+    # governed. Found by taking the act during an end-to-end traversal of the model control
+    # loop, not by reading the code: the fall-through is silent by construction.
+    #
+    # OPERATOR rather than ADMIN deliberately, matching the live row and this module's
+    # precedent for a reversible decision that incurs cost. Raising it is a policy choice
+    # for an operator, not a default to assume.
+    {
+        "name": "AVA Default: Model decisions require OPERATOR",
+        "description": (
+            "Any governed decision about a foundation model -- deploy, invoke, update, "
+            "retire -- routes to the Approval Queue. Covers every action verb on purpose: "
+            "an unmatched action falls through to auto_approve exactly as an unmatched "
+            "resource kind does, so a per-verb policy silently self-approves every verb it "
+            "omits."
+        ),
+        "resource_kind": "model",
+        "resource_pattern": "*",
+        "action_pattern": "*",
+        "required_role": "OPERATOR",
+        "quorum": 1,
+        "sla_hours": 48,
+    },
     # ─── Destructive control-plane actions require ADMIN ─────────────
     {
         "name": "AVA Default: Application delete requires ADMIN",
@@ -168,7 +214,7 @@ def seed_defaults() -> Dict[str, Any]:
         logger.info("approval_policy_bootstrap: table name empty, skipping seed")
         return {"seeded": 0, "existing": 0, "skipped": True}
     try:
-        ddb = boto3.resource("dynamodb", region_name=settings.AWS_REGION).Table(
+        ddb = aws_clients.resource("dynamodb", settings.AWS_REGION).Table(
             settings.APPROVAL_POLICIES_TABLE_NAME
         )
         # Find existing default names in one scan — cheap.

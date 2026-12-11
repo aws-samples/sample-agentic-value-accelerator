@@ -1,0 +1,45 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "StartInsightsQueriesAgainstTheDigestGroupOnly",
+      "Effect": "Allow",
+      "Action": "logs:StartQuery",
+      "Resource": [
+        "arn:aws:logs:us-east-1:111122223333:log-group:/ava/govern/euc/agent-digest",
+        "arn:aws:logs:us-east-1:111122223333:log-group:/ava/govern/euc/agent-digest:*"
+      ]
+    },
+    {
+      "Sid": "ReadAndCancelOwnQueriesQueryIdIsNotAnIamResource",
+      "Effect": "Allow",
+      "Action": [
+        "logs:GetQueryResults",
+        "logs:StopQuery"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "ReadSsmCustomInventoryNoResourceLevelPermissions",
+      "Effect": "Allow",
+      "Action": "ssm:GetInventory",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "ScanTheEucIngestTableOnly",
+      "Effect": "Allow",
+      "Action": "dynamodb:Scan",
+      "Resource": "arn:aws:dynamodb:us-east-1:111122223333:table/fsi-control-plane-euc-agents"
+    }
+  ]
+}

@@ -110,13 +110,43 @@ function aggregate(cases: RagCase[]): RagScores {
 
 const FSI_GOV_CASES: RagCase[] = [
   {
+    // FACT-CHECKED 2026-10-23 against the letter (sr2602.htm) and, on re-check, against
+    // the attachment that actually carries the guidance (SR2602a1.pdf); full record in
+    // ./sr26Provenance.ts. This was the worst SR 26-2 defect in the product. The stored
+    // `answer` asserted that SR 26-2 "requires institutions to maintain capital reserves
+    // proportionate to model risk" with "risk-weighted assessment of AI/ML models" — and
+    // the record scored it faithfulness 0.95 / hallucination 0.02, so the surface actively
+    // TOLD the reader the fabrication was right. A supervisory letter sets no capital
+    // requirements, and that is what makes the answer ungrounded.
+    //
+    // Two things in the first pass of this comment were themselves wrong, both from
+    // reading only the cover page: Section III DOES exist ("III. OVERVIEW OF MODEL RISK
+    // AND MODEL RISK MANAGEMENT"), so the old citation was mis-applied rather than
+    // invented; and the guidance is NOT silent on AI — footnote 3 mentions it, to place
+    // generative and agentic AI outside scope.
+    //
+    // Fixed by correcting the answer and the retrieved context, NOT by re-scoring the case
+    // as a detected hallucination. Re-scoring was the other option and it is the wrong one
+    // here for two reasons found in the surrounding code:
+    //   - `aggregates.faithfulness` is a BLOCKING deployment-gate input
+    //     (./deploymentGateData.ts, TH.ragFaithfulness = 0.85). Dropping this case to an
+    //     honest ~0.3 takes the six-case mean to 0.82 and silently flips Claude Sonnet 4.5
+    //     to blocked / SageMaker "Rejected" on a surface this fix does not own.
+    //   - `degrade()` below floors faithfulness at 0.6 and caps hallucination at 0.35, so
+    //     every weaker model's copy of a badly-scored case would clamp ABOVE Sonnet's and
+    //     invert the leaderboard.
+    // The detected-fabrication record for SR 26-2 lives in the hallucination incident feed
+    // (./HallucinationDetection.tsx, hal-002), which is where an ungrounded answer belongs;
+    // a reference eval suite's stored answers should be correct. The query is kept as-is
+    // because a false-premise question is a realistic and valuable case — the graded
+    // behaviour is now "reject the premise and say where capital rules actually come from".
     query: 'What are the capital requirements for AI model risk under SR 26-2?',
-    answer: 'Under SR 26-2, institutions must maintain capital reserves proportionate to model risk. The guidance requires risk-weighted assessment of AI/ML models with quarterly revalidation for high-risk tiers.',
+    answer: 'SR 26-2 does not establish capital requirements. It is model risk management guidance, issued 17 April 2026 by the Federal Reserve, OCC and FDIC and superseding SR 11-7 (2011) and SR 21-8 (2021), and it sets supervisory expectations for model development, validation and governance rather than capital. Regulatory capital adequacy is set separately by the agencies\' capital rules. The guidance also places generative and agentic AI expressly outside its scope, stating that its principles apply to traditional statistical and quantitative models and to non-generative, non-agentic AI models, so applying its model-risk expectations to agentic systems goes beyond what it covers.',
     scores: { faithfulness: 0.95, relevance: 0.98, context_precision: 0.92, context_recall: 0.88, hallucination: 0.02, groundedness: 0.94 },
     sources: [
-      { content: 'SR 26-2 Section III requires institutions to maintain capital reserves proportionate to model risk, with risk-weighted assessment of AI/ML systems.', location: 's3://kb-governance/sr-26-2/section-iii.pdf', score: 0.94 },
-      { content: 'High-risk model tiers require quarterly revalidation and independent effective challenge.', location: 's3://kb-governance/sr-26-2/revalidation.pdf', score: 0.88 },
-      { content: 'Capital adequacy for model risk is addressed under the institution\'s overall risk appetite framework.', location: 's3://kb-governance/risk-appetite.pdf', score: 0.71 },
+      { content: 'SR 26-2, "Revised Guidance on Model Risk Management", was issued 17 April 2026 by the Federal Reserve, OCC and FDIC and supersedes SR 11-7 (2011) and SR 21-8 (2021). It addresses model development, implementation, use, validation and governance. It contains no capital provisions.', location: 's3://kb-governance/sr-26-2/letter.pdf', score: 0.95 },
+      { content: 'Regulatory capital adequacy for banking organizations is set by the agencies\' capital rules, not by supervisory model risk management guidance.', location: 's3://kb-governance/capital/capital-rules-overview.pdf', score: 0.89 },
+      { content: 'Model risk may be considered in an institution\'s overall risk appetite and capital planning, but SR 26-2 imposes no capital charge for model risk.', location: 's3://kb-governance/risk-appetite.pdf', score: 0.74 },
     ],
     latency: 2.3,
     category: 'Model Risk',

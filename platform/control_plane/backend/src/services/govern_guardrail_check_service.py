@@ -23,6 +23,7 @@ import boto3
 from models.govern_audit import AuditCategory, AuditEventCreate, AuditSeverity
 from services.govern_audit_service import GovernAuditService
 from services.guardrail_service import GuardrailService
+from core import aws_clients
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ class GovernGuardrailCheckService:
         self.region = region
         self.audit = audit_service
         self.guardrails = guardrail_service
-        self.runtime = boto3.client("bedrock-runtime", region_name=region)
+        self.runtime = aws_clients.client("bedrock-runtime", region)
 
     def check(
         self,
@@ -59,6 +60,20 @@ class GovernGuardrailCheckService:
         written). Raises GuardrailNotReadyError if the template isn't published.
         """
         template = self.guardrails.get_template(template_id)
+        if template is None:
+            # "has no published Bedrock guardrail_id" ASSERTS A CAUSE: that a row exists
+            # and is unpublished. `get_template` also returns None when the template
+            # TABLE could not be read - measured 2026-12-07, `fsi-control-plane-guardrails`
+            # exists in none of the 12 probed regions - and the two are different answers.
+            # `store_failure()` carries which one it was; read immediately after the call
+            # it describes.
+            store_error = self.guardrails.store_failure()
+            if store_error:
+                raise GuardrailNotReadyError(
+                    f"The guardrail template store could not be read, so whether template "
+                    f"'{template_id}' exists and is published is UNKNOWN - this is not a "
+                    f"finding that it is unpublished. {store_error}"
+                )
         if not template or not template.guardrail_id:
             raise GuardrailNotReadyError(
                 f"Guardrail template '{template_id}' has no published Bedrock guardrail_id"
