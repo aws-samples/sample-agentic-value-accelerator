@@ -1,5 +1,37 @@
 # Release Notes
 
+## v6.0 — Secure Agentic App reference, AWS Context GA, and Govern/runtime hardening
+
+Release date: November 2026
+
+Feature release building on v5.0. Adds a new security-focused reference implementation (**Secure Agentic App**), adapts the Knowledge module to **AWS Context (GA)**, and lands a round of Govern, evaluation, and deploy/runtime fixes carried forward from GitLab `main`.
+
+### 🔐 New reference application — Secure Agentic App (AgentCore + Cognito)
+
+- **End-to-end secure agentic pattern** — a conversational agent (Strands + Claude Sonnet on Bedrock AgentCore Runtime) reaches an Orders API through the **AgentCore Gateway (MCP)** with a **Cedar policy engine**, **3-legged OAuth2 delegated access**, and **Amazon Cognito** authentication. Originally an Azure Entra ID demo, fully migrated to Cognito with real RS256/JWKS JWT verification, Hosted-UI OIDC + PKCE, and a dedicated authorization-code client for the delegated flow. — _Adarsh Parakh_
+- **End-to-end audit trail** — a live panel reconstructs, from CloudWatch logs, exactly who asked, which agent, which tool, on whose behalf, and whether the call was allowed or blocked. — _Adarsh Parakh_
+- **Live Access Admin page** — visualizes every customer, admin user, and the agent on one graph, and lets an admin edit Customer/Admin role membership and the agent's gateway access in place (no redeploy); the agent's edit is verified against a real Cognito token request and auto-rolled-back on mismatch. — _Adarsh Parakh_
+- **1-click deploy through the control plane** — ships `template.json` (CloudFormation deployment pattern, onboarding/offboarding jobs) plus root `deploy.sh`/`destroy.sh` wrappers that the CodeBuild buildspec runs, the same pattern used by the other reference apps. — _Adarsh Parakh_
+
+### 📚 Knowledge — AWS Context (GA)
+
+- **Adapted the Knowledge module to AWS Context GA (Dec 2026)** — renamed the Glue `PutCatalogDiscovery` `DiscoveryStatus` field to `Mode`, updated the Context GA endpoint naming, and fixed the knowledge runtime MCP and timeout handling. — _AVA Team_
+
+### 🏛️ Govern & Operate
+
+- **Govern posture** — figure-currency fix and deploy-provenance / probe-remediation updates. — _AVA Team_
+- **Evaluations** — rename and null-guard fixes on the Operate evaluation surface. — _AVA Team_
+
+### 🚀 Deploy & runtime
+
+- **WAF** — allow App Factory submissions past CloudFront's 8 KB body cap. — _AVA Team_
+- **Deploy** — detect the flashing-prone state on the live site (not just in the script); resolve the IAM role path for the Lake Formation admin; honour `DEPLOY_HOSTED_ZONE=false`. — _AVA Team_
+
+### Upgrade notes
+
+- No breaking changes to existing reference apps or the control plane. The Secure Agentic App is additive under `applications/reference_implementations/secure-agentcore-app/`.
+- The Knowledge module now targets AWS Context GA; redeploy the knowledge stack to pick up the `Mode`/endpoint changes.
+
 ## v5.0 — Govern goes AWS-native and multi-cloud; Marketplace, Evaluation, and enterprise-grade hardening
 
 Release date: September 2026
